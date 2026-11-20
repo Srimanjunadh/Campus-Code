@@ -1,6 +1,6 @@
 import dotenv from 'dotenv';
-dotenv.config({ path: '.env.local', override: true });
-dotenv.config({ override: true });
+dotenv.config({ path: '.env.local' });
+dotenv.config();
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
