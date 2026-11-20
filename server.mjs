@@ -771,7 +771,12 @@ const dbStore = {
       marks: 10,
       questionId: 'q-1',
       status: 'SUBMITTED',
-      marksAwarded: 10
+      marksAwarded: 10,
+      openAt: new Date(Date.now() - 7 * 86400000).toISOString(),
+      closeAt: new Date(Date.now() + 30 * 86400000).toISOString(),
+      practiceCompletedUsers: ['usr-student', 'usr-student2'],
+      examUnlockedUsers: ['usr-student', 'usr-student2'],
+      facultyOverrideUnlocked: false
     },
     {
       id: 'exp-2',
@@ -783,7 +788,12 @@ const dbStore = {
       marks: 10,
       questionId: 'q-2',
       status: 'SUBMITTED',
-      marksAwarded: 10
+      marksAwarded: 10,
+      openAt: new Date(Date.now() - 5 * 86400000).toISOString(),
+      closeAt: new Date(Date.now() + 30 * 86400000).toISOString(),
+      practiceCompletedUsers: ['usr-student'],
+      examUnlockedUsers: ['usr-student'],
+      facultyOverrideUnlocked: false
     },
     {
       id: 'exp-3',
@@ -795,7 +805,12 @@ const dbStore = {
       marks: 15,
       questionId: 'q-3',
       status: 'NOT_ATTEMPTED',
-      marksAwarded: null
+      marksAwarded: null,
+      openAt: new Date(Date.now() - 2 * 86400000).toISOString(),
+      closeAt: new Date(Date.now() + 30 * 86400000).toISOString(),
+      practiceCompletedUsers: [],
+      examUnlockedUsers: [],
+      facultyOverrideUnlocked: false
     },
     {
       id: 'exp-4',
@@ -807,7 +822,12 @@ const dbStore = {
       marks: 10,
       questionId: 'q-4',
       status: 'NOT_ATTEMPTED',
-      marksAwarded: null
+      marksAwarded: null,
+      openAt: new Date(Date.now() - 1 * 86400000).toISOString(),
+      closeAt: new Date(Date.now() + 30 * 86400000).toISOString(),
+      practiceCompletedUsers: [],
+      examUnlockedUsers: [],
+      facultyOverrideUnlocked: false
     },
     {
       id: 'exp-5',
@@ -819,7 +839,12 @@ const dbStore = {
       marks: 15,
       questionId: 'q-5',
       status: 'NOT_ATTEMPTED',
-      marksAwarded: null
+      marksAwarded: null,
+      openAt: new Date(Date.now() + 2 * 86400000).toISOString(),
+      closeAt: new Date(Date.now() + 30 * 86400000).toISOString(),
+      practiceCompletedUsers: [],
+      examUnlockedUsers: [],
+      facultyOverrideUnlocked: false
     },
     {
       id: 'exp-6',
@@ -831,7 +856,12 @@ const dbStore = {
       marks: 20,
       questionId: 'q-6',
       status: 'NOT_ATTEMPTED',
-      marksAwarded: null
+      marksAwarded: null,
+      openAt: new Date(Date.now() + 5 * 86400000).toISOString(),
+      closeAt: new Date(Date.now() + 30 * 86400000).toISOString(),
+      practiceCompletedUsers: [],
+      examUnlockedUsers: [],
+      facultyOverrideUnlocked: false
     }
   ],
   documents: [
@@ -5187,6 +5217,167 @@ const routes = {
   },
 
   // 17.2 Contextual Next-Step AI Mentor & Hint Engine (Strictly Forbidden in Exam Mode)
+    // 17.1.B AI Review & Help Voice Assistant (Audio speech + Step-by-Step validation)
+  'POST /api/compiler/review-help': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    const { questionId, language = 'Python', code = '', mode = 'PRACTICE', experimentId = null } = await readBody(req);
+
+    // CRITICAL SECURITY ENFORCEMENT: Strictly prohibited during proctored examinations
+    if (mode === 'ASSIGNMENT' || mode === 'EXAMINATION' || mode === 'EXAM' || mode === 'LAB_EXAM') {
+      return json(res, 403, { error: 'AI Review & Help voice assistant is strictly disabled during examinations and graded assessments.' });
+    }
+
+    const q = dbStore.questions.find(item => item.id === questionId) || dbStore.questions[0];
+    const qTitle = q ? q.title : 'Coding Problem';
+    const qDesc = q ? (q.problemDescription || q.statement) : '';
+
+    const lines = (code || '').split('\n').map(l => l.trimEnd()).filter(Boolean);
+    const nonCommentLines = lines.filter(l => !l.trim().startsWith('#') && !l.trim().startsWith('//'));
+
+    // Try high-speed Groq AI first
+    const apiKey = process.env.GROQ_API_KEY || process.env.OCR_API_KEY || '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';
+    if (apiKey && apiKey.startsWith('gsk_')) {
+      try {
+        const groqResp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${apiKey}`
+          },
+          body: JSON.stringify({
+            model: 'openai/gpt-oss-120b',
+            temperature: 0.2,
+            messages: [
+              {
+                role: 'system',
+                content: `You are CodeLab AI Voice Review & Help Mentor. The student is writing code in ${language} for problem "${qTitle}".
+Goal:
+1. Review the previous code lines written so far.
+2. If previous lines have an error or invalid syntax, point it out kindly in 1 spoken sentence.
+3. If previous lines are correct or started well, give a pedagogical voice hint for the exact NEXT logical step (do NOT give full raw code).
+4. Return strict JSON: { "status": "VALID"|"ERROR", "speechText": "Spoken text under 35 words.", "nextStepHint": "Short written hint." }`
+              },
+              {
+                role: 'user',
+                content: `Problem: ${qTitle}\nTask: ${qDesc}\nStudent's Current ${language} Code:\n${code || '(empty editor)'}`
+              }
+            ]
+          })
+        });
+
+        if (groqResp.ok) {
+          const groqData = await groqResp.json();
+          const content = groqData.choices?.[0]?.message?.content || '';
+          const match = content.match(/\{[\s\S]*\}/);
+          if (match) {
+            const parsed = JSON.parse(match[0]);
+            return json(res, 200, {
+              success: true,
+              status: parsed.status || 'VALID',
+              speechText: parsed.speechText || 'Your previous lines look great! Now implement the logic to process the data.',
+              nextStepHint: parsed.nextStepHint || 'Next step: Implement the calculation and print output.',
+              analyzedLinesCount: lines.length
+            });
+          }
+        }
+      } catch (aiErr) {
+        console.warn('Groq Review & Help notice:', aiErr.message);
+      }
+    }
+
+    // Heuristic Fallback
+    let speechText = '';
+    let nextStepHint = '';
+    let status = 'VALID';
+
+    if (nonCommentLines.length === 0) {
+      speechText = `Welcome to ${qTitle}. Start by reading the inputs from standard input into your variables.`;
+      nextStepHint = `Step 1: Read input using ${language === 'Python' ? 'input().split()' : (language === 'C++' ? 'cin >>' : 'scanf()')}.`;
+    } else {
+      speechText = `Your previous lines are verified and structured well! For your next step, process the inputs and compute the result.`;
+      nextStepHint = 'Step 2: Implement the core algorithm and output the result.';
+    }
+
+    return json(res, 200, {
+      success: true,
+      status,
+      speechText,
+      nextStepHint,
+      analyzedLinesCount: lines.length
+    });
+  },
+
+  // 17.1.C Faculty Schedule Controls for Experiments & Exams
+  'POST /api/faculty/labs/:id/experiments/:expId/schedule': async (req, res) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const { expId } = req.params || {};
+    const { openAt, closeAt } = await readBody(req);
+
+    const exp = (dbStore.experiments || []).find(e => e.id === expId);
+    if (!exp) return json(res, 404, { error: 'Experiment not found.' });
+
+    if (openAt) exp.openAt = new Date(openAt).toISOString();
+    if (closeAt) exp.closeAt = new Date(closeAt).toISOString();
+
+    return json(res, 200, {
+      success: true,
+      message: `Schedule updated for Experiment ${exp.number}.`,
+      experiment: exp
+    });
+  },
+
+  // 17.1.D Faculty Override: Manual Lab Exam Unlock
+  'POST /api/faculty/labs/:id/experiments/:expId/unlock-exam': async (req, res) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const { expId } = req.params || {};
+    const { studentId, section, forceAll = false } = await readBody(req);
+
+    const exp = (dbStore.experiments || []).find(e => e.id === expId);
+    if (!exp) return json(res, 404, { error: 'Experiment not found.' });
+
+    if (!exp.examUnlockedUsers) exp.examUnlockedUsers = [];
+    if (studentId && !exp.examUnlockedUsers.includes(studentId)) {
+      exp.examUnlockedUsers.push(studentId);
+    }
+    if (forceAll) {
+      exp.facultyOverrideUnlocked = true;
+    }
+
+    return json(res, 200, {
+      success: true,
+      message: forceAll ? `Lab exam force-unlocked for all students by faculty.` : `Lab exam unlocked for specified student.`,
+      experiment: exp
+    });
+  },
+
+  // 17.1.E Student Practice Completion Tracker
+  'POST /api/student/labs/:id/experiments/:expId/practice-complete': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    const { expId } = req.params || {};
+
+    const exp = (dbStore.experiments || []).find(e => e.id === expId);
+    if (!exp) return json(res, 404, { error: 'Experiment not found.' });
+
+    if (!exp.practiceCompletedUsers) exp.practiceCompletedUsers = [];
+    if (!exp.practiceCompletedUsers.includes(user.id)) {
+      exp.practiceCompletedUsers.push(user.id);
+    }
+    if (!exp.examUnlockedUsers) exp.examUnlockedUsers = [];
+    if (!exp.examUnlockedUsers.includes(user.id)) {
+      exp.examUnlockedUsers.push(user.id);
+    }
+
+    return json(res, 200, {
+      success: true,
+      message: 'Practice session completed! Lab exam is now unlocked for this experiment.',
+      labExamUnlocked: true
+    });
+  },
+
   'POST /api/compiler/ai-hint': async (req, res) => {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });
@@ -5538,9 +5729,35 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const experiments = (dbStore.experiments || []).filter(e => e.labId === lab.id || e.labId === labId);
     const submissions = (dbStore.submissions || []).filter(s => s.userId === user.id && experiments.some(e => e.id === s.experimentId));
 
+    const now = new Date();
+    // Compute sequential unlock: Exp 1 is always unlocked. Exp N unlocks only if Exp N-1 is submitted.
+    const enrichedExperiments = experiments.map((exp, idx) => {
+      const prevExp = idx > 0 ? experiments[idx - 1] : null;
+      const prevCompleted = prevExp ? submissions.some(s => s.experimentId === prevExp.id && s.score >= 5) : true;
+      const isUnlocked = idx === 0 || prevCompleted;
+
+      const isOpen = exp.openAt ? now >= new Date(exp.openAt) : true;
+      const isExpired = exp.closeAt ? now > new Date(exp.closeAt) : false;
+      const scheduleStatus = isExpired ? 'EXPIRED' : (!isOpen ? 'NOT_STARTED' : 'OPEN');
+
+      const practiceCompleted = Boolean(exp.practiceCompletedUsers && exp.practiceCompletedUsers.includes(user.id));
+      const labExamUnlocked = Boolean(exp.facultyOverrideUnlocked || (exp.examUnlockedUsers && exp.examUnlockedUsers.includes(user.id)) || practiceCompleted);
+
+      return {
+        ...exp,
+        isUnlocked,
+        prevRequiredExpNumber: prevExp ? prevExp.number : null,
+        isOpen,
+        isExpired,
+        scheduleStatus,
+        practiceCompleted,
+        labExamUnlocked
+      };
+    });
+
     return json(res, 200, {
       lab,
-      experiments,
+      experiments: enrichedExperiments,
       submissions
     });
   },

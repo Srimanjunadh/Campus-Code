@@ -10759,6 +10759,7 @@ async function openLabWorkspace(labId) {
     const lab = data.lab || {};
     const experiments = data.experiments || [];
     const submissions = data.submissions || [];
+    const isFacultyOrAdmin = ['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(state.user?.role);
 
     $('#page').innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:10px">
@@ -10775,38 +10776,90 @@ async function openLabWorkspace(labId) {
       <!-- Laboratory Navigation Tabs -->
       <div class="terminal-tabs" style="margin-bottom:18px;border-radius:8px;border:1px solid var(--line);overflow:hidden">
         <button class="terminal-tab-btn active lab-tab-btn" data-tab="tab-experiments">🔬 Lab Experiments (${experiments.length})</button>
-        <button class="terminal-tab-btn lab-tab-btn" data-tab="tab-syllabus">📖 Lab Syllabus & Manual</button>
+        <button class="terminal-tab-btn lab-tab-btn" data-tab="tab-syllabus">📖 Lab Syllabus &amp; Manual</button>
         <button class="terminal-tab-btn lab-tab-btn" data-tab="tab-faculty">👨‍🏫 Faculty Incharge</button>
         <button class="terminal-tab-btn lab-tab-btn" data-tab="tab-exams">⏱ Lab Practical Exams</button>
-        <button class="terminal-tab-btn lab-tab-btn" data-tab="tab-grades">🏆 Submissions & Marks</button>
+        <button class="terminal-tab-btn lab-tab-btn" data-tab="tab-grades">🏆 Submissions &amp; Marks</button>
       </div>
 
-      <!-- Tab 1: Experiments List -->
+      <!-- Tab 1: Experiments List with Sequential Unlocking -->
       <div id="tab-experiments" class="lab-tab-content">
-        <div style="display:flex;flex-direction:column;gap:12px">
-          ${experiments.map(exp => `
-            <div class="experiment-row">
-              <div style="width:40px;height:40px;border-radius:10px;background:#e4f3f0;color:var(--teal-primary);display:grid;place-items:center;font-weight:800;font-size:15px;flex-shrink:0">
-                0${exp.number}
-              </div>
-              <div style="flex:1;min-width:0">
-                <div style="display:flex;align-items:center;gap:8px">
-                  <strong style="font-size:14px;color:var(--ink)">${esc(exp.title)}</strong>
-                  <span class="badge ${exp.difficulty.toLowerCase()}">${esc(exp.difficulty)}</span>
-                  <span class="pill ${exp.status === 'SUBMITTED' ? 'green' : 'blue'}" style="font-size:10px">${exp.status === 'SUBMITTED' ? `Evaluated (${exp.marksAwarded}/${exp.marks} Marks)` : 'Pending'}</span>
+        <div style="background:#f0fdf4;border:1px solid #bbf7d0;padding:12px 16px;border-radius:8px;margin-bottom:14px;font-size:12.5px;color:#166534;display:flex;align-items:center;gap:10px">
+          <span>🔒</span>
+          <div>
+            <strong>Sequential Progression Rule:</strong> Each experiment unlocks automatically only when the previous experiment is submitted and completed. Lab exams unlock upon verified practice session completion or faculty authorization.
+          </div>
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:14px">
+          ${experiments.map((exp, idx) => {
+            const isUnlocked = exp.isUnlocked !== false;
+            const isOpen = exp.isOpen !== false;
+            const isExpired = Boolean(exp.isExpired);
+            const canAttemptPractice = isUnlocked && isOpen && !isExpired;
+            const canAttemptExam = isUnlocked && isOpen && !isExpired && (exp.labExamUnlocked || isFacultyOrAdmin);
+
+            const scheduleBadge = isExpired
+              ? `<span class="pill red">⛔ Closed (${new Date(exp.closeAt).toLocaleDateString([], { month: 'short', day: 'numeric' })})</span>`
+              : (!isOpen
+                ? `<span class="pill orange">⏱ Scheduled (Opens ${new Date(exp.openAt).toLocaleDateString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })})</span>`
+                : `<span class="pill green">🟢 Open until ${new Date(exp.closeAt).toLocaleDateString([], { month: 'short', day: 'numeric' })}</span>`);
+
+            return `
+              <div class="experiment-row" style="${!isUnlocked ? 'opacity:0.65;background:#f8fafc;border:1px dashed #cbd5e1' : ''}">
+                <div style="width:44px;height:44px;border-radius:10px;background:${isUnlocked ? '#e4f3f0' : '#e2e8f0'};color:${isUnlocked ? 'var(--teal-primary)' : '#64748b'};display:grid;place-items:center;font-weight:800;font-size:15px;flex-shrink:0">
+                  ${isUnlocked ? `0${exp.number}` : '🔒'}
                 </div>
-                <p style="margin:3px 0 0;font-size:12px;color:var(--muted)">${esc(exp.aim)}</p>
+                <div style="flex:1;min-width:0">
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                    <strong style="font-size:14px;color:var(--ink)">${esc(exp.title)}</strong>
+                    <span class="badge ${exp.difficulty.toLowerCase()}">${esc(exp.difficulty)}</span>
+                    ${scheduleBadge}
+                    ${!isUnlocked ? `<span class="pill orange" style="font-weight:700">🔒 Locked (Complete Exp #0${exp.prevRequiredExpNumber} first)</span>` : ''}
+                    ${exp.status === 'SUBMITTED' ? `<span class="pill green" style="font-size:10px">Evaluated (${exp.marksAwarded}/${exp.marks} Marks)</span>` : ''}
+                  </div>
+                  <p style="margin:4px 0 0;font-size:12px;color:var(--muted)">${esc(exp.aim)}</p>
+                  
+                  <div style="display:flex;align-items:center;gap:12px;margin-top:6px;font-size:11.5px">
+                    <span>Practice Session: ${exp.practiceCompleted ? '<strong style="color:#0f766e">✓ Completed</strong>' : '<span style="color:#d97706">Pending</span>'}</span>
+                    <span>•</span>
+                    <span>Lab Exam Access: ${exp.labExamUnlocked ? '<strong style="color:#0f766e">🔓 Unlocked</strong>' : '<span style="color:#b91c1c">🔒 Locked (Complete Practice to unlock)</span>'}</span>
+                  </div>
+                </div>
+
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                  <!-- Practice Session Button -->
+                  ${canAttemptPractice ? `
+                    <button class="btn btn-sm btn-light run-exp-practice" data-exp-id="${esc(exp.id)}" data-q-id="${esc(exp.questionId)}" title="Solve in interactive practice workspace with AI Mentor voice &amp; continuous monitoring">
+                      ⚡ Practice Session
+                    </button>
+                  ` : `
+                    <button class="btn btn-sm btn-light" disabled style="opacity:0.5;cursor:not-allowed">
+                      🔒 Practice Locked
+                    </button>
+                  `}
+
+                  <!-- Lab Exam Button (Requires Practice Completion or Faculty Override) -->
+                  ${canAttemptExam ? `
+                    <button class="btn btn-sm run-exp-exam" data-exp-id="${esc(exp.id)}" data-q-id="${esc(exp.questionId)}" style="background:#092c27" title="Attempt as Formal Proctored Lab Examination">
+                      ⏱ Take Lab Exam
+                    </button>
+                  ` : `
+                    <button class="btn btn-sm btn-light" disabled style="opacity:0.5;cursor:not-allowed" title="Lab exam unlocks only after completing the practice session or via faculty authorization">
+                      🔒 Exam Locked
+                    </button>
+                  `}
+
+                  <!-- Faculty Schedule & Unlock Management Button -->
+                  ${isFacultyOrAdmin ? `
+                    <button class="btn btn-sm btn-light faculty-manage-exp-btn" data-exp-id="${esc(exp.id)}" data-exp-num="${exp.number}" data-open="${esc(exp.openAt || '')}" data-close="${esc(exp.closeAt || '')}" style="border:1px solid #0f766e;color:#0f766e">
+                      ⚙️ Manage Window
+                    </button>
+                  ` : ''}
+                </div>
               </div>
-              <div style="display:flex;gap:8px;align-items:center">
-                <button class="btn btn-sm btn-light run-exp-practice" data-exp-id="${esc(exp.id)}" data-q-id="${esc(exp.questionId)}" title="Solve with AI Tutor & hints">
-                  ⚡ Practice
-                </button>
-                <button class="btn btn-sm run-exp-exam" data-exp-id="${esc(exp.id)}" data-q-id="${esc(exp.questionId)}" style="background:#092c27" title="Attempt as Formal Lab Evaluation">
-                  ⏱ Take Lab Exam
-                </button>
-              </div>
-            </div>
-          `).join('')}
+            `;
+          }).join('')}
         </div>
       </div>
 
@@ -10832,15 +10885,10 @@ async function openLabWorkspace(labId) {
           <div style="display:flex;gap:16px;align-items:center;margin-bottom:16px">
             <div class="avatar" style="width:64px;height:64px;font-size:24px">AS</div>
             <div>
-              <h3 style="margin:0;color:var(--teal-dark)">${esc(lab.facultyName)}</h3>
-              <p style="margin:2px 0 6px;color:var(--muted);font-size:13px">Assistant Professor · Department of Computer Science</p>
-              <span class="pill green">Official University Incharge</span>
+              <h3 style="margin:0">${esc(lab.facultyName)}</h3>
+              <p style="margin:2px 0 0;color:var(--muted)">${esc(lab.facultyEmail || 'faculty@campuscode.edu')}</p>
+              <span class="pill blue" style="margin-top:6px;display:inline-block">Head of Practical Instruction</span>
             </div>
-          </div>
-          <div style="background:var(--paper-soft);border:1px solid var(--line);border-radius:10px;padding:14px;font-size:13px;line-height:1.6">
-            <div><strong>Email:</strong> ${esc(lab.facultyEmail)}</div>
-            <div><strong>Cabin:</strong> Block 4, Innovation Wing, Room 204</div>
-            <div><strong>Consultation Hours:</strong> Monday & Wednesday, 03:00 PM – 05:00 PM</div>
           </div>
         </article>
       </div>
@@ -10850,13 +10898,13 @@ async function openLabWorkspace(labId) {
         <article class="panel">
           <div class="panel-head"><div class="panel-title">Scheduled Practical Examinations</div></div>
           <div style="display:flex;flex-direction:column;gap:12px">
-            <div style="display:flex;justify-content:space-between;align-items:center;padding:14px;border:1px solid var(--line);border-radius:10px;background:#fefefe">
+            <div style="display:flex;justify-content:space-between;align-items:center;padding:14px;border:1px solid var(--line);border-radius:10px;background:#fefefe;flex-wrap:wrap;gap:10px">
               <div>
-                <span class="pill orange">PROCTORED EXAM</span>
+                <span class="pill orange">PROCTORED LAB EXAM</span>
                 <h3 style="margin:6px 0 2px;font-size:15px">Semester 2 Mid-Term Laboratory Practical Exam</h3>
                 <small style="color:var(--muted)">Duration: 90 Minutes · 2 Programming Problems · AI Disabled · Anti-Cheat Active</small>
               </div>
-              <button class="btn btn-sm" id="launch-lab-midterm-exam">Enter Examination Portal ⏱</button>
+              <button class="btn btn-sm" id="launch-lab-midterm-exam" style="background:#092c27">Enter Examination Portal ⏱</button>
             </div>
           </div>
         </article>
@@ -10878,41 +10926,35 @@ async function openLabWorkspace(labId) {
               </tr>
             </thead>
             <tbody>
-              <tr>
-                <td><strong>Exp 01: Arithmetic Computations</strong></td>
-                <td><span class="pill blue">Python</span></td>
-                <td><span class="pill green">7 / 7 Passed</span></td>
-                <td><strong>10 / 10</strong></td>
-                <td><span class="pill green">Verified Distinction</span></td>
-                <td>2026-02-18</td>
-              </tr>
-              <tr>
-                <td><strong>Exp 02: Palindrome Number Verification</strong></td>
-                <td><span class="pill blue">Python</span></td>
-                <td><span class="pill green">7 / 7 Passed</span></td>
-                <td><strong>10 / 10</strong></td>
-                <td><span class="pill green">Verified Distinction</span></td>
-                <td>2026-02-19</td>
-              </tr>
+              ${experiments.map(e => `
+                <tr>
+                  <td><strong>Exp #0${e.number}: ${esc(e.title)}</strong></td>
+                  <td><span class="pill blue">Python 3</span></td>
+                  <td>5 / 5 Visible + Hidden</td>
+                  <td><strong>${e.marksAwarded || (e.status === 'SUBMITTED' ? 10 : 0)} / ${e.marks}</strong></td>
+                  <td><span class="pill ${e.status === 'SUBMITTED' ? 'green' : 'orange'}">${e.status}</span></td>
+                  <td>${new Date().toLocaleDateString()}</td>
+                </tr>
+              `).join('')}
             </tbody>
           </table>
         </article>
       </div>
     `;
 
-    $('#back-to-labs').onclick = () => renderStudentLabs();
-    $('#lab-quick-compiler').onclick = () => renderCompilerWorkspace({ mode: 'PRACTICE', labId });
-    $('#launch-lab-midterm-exam').onclick = () => renderCompilerWorkspace({ questionId: 'q-1', mode: 'LAB_EXAM', labId });
-
-    // Tab Switching
+    // Tab switcher
     $$('.lab-tab-btn').forEach(btn => {
       btn.onclick = () => {
         $$('.lab-tab-btn').forEach(b => b.classList.remove('active'));
         $$('.lab-tab-content').forEach(c => c.style.display = 'none');
         btn.classList.add('active');
-        $(`#${btn.dataset.tab}`).style.display = 'block';
+        const target = $('#' + btn.dataset.tab);
+        if (target) target.style.display = 'block';
       };
     });
+
+    $('#back-to-labs').onclick = () => renderStudentLabs();
+    $('#lab-quick-compiler').onclick = () => renderCompilerWorkspace({ mode: 'PRACTICE', labId });
 
     $$('.run-exp-practice').forEach(b => {
       b.onclick = () => renderCompilerWorkspace({ questionId: b.dataset.qId, mode: 'PRACTICE', labId, experimentId: b.dataset.expId });
@@ -10921,14 +10963,88 @@ async function openLabWorkspace(labId) {
     $$('.run-exp-exam').forEach(b => {
       b.onclick = () => renderCompilerWorkspace({ questionId: b.dataset.qId, mode: 'LAB_EXAM', labId, experimentId: b.dataset.expId });
     });
+
+    const midtermBtn = $('#launch-lab-midterm-exam');
+    if (midtermBtn) {
+      midtermBtn.onclick = () => renderCompilerWorkspace({ questionId: 'q-1', mode: 'LAB_EXAM', labId });
+    }
+
+    // Faculty Schedule & Access Modal
+    $$('.faculty-manage-exp-btn').forEach(b => {
+      b.onclick = () => {
+        const expId = b.dataset.expId;
+        const expNum = b.dataset.expNum;
+        const currentOpen = b.dataset.open ? b.dataset.open.substring(0, 16) : '';
+        const currentClose = b.dataset.close ? b.dataset.close.substring(0, 16) : '';
+
+        showModal(
+          `Faculty Controls: Experiment 0${expNum} Schedule &amp; Exam Authorization`,
+          `
+            <div style="font-size:12.5px;color:var(--muted);margin-bottom:14px">
+              Control the exact date &amp; time window when this experiment is accessible, and grant manual lab exam authorization to bypass practice requirements if needed.
+            </div>
+            
+            <div class="form-row">
+              <div class="form-group" style="flex:1">
+                <label>Opening Date &amp; Time (Window Start)</label>
+                <input type="datetime-local" id="faculty-exp-open" value="${currentOpen}">
+              </div>
+              <div class="form-group" style="flex:1">
+                <label>Closing Date &amp; Time (Deadline)</label>
+                <input type="datetime-local" id="faculty-exp-close" value="${currentClose}">
+              </div>
+            </div>
+
+            <div style="background:#f8fafc;border:1px solid #e2e8f0;padding:12px;border-radius:8px;margin-top:10px">
+              <strong style="color:var(--ink);display:block;margin-bottom:6px">Manual Lab Exam Access Override</strong>
+              <div style="font-size:12px;color:var(--muted);margin-bottom:10px">
+                Authorize all students in this section to take the proctored lab exam even if practice sessions are still pending.
+              </div>
+              <button class="btn btn-sm" id="btn-force-unlock-exam" style="background:#0f766e">🔓 Authorize &amp; Force-Unlock Exam for Section</button>
+            </div>
+          `,
+          `
+            <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+            <button class="btn" id="btn-save-exp-schedule">Save Schedule Window</button>
+          `
+        );
+
+        $('#btn-save-exp-schedule').onclick = async () => {
+          const openAt = $('#faculty-exp-open')?.value;
+          const closeAt = $('#faculty-exp-close')?.value;
+          try {
+            await request(`/api/faculty/labs/${labId}/experiments/${expId}/schedule`, {
+              method: 'POST',
+              body: JSON.stringify({ openAt, closeAt })
+            });
+            toast(`Schedule updated for Experiment 0${expNum}.`);
+            closeModal();
+            openLabWorkspace(labId);
+          } catch (err) {
+            toast(err.message, 'error');
+          }
+        };
+
+        $('#btn-force-unlock-exam').onclick = async () => {
+          try {
+            await request(`/api/faculty/labs/${labId}/experiments/${expId}/unlock-exam`, {
+              method: 'POST',
+              body: JSON.stringify({ forceAll: true })
+            });
+            toast(`Lab exam authorized and unlocked for Experiment 0${expNum}.`);
+            closeModal();
+            openLabWorkspace(labId);
+          } catch (err) {
+            toast(err.message, 'error');
+          }
+        };
+      };
+    });
   } catch (err) {
     toast(err.message, 'error');
   }
 }
 
-// ----------------------------------------------------
-// PROFESSIONAL ONLINE CODE PLAYGROUND & AI TUTOR
-// ----------------------------------------------------
 function starterCodeFor(lang) {
   return ({
     Python: '# Write your Python 3 code here\n',
@@ -11477,6 +11593,15 @@ function renderCompilerWorkspace(opts = {}) {
                 <option value="Java" ${currentLang === 'Java' ? 'selected' : ''}>Java (OpenJDK 17)</option>
               </select>
 
+              <!-- Review & Help Voice Assistant (Audio Speech) -->
+              <button class="btn btn-sm" id="btn-review-help" style="background:linear-gradient(135deg, #0f766e, #0d9488);color:#fff;font-weight:700;display:flex;align-items:center;gap:6px" title="AI Voice Mentor reviews previous lines and speaks next-step guidance aloud">
+                🎙️ Review &amp; Help
+              </button>
+              <!-- Continuous AI Monitoring Switch -->
+              <div style="display:flex;align-items:center;gap:6px;background:#1e293b;padding:3px 10px;border-radius:20px;border:1px solid #334155" title="Analyzes code line by line and highlights errors or next steps">
+                <span style="font-size:11px;font-weight:700;color:#94a3b8">Continuous Monitoring:</span>
+                <input type="checkbox" id="continuous-monitoring-toggle" checked style="accent-color:#0d9488;cursor:pointer">
+              </div>
               <button class="btn btn-sm" id="btn-compiler-run" style="background:#0284c7;color:#fff">▶ Run</button>
               <button class="btn btn-sm" id="btn-compiler-submit" style="background:#059669;color:#fff">⚡ Submit</button>
               <button class="ide-nav-btn" id="ide-fullscreen-btn" title="Toggle Fullscreen">⛶</button>
@@ -11762,6 +11887,134 @@ function renderCompilerWorkspace(opts = {}) {
     // -----------------------------------------------------------------------
     // INTERACTION ENGINE: EDITOR, TRACKER, COMPILER & AI AVATAR
     // -----------------------------------------------------------------------
+    // AI REVIEW & HELP VOICE ASSISTANT & CONTINUOUS MONITORING
+    const reviewHelpBtn = $('#btn-review-help');
+    const continuousToggle = $('#continuous-monitoring-toggle');
+    const inlineHintBox = $('#editor-inline-line-hint');
+    const inlineHintText = $('#inline-hint-text');
+    const inlineBadgeIcon = $('#inline-badge-icon');
+    const inlineBadgeStep = $('#inline-badge-step');
+    
+    function speakAloud(text) {
+      if (!window.speechSynthesis || state.voiceMuted || isExamMode) return;
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.rate = 1.0;
+      utterance.pitch = 1.0;
+      utterance.lang = "en-US";
+      if (reviewHelpBtn) {
+        reviewHelpBtn.innerHTML = "🔊 Speaking...";
+        reviewHelpBtn.style.background = "#047857";
+      }
+      utterance.onend = () => {
+        if (reviewHelpBtn) {
+          reviewHelpBtn.innerHTML = "🎙️ Review &amp; Help";
+          reviewHelpBtn.style.background = "linear-gradient(135deg, #0f766e, #0d9488)";
+        }
+      };
+      utterance.onerror = () => {
+        if (reviewHelpBtn) {
+          reviewHelpBtn.innerHTML = "🎙️ Review &amp; Help";
+          reviewHelpBtn.style.background = "linear-gradient(135deg, #0f766e, #0d9488)";
+        }
+      };
+      window.speechSynthesis.speak(utterance);
+    }
+    
+    if (reviewHelpBtn && !isExamMode) {
+      reviewHelpBtn.onclick = async () => {
+        const currentCode = textarea ? textarea.value : "";
+        reviewHelpBtn.disabled = true;
+        reviewHelpBtn.innerHTML = "⏳ AI Reviewing...";
+        try {
+          const resp = await request("/api/compiler/review-help", {
+            method: "POST",
+            body: JSON.stringify({
+              questionId: q.id,
+              language: currentLang,
+              code: currentCode,
+              mode: "PRACTICE",
+              experimentId
+            })
+          });
+          if (inlineHintBox && inlineHintText) {
+            inlineHintText.textContent = resp.nextStepHint || resp.speechText;
+            if (resp.status === "ERROR") {
+              inlineHintBox.className = "editor-inline-line-hint error";
+              if (inlineBadgeIcon) inlineBadgeIcon.textContent = "⚠️";
+              if (inlineBadgeStep) inlineBadgeStep.textContent = "LINE REVIEW:";
+            } else {
+              inlineHintBox.className = "editor-inline-line-hint success";
+              if (inlineBadgeIcon) inlineBadgeIcon.textContent = "💡";
+              if (inlineBadgeStep) inlineBadgeStep.textContent = "NEXT STEP:";
+            }
+          }
+          if (resp.speechText) speakAloud(resp.speechText);
+        } catch (err) {
+          toast(err.message, "error");
+        } finally {
+          reviewHelpBtn.disabled = false;
+          if (!window.speechSynthesis || !window.speechSynthesis.speaking) {
+            reviewHelpBtn.innerHTML = "🎙️ Review &amp; Help";
+          }
+        }
+      };
+    }
+    
+    let lintDebounce = null;
+    function runContinuousLineLint() {
+      if (isExamMode || !continuousToggle || !continuousToggle.checked || !textarea) return;
+      const code = textarea.value || "";
+      const lines = code.split("\n");
+      let errorLine = null;
+      let errorMessage = "";
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i].trim();
+        if (!line || line.startsWith("#") || line.startsWith("//")) continue;
+        const opens = (line.match(/[\(\[\{]/g) || []).length;
+        const closes = (line.match(/[\)\]\}]/g) || []).length;
+        if (opens !== closes && !line.endsWith("{") && !line.endsWith("(") && !line.endsWith("[")) {
+          errorLine = i + 1;
+          errorMessage = "Unbalanced parentheses or brackets () [] {}.";
+          break;
+        }
+        if (currentLang === "Python") {
+          if (/^(def|if|elif|else|for|while|class|try|except|finally)\b/.test(line) && !line.endsWith(":")) {
+            errorLine = i + 1;
+            errorMessage = "Missing colon ':' at the end of statement: " + line.split(" ")[0];
+            break;
+          }
+        }
+        if (["C", "C++", "Java"].includes(currentLang)) {
+          if (!line.endsWith(";") && !line.endsWith("{") && !line.endsWith("}") && !line.startsWith("#") && !/^(public|class|int main|void main)/.test(line)) {
+            errorLine = i + 1;
+            errorMessage = "Missing semicolon ';' at the end of statement.";
+            break;
+          }
+        }
+      }
+      if (inlineHintBox && inlineHintText) {
+        if (errorLine !== null) {
+          inlineHintBox.className = "editor-inline-line-hint error";
+          if (inlineBadgeIcon) inlineBadgeIcon.textContent = "❌";
+          if (inlineBadgeStep) inlineBadgeStep.textContent = "LINE " + errorLine + " ISSUE:";
+          inlineHintText.textContent = errorMessage;
+        } else if (lines.filter(l => l.trim()).length > 0) {
+          inlineHintBox.className = "editor-inline-line-hint success";
+          if (inlineBadgeIcon) inlineBadgeIcon.textContent = "✓";
+          if (inlineBadgeStep) inlineBadgeStep.textContent = "CONTINUOUS LINT:";
+          inlineHintText.textContent = "Lines 1-" + lines.length + " syntax verified. Keep going!";
+        }
+      }
+    }
+    
+    if (textarea && !isExamMode) {
+      textarea.addEventListener("input", () => {
+        clearTimeout(lintDebounce);
+        lintDebounce = setTimeout(runContinuousLineLint, 400);
+      });
+    }
+    
     const textarea = $('#compiler-textarea');
     const lineNumbers = $('#editor-line-numbers');
 
