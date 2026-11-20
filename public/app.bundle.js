@@ -11180,6 +11180,20 @@ function renderCompilerWorkspace(opts = {}) {
         ` : ""}
       </div>
     `;
+    const textarea = $("#compiler-textarea");
+    const lineNumbers = $("#editor-line-numbers");
+    const updateLines = () => {
+      if (!textarea || !lineNumbers) return;
+      const linesCount = textarea.value.split("\n").length;
+      let lineStr = "";
+      for (let i = 1; i <= Math.max(linesCount, 15); i++) lineStr += i + "<br>";
+      lineNumbers.innerHTML = lineStr;
+    };
+    if (textarea && lineNumbers) {
+      textarea.onscroll = () => {
+        lineNumbers.scrollTop = textarea.scrollTop;
+      };
+    }
     const reviewHelpBtn = $("#btn-review-help");
     const continuousToggle = $("#continuous-monitoring-toggle");
     const inlineHintBox = $("#editor-inline-line-hint");
@@ -11257,6 +11271,12 @@ function renderCompilerWorkspace(opts = {}) {
     }
     if (reviewHelpBtn && !isExamMode) {
       reviewHelpBtn.onclick = async () => {
+        if ("speechSynthesis" in window) {
+          try {
+            window.speechSynthesis.resume();
+          } catch (_) {
+          }
+        }
         const currentCode = textarea ? textarea.value : "";
         reviewHelpBtn.disabled = true;
         reviewHelpBtn.innerHTML = "\u23F3 AI Reviewing...";
@@ -11363,17 +11383,6 @@ function renderCompilerWorkspace(opts = {}) {
         lintDebounce = setTimeout(runContinuousLineLint, 400);
       });
     }
-    const textarea = $("#compiler-textarea");
-    const lineNumbers = $("#editor-line-numbers");
-    const updateLines = () => {
-      const linesCount = textarea.value.split("\n").length;
-      let lineStr = "";
-      for (let i = 1; i <= Math.max(linesCount, 15); i++) lineStr += i + "<br>";
-      lineNumbers.innerHTML = lineStr;
-    };
-    textarea.onscroll = () => {
-      lineNumbers.scrollTop = textarea.scrollTop;
-    };
     function cleanupAndExitAssessment2() {
       isCurrentlyInPracticeSession = false;
       activePracticeSessionId++;
@@ -11395,7 +11404,8 @@ function renderCompilerWorkspace(opts = {}) {
       document.body.classList.remove("compiler-fullpage-mode");
       if (typingInterval) clearInterval(typingInterval);
       if (examTimerInterval) clearInterval(examTimerInterval);
-      state.view = mode === "EXAMINATION" ? "Examinations" : mode === "ASSIGNMENT" ? "Assignments" : "Practice Topics";
+      const targetView = opts.returnView || (opts.labId ? "University Lab" : mode === "EXAMINATION" ? "Examinations" : mode === "ASSIGNMENT" ? "Assignments" : "Practice Topics");
+      state.view = targetView;
       shell();
     }
     const exitBtn = $("#ide-exit-btn");
@@ -11729,11 +11739,18 @@ function renderCompilerWorkspace(opts = {}) {
     }
     state.mentorStep = 1;
     async function speakAiMessage2(text) {
-      if (!isCurrentlyInPracticeSession || thisSessionId !== activePracticeSessionId || isExamMode || state.voiceMuted || !text) {
+      if (!text || isExamMode || state.voiceMuted) {
         stopAllVoice();
+        onAiSpeechEnd();
         return;
       }
       stopAllVoice();
+      if ("speechSynthesis" in window) {
+        try {
+          window.speechSynthesis.resume();
+        } catch (_) {
+        }
+      }
       const speechToken = ++currentSpeechToken;
       voiceAbortController = new AbortController();
       isSpeaking = true;
@@ -11747,7 +11764,7 @@ function renderCompilerWorkspace(opts = {}) {
           }),
           signal: voiceAbortController.signal
         });
-        if (!isCurrentlyInPracticeSession || thisSessionId !== activePracticeSessionId || speechToken !== currentSpeechToken) {
+        if (speechToken !== currentSpeechToken || !isCurrentlyInPracticeSession) {
           stopAllVoice();
           return;
         }
@@ -11772,61 +11789,67 @@ function renderCompilerWorkspace(opts = {}) {
               isSpeaking = false;
               triggerAiAvatarState2("idle", text);
               currentVoiceAudio = null;
+              onAiSpeechEnd();
             }
           };
-          audio.onerror = () => {
+          audio.onerror = (e) => {
+            console.warn("Audio playback error, using speech synthesis:", e);
             if (speechToken === currentSpeechToken) {
               isSpeaking = false;
-              triggerAiAvatarState2("idle", text);
               currentVoiceAudio = null;
+              speakNativeFallback(text, speechToken);
             }
           };
-          if (!isCurrentlyInPracticeSession || thisSessionId !== activePracticeSessionId || speechToken !== currentSpeechToken) {
-            stopAllVoice();
+          try {
+            await audio.play();
+            return;
+          } catch (playErr) {
+            console.warn("Audio play() promise error, using speech synthesis fallback:", playErr.message);
+            speakNativeFallback(text, speechToken);
             return;
           }
-          await audio.play();
-          return;
         }
       } catch (err) {
         if (err.name === "AbortError") return;
         console.warn("Sarvam AI voice fallback:", err.message);
       }
-      if (!isCurrentlyInPracticeSession || thisSessionId !== activePracticeSessionId || speechToken !== currentSpeechToken) {
-        stopAllVoice();
-        return;
-      }
-      if ("speechSynthesis" in window) {
-        try {
-          window.speechSynthesis.cancel();
-        } catch (_) {
-        }
-        const utter = new SpeechSynthesisUtterance(text.replace(/[*_#`]/g, ""));
-        utter.rate = 1;
-        utter.pitch = 1.05;
-        const voices = window.speechSynthesis.getVoices();
-        const friendly = voices.find((v) => v.lang.startsWith("en") && (v.name.includes("Natural") || v.name.includes("Female") || v.name.includes("Google") || v.name.includes("Zira")));
-        if (friendly) utter.voice = friendly;
-        utter.onend = () => {
-          if (speechToken === currentSpeechToken) {
-            isSpeaking = false;
-            triggerAiAvatarState2("idle", text);
-          }
-        };
-        utter.onerror = () => {
-          if (speechToken === currentSpeechToken) {
-            isSpeaking = false;
-            triggerAiAvatarState2("idle", text);
-          }
-        };
-        if (!isCurrentlyInPracticeSession || thisSessionId !== activePracticeSessionId || speechToken !== currentSpeechToken) {
-          stopAllVoice();
-          return;
-        }
-        window.speechSynthesis.speak(utter);
-      } else {
+      speakNativeFallback(text, speechToken);
+    }
+    function speakNativeFallback(text, speechToken) {
+      if (!("speechSynthesis" in window) || isExamMode || state.voiceMuted) {
         isSpeaking = false;
         triggerAiAvatarState2("idle", text);
+        onAiSpeechEnd();
+        return;
+      }
+      try {
+        window.speechSynthesis.cancel();
+      } catch (_) {
+      }
+      const utter = new SpeechSynthesisUtterance(text.replace(/[*_#`]/g, ""));
+      utter.rate = 1;
+      utter.pitch = 1.05;
+      const voices = window.speechSynthesis.getVoices();
+      const friendly = voices.find((v) => v.lang.startsWith("en") && (v.name.includes("Natural") || v.name.includes("Female") || v.name.includes("Google") || v.name.includes("Zira") || v.name.includes("Samantha")));
+      if (friendly) utter.voice = friendly;
+      utter.onend = () => {
+        if (speechToken === currentSpeechToken) {
+          isSpeaking = false;
+          triggerAiAvatarState2("idle", text);
+          onAiSpeechEnd();
+        }
+      };
+      utter.onerror = () => {
+        if (speechToken === currentSpeechToken) {
+          isSpeaking = false;
+          triggerAiAvatarState2("idle", text);
+          onAiSpeechEnd();
+        }
+      };
+      try {
+        window.speechSynthesis.speak(utter);
+      } catch (_) {
+        onAiSpeechEnd();
       }
     }
     async function autoCheckStep2(isImmediate = false) {

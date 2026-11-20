@@ -11865,6 +11865,20 @@ function renderCompilerWorkspace(opts = {}) {
     // -----------------------------------------------------------------------
     // INTERACTION ENGINE: EDITOR, TRACKER, COMPILER & AI AVATAR
     // -----------------------------------------------------------------------
+    const textarea = $('#compiler-textarea');
+    const lineNumbers = $('#editor-line-numbers');
+
+    const updateLines = () => {
+      if (!textarea || !lineNumbers) return;
+      const linesCount = textarea.value.split('\n').length;
+      let lineStr = '';
+      for (let i = 1; i <= Math.max(linesCount, 15); i++) lineStr += i + '<br>';
+      lineNumbers.innerHTML = lineStr;
+    };
+    if (textarea && lineNumbers) {
+      textarea.onscroll = () => { lineNumbers.scrollTop = textarea.scrollTop; };
+    }
+
     // AI REVIEW & HELP VOICE ASSISTANT & CONTINUOUS MONITORING
     const reviewHelpBtn = $('#btn-review-help');
     const continuousToggle = $('#continuous-monitoring-toggle');
@@ -11952,6 +11966,9 @@ function renderCompilerWorkspace(opts = {}) {
 
     if (reviewHelpBtn && !isExamMode) {
       reviewHelpBtn.onclick = async () => {
+        if ('speechSynthesis' in window) {
+          try { window.speechSynthesis.resume(); } catch (_) {}
+        }
         const currentCode = textarea ? textarea.value : '';
         reviewHelpBtn.disabled = true;
         reviewHelpBtn.innerHTML = '⏳ AI Reviewing...';
@@ -12066,16 +12083,7 @@ function renderCompilerWorkspace(opts = {}) {
       });
     }
     
-    const textarea = $('#compiler-textarea');
-    const lineNumbers = $('#editor-line-numbers');
-
-    const updateLines = () => {
-      const linesCount = textarea.value.split('\n').length;
-      let lineStr = '';
-      for (let i = 1; i <= Math.max(linesCount, 15); i++) lineStr += i + '<br>';
-      lineNumbers.innerHTML = lineStr;
-    };
-    textarea.onscroll = () => { lineNumbers.scrollTop = textarea.scrollTop; };
+    // textarea & lineNumbers initialized at top of interaction section
 
     function cleanupAndExitAssessment() {
       isCurrentlyInPracticeSession = false;
@@ -12092,7 +12100,8 @@ function renderCompilerWorkspace(opts = {}) {
       document.body.classList.remove('compiler-fullpage-mode');
       if (typingInterval) clearInterval(typingInterval);
       if (examTimerInterval) clearInterval(examTimerInterval);
-      state.view = (mode === 'EXAMINATION' ? 'Examinations' : (mode === 'ASSIGNMENT' ? 'Assignments' : 'Practice Topics'));
+      const targetView = opts.returnView || (opts.labId ? 'University Lab' : (mode === 'EXAMINATION' ? 'Examinations' : (mode === 'ASSIGNMENT' ? 'Assignments' : 'Practice Topics')));
+      state.view = targetView;
       shell();
     }
 
@@ -12474,14 +12483,16 @@ function renderCompilerWorkspace(opts = {}) {
     state.mentorStep = 1;
 
     async function speakAiMessage(text) {
-      // Strict guard: strictly ONLY speak inside active practice session!
-      if (!isCurrentlyInPracticeSession || thisSessionId !== activePracticeSessionId || isExamMode || state.voiceMuted || !text) {
+      if (!text || isExamMode || state.voiceMuted) {
         stopAllVoice();
+        onAiSpeechEnd();
         return;
       }
 
-      // 1. Immediately abort and stop any currently active or pending audio
       stopAllVoice();
+      if ('speechSynthesis' in window) {
+        try { window.speechSynthesis.resume(); } catch (_) {}
+      }
 
       const speechToken = ++currentSpeechToken;
       voiceAbortController = new AbortController();
@@ -12489,7 +12500,7 @@ function renderCompilerWorkspace(opts = {}) {
       isSpeaking = true;
       triggerAiAvatarState('speaking', text);
 
-      // 2. Try Sarvam AI Text-to-Speech (Ultra-realistic Sweet Voice)
+      // 1. Try ultra-realistic Sarvam AI TTS
       try {
         const ttsRes = await request('/api/ai/tts', {
           method: 'POST',
@@ -12500,8 +12511,7 @@ function renderCompilerWorkspace(opts = {}) {
           signal: voiceAbortController.signal
         });
 
-        // If user exited practice session or question changed while fetching audio, discard!
-        if (!isCurrentlyInPracticeSession || thisSessionId !== activePracticeSessionId || speechToken !== currentSpeechToken) {
+        if (speechToken !== currentSpeechToken || !isCurrentlyInPracticeSession) {
           stopAllVoice();
           return;
         }
@@ -12523,67 +12533,71 @@ function renderCompilerWorkspace(opts = {}) {
               isSpeaking = false;
               triggerAiAvatarState('idle', text);
               currentVoiceAudio = null;
+              onAiSpeechEnd();
             }
           };
-          audio.onerror = () => {
+          audio.onerror = (e) => {
+            console.warn('Audio playback error, using speech synthesis:', e);
             if (speechToken === currentSpeechToken) {
               isSpeaking = false;
-              triggerAiAvatarState('idle', text);
               currentVoiceAudio = null;
+              speakNativeFallback(text, speechToken);
             }
           };
 
-          // Guard immediately before playback
-          if (!isCurrentlyInPracticeSession || thisSessionId !== activePracticeSessionId || speechToken !== currentSpeechToken) {
-            stopAllVoice();
+          try {
+            await audio.play();
+            return;
+          } catch (playErr) {
+            console.warn('Audio play() promise error, using speech synthesis fallback:', playErr.message);
+            speakNativeFallback(text, speechToken);
             return;
           }
-
-          await audio.play();
-          return;
         }
       } catch (err) {
         if (err.name === 'AbortError') return;
         console.warn('Sarvam AI voice fallback:', err.message);
       }
 
-      if (!isCurrentlyInPracticeSession || thisSessionId !== activePracticeSessionId || speechToken !== currentSpeechToken) {
-        stopAllVoice();
-        return;
-      }
+      // 2. Native Web Speech API Fallback
+      speakNativeFallback(text, speechToken);
+    }
 
-      // 3. Fallback to native Web Speech API only if Sarvam returned no audio and still in practice session
-      if ('speechSynthesis' in window) {
-        try { window.speechSynthesis.cancel(); } catch (_) {}
-        const utter = new SpeechSynthesisUtterance(text.replace(/[*_#`]/g, ''));
-        utter.rate = 1.0;
-        utter.pitch = 1.05;
-
-        const voices = window.speechSynthesis.getVoices();
-        const friendly = voices.find(v => v.lang.startsWith('en') && (v.name.includes('Natural') || v.name.includes('Female') || v.name.includes('Google') || v.name.includes('Zira')));
-        if (friendly) utter.voice = friendly;
-
-        utter.onend = () => {
-          if (speechToken === currentSpeechToken) {
-            isSpeaking = false;
-            triggerAiAvatarState('idle', text);
-          }
-        };
-        utter.onerror = () => {
-          if (speechToken === currentSpeechToken) {
-            isSpeaking = false;
-            triggerAiAvatarState('idle', text);
-          }
-        };
-
-        if (!isCurrentlyInPracticeSession || thisSessionId !== activePracticeSessionId || speechToken !== currentSpeechToken) {
-          stopAllVoice();
-          return;
-        }
-        window.speechSynthesis.speak(utter);
-      } else {
+    function speakNativeFallback(text, speechToken) {
+      if (!('speechSynthesis' in window) || isExamMode || state.voiceMuted) {
         isSpeaking = false;
         triggerAiAvatarState('idle', text);
+        onAiSpeechEnd();
+        return;
+      }
+      try { window.speechSynthesis.cancel(); } catch (_) {}
+      const utter = new SpeechSynthesisUtterance(text.replace(/[*_#`]/g, ''));
+      utter.rate = 1.0;
+      utter.pitch = 1.05;
+
+      const voices = window.speechSynthesis.getVoices();
+      const friendly = voices.find(v => v.lang.startsWith('en') && (v.name.includes('Natural') || v.name.includes('Female') || v.name.includes('Google') || v.name.includes('Zira') || v.name.includes('Samantha')));
+      if (friendly) utter.voice = friendly;
+
+      utter.onend = () => {
+        if (speechToken === currentSpeechToken) {
+          isSpeaking = false;
+          triggerAiAvatarState('idle', text);
+          onAiSpeechEnd();
+        }
+      };
+      utter.onerror = () => {
+        if (speechToken === currentSpeechToken) {
+          isSpeaking = false;
+          triggerAiAvatarState('idle', text);
+          onAiSpeechEnd();
+        }
+      };
+
+      try {
+        window.speechSynthesis.speak(utter);
+      } catch (_) {
+        onAiSpeechEnd();
       }
     }
 
