@@ -1,0 +1,23 @@
+{
+  "name": "university-coding-portal",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "node --watch server.mjs",
+    "db:migrate": "node scripts/apply-schema.mjs",
+    "db:seed": "node scripts/seed.mjs",
+    "build": "esbuild ./public/app.js --bundle --platform=browser --format=esm --target=es2022 --outfile=./public/app.bundle.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "dotenv": "^16.4.7",
+    "esbuild": "^0.28.2",
+    "jose": "^6.2.5",
+    "pg": "^8.13.1"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

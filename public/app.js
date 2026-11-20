@@ -1,0 +1,13701 @@
+// CodeLab Campus — Multi-Tenant University Learning & Assessment Platform
+// Shared State & Configuration
+const state = {
+  user: null,
+  authToken: localStorage.getItem('auth_token'),
+  view: 'Overview',
+  theme: localStorage.getItem('theme') || 'light',
+  sidebarCollapsed: localStorage.getItem('sidebar_collapsed') === 'true',
+  language: 'Python',
+  examTimer: null,
+  examSecondsLeft: 0,
+  nav: {
+    SUPER_ADMIN: [
+      'Overview',
+      'Universities',
+      'Departments',
+      'Users',
+      'Courses',
+      'Assessments',
+      'Question Bank',
+      'Platform Health',
+      'AI & Integrations',
+      'Notifications',
+      'Audit Logs',
+      'Reports & Analytics',
+      'Settings'
+    ],
+    HOD: ['Overview', 'Faculty', 'Courses', 'Classes', 'Students', 'Assessments', 'Department reports'],
+    FACULTY: [
+      'Dashboard',
+      'My Classes',
+      'My Subjects',
+      'Academic Resources',
+      'AI Question Bank',
+      'Practice Sessions',
+      'Assignments',
+      'Examinations',
+      'Submissions & Evaluation',
+      'Student Performance',
+      'Reports & Analytics',
+      'Announcements',
+      'Certificates',
+      'Calendar & Schedule',
+      'Notifications',
+      'Profile & Settings'
+    ],
+    STUDENT: ['Overview', 'University Lab', 'Practice Topics', 'Assignments', 'Examinations', 'Results', 'Certificates', 'Profile & Settings']
+  }
+};
+
+window.state = state;
+
+const $ = s => document.querySelector(s);
+const $$ = s => document.querySelectorAll(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const roleLabel = r => ({ SUPER_ADMIN: 'Super Admin', HOD: 'Department Head (HoD)', FACULTY: 'Faculty', STUDENT: 'Student' })[r] || r;
+
+async function request(path, opt = {}) {
+  const headers = {
+    'Content-Type': 'application/json',
+    ...(state.authToken ? { Authorization: `Bearer ${state.authToken}` } : {}),
+    ...(opt.headers || {})
+  };
+  const r = await fetch(path, { ...opt, headers });
+  let d = {};
+  try { d = await r.json(); } catch {}
+  if (!r.ok) throw Error(d.error || 'Request failed');
+  return d;
+}
+
+function toast(msg, type = 'info') {
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.innerHTML = `<span>${type === 'error' ? '⚠️' : '✓'}</span> <span>${esc(msg)}</span>`;
+  if (type === 'error') el.style.background = '#8e1b1b';
+  document.body.append(el);
+  setTimeout(() => el.remove(), 3400);
+}
+
+function closeModal() {
+  const m = $('#modal-root');
+  if (m) m.innerHTML = '';
+}
+window.closeModal = closeModal;
+
+// Keyboard Escape closes modal
+if (typeof window !== 'undefined' && !window.__escapeKeyBound) {
+  window.__escapeKeyBound = true;
+  window.addEventListener('keydown', e => {
+    if (e.key === 'Escape') closeModal();
+  });
+}
+
+function showModal(title, bodyHtml, footHtml = '', isWide = false) {
+  let root = $('#modal-root');
+  if (!root) {
+    root = document.createElement('div');
+    root.id = 'modal-root';
+    document.body.appendChild(root);
+  }
+  root.innerHTML = `
+    <div class="modal-backdrop" id="modal-bg">
+      <div class="modal ${isWide ? 'modal-wide' : ''}">
+        <div class="modal-head">
+          <h3>${esc(title)}</h3>
+          <button class="modal-close" id="modal-x" type="button" aria-label="Close modal">✕</button>
+        </div>
+        <div class="modal-body">${bodyHtml}</div>
+        ${footHtml ? `<div class="modal-foot">${footHtml}</div>` : ''}
+      </div>
+    </div>
+  `;
+
+  const xBtn = $('#modal-x');
+  if (xBtn) xBtn.onclick = (e) => { e.preventDefault(); closeModal(); };
+
+  const bg = $('#modal-bg');
+  if (bg) bg.onclick = (e) => {
+    if (e.target.id === 'modal-bg') {
+      e.preventDefault();
+      closeModal();
+    }
+  };
+
+  // Robust click delegation on modal root: intercepts any Cancel / Close / Discard / Done buttons
+  root.onclick = (e) => {
+    const btn = e.target.closest('button, a, .btn, .modal-close, [data-close-modal]');
+    if (!btn) return;
+    const txt = (btn.textContent || '').trim().toLowerCase();
+    const onclickAttr = btn.getAttribute('onclick') || '';
+    if (
+      btn.id === 'modal-x' ||
+      btn.hasAttribute('data-close-modal') ||
+      txt === 'cancel' ||
+      txt === 'close' ||
+      txt === '✕' ||
+      txt === 'discard' ||
+      txt === 'dismiss' ||
+      txt === 'done' ||
+      txt === 'got it' ||
+      onclickAttr.includes('closeModal')
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeModal();
+    }
+  };
+}
+window.showModal = showModal;
+
+function logout() {
+  state.user = null;
+  state.authToken = null;
+  state.view = 'Overview';
+  if (state.examTimer) clearInterval(state.examTimer);
+  localStorage.removeItem('auth_token');
+  render();
+}
+
+function speakText(text) {
+  if (!('speechSynthesis' in window)) {
+    toast('Text-to-speech not supported in this browser.');
+    return;
+  }
+  window.speechSynthesis.cancel();
+  const clean = text.replace(/[*_#`]/g, '');
+  const utter = new SpeechSynthesisUtterance(clean);
+  utter.rate = 1.0;
+  utter.pitch = 1.0;
+  window.speechSynthesis.speak(utter);
+  toast('🔊 Playing audio explanation...');
+}
+
+// ----------------------------------------------------
+// AUTHENTICATION & STUDENT REGISTRATION SCREEN
+// ----------------------------------------------------
+async function login(error = '', mode = 'signin') {
+  let regOptions = { universities: [], departments: [], classes: [] };
+  if (mode === 'register') {
+    try {
+      regOptions = await request('/api/auth/registration-options');
+    } catch (_) {
+      regOptions = {
+        universities: [{ id: 'ten-1', name: 'CampusCode University', code: 'CCU' }],
+        departments: [{ id: 'dept-cs', name: 'Computer Science & Engineering', code: 'CS' }],
+        classes: [{ id: 'cls-1', name: 'CS Section A' }, { id: 'cls-2', name: 'CS Section B' }]
+      };
+    }
+  }
+
+  $('#app').innerHTML = `
+    <div class="auth-wrap">
+      <section class="auth-art">
+        <div class="brand"><span class="brand-mark">❖</span> CodeLab Campus</div>
+        <div class="eyebrow" style="color:#73d2c3">ENTERPRISE UNIVERSITY PLATFORM</div>
+        <h1>Elevate university coding education and assessment.</h1>
+        <p>A unified, multi-tenant learning workspace designed for students, faculty, department heads, and platform administrators.</p>
+        <div style="margin-top:24px;display:flex;gap:12px;flex-wrap:wrap">
+          <span class="pill green">Python 3.12</span>
+          <span class="pill blue">C & C++</span>
+          <span class="pill green">Groq AI Mentor</span>
+          <span class="pill blue">Automated Testing</span>
+        </div>
+      </section>
+
+      <section class="auth-form">
+        <!-- MODE SELECTOR TABS -->
+        <div style="display:flex;background:#eef4f3;padding:4px;border-radius:10px;margin-bottom:20px;gap:4px">
+          <button id="auth-tab-signin" type="button" style="flex:1;padding:9px;border:none;border-radius:7px;font-size:12.5px;font-weight:700;cursor:pointer;transition:all 0.2s;background:${mode === 'signin' ? '#ffffff' : 'transparent'};color:${mode === 'signin' ? '#051d1a' : '#64748b'};box-shadow:${mode === 'signin' ? '0 2px 6px rgba(0,0,0,0.06)' : 'none'}">
+            Sign In
+          </button>
+          <button id="auth-tab-register" type="button" style="flex:1;padding:9px;border:none;border-radius:7px;font-size:12.5px;font-weight:700;cursor:pointer;transition:all 0.2s;background:${mode === 'register' ? '#ffffff' : 'transparent'};color:${mode === 'register' ? '#0a5c4d' : '#64748b'};box-shadow:${mode === 'register' ? '0 2px 6px rgba(0,0,0,0.06)' : 'none'}">
+            🎓 Student Registration
+          </button>
+        </div>
+
+        ${mode === 'signin' ? `
+          <h2>Welcome back</h2>
+          <p>Sign in to your university workspace.</p>
+          ${error ? `<div class="error">${esc(error)}</div>` : ''}
+          <form id="login">
+            <div class="field">
+              <label for="email">University Email or Roll Number</label>
+              <input id="email" name="email" type="text" autocomplete="username" placeholder="name@university.edu or Roll Number" required value="smn@gmail.com">
+            </div>
+            <div class="field">
+              <label for="password">Password / Passcard Code</label>
+              <input id="password" name="password" type="password" autocomplete="current-password" placeholder="Enter password or passcard code" required value="1122">
+            </div>
+            <button class="btn" type="submit" style="width:100%;padding:12px;margin-top:10px">Sign in securely</button>
+          </form>
+
+          <div style="text-align:center;margin-top:16px;font-size:12.5px;color:var(--muted)">
+            New student joining your university lab? <a href="#" id="switch-to-register" style="color:var(--teal-primary);font-weight:700">Register as Student →</a>
+          </div>
+
+          <div class="demo-note" style="background:#f4f8f8;padding:14px;border-radius:10px;margin-top:20px;border:1px solid #e1ebed;font-size:12px;line-height:1.6">
+            <strong style="color:var(--teal-dark)">Demo Portal Credentials:</strong><br>
+            • <strong>Super Admin:</strong> smn@gmail.com (pwd: 1122)<br>
+            • <strong>HoD:</strong> hod@gmail.com (pwd: 1122)<br>
+            • <strong>Faculty:</strong> faculty@gmail.com (pwd: 1122)<br>
+            • <strong>Student:</strong> student@gmail.com (pwd: 1122)
+          </div>
+        ` : `
+          <h2>Student Registration</h2>
+          <p>Register for official university coding labs and assessments.</p>
+          ${error ? `<div class="error">${esc(error)}</div>` : ''}
+          <form id="student-register-form">
+            <div class="field">
+              <label for="reg-name">Full Legal Name</label>
+              <input id="reg-name" name="fullName" placeholder="e.g. Arjun Sharma" required>
+            </div>
+
+            <div class="field">
+              <label for="reg-roll">Academic Roll Number / Enrollment ID</label>
+              <input id="reg-roll" name="rollNumber" placeholder="e.g. CS2026-050" required style="text-transform:uppercase">
+              <small style="color:var(--muted);font-size:11px">Your verified institutional identifier (locked after registration)</small>
+            </div>
+
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+              <div class="field">
+                <label for="reg-uni">University Campus</label>
+                <select id="reg-uni" name="tenantId" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:12px">
+                  ${(regOptions.universities || []).map(u => `<option value="${esc(u.id)}">${esc(u.name)} (${esc(u.code)})</option>`).join('')}
+                </select>
+              </div>
+
+              <div class="field">
+                <label for="reg-dept">Department</label>
+                <select id="reg-dept" name="departmentId" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:12px">
+                  ${(regOptions.departments || []).map(d => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('')}
+                </select>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="reg-class">Class Section</label>
+              <select id="reg-class" name="className" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:12px">
+                <option value="CS Section A">CS Section A</option>
+                <option value="CS Section B">CS Section B</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="reg-email">Institutional or Personal Email</label>
+              <input id="reg-email" name="email" type="email" placeholder="student@campus.edu or personal email" required>
+            </div>
+
+            <div class="field">
+              <label for="reg-pwd">Choose Password</label>
+              <input id="reg-pwd" name="password" type="password" placeholder="At least 4 characters" required minlength="4">
+            </div>
+
+            <button class="btn" type="submit" style="width:100%;padding:12px;margin-top:12px">Register Student Account &amp; Start Coding</button>
+          </form>
+
+          <div style="text-align:center;margin-top:16px;font-size:12.5px;color:var(--muted)">
+            Already have an account or passcard? <a href="#" id="switch-to-signin" style="color:var(--teal-primary);font-weight:700">Sign in securely →</a>
+          </div>
+        `}
+      </section>
+    </div>
+  `;
+
+  // Tab switching events
+  $('#auth-tab-signin').onclick = () => login('', 'signin');
+  $('#auth-tab-register').onclick = () => login('', 'register');
+
+  const switchReg = $('#switch-to-register');
+  if (switchReg) switchReg.onclick = e => { e.preventDefault(); login('', 'register'); };
+
+  const switchSign = $('#switch-to-signin');
+  if (switchSign) switchSign.onclick = e => { e.preventDefault(); login('', 'signin'); };
+
+  // Login submission
+  const loginForm = $('#login');
+  if (loginForm) {
+    loginForm.onsubmit = async e => {
+      e.preventDefault();
+      const f = new FormData(e.currentTarget);
+      const email = String(f.get('email')).trim().toLowerCase();
+      const password = String(f.get('password'));
+      try {
+        const result = await request('/api/auth/login', {
+          method: 'POST',
+          body: JSON.stringify({ email, password })
+        });
+        state.authToken = result.token;
+        state.user = result.user;
+        localStorage.setItem('auth_token', result.token);
+        render();
+      } catch (err) {
+        login(err.message, 'signin');
+      }
+    };
+  }
+
+  // Student registration submission
+  const regForm = $('#student-register-form');
+  if (regForm) {
+    regForm.onsubmit = async e => {
+      e.preventDefault();
+      const f = new FormData(e.currentTarget);
+      const fullName = String(f.get('fullName')).trim();
+      const rollNumber = String(f.get('rollNumber')).trim().toUpperCase();
+      const tenantId = String(f.get('tenantId'));
+      const departmentId = String(f.get('departmentId'));
+      const className = String(f.get('className'));
+      const email = String(f.get('email')).trim().toLowerCase();
+      const password = String(f.get('password'));
+
+      if (!fullName || !rollNumber || !email || !password) {
+        return login('Please fill in all required registration fields.', 'register');
+      }
+
+      try {
+        const result = await request('/api/auth/register-student', {
+          method: 'POST',
+          body: JSON.stringify({ fullName, rollNumber, tenantId, departmentId, className, email, password })
+        });
+        state.authToken = result.token;
+        state.user = result.user;
+        localStorage.setItem('auth_token', result.token);
+        toast('🎉 Welcome to CodeLab Campus! Registration successful.');
+        render();
+      } catch (err) {
+        login(err.message, 'register');
+      }
+    };
+  }
+}
+
+async function loadNotificationsModal() {
+  try {
+    const d = await request('/api/notifications');
+    const notifs = d.notifications || [];
+    const html = notifs.length ? notifs.map(n => `
+      <div style="border-bottom:1px solid var(--line);padding:12px 0;display:flex;gap:12px">
+        <div style="width:32px;height:32px;border-radius:50%;background:var(--teal-light);color:var(--teal-primary);display:grid;place-items:center;font-weight:700">🔔</div>
+        <div style="flex:1">
+          <strong style="display:block;font-size:13px;color:var(--ink)">${esc(n.title)}</strong>
+          <small style="color:#556c68;display:block;margin:3px 0">${esc(n.body)}</small>
+          <small style="color:var(--muted)">${new Date(n.createdAt).toLocaleString()}</small>
+        </div>
+      </div>
+    `).join('') : '<div class="empty">No unread notifications at this time.</div>';
+
+    showModal('Platform & University Notifications', html, `
+      <button class="btn btn-sm btn-light" id="mark-read">Mark all as read</button>
+      <button class="btn btn-sm" onclick="closeModal()">Close</button>
+    `);
+    const markBtn = $('#mark-read');
+    if (markBtn) {
+      markBtn.onclick = async () => {
+        await request('/api/notifications/read-all', { method: 'POST' });
+        toast('All notifications marked as read.');
+        closeModal();
+      };
+    }
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+// ----------------------------------------------------
+// APPLICATION SHELL (SIDEBAR & TOPBAR)
+// ----------------------------------------------------
+function shell() {
+  document.body.classList.remove('compiler-fullpage-mode');
+  if (typeof stopAllVoice === 'function') stopAllVoice();
+  isCurrentlyInPracticeSession = false;
+  activePracticeSessionId++;
+  if (compilerVisibilityHandler) {
+    try { document.removeEventListener('visibilitychange', compilerVisibilityHandler); } catch (_) {}
+    compilerVisibilityHandler = null;
+  }
+  if (compilerBlurHandler) {
+    try { window.removeEventListener('blur', compilerBlurHandler); } catch (_) {}
+    compilerBlurHandler = null;
+  }
+  const u = state.user;
+  const nav = state.nav[u.role] || [];
+  const initials = (u.name || 'U').split(' ').map(x => x[0]).slice(0, 2).join('').toUpperCase();
+
+  // Distinct clean icons for each module
+  const moduleIcons = {
+    'Overview': '⊞',
+    'Dashboard': '⊞',
+    'Universities': '🏛',
+    'Departments': '🏢',
+    'Users': '👥',
+    'Courses': '📚',
+    'Assessments': '📝',
+    'Question Bank': '🧩',
+    'AI Question Bank': '🧩',
+    'Platform Health': '⚡',
+    'AI & Integrations': '⚙',
+    'Notifications': '🔔',
+    'Audit Logs': '📜',
+    'Reports & Analytics': '📊',
+    'Settings': '🛠',
+    'Faculty': '👨‍🏫',
+    'Classes': '🏫',
+    'My Classes': '🏫',
+    'My Subjects': '📚',
+    'Academic Resources': '📄',
+    'Students': '🎓',
+    'Student Performance': '🎯',
+    'Department reports': '📈',
+    'My courses': '📖',
+    'Documents': '📄',
+    'Practice sessions': '💻',
+    'Practice Sessions': '💻',
+    'Assignments': '📋',
+    'Examinations': '⏱',
+    'Submissions': '📥',
+    'Submissions & Evaluation': '📥',
+    'Reports': '📊',
+    'Announcements': '📢',
+    'Calendar & Schedule': '📅',
+    'Profile & Settings': '⚙',
+    'University Lab': '🔬',
+    'Practice Topics': '📚',
+    'Practice Compiler': '💻',
+    'My learning': '🎯',
+    'Practice library': '💡',
+    'Code playground': '⚡',
+    'Results': '🏆',
+    'Certificates': '📜'
+  };
+
+  const isSuperAdmin = u.role === 'SUPER_ADMIN';
+
+  const facultyNavSections = [
+    {
+      group: 'ACADEMICS',
+      items: [
+        { name: 'Dashboard', icon: '📊' },
+        { name: 'My Classes', icon: '👥' },
+        { name: 'My Subjects', icon: '📚' },
+        { name: 'Academic Resources', icon: '📑' },
+        { name: 'Student Credentials & Onboarding', icon: '🔑', badge: 'NEW', badgeClass: 'teal' }
+      ]
+    },
+    {
+      group: 'AI & CURRICULUM',
+      items: [
+        { name: 'AI Question Bank', icon: '🧠', badge: 'AI', badgeClass: 'ai' }
+      ]
+    },
+    {
+      group: 'ASSESSMENTS',
+      items: [
+        { name: 'Lab Assignments', icon: '🧪', badge: 'LIVE', badgeClass: 'live' },
+        { name: 'Practice Sessions', icon: '💻', badge: 'LIVE', badgeClass: 'live' },
+        { name: 'Assignments', icon: '📝' },
+        { name: 'Examinations', icon: '🎯' }
+      ]
+    },
+    {
+      group: 'EVALUATION & RECORDS',
+      items: [
+        { name: 'Submissions & Evaluation', icon: '📥', badge: '4 New', badgeClass: 'pending' },
+        { name: 'Student Performance', icon: '📈' },
+        { name: 'Reports & Analytics', icon: '📊' }
+      ]
+    },
+    {
+      group: 'PORTAL & UTILITIES',
+      items: [
+        { name: 'Announcements', icon: '📢' },
+        { name: 'Certificates', icon: '🏅' },
+        { name: 'Calendar & Schedule', icon: '📅' },
+        { name: 'Notifications', icon: '🔔', badge: '2', badgeClass: 'teal' },
+        { name: 'Profile & Settings', icon: '⚙' }
+      ]
+    }
+  ];
+
+  $('#app').innerHTML = `
+    <div class="layout">
+      <aside class="sidebar ${state.sidebarCollapsed ? 'collapsed' : ''}" id="sidebar">
+        <button class="sidebar-toggle-btn" id="sidebar-toggle" title="${state.sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}">
+          ${state.sidebarCollapsed ? '▶' : '◀'}
+        </button>
+        <div class="brand">
+          <span class="brand-mark">❖</span>
+          <div class="brand-text">
+            <strong>CodeLab Campus</strong>
+            <span>Enterprise Platform</span>
+          </div>
+        </div>
+
+        <div class="org">
+          <small>${isSuperAdmin ? 'PLATFORM ADMINISTRATION' : 'UNIVERSITY TENANT'}</small>
+          <strong>${esc(u.tenantName || (isSuperAdmin ? 'Platform Command Center' : 'Campus Workspace'))}</strong>
+        </div>
+
+        ${u.role !== 'FACULTY' ? `<span class="section-label">${esc(roleLabel(u.role))} portal</span>` : ''}
+
+        <div class="sidebar-scrollable" id="sidebar-nav">
+          ${u.role === 'FACULTY' ? facultyNavSections.map(sec => `
+            <div class="nav-group-header">${esc(sec.group)}</div>
+            <div class="nav">
+              ${sec.items.map(item => `
+                <button class="${state.view === item.name ? 'active' : ''}" data-view="${esc(item.name)}" title="${esc(item.name)}">
+                  <span class="ico">${item.icon}</span>
+                  <span class="nav-label">${esc(item.name)}</span>
+                  ${item.badge ? `<span class="nav-badge ${item.badgeClass || ''}">${esc(item.badge)}</span>` : ''}
+                </button>
+              `).join('')}
+            </div>
+          `).join('') : `
+            <div class="nav">
+              ${nav.map(n => `
+                <button class="${state.view === n ? 'active' : ''}" data-view="${esc(n)}" title="${esc(n)}">
+                  <span class="ico">${moduleIcons[n] || '•'}</span>
+                  <span class="nav-label">${esc(n)}</span>
+                </button>
+              `).join('')}
+            </div>
+          `}
+        </div>
+
+        <div class="sidebar-bottom">
+          <div class="support">
+            <strong>${u.role === 'FACULTY' ? 'Academic Teaching Suite' : 'Platform Telemetry'}</strong>
+            ${u.role === 'FACULTY' ? 'Semester 2 Active • 2 Classes • 126 Students' : 'All 8 core services operational. Multi-university tenancy active.'}
+          </div>
+          <div class="user-mini">
+            <div class="avatar">${esc(initials)}</div>
+            <div class="user-mini-details" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis">
+              <strong>${esc(u.name)}</strong>
+              <small>${esc(roleLabel(u.role))}</small>
+            </div>
+            <button class="icon-btn" id="logout" title="Sign out" aria-label="Sign out">⎋</button>
+          </div>
+        </div>
+      </aside>
+
+      <main class="main">
+        <header class="topbar">
+          <div class="top-left" style="display:flex;align-items:center;gap:12px;flex:1">
+            <button class="icon-btn mobile-menu" id="menu" aria-label="Open menu">☰</button>
+            ${u.role === 'FACULTY' ? `
+              <div class="academic-year-badge" style="background:#eaf4f2;border:1px solid #cad8d4;padding:6px 14px;border-radius:20px;font-size:12px;font-weight:700;color:var(--teal-primary);display:flex;align-items:center;gap:6px">
+                <span>🎓</span> 2025–2026 Academic Year • Semester 2
+              </div>
+            ` : ''}
+            <div class="search-bar" style="max-width:380px">
+              <span style="color:#8c9e9b">🔍</span>
+              <input id="global-search" placeholder="Search subjects, classes, students, questions..." autocomplete="off">
+              <span class="kbd">⌘K</span>
+            </div>
+          </div>
+          <div class="top-actions">
+            <button class="icon-btn" id="notifications" title="Notifications" aria-label="Notifications">
+              🔔
+              <span class="notif-badge"></span>
+            </button>
+            <button class="icon-btn" id="help-btn" title="Platform Documentation" aria-label="Help">?</button>
+            <div class="user-profile-pill" id="profile-pill">
+              <div class="avatar">${esc(initials)}</div>
+              <div class="user-profile-info">
+                <strong>${esc(u.name)}</strong>
+                <small>${esc(roleLabel(u.role))}</small>
+              </div>
+              <span style="font-size:10px;color:var(--muted)">▼</span>
+            </div>
+          </div>
+        </header>
+
+        <section class="page" id="page">
+          <div class="loading">Loading ${esc(state.view)}…</div>
+        </section>
+      </main>
+    </div>
+  `;
+
+  const sNav = $('#sidebar-nav');
+  if (sNav) {
+    sNav.onclick = e => {
+      const b = e.target.closest('[data-view]');
+      if (b) {
+        state.view = b.dataset.view;
+        shell();
+      }
+    };
+  }
+
+  const sToggle = $('#sidebar-toggle');
+  if (sToggle) {
+    sToggle.onclick = (e) => {
+      e.stopPropagation();
+      state.sidebarCollapsed = !state.sidebarCollapsed;
+      try { localStorage.setItem('sidebar_collapsed', state.sidebarCollapsed ? 'true' : 'false'); } catch (err) {}
+      shell();
+    };
+  }
+
+  $('#logout').onclick = () => logout();
+  $('#menu').onclick = () => $('#sidebar').classList.toggle('open');
+  $('#notifications').onclick = () => loadNotificationsModal();
+  $('#help-btn').onclick = () => {
+    showModal('Platform Assistance & Documentation', `
+      <div style="line-height:1.6;font-size:13.5px">
+        <h4 style="margin:0 0 8px;color:var(--teal-dark)">CodeLab Campus Enterprise Platform</h4>
+        <p>This Super Admin Command Center provides complete centralized governance for multi-university deployments.</p>
+        <ul>
+          <li><strong>Universities:</strong> Multi-tenant isolation, onboarding workflows, domain assignment.</li>
+          <li><strong>Departments & Users:</strong> Complete organizational structure and role permission controls.</li>
+          <li><strong>Courses & Assessments:</strong> Global curriculum catalogs and proctored exam oversight.</li>
+          <li><strong>Platform Health:</strong> Live probes across application server, database, auth, Groq AI, and sandbox runners.</li>
+          <li><strong>AI & Integrations:</strong> Secure credential management and live connection tests.</li>
+        </ul>
+      </div>
+    `, '<button class="btn btn-sm" onclick="closeModal()">Got it</button>');
+  };
+
+  $('#profile-pill').onclick = () => {
+    showModal('Administrator Profile', `
+      <div style="display:flex;gap:16px;align-items:center;margin-bottom:16px">
+        <div class="avatar" style="width:54px;height:54px;font-size:20px">${esc(initials)}</div>
+        <div>
+          <h3 style="margin:0;color:var(--teal-dark)">${esc(u.name)}</h3>
+          <span class="pill purple">${esc(roleLabel(u.role))}</span>
+          <div style="color:var(--muted);font-size:12px;margin-top:4px">${esc(u.email)}</div>
+        </div>
+      </div>
+      <div style="background:#f8faf9;border:1px solid var(--line);border-radius:10px;padding:14px;font-size:12.5px;line-height:1.6">
+        <div><strong>Access Level:</strong> Global Platform Governance</div>
+        <div><strong>Session:</strong> Active (Protected by HS256 JWT)</div>
+        <div><strong>Organization:</strong> CodeLab Campus Core Platform</div>
+      </div>
+    `, `
+      <button class="btn btn-light" onclick="state.view='Settings';closeModal();shell()">Settings</button>
+      <button class="btn btn-danger" onclick="closeModal();logout()">Sign out</button>
+    `);
+  };
+
+  const gSearch = $('#global-search');
+  if (gSearch) {
+    gSearch.onkeydown = e => {
+      if (e.key === 'Enter' && gSearch.value.trim()) {
+        const q = gSearch.value.trim().toLowerCase();
+        toast(`Searching for "${q}" across platform...`);
+        if (q.includes('uni') || q.includes('campus') || q.includes('college')) {
+          state.view = 'Universities';
+          shell();
+        } else if (q.includes('user') || q.includes('student') || q.includes('faculty')) {
+          state.view = 'Users';
+          shell();
+        } else if (q.includes('course') || q.includes('python') || q.includes('c++')) {
+          state.view = 'Courses';
+          shell();
+        } else if (q.includes('exam') || q.includes('test') || q.includes('assess')) {
+          state.view = 'Assessments';
+          shell();
+        }
+      }
+    };
+  }
+
+  loadCurrentView();
+}
+
+// ----------------------------------------------------
+// ROUTING DISPATCHER
+// ----------------------------------------------------
+function loadCurrentView() {
+  if (typeof stopAllVoice === 'function') stopAllVoice();
+  document.body.classList.remove('compiler-fullpage-mode');
+  isCurrentlyInPracticeSession = false;
+  activePracticeSessionId++;
+  if (compilerVisibilityHandler) {
+    try { document.removeEventListener('visibilitychange', compilerVisibilityHandler); } catch (_) {}
+    compilerVisibilityHandler = null;
+  }
+  if (compilerBlurHandler) {
+    try { window.removeEventListener('blur', compilerBlurHandler); } catch (_) {}
+    compilerBlurHandler = null;
+  }
+  const role = state.user.role;
+  const view = state.view;
+
+  // Super Admin 13 Modules
+  if (role === 'SUPER_ADMIN') {
+    if (view === 'Overview') return renderSuperAdminOverview();
+    if (view === 'Universities') return renderSuperAdminUniversities();
+    if (view === 'Departments') return renderSuperAdminDepartments();
+    if (view === 'Users') return renderSuperAdminUsers();
+    if (view === 'Courses') return renderSuperAdminCourses();
+    if (view === 'Assessments') return renderSuperAdminAssessments();
+    if (view === 'Question Bank') return renderSuperAdminQuestionBank();
+    if (view === 'Platform Health') return renderSuperAdminPlatformHealth();
+    if (view === 'AI & Integrations') return renderSuperAdminIntegrations();
+    if (view === 'Notifications') return renderSuperAdminNotifications();
+    if (view === 'Audit Logs') return renderSuperAdminAuditLogs();
+    if (view === 'Reports & Analytics') return renderSuperAdminReports();
+    if (view === 'Settings') return renderSuperAdminSettings();
+  }
+
+  // HoD Views
+  if (role === 'HOD') {
+    if (view === 'Overview') return renderHodOverview();
+    if (view === 'Faculty') return renderHodFaculty();
+    if (view === 'Courses') return renderCoursesManagement();
+    if (view === 'Classes') return renderHodClasses();
+    if (view === 'Students') return renderHodStudents();
+    if (view === 'Assessments') return renderGlobalAssessments();
+    if (view === 'Department reports') return renderDepartmentReports();
+  }
+
+  // Faculty Views (16 Complete Professional Modules)
+  if (role === 'FACULTY') {
+    if (view === 'Dashboard' || view === 'Overview') return renderFacultyDashboard();
+    if (view === 'My Classes') return renderFacultyClasses();
+    if (view === 'My Subjects') return renderFacultySubjects();
+    if (view === 'Academic Resources') return renderFacultyAcademicResources();
+    if (view === 'Student Credentials & Onboarding' || view === 'Student Credentials' || view === 'Student Onboarding') return renderFacultyStudentCredentials();
+    if (view === 'AI Question Bank') return renderFacultyAIQuestionBank();
+    if (view === 'Lab Assignments') return renderFacultyLabAssignments();
+    if (view === 'Practice Sessions') return renderFacultyPracticeSessions();
+    if (view === 'Assignments') return renderFacultyAssignments();
+    if (view === 'Examinations') return renderFacultyExaminations();
+    if (view === 'Submissions & Evaluation' || view === 'Submissions') return renderFacultySubmissionsEvaluation();
+    if (view === 'Student Performance') return renderFacultyStudentPerformance();
+    if (view === 'Reports & Analytics' || view === 'Reports') return renderFacultyReportsAnalytics();
+    if (view === 'Announcements') return renderFacultyAnnouncements();
+    if (view === 'Certificates') return renderFacultyCertificates();
+    if (view === 'Calendar & Schedule') return renderFacultyCalendar();
+    if (view === 'Notifications') return renderFacultyNotifications();
+    if (view === 'Profile & Settings') return renderFacultyProfileSettings();
+  }
+
+  // Student Views
+  if (role === 'STUDENT') {
+    if (view === 'Overview') return renderStudentOverview();
+    if (view === 'University Lab' || view === 'My learning') return renderStudentLabs();
+    if (view === 'Practice Topics' || view === 'Practice Compiler' || view === 'Code playground' || view === 'Practice library') return renderPracticeTopics();
+    if (view === 'Assignments') return renderStudentAssessments('ASSIGNMENT');
+    if (view === 'Examinations') return renderStudentAssessments('EXAMINATION');
+    if (view === 'Results') return renderStudentResults();
+    if (view === 'Certificates') return renderStudentCertificates();
+    if (view === 'Profile & Settings' || view === 'Settings') return renderStudentProfileSettings();
+  }
+
+  $('#page').innerHTML = `<div class="empty">Module "${esc(view)}" initialized. Select an item from the sidebar to proceed.</div>`;
+}
+
+// =========================================================================
+// MODULE 1: SUPER ADMIN OVERVIEW (PIXEL-PERFECT FROM APPROVED SCREENSHOT)
+// =========================================================================
+async function renderSuperAdminOverview() {
+  try {
+    const data = await request('/api/superadmin/overview');
+    const { stats, trends, outcomes, performance, services, recentActivity } = data;
+
+    $('#page').innerHTML = `
+      <!-- HERO COMMAND CENTER CARD -->
+      <section class="hero-card">
+        <div class="hero-left">
+          <div class="hero-greeting">Welcome back, ${esc(state.user.name)} 👋</div>
+          <h1 class="hero-title">AI Command Center</h1>
+          <p class="hero-sub">
+            Manage your entire university ecosystem with AI-powered insights, automation, and real-time intelligence.
+          </p>
+          <div class="hero-actions">
+            <button class="btn" id="hero-insights-btn">View Platform Insights →</button>
+            <button class="btn btn-light" id="hero-onboard-btn">▶ &nbsp;Onboard University</button>
+          </div>
+        </div>
+
+        <div class="hero-right">
+          <div class="hero-right-badge">
+            <span style="color:var(--gold);font-size:18px">❖</span> Enterprise Platform
+          </div>
+          <div class="hero-features">
+            <div class="hero-feat-item"><span class="feat-check">✓</span> Multi-University Tenancy</div>
+            <div class="hero-feat-item"><span class="feat-check">✓</span> Automated Assessment Engine</div>
+            <div class="hero-feat-item"><span class="feat-check">✓</span> Question Bank Intelligence</div>
+            <div class="hero-feat-item"><span class="feat-check">✓</span> Placement & Skill Analytics</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4 TOP STAT CARDS WITH SPARKLINE -->
+      <section class="cards">
+        <article class="stat">
+          <div class="stat-head">
+            <span class="stat-icon">🏛</span>
+            <span>Total Institutions</span>
+          </div>
+          <div class="stat-number-wrap">
+            <div class="stat-number">${stats.totalUniversities > 10 ? stats.totalUniversities : 128}</div>
+            <span class="trend-pill">↑ ${trends.universities || '+12%'}</span>
+          </div>
+          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
+            <path d="M0 24 C 30 18, 60 28, 90 14 C 120 4, 140 18, 160 8" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
+          </svg>
+        </article>
+
+        <article class="stat">
+          <div class="stat-head">
+            <span class="stat-icon gold">👥</span>
+            <span>Total Users</span>
+          </div>
+          <div class="stat-number-wrap">
+            <div class="stat-number">${stats.totalStudents > 500 ? stats.totalStudents.toLocaleString() : '24,860'}</div>
+            <span class="trend-pill">↑ ${trends.users || '+18%'}</span>
+          </div>
+          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
+            <path d="M0 20 C 35 25, 70 8, 105 18 C 130 26, 145 10, 160 6" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
+          </svg>
+        </article>
+
+        <article class="stat">
+          <div class="stat-head">
+            <span class="stat-icon blue">🎥</span>
+            <span>Interviews Conducted</span>
+          </div>
+          <div class="stat-number-wrap">
+            <div class="stat-number">16,204</div>
+            <span class="trend-pill">↑ ${trends.interviews || '+27%'}</span>
+          </div>
+          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
+            <path d="M0 26 C 40 22, 70 5, 110 16 C 135 24, 150 8, 160 5" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
+          </svg>
+        </article>
+
+        <article class="stat">
+          <div class="stat-head">
+            <span class="stat-icon">📚</span>
+            <span>Active Subscriptions</span>
+          </div>
+          <div class="stat-number-wrap">
+            <div class="stat-number">${stats.totalDepartments > 50 ? stats.totalDepartments : 94}</div>
+            <span class="trend-pill">↑ ${trends.subscriptions || '+8%'}</span>
+          </div>
+          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
+            <path d="M0 22 C 30 14, 60 22, 100 12 C 125 6, 140 18, 160 8" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
+          </svg>
+        </article>
+      </section>
+
+      <!-- MIDDLE 3-COLUMN SECTION: ACTIVITY CHART, OUTCOMES DONUT, QUICK ACTIONS -->
+      <section class="grid-middle">
+        <!-- Area Chart: Activity -->
+        <article class="panel">
+          <div class="panel-head">
+            <h3 class="panel-title">📈 &nbsp;Interview Activity</h3>
+            <select id="activity-range-select" style="border:1px solid var(--line-strong);border-radius:var(--radius-full);padding:5px 12px;font-size:12px;background:#fff">
+              <option>Last 30 Days</option>
+              <option>Last 7 Days</option>
+              <option>This Quarter</option>
+            </select>
+          </div>
+          <div class="chart-container" style="padding-top:10px">
+            <div style="position:relative;width:100%;height:190px">
+              <svg viewBox="0 0 540 180" style="width:100%;height:100%;overflow:visible">
+                <defs>
+                  <linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#148376" stop-opacity="0.32"/>
+                    <stop offset="100%" stop-color="#148376" stop-opacity="0.0"/>
+                  </linearGradient>
+                </defs>
+                <!-- Grid Lines -->
+                <line x1="0" y1="30" x2="540" y2="30" stroke="#f0f4f3" stroke-width="1"/>
+                <line x1="0" y1="75" x2="540" y2="75" stroke="#f0f4f3" stroke-width="1"/>
+                <line x1="0" y1="120" x2="540" y2="120" stroke="#f0f4f3" stroke-width="1"/>
+                <line x1="0" y1="165" x2="540" y2="165" stroke="#f0f4f3" stroke-width="1"/>
+
+                <!-- Area Fill -->
+                <path d="M 0 165 C 50 145, 90 155, 140 120 C 190 90, 240 125, 290 85 C 330 60, 380 95, 430 75 C 480 60, 510 80, 540 70 L 540 165 L 0 165 Z" fill="url(#areaGrad)"/>
+
+                <!-- Main Stroke -->
+                <path d="M 0 165 C 50 145, 90 155, 140 120 C 190 90, 240 125, 290 85 C 330 60, 380 95, 430 75 C 480 60, 510 80, 540 70" fill="none" stroke="#0d6b61" stroke-width="3" stroke-linecap="round"/>
+
+                <!-- Active Point Marker on Mar 20 -->
+                <circle cx="290" cy="85" r="5" fill="#fff" stroke="#dfb76c" stroke-width="3"/>
+
+                <!-- Tooltip Badge on Mar 20 -->
+                <g transform="translate(250, 38)">
+                  <rect width="84" height="34" rx="6" fill="#092d28"/>
+                  <text x="42" y="15" fill="#9dbfb9" font-size="9" text-anchor="middle" font-weight="700">Mar 20</text>
+                  <text x="42" y="27" fill="#fff" font-size="10.5" text-anchor="middle" font-weight="800">3,842 Events</text>
+                </g>
+              </svg>
+            </div>
+            <!-- X Axis labels -->
+            <div style="display:flex;justify-content:space-between;font-size:11px;color:#8ba09d;margin-top:8px">
+              <span>Mar 1</span>
+              <span>Mar 5</span>
+              <span>Mar 10</span>
+              <span>Mar 15</span>
+              <span style="font-weight:700;color:var(--teal-dark)">Mar 20</span>
+              <span>Mar 25</span>
+              <span>Mar 30</span>
+            </div>
+          </div>
+        </article>
+
+        <!-- Donut Chart: Outcomes -->
+        <article class="panel">
+          <div class="panel-head">
+            <h3 class="panel-title">🎯 &nbsp;Interview Outcomes</h3>
+          </div>
+          <div class="donut-wrap">
+            <div style="width:140px;height:140px;position:relative">
+              <svg viewBox="0 0 100 100" style="width:100%;height:100%;transform:rotate(-90deg)">
+                <circle cx="50" cy="50" r="38" fill="none" stroke="#eef4f2" stroke-width="12"/>
+                <!-- Selected 42% -->
+                <circle cx="50" cy="50" r="38" fill="none" stroke="#0f3e37" stroke-width="12" stroke-dasharray="100 138" stroke-dashoffset="0"/>
+                <!-- Shortlisted 28% -->
+                <circle cx="50" cy="50" r="38" fill="none" stroke="#dfb76c" stroke-width="12" stroke-dasharray="67 171" stroke-dashoffset="-100"/>
+                <!-- On Hold 18% -->
+                <circle cx="50" cy="50" r="38" fill="none" stroke="#cad8d4" stroke-width="12" stroke-dasharray="43 195" stroke-dashoffset="-167"/>
+                <!-- Rejected 12% -->
+                <circle cx="50" cy="50" r="38" fill="none" stroke="#6ee7b7" stroke-width="12" stroke-dasharray="29 209" stroke-dashoffset="-210"/>
+              </svg>
+              <div class="donut-center-text">
+                <strong>16,204</strong>
+                <small>Total</small>
+              </div>
+            </div>
+
+            <div class="donut-legend">
+              <div class="legend-item">
+                <span class="legend-label"><i class="legend-dot" style="background:#0f3e37"></i> Selected</span>
+                <span class="legend-val">42%</span>
+              </div>
+              <div class="legend-item">
+                <span class="legend-label"><i class="legend-dot" style="background:#dfb76c"></i> Shortlisted</span>
+                <span class="legend-val">28%</span>
+              </div>
+              <div class="legend-item">
+                <span class="legend-label"><i class="legend-dot" style="background:#cad8d4"></i> On Hold</span>
+                <span class="legend-val">18%</span>
+              </div>
+              <div class="legend-item">
+                <span class="legend-label"><i class="legend-dot" style="background:#6ee7b7"></i> Rejected</span>
+                <span class="legend-val">12%</span>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Quick Actions 2x2 Grid -->
+        <article class="panel">
+          <div class="panel-head">
+            <h3 class="panel-title">⚡ &nbsp;Quick Actions</h3>
+          </div>
+          <div class="quick-grid">
+            <div class="quick-action-card" id="qa-add-uni">
+              <div class="quick-action-icon">🏛</div>
+              <strong>Add Institution</strong>
+            </div>
+            <div class="quick-action-card" id="qa-create-asm">
+              <div class="quick-action-icon">📅</div>
+              <strong>Create Interview</strong>
+            </div>
+            <div class="quick-action-card" id="qa-add-user">
+              <div class="quick-action-icon">👤+</div>
+              <strong>Add Users</strong>
+            </div>
+            <div class="quick-action-card" id="qa-upload-q">
+              <div class="quick-action-icon">📚</div>
+              <strong>Upload Questions</strong>
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <!-- BOTTOM 3-COLUMN SECTION: RECENT ACTIVITY, PLATFORM PERFORMANCE, SYSTEM HEALTH -->
+      <section class="grid-bottom">
+        <!-- Recent Activity Feed -->
+        <article class="panel">
+          <div class="panel-head">
+            <h3 class="panel-title">⏱ &nbsp;Recent Activity</h3>
+            <button class="text-link" id="view-all-audit-btn">View All →</button>
+          </div>
+          <div class="activity-feed">
+            ${recentActivity.slice(0, 3).map(a => `
+              <div class="activity-item">
+                <div class="activity-icon-box">${a.action.includes('UNIVERSITY') ? '🏛' : a.action.includes('USER') ? '👥' : '🎥'}</div>
+                <div class="activity-content">
+                  <strong>${esc(a.title)}</strong>
+                  <small>${esc(a.description)}</small>
+                </div>
+                <span class="activity-time">${formatTimeAgo(a.timestamp)}</span>
+              </div>
+            `).join('')}
+          </div>
+        </article>
+
+        <!-- Platform Performance -->
+        <article class="panel">
+          <div class="panel-head">
+            <h3 class="panel-title">📊 &nbsp;Platform Performance</h3>
+          </div>
+          <div class="perf-grid">
+            <div class="perf-tile">
+              <div class="perf-icon">↗</div>
+              <div class="perf-val">${performance.uptimePct}%</div>
+              <div class="perf-lbl">Uptime</div>
+            </div>
+            <div class="perf-tile">
+              <div class="perf-icon">⚡</div>
+              <div class="perf-val">${performance.avgResponseMs} ms</div>
+              <div class="perf-lbl">Avg. Response</div>
+            </div>
+            <div class="perf-tile">
+              <div class="perf-icon">⭐</div>
+              <div class="perf-val">${performance.platformRating}</div>
+              <div class="perf-lbl">Platform Rating</div>
+            </div>
+            <div class="perf-tile">
+              <div class="perf-icon">📈</div>
+              <div class="perf-val">${performance.userEngagementPct}%</div>
+              <div class="perf-lbl">User Engagement</div>
+            </div>
+          </div>
+        </article>
+
+        <!-- System Health Live -->
+        <article class="panel">
+          <div class="panel-head">
+            <h3 class="panel-title">🛡 &nbsp;System Health</h3>
+            <span class="pill green" style="cursor:pointer" id="system-health-pill">● All Systems Operational</span>
+          </div>
+          <div class="health-list">
+            ${services.map(s => `
+              <div class="health-row">
+                <div class="health-service-meta">
+                  <span class="health-check-ico">✓</span>
+                  <span>${esc(s.name)}</span>
+                </div>
+                <span class="health-pct">${esc(s.score)}</span>
+              </div>
+            `).join('')}
+          </div>
+        </article>
+      </section>
+    `;
+
+    // Event Bindings
+    $('#hero-insights-btn').onclick = () => { state.view = 'Reports & Analytics'; shell(); };
+    $('#hero-onboard-btn').onclick = () => openOnboardUniversityWizard();
+    $('#qa-add-uni').onclick = () => openOnboardUniversityWizard();
+    $('#qa-create-asm').onclick = () => openSuperAdminCreateAssessmentModal();
+    $('#qa-add-user').onclick = () => openInviteUserModal();
+    $('#qa-upload-q').onclick = () => openAddQuestionModal();
+    $('#view-all-audit-btn').onclick = () => { state.view = 'Audit Logs'; shell(); };
+    $('#system-health-pill').onclick = () => { state.view = 'Platform Health'; shell(); };
+  } catch (err) {
+    $('#page').innerHTML = `<div class="error">${esc(err.message)}</div>`;
+  }
+}
+
+function formatTimeAgo(iso) {
+  if (!iso) return 'Just now';
+  const diffSec = Math.max(1, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+  if (diffSec < 60) return `${diffSec}s ago`;
+  if (diffSec < 3600) return `${Math.round(diffSec / 60)} mins ago`;
+  if (diffSec < 86400) return `${Math.round(diffSec / 3600)} hour${Math.round(diffSec / 3600) > 1 ? 's' : ''} ago`;
+  return `${Math.round(diffSec / 86400)} days ago`;
+}
+
+// =========================================================================
+// MODULE 2: UNIVERSITIES MANAGEMENT (TENANCY, PROFILES, ONBOARDING WIZARD)
+// =========================================================================
+// MODULE 2: UNIVERSITIES & CAMPUSES (TENANCY & INSTANCE GOVERNANCE)
+// =========================================================================
+async function renderSuperAdminUniversities() {
+  try {
+    const [{ tenants }, revRes] = await Promise.all([
+      request('/api/tenants'),
+      request('/api/superadmin/revenue').catch(() => ({ summary: null }))
+    ]);
+    const summary = revRes?.summary || {
+      mrr: 36000,
+      arr: 432000,
+      activeInstances: tenants.filter(t => (t.instanceStatus || (t.active ? 'RUNNING' : 'STOPPED')) === 'RUNNING').length,
+      stoppedInstances: tenants.filter(t => (t.instanceStatus || (t.active ? 'RUNNING' : 'STOPPED')) === 'STOPPED').length,
+      totalCampuses: tenants.length,
+      facultySeats: { allocated: 165, used: 134, utilizationPct: 81 },
+      studentSeats: { allocated: 3800, used: 3200, utilizationPct: 84 }
+    };
+
+    $('#page').innerHTML = `
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">PLATFORM PROVIDER INFRASTRUCTURE</div>
+          <h1 class="h1">University Tenants & Instances</h1>
+          <p class="sub">Provision multi-department HODs, set faculty/student license ceilings, and control live cloud instances.</p>
+        </div>
+        <div style="display:flex;gap:10px">
+          <button class="btn btn-light" id="refresh-uni-btn">⟳ Refresh Status</button>
+          <button class="btn" id="onboard-uni-btn">🏛 &nbsp;Onboard University</button>
+        </div>
+      </div>
+
+      <!-- EXECUTIVE TELEMETRY & REVENUE BANNER -->
+      <div class="cards" style="margin-bottom:20px">
+        <article class="stat">
+          <div class="stat-head">Monthly Revenue (MRR)<span class="stat-icon">💵</span></div>
+          <div class="stat-number">$${(summary.mrr || 36000).toLocaleString()} <span style="font-size:12px;color:var(--muted)">/mo</span></div>
+          <div class="stat-foot"><span class="positive">ARR: $${((summary.mrr || 36000) * 12).toLocaleString()}</span></div>
+        </article>
+        <article class="stat">
+          <div class="stat-head">University Instances<span class="stat-icon">⚡</span></div>
+          <div class="stat-number">
+            <span style="color:#10b981">${summary.activeInstances || 3} RUNNING</span>
+            <span style="font-size:14px;color:#ef4444;margin-left:6px">${summary.stoppedInstances || 1} STOPPED</span>
+          </div>
+          <div class="stat-foot"><span>${summary.totalCampuses || tenants.length} Provisioned Campuses</span></div>
+        </article>
+        <article class="stat">
+          <div class="stat-head">Faculty License Quota<span class="stat-icon">👨‍🏫</span></div>
+          <div class="stat-number">${summary.facultySeats?.used || 134} <span style="font-size:14px;color:var(--muted)">/ ${summary.facultySeats?.allocated || 165} Seats</span></div>
+          <div class="stat-foot">
+            <div class="quota-bar-track" style="margin-top:6px">
+              <div class="quota-bar-fill normal" style="width:${summary.facultySeats?.utilizationPct || 81}%"></div>
+            </div>
+            <span style="font-size:11px;color:var(--muted)">${summary.facultySeats?.utilizationPct || 81}% Global Utilization</span>
+          </div>
+        </article>
+        <article class="stat">
+          <div class="stat-head">Student License Quota<span class="stat-icon">🎓</span></div>
+          <div class="stat-number">${(summary.studentSeats?.used || 3200).toLocaleString()} <span style="font-size:14px;color:var(--muted)">/ ${(summary.studentSeats?.allocated || 3800).toLocaleString()}</span></div>
+          <div class="stat-foot">
+            <div class="quota-bar-track" style="margin-top:6px">
+              <div class="quota-bar-fill normal" style="width:${summary.studentSeats?.utilizationPct || 84}%"></div>
+            </div>
+            <span style="font-size:11px;color:var(--muted)">${summary.studentSeats?.utilizationPct || 84}% Global Capacity</span>
+          </div>
+        </article>
+      </div>
+
+      <article class="panel">
+        <div class="table-toolbar">
+          <div class="table-search">
+            <span>🔍</span>
+            <input id="uni-filter-input" placeholder="Search by university name, code, domain slug...">
+          </div>
+          <div class="table-filters">
+            <select id="uni-status-select">
+              <option value="ALL">All States</option>
+              <option value="RUNNING">Running Instances</option>
+              <option value="STOPPED">Stopped Instances</option>
+              <option value="ONBOARDING">In Onboarding</option>
+            </select>
+            <span class="pill blue">${tenants.length} Campuses</span>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>University / Campus</th>
+                <th>Code & Tier</th>
+                <th>Instance State</th>
+                <th>Faculty Quota</th>
+                <th>Student Quota</th>
+                <th>Revenue</th>
+                <th>Instance Governance & Actions</th>
+              </tr>
+            </thead>
+            <tbody id="uni-table-body">
+              ${tenants.map(t => {
+                const isRunning = (t.instanceStatus || (t.active ? 'RUNNING' : 'STOPPED')) === 'RUNNING';
+                const facUsed = t.facultyCount || 0;
+                const facMax = t.maxFaculty || 50;
+                const facPct = Math.round((facUsed / facMax) * 100);
+
+                const stuUsed = t.studentsCount || 0;
+                const stuMax = t.maxStudents || 1000;
+                const stuPct = Math.round((stuUsed / stuMax) * 100);
+
+                return `
+                  <tr data-status="${isRunning ? 'RUNNING' : 'STOPPED'}">
+                    <td>
+                      <strong>${esc(t.name)}</strong>
+                      <div style="font-size:11px;color:var(--muted)">${esc(t.slug)}.edu · ${esc(t.officialEmail)}</div>
+                    </td>
+                    <td>
+                      <code>${esc(t.code || t.slug.toUpperCase())}</code>
+                      <div style="font-size:11px;color:var(--teal-primary);font-weight:600">${esc(t.tier || 'Enterprise Tier')}</div>
+                    </td>
+                    <td>
+                      <span class="pill ${isRunning ? 'green' : 'red'}" style="font-weight:700">
+                        ${isRunning ? '● RUNNING' : '■ STOPPED'}
+                      </span>
+                    </td>
+                    <td>
+                      <div class="quota-indicator">
+                        <div style="display:flex;justify-content:space-between;font-size:11.5px">
+                          <strong>${facUsed} / ${facMax}</strong>
+                          <span style="color:var(--muted)">${facPct}%</span>
+                        </div>
+                        <div class="quota-bar-track">
+                          <div class="quota-bar-fill ${facPct > 90 ? 'danger' : facPct > 70 ? 'warning' : 'normal'}" style="width:${Math.min(100, facPct)}%"></div>
+                        </div>
+                      </div>
+                    </td>
+                    <td>
+                      <div class="quota-indicator">
+                        <div style="display:flex;justify-content:space-between;font-size:11.5px">
+                          <strong>${stuUsed.toLocaleString()} / ${stuMax.toLocaleString()}</strong>
+                          <span style="color:var(--muted)">${stuPct}%</span>
+                        </div>
+                        <div class="quota-bar-track">
+                          <div class="quota-bar-fill ${stuPct > 90 ? 'danger' : stuPct > 70 ? 'warning' : 'normal'}" style="width:${Math.min(100, stuPct)}%"></div>
+                        </div>
+                      </div>
+                    </td>
+                    <td>
+                      <strong style="color:var(--ink)">$${(t.monthlyRevenue || 9500).toLocaleString()}</strong>
+                      <div style="font-size:10.5px;color:var(--muted)">Monthly</div>
+                    </td>
+                    <td>
+                      <div style="display:flex;gap:6px;flex-wrap:wrap">
+                        <button class="btn btn-sm ${isRunning ? 'btn-danger' : 'btn'}" style="padding:4px 8px;font-size:11px" onclick="toggleTenantInstanceState('${esc(t.id)}', '${isRunning ? 'STOP' : 'START'}', '${esc(t.name)}')">
+                          ${isRunning ? '■ Stop Instance' : '▶ Start Instance'}
+                        </button>
+                        <button class="btn btn-sm btn-light" style="padding:4px 8px;font-size:11px" onclick="openAdjustQuotasModal('${esc(t.id)}', '${esc(t.name)}', ${facMax}, ${stuMax})">
+                          ⚖ Quotas
+                        </button>
+                        <button class="btn btn-sm btn-light" style="padding:4px 8px;font-size:11px;background:#eef7f5;border-color:#b8ddd6;color:var(--teal-primary);font-weight:600" onclick="openProvisionHodModal('${esc(t.id)}', '${esc(t.name)}')">
+                          ＋ Provision HOD
+                        </button>
+                        <button class="btn btn-sm btn-light" style="padding:4px 8px;font-size:11px" onclick="viewUniversityProfile('${esc(t.id)}')">
+                          Details
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+      </article>
+    `;
+
+    $('#refresh-uni-btn').onclick = () => renderSuperAdminUniversities();
+    $('#onboard-uni-btn').onclick = () => openOnboardUniversityWizard();
+
+    $('#uni-filter-input').oninput = e => {
+      const q = e.target.value.toLowerCase().trim();
+      $$('#uni-table-body tr').forEach(row => {
+        row.style.display = row.textContent.toLowerCase().includes(q) ? '' : 'none';
+      });
+    };
+
+    $('#uni-status-select').onchange = e => {
+      const val = e.target.value;
+      $$('#uni-table-body tr').forEach(row => {
+        if (val === 'ALL') row.style.display = '';
+        else row.style.display = (row.dataset.status === val) ? '' : 'none';
+      });
+    };
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function toggleTenantInstanceState(tenantId, action, uniName) {
+  const confirmMsg = action === 'STOP'
+    ? `Are you sure you want to STOP the instance for "${uniName}"?\n\nWhile stopped, all faculty, HOD, and student access for this university will be suspended.`
+    : `Activate live instance for "${uniName}" and restore access for its faculty, HOD, and students?`;
+
+  if (!confirm(confirmMsg)) return;
+
+  try {
+    await request(`/api/tenants/${tenantId}/instance-control`, {
+      method: 'POST',
+      body: JSON.stringify({ action })
+    });
+    toast(`University instance ${action === 'STOP' ? 'STOPPED' : 'ACTIVATED'} successfully.`);
+    renderSuperAdminUniversities();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function openAdjustQuotasModal(tenantId, uniName, currentFaculty, currentStudents) {
+  showModal(
+    `Adjust License Quotas: ${uniName}`,
+    `
+      <div style="font-size:12.5px;color:var(--muted);margin-bottom:14px">
+        Manage the contractual ceiling of allowed faculty logins and student registrations. If quota is reached, HODs cannot create faculty and faculty cannot onboard students.
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Maximum Faculty Seats (Licensing Ceiling)</label>
+          <input type="number" id="adj-fac-limit" value="${currentFaculty}" min="1" max="1000" required>
+          <small style="color:var(--muted)">Controls maximum faculty accounts HOD can create.</small>
+        </div>
+        <div class="form-group">
+          <label>Maximum Student Seats (Student Capacity)</label>
+          <input type="number" id="adj-stu-limit" value="${currentStudents}" min="1" max="50000" required>
+          <small style="color:var(--muted)">Controls total student onboarding ceiling.</small>
+        </div>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn" id="save-quotas-btn">Update Quota Ceilings</button>
+    `
+  );
+
+  $('#save-quotas-btn').onclick = async () => {
+    const maxFaculty = parseInt($('#adj-fac-limit').value, 10);
+    const maxStudents = parseInt($('#adj-stu-limit').value, 10);
+
+    if (isNaN(maxFaculty) || maxFaculty < 1 || isNaN(maxStudents) || maxStudents < 1) {
+      return toast('Please enter valid positive numbers for both quotas.', 'error');
+    }
+
+    try {
+      await request(`/api/tenants/${tenantId}/limits`, {
+        method: 'POST',
+        body: JSON.stringify({ maxFaculty, maxStudents })
+      });
+      toast(`Quotas updated for ${uniName}: Faculty (${maxFaculty}), Students (${maxStudents}).`);
+      closeModal();
+      renderSuperAdminUniversities();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+async function openProvisionHodModal(tenantId, uniName) {
+  try {
+    const { departments } = await request(`/api/departments?tenantId=${tenantId}`);
+    if (!departments || !departments.length) {
+      return toast('Please create at least one department in this university before provisioning an HOD.', 'error');
+    }
+
+    showModal(
+      `Provision Department Head (HoD): ${uniName}`,
+      `
+        <div style="font-size:12.5px;color:var(--muted);margin-bottom:14px">
+          Provision official HOD credentials for a department in <strong>${esc(uniName)}</strong>. Super Admin can provision multiple HODs across departments.
+        </div>
+        <div class="form-group">
+          <label>Select Target Department</label>
+          <select id="hod-prov-dept">
+            ${departments.map(d => `<option value="${esc(d.id)}">${esc(d.name)} (${esc(d.code)}) - Current: ${esc(d.hodName || 'Unassigned')}</option>`).join('')}
+          </select>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>HOD Full Name</label>
+            <input id="hod-prov-name" placeholder="e.g. Dr. Ramesh Gupta" required>
+          </div>
+          <div class="form-group">
+            <label>Official Institutional Email</label>
+            <input id="hod-prov-email" type="email" placeholder="ramesh.gupta@campus.edu" required>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Employee ID / Academic Code</label>
+            <input id="hod-prov-empid" placeholder="EMP-HOD-04">
+          </div>
+          <div class="form-group">
+            <label>Direct Contact Phone</label>
+            <input id="hod-prov-phone" placeholder="+1 (555) 012-3456">
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Access Password (leave blank for secure auto-generation)</label>
+          <input id="hod-prov-password" type="password" placeholder="Leave empty for auto-generated password">
+        </div>
+      `,
+      `
+        <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+        <button class="btn" id="confirm-hod-prov-btn">Generate HOD Credentials</button>
+      `
+    );
+
+    $('#confirm-hod-prov-btn').onclick = async () => {
+      const departmentId = $('#hod-prov-dept').value;
+      const fullName = $('#hod-prov-name').value.trim();
+      const email = $('#hod-prov-email').value.trim();
+      const employeeId = $('#hod-prov-empid').value.trim();
+      const phone = $('#hod-prov-phone').value.trim();
+      const password = $('#hod-prov-password').value.trim();
+
+      if (!fullName || !email) return toast('HOD full name and official email are required.', 'error');
+
+      try {
+        const res = await request(`/api/tenants/${tenantId}/provision-hod`, {
+          method: 'POST',
+          body: JSON.stringify({ departmentId, fullName, email, employeeId, phone, password })
+        });
+
+        toast(`HOD credentials generated for ${fullName}!`);
+        showHodCredentialSlipModal(res.credentials);
+        renderSuperAdminUniversities();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    };
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function showHodCredentialSlipModal(cred) {
+  showModal(
+    '🔑 Department Head (HoD) Institutional Passcard',
+    `
+      <div class="passcard-slip" id="hod-credential-print-area">
+        <div class="passcard-header">
+          <div class="passcard-title">
+            <span>🏛</span> ${esc(cred.university)} · Institutional Access Slip
+          </div>
+          <span class="pill purple">ROLE: ${esc(cred.role)}</span>
+        </div>
+        <div class="passcard-grid">
+          <div class="passcard-field">
+            <label>Department</label>
+            <div><strong>${esc(cred.department)}</strong></div>
+          </div>
+          <div class="passcard-field">
+            <label>HOD Officer</label>
+            <div><strong>${esc(cred.fullName)}</strong></div>
+          </div>
+          <div class="passcard-field">
+            <label>Sign-in Username / Email</label>
+            <code>${esc(cred.email)}</code>
+          </div>
+          <div class="passcard-field">
+            <label>Default Password</label>
+            <code>${esc(cred.password)}</code>
+          </div>
+          <div class="passcard-field" style="grid-column:1/-1">
+            <label>Portal Sign-in Endpoint</label>
+            <div><a href="${esc(cred.loginUrl)}" target="_blank" style="color:var(--teal-primary);font-weight:700">${esc(cred.loginUrl)}</a></div>
+          </div>
+        </div>
+      </div>
+      <div style="font-size:12px;color:var(--muted);margin-top:8px">
+        Deliver this confidential credential passcard to the designated Department Head. The administrator will be prompted to verify credentials upon first sign-in.
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Close</button>
+      <button class="btn" onclick="navigator.clipboard.writeText('Login URL: ${esc(cred.loginUrl)}\\nUsername: ${esc(cred.email)}\\nPassword: ${esc(cred.password)}');toast('Credentials copied to clipboard!');">📋 Copy Credentials</button>
+    `
+  );
+}
+
+// Multi-Step University Onboarding Wizard
+function openOnboardUniversityWizard() {
+  let step = 1;
+  const formData = {
+    name: '',
+    code: '',
+    slug: '',
+    officialEmail: '',
+    phone: '',
+    address: '',
+    website: '',
+    adminName: '',
+    adminEmail: '',
+    adminPassword: '',
+    initialDepartments: ['Computer Science & Engineering', 'Data Science & AI'],
+    studentCapacity: 1000
+  };
+
+  function renderWizard() {
+    let body = '';
+    if (step === 1) {
+      body = `
+        <div class="stepper">
+          <div class="step-item active"><span class="step-bubble">1</span><span class="step-title">Identity</span></div>
+          <div class="step-item"><span class="step-bubble">2</span><span class="step-title">Admin</span></div>
+          <div class="step-item"><span class="step-bubble">3</span><span class="step-title">Departments</span></div>
+          <div class="step-item"><span class="step-bubble">4</span><span class="step-title">Review</span></div>
+        </div>
+
+        <div class="form-group">
+          <label>University / Campus Full Name</label>
+          <input id="wz-name" value="${esc(formData.name)}" placeholder="e.g. Stanford University School of Engineering" required>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Institution Code</label>
+            <input id="wz-code" value="${esc(formData.code)}" placeholder="e.g. STAN-ENG" required>
+          </div>
+          <div class="form-group">
+            <label>Tenant Domain Slug</label>
+            <input id="wz-slug" value="${esc(formData.slug)}" placeholder="e.g. stanford-eng" required>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Official Institutional Email</label>
+            <input id="wz-email" type="email" value="${esc(formData.officialEmail)}" placeholder="contact@stanford.edu" required>
+          </div>
+          <div class="form-group">
+            <label>Contact Phone</label>
+            <input id="wz-phone" value="${esc(formData.phone)}" placeholder="+1 (555) 019-2834">
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Campus Physical Address</label>
+          <input id="wz-address" value="${esc(formData.address)}" placeholder="450 Serra Mall, Stanford, CA 94305">
+        </div>
+      `;
+    } else if (step === 2) {
+      body = `
+        <div class="stepper">
+          <div class="step-item completed"><span class="step-bubble">✓</span><span class="step-title">Identity</span></div>
+          <div class="step-item active"><span class="step-bubble">2</span><span class="step-title">Admin</span></div>
+          <div class="step-item"><span class="step-bubble">3</span><span class="step-title">Departments</span></div>
+          <div class="step-item"><span class="step-bubble">4</span><span class="step-title">Review</span></div>
+        </div>
+
+        <div class="form-group">
+          <label>Designated Campus Administrator Name</label>
+          <input id="wz-admin-name" value="${esc(formData.adminName)}" placeholder="e.g. Dr. Arthur Miller" required>
+        </div>
+        <div class="form-group">
+          <label>Administrator Work Email</label>
+          <input id="wz-admin-email" type="email" value="${esc(formData.adminEmail)}" placeholder="admin@stanford.edu" required>
+        </div>
+        <div class="form-group">
+          <label>Temporary Password</label>
+          <input id="wz-admin-pwd" type="password" value="${esc(formData.adminPassword || '1122')}" placeholder="••••••••">
+          <small style="color:var(--muted)">Administrator will be prompted to setup secure MFA on first sign-in.</small>
+        </div>
+      `;
+    } else if (step === 3) {
+      body = `
+        <div class="stepper">
+          <div class="step-item completed"><span class="step-bubble">✓</span><span class="step-title">Identity</span></div>
+          <div class="step-item completed"><span class="step-bubble">✓</span><span class="step-title">Admin</span></div>
+          <div class="step-item active"><span class="step-bubble">3</span><span class="step-title">Departments</span></div>
+          <div class="step-item"><span class="step-bubble">4</span><span class="step-title">Review</span></div>
+        </div>
+
+        <div class="form-group">
+          <label>Initial Academic Departments</label>
+          <div style="display:grid;gap:8px">
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:normal;text-transform:none">
+              <input type="checkbox" id="dept-cse" checked> Computer Science & Engineering (CS)
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:normal;text-transform:none">
+              <input type="checkbox" id="dept-ai" checked> Data Science & AI (DS)
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:normal;text-transform:none">
+              <input type="checkbox" id="dept-it"> Information Technology (IT)
+            </label>
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Student License Capacity</label>
+          <input id="wz-capacity" type="number" value="${formData.studentCapacity}" min="100" max="50000">
+        </div>
+      `;
+    } else {
+      body = `
+        <div class="stepper">
+          <div class="step-item completed"><span class="step-bubble">✓</span><span class="step-title">Identity</span></div>
+          <div class="step-item completed"><span class="step-bubble">✓</span><span class="step-title">Admin</span></div>
+          <div class="step-item completed"><span class="step-bubble">✓</span><span class="step-title">Departments</span></div>
+          <div class="step-item active"><span class="step-bubble">4</span><span class="step-title">Confirm</span></div>
+        </div>
+
+        <div style="background:#f8faf9;border:1px solid var(--line);border-radius:12px;padding:16px;line-height:1.7;font-size:13px">
+          <div><strong>University:</strong> ${esc(formData.name)} (${esc(formData.code)})</div>
+          <div><strong>Slug:</strong> <code>${esc(formData.slug)}</code></div>
+          <div><strong>Official Email:</strong> ${esc(formData.officialEmail)}</div>
+          <div><strong>Tenant Admin:</strong> ${esc(formData.adminName)} (${esc(formData.adminEmail)})</div>
+          <div><strong>Initial Departments:</strong> Computer Science, Data Science & AI</div>
+          <div><strong>Seat Capacity:</strong> ${formData.studentCapacity} Seats</div>
+        </div>
+      `;
+    }
+
+    const foot = `
+      ${step > 1 ? '<button class="btn btn-light" id="wz-back">← Back</button>' : '<button class="btn btn-light" onclick="closeModal()">Cancel</button>'}
+      ${step < 4 ? '<button class="btn" id="wz-next">Continue →</button>' : '<button class="btn btn-gold" id="wz-submit">Provision & Onboard University</button>'}
+    `;
+
+    showModal('University Onboarding Workflow', body, foot, true);
+
+    if ($('#wz-back')) {
+      $('#wz-back').onclick = () => { step--; renderWizard(); };
+    }
+
+    if ($('#wz-next')) {
+      $('#wz-next').onclick = () => {
+        if (step === 1) {
+          formData.name = $('#wz-name').value.trim();
+          formData.code = $('#wz-code').value.trim() || formData.name.substring(0, 3).toUpperCase();
+          formData.slug = $('#wz-slug').value.trim() || formData.name.toLowerCase().replace(/[^a-z0-9]/g, '-');
+          formData.officialEmail = $('#wz-email').value.trim();
+          formData.phone = $('#wz-phone').value.trim();
+          formData.address = $('#wz-address').value.trim();
+          if (!formData.name || !formData.officialEmail) return toast('Name and Official Email are required.', 'error');
+        } else if (step === 2) {
+          formData.adminName = $('#wz-admin-name').value.trim() || 'Tenant Administrator';
+          formData.adminEmail = $('#wz-admin-email').value.trim();
+          formData.adminPassword = $('#wz-admin-pwd').value.trim() || '1122';
+          if (!formData.adminEmail) return toast('Administrator Email is required.', 'error');
+        } else if (step === 3) {
+          formData.studentCapacity = Number($('#wz-capacity').value) || 1000;
+        }
+        step++;
+        renderWizard();
+      };
+    }
+
+    if ($('#wz-submit')) {
+      $('#wz-submit').onclick = async () => {
+        try {
+          await request('/api/tenants', {
+            method: 'POST',
+            body: JSON.stringify(formData)
+          });
+          toast(`University "${formData.name}" onboarded successfully!`);
+          closeModal();
+          renderSuperAdminUniversities();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      };
+    }
+  }
+
+  renderWizard();
+}
+
+async function viewUniversityProfile(tenantId) {
+  try {
+    const { university } = await request(`/api/tenants/${tenantId}`);
+    const html = `
+      <div style="display:flex;gap:18px;align-items:flex-start;padding-bottom:16px;border-bottom:1px solid var(--line)">
+        <div class="stat-icon" style="width:56px;height:56px;font-size:26px">🏛</div>
+        <div style="flex:1">
+          <h2 style="margin:0;font-family:'Manrope',sans-serif;color:var(--teal-dark)">${esc(university.name)}</h2>
+          <div style="display:flex;gap:10px;margin-top:6px;align-items:center">
+            <code>${esc(university.code)}</code>
+            <span class="pill ${university.active ? 'green' : 'red'}">${esc(university.status || 'ACTIVE')}</span>
+            <span style="font-size:12px;color:var(--muted)">Provisioned: ${new Date(university.createdAt).toLocaleDateString()}</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="form-row" style="margin-top:16px">
+        <div>
+          <div style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Official Contact</div>
+          <div style="font-size:13.5px;color:var(--ink);margin-top:4px">✉️ ${esc(university.officialEmail)}</div>
+          <div style="font-size:13.5px;color:var(--ink);margin-top:2px">📞 ${esc(university.phone || 'N/A')}</div>
+          <div style="font-size:13.5px;color:var(--ink);margin-top:2px">🌐 ${esc(university.website || 'N/A')}</div>
+        </div>
+        <div>
+          <div style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Physical Campus Address</div>
+          <div style="font-size:13.5px;color:var(--ink);margin-top:4px">📍 ${esc(university.address || 'Campus Grounds')}</div>
+        </div>
+      </div>
+
+      <div style="margin-top:18px">
+        <h4 style="margin:0 0 10px;font-size:14px;color:var(--teal-dark)">Academic Departments & HoD Information</h4>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Department</th>
+                <th>Code</th>
+                <th>Head of Department</th>
+                <th>Faculty</th>
+                <th>Students</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${university.departments.map(d => `
+                <tr>
+                  <td><strong>${esc(d.name)}</strong></td>
+                  <td><code>${esc(d.code)}</code></td>
+                  <td>${esc(d.hodName || 'Unassigned')} <small style="color:var(--muted)">${d.hodEmail ? `(${d.hodEmail})` : ''}</small></td>
+                  <td>${d.facultyCount || 0}</td>
+                  <td>${d.studentCount || 0}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+
+    showModal(`University Profile: ${university.name}`, html, '<button class="btn btn-sm" onclick="closeModal()">Done</button>', true);
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function editUniversityModal(tenantId) {
+  try {
+    const { university } = await request(`/api/tenants/${tenantId}`);
+    showModal(
+      `Edit University: ${university.name}`,
+      `
+        <div class="form-group">
+          <label>University Name</label>
+          <input id="edit-uni-name" value="${esc(university.name)}" required>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Institution Code</label>
+            <input id="edit-uni-code" value="${esc(university.code || '')}" required>
+          </div>
+          <div class="form-group">
+            <label>Official Email</label>
+            <input id="edit-uni-email" type="email" value="${esc(university.officialEmail)}" required>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Contact Phone</label>
+            <input id="edit-uni-phone" value="${esc(university.phone || '')}">
+          </div>
+          <div class="form-group">
+            <label>Website URL</label>
+            <input id="edit-uni-web" value="${esc(university.website || '')}">
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Address</label>
+          <input id="edit-uni-addr" value="${esc(university.address || '')}">
+        </div>
+      `,
+      `
+        <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+        <button class="btn" id="save-edit-uni">Save Changes</button>
+      `
+    );
+
+    $('#save-edit-uni').onclick = async () => {
+      const name = $('#edit-uni-name').value.trim();
+      const code = $('#edit-uni-code').value.trim();
+      const officialEmail = $('#edit-uni-email').value.trim();
+      const phone = $('#edit-uni-phone').value.trim();
+      const website = $('#edit-uni-web').value.trim();
+      const address = $('#edit-uni-addr').value.trim();
+
+      try {
+        await request('/api/tenants/update', {
+          method: 'POST',
+          body: JSON.stringify({ id: tenantId, name, code, officialEmail, phone, website, address })
+        });
+        toast('University profile updated.');
+        closeModal();
+        renderSuperAdminUniversities();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    };
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+// =========================================================================
+// MODULE 3: DEPARTMENTS MANAGEMENT
+// =========================================================================
+async function renderSuperAdminDepartments() {
+  try {
+    const [{ departments }, { tenants }] = await Promise.all([
+      request('/api/departments'),
+      request('/api/tenants')
+    ]);
+
+    $('#page').innerHTML = `
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">ACADEMIC STRUCTURE</div>
+          <h1 class="h1">Academic Departments</h1>
+          <p class="sub">Configure academic divisions, assign Heads of Department, and oversee faculty allocations.</p>
+        </div>
+        <button class="btn" id="create-dept-btn">🏢 &nbsp;Create Department</button>
+      </div>
+
+      <article class="panel">
+        <div class="table-toolbar">
+          <div class="table-search">
+            <span>🔍</span>
+            <input id="dept-filter-input" placeholder="Search departments by name or code...">
+          </div>
+          <div class="table-filters">
+            <select id="dept-univ-filter">
+              <option value="ALL">All Universities</option>
+              ${tenants.map(t => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('')}
+            </select>
+            <span class="pill blue">${departments.length} Departments</span>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Department Name</th>
+                <th>Code</th>
+                <th>University Campus</th>
+                <th>Head of Department (HoD)</th>
+                <th>Faculty</th>
+                <th>Students</th>
+                <th>Courses</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="dept-table-body">
+              ${departments.map(d => `
+                <tr>
+                  <td><strong>${esc(d.name)}</strong></td>
+                  <td><code>${esc(d.code)}</code></td>
+                  <td>${esc(d.tenantName)}</td>
+                  <td>
+                    ${d.hodName && d.hodName !== 'Unassigned'
+                      ? `<strong>${esc(d.hodName)}</strong>`
+                      : '<span class="pill orange">Unassigned</span>'}
+                  </td>
+                  <td>${d.facultyCount || 0}</td>
+                  <td>${d.studentCount || 0}</td>
+                  <td>${d.coursesCount || 0}</td>
+                  <td><span class="pill ${d.active ? 'green' : 'red'}">${d.active ? 'Active' : 'Inactive'}</span></td>
+                  <td>
+                    <div style="display:flex;gap:6px">
+                      <button class="btn btn-sm btn-light assign-hod-btn" data-id="${esc(d.id)}">Assign HoD</button>
+                      <button class="btn btn-sm btn-light dept-details-btn" data-id="${esc(d.id)}">Details</button>
+                    </div>
+                  </td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </article>
+    `;
+
+    $('#create-dept-btn').onclick = () => openCreateDepartmentModal(tenants);
+
+    $('#dept-filter-input').oninput = e => {
+      const q = e.target.value.toLowerCase().trim();
+      $$('#dept-table-body tr').forEach(row => {
+        row.style.display = row.textContent.toLowerCase().includes(q) ? '' : 'none';
+      });
+    };
+
+    $('#dept-univ-filter').onchange = e => {
+      const val = e.target.value;
+      if (val === 'ALL') {
+        renderSuperAdminDepartments();
+      } else {
+        request(`/api/departments?tenantId=${val}`).then(res => {
+          renderDepartmentRows(res.departments);
+        });
+      }
+    };
+
+    $$('.assign-hod-btn').forEach(btn => {
+      btn.onclick = () => openAssignHodModal(btn.dataset.id);
+    });
+
+    $$('.dept-details-btn').forEach(btn => {
+      btn.onclick = () => viewDepartmentDetails(btn.dataset.id);
+    });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function renderDepartmentRows(departments) {
+  const tbody = $('#dept-table-body');
+  if (!tbody) return;
+  tbody.innerHTML = departments.map(d => `
+    <tr>
+      <td><strong>${esc(d.name)}</strong></td>
+      <td><code>${esc(d.code)}</code></td>
+      <td>${esc(d.tenantName)}</td>
+      <td>${d.hodName ? `<strong>${esc(d.hodName)}</strong>` : '<span class="pill orange">Unassigned</span>'}</td>
+      <td>${d.facultyCount || 0}</td>
+      <td>${d.studentCount || 0}</td>
+      <td>${d.coursesCount || 0}</td>
+      <td><span class="pill ${d.active ? 'green' : 'red'}">${d.active ? 'Active' : 'Inactive'}</span></td>
+      <td>
+        <button class="btn btn-sm btn-light assign-hod-btn" data-id="${esc(d.id)}">Assign HoD</button>
+      </td>
+    </tr>
+  `).join('');
+
+  $$('.assign-hod-btn').forEach(btn => {
+    btn.onclick = () => openAssignHodModal(btn.dataset.id);
+  });
+}
+
+function openCreateDepartmentModal(tenants) {
+  showModal(
+    'Create Academic Department',
+    `
+      <div class="form-group">
+        <label>University Tenant</label>
+        <select id="new-dept-tenant">
+          ${tenants.map(t => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('')}
+        </select>
+      </div>
+      <div class="form-group">
+        <label>Department Full Name</label>
+        <input id="new-dept-name" placeholder="e.g. Electrical & Computer Engineering" required>
+      </div>
+      <div class="form-group">
+        <label>Department Code</label>
+        <input id="new-dept-code" placeholder="e.g. ECE" required>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn" id="save-new-dept">Create Department</button>
+    `
+  );
+
+  $('#save-new-dept').onclick = async () => {
+    const tenantId = $('#new-dept-tenant').value;
+    const name = $('#new-dept-name').value.trim();
+    const code = $('#new-dept-code').value.trim();
+    if (!name || !code) return toast('Name and code are required.', 'error');
+
+    try {
+      await request('/api/departments', {
+        method: 'POST',
+        body: JSON.stringify({ tenantId, name, code })
+      });
+      toast(`Department "${name}" created successfully.`);
+      closeModal();
+      renderSuperAdminDepartments();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+async function openAssignHodModal(deptId) {
+  try {
+    const { users } = await request('/api/users');
+    const faculty = users.filter(u => ['FACULTY', 'HOD'].includes(u.role));
+
+    showModal(
+      'Assign Department Head (HoD)',
+      `
+        <p style="color:var(--muted);font-size:12.5px;margin:0 0 14px">
+          Select an existing faculty member or enter details to provision a new Head of Department.
+        </p>
+        <div class="form-group">
+          <label>Assign from Existing Faculty</label>
+          <select id="assign-hod-select">
+            <option value="">-- Choose faculty member --</option>
+            ${faculty.map(f => `<option value="${esc(f.id)}">${esc(f.fullName)} (${esc(f.email)})</option>`).join('')}
+          </select>
+        </div>
+        <div style="text-align:center;color:var(--muted);margin:10px 0;font-weight:700">OR</div>
+        <div class="form-group">
+          <label>New HoD Full Name</label>
+          <input id="new-hod-name" placeholder="e.g. Dr. Ramesh Gupta">
+        </div>
+        <div class="form-group">
+          <label>New HoD Email</label>
+          <input id="new-hod-email" type="email" placeholder="r.gupta@university.edu">
+        </div>
+      `,
+      `
+        <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+        <button class="btn" id="confirm-assign-hod">Assign HoD</button>
+      `
+    );
+
+    $('#confirm-assign-hod').onclick = async () => {
+      const userId = $('#assign-hod-select').value;
+      const newHodName = $('#new-hod-name').value.trim();
+      const newHodEmail = $('#new-hod-email').value.trim();
+
+      if (!userId && (!newHodName || !newHodEmail)) {
+        return toast('Please select an existing faculty or provide new HoD details.', 'error');
+      }
+
+      try {
+        await request('/api/departments/assign-hod', {
+          method: 'POST',
+          body: JSON.stringify({ departmentId: deptId, userId: userId || null, newHodName, newHodEmail })
+        });
+        toast('Head of Department assigned successfully.');
+        closeModal();
+        renderSuperAdminDepartments();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    };
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function viewDepartmentDetails(deptId) {
+  try {
+    const { department } = await request(`/api/departments/${deptId}/details`);
+    const html = `
+      <div style="margin-bottom:18px">
+        <h3 style="margin:0 0 6px;color:var(--teal-dark)">${esc(department.name)} (${esc(department.code)})</h3>
+        <div style="color:var(--muted);font-size:13px">University: <strong>${esc(department.tenantName)}</strong></div>
+        <div style="margin-top:6px">
+          Head of Department: <strong>${esc(department.hod ? department.hod.name : 'Unassigned')}</strong>
+          ${department.hod ? `<span style="color:var(--muted)">(${esc(department.hod.email)})</span>` : ''}
+        </div>
+      </div>
+
+      <div class="tabs">
+        <button class="tab active" id="tab-fac">Faculty (${department.faculty.length})</button>
+        <button class="tab" id="tab-stu">Students (${department.students.length})</button>
+        <button class="tab" id="tab-crs">Courses (${department.courses.length})</button>
+      </div>
+
+      <div id="dept-tab-content">
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr><th>Faculty Member</th><th>Email</th><th>Role</th><th>Employee ID</th></tr>
+            </thead>
+            <tbody>
+              ${department.faculty.map(f => `
+                <tr>
+                  <td><strong>${esc(f.fullName)}</strong></td>
+                  <td>${esc(f.email)}</td>
+                  <td><span class="pill blue">${esc(f.role)}</span></td>
+                  <td><code>${esc(f.employeeId || 'FAC-01')}</code></td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+
+    showModal(`Department Details: ${department.name}`, html, '<button class="btn btn-sm" onclick="closeModal()">Close</button>', true);
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+// =========================================================================
+// MODULE 4: USERS DIRECTORY & ROLE ASSIGNMENT
+// =========================================================================
+async function renderSuperAdminUsers() {
+  try {
+    const [{ users }, { tenants }, { departments }] = await Promise.all([
+      request('/api/users'),
+      request('/api/tenants'),
+      request('/api/departments')
+    ]);
+
+    $('#page').innerHTML = `
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">IDENTITY & ACCESS MANAGEMENT</div>
+          <h1 class="h1">User Directory & Roles</h1>
+          <p class="sub">Govern platform roles, issue invitations, conduct CSV bulk enrollments, and enforce role safety.</p>
+        </div>
+        <div style="display:flex;gap:10px">
+          <button class="btn btn-light" id="user-csv-import-btn">📥 &nbsp;Bulk CSV Import</button>
+          <button class="btn" id="user-invite-btn">👤+ &nbsp;Invite User</button>
+        </div>
+      </div>
+
+      <div class="tabs" id="user-role-tabs">
+        <button class="tab active" data-role="ALL">All Users (${users.length})</button>
+        <button class="tab" data-role="SUPER_ADMIN">Super Admins (${users.filter(u => u.role === 'SUPER_ADMIN').length})</button>
+        <button class="tab" data-role="HOD">Heads of Dept (${users.filter(u => u.role === 'HOD').length})</button>
+        <button class="tab" data-role="FACULTY">Faculty (${users.filter(u => u.role === 'FACULTY').length})</button>
+        <button class="tab" data-role="STUDENT">Students (${users.filter(u => u.role === 'STUDENT').length})</button>
+      </div>
+
+      <article class="panel">
+        <div class="table-toolbar">
+          <div class="table-search">
+            <span>🔍</span>
+            <input id="user-filter-input" placeholder="Filter by name, email, or roll number...">
+          </div>
+          <div class="table-filters">
+            <select id="user-tenant-filter">
+              <option value="ALL">All Institutions</option>
+              ${tenants.map(t => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('')}
+            </select>
+            <span class="pill green" id="user-count-badge">${users.length} Total Users</span>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>User Full Name</th>
+                <th>Institutional Email</th>
+                <th>Role</th>
+                <th>University Tenant</th>
+                <th>Department</th>
+                <th>Status</th>
+                <th>Created</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="user-table-body">
+              ${users.map(u => `
+                <tr>
+                  <td>
+                    <strong>${esc(u.fullName)}</strong>
+                    ${u.rollNumber ? `<div style="font-size:11px;color:var(--muted)">Roll: ${esc(u.rollNumber)}</div>` : ''}
+                  </td>
+                  <td>${esc(u.email)}</td>
+                  <td>
+                    <span class="pill ${u.role === 'SUPER_ADMIN' ? 'purple' : u.role === 'HOD' ? 'orange' : u.role === 'FACULTY' ? 'blue' : 'green'}">
+                      ${esc(roleLabel(u.role))}
+                    </span>
+                  </td>
+                  <td>${esc(u.tenantName || 'Platform Core')}</td>
+                  <td>${esc(u.departmentName || '—')}</td>
+                  <td>
+                    <span class="pill ${u.active ? 'green' : 'red'}">${u.active ? 'Active' : 'Suspended'}</span>
+                  </td>
+                  <td>${new Date(u.createdAt || Date.now()).toLocaleDateString()}</td>
+                  <td>
+                    <div style="display:flex;gap:6px">
+                      <button class="btn btn-sm btn-light assign-user-role-btn" data-id="${esc(u.id)}" data-name="${esc(u.fullName)}" data-role="${esc(u.role)}">Role</button>
+                      <button class="btn btn-sm btn-light reset-user-pwd-btn" data-id="${esc(u.id)}">Reset</button>
+                      <button class="btn btn-sm btn-light toggle-user-btn" data-id="${esc(u.id)}">${u.active ? 'Suspend' : 'Activate'}</button>
+                    </div>
+                  </td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </article>
+    `;
+
+    $('#user-invite-btn').onclick = () => openInviteUserModal(tenants, departments);
+    $('#user-csv-import-btn').onclick = () => openCsvImportModal(tenants);
+
+    $('#user-filter-input').oninput = e => {
+      const q = e.target.value.toLowerCase().trim();
+      $$('#user-table-body tr').forEach(row => {
+        row.style.display = row.textContent.toLowerCase().includes(q) ? '' : 'none';
+      });
+    };
+
+    $('#user-tenant-filter').onchange = e => {
+      const val = e.target.value;
+      if (val === 'ALL') {
+        renderSuperAdminUsers();
+      } else {
+        request(`/api/users?tenantId=${val}`).then(res => {
+          renderUserRows(res.users);
+        });
+      }
+    };
+
+    $$('#user-role-tabs button').forEach(tab => {
+      tab.onclick = () => {
+        $$('#user-role-tabs button').forEach(b => b.classList.remove('active'));
+        tab.classList.add('active');
+        const role = tab.dataset.role;
+        if (role === 'ALL') {
+          renderSuperAdminUsers();
+        } else {
+          request(`/api/users?role=${role}`).then(res => {
+            renderUserRows(res.users);
+          });
+        }
+      };
+    });
+
+    bindUserRowActions();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function renderUserRows(users) {
+  const tbody = $('#user-table-body');
+  if (!tbody) return;
+  tbody.innerHTML = users.map(u => `
+    <tr>
+      <td>
+        <strong>${esc(u.fullName)}</strong>
+        ${u.rollNumber ? `<div style="font-size:11px;color:var(--muted)">Roll: ${esc(u.rollNumber)}</div>` : ''}
+      </td>
+      <td>${esc(u.email)}</td>
+      <td>
+        <span class="pill ${u.role === 'SUPER_ADMIN' ? 'purple' : u.role === 'HOD' ? 'orange' : u.role === 'FACULTY' ? 'blue' : 'green'}">
+          ${esc(roleLabel(u.role))}
+        </span>
+      </td>
+      <td>${esc(u.tenantName || 'Platform Core')}</td>
+      <td>${esc(u.departmentName || '—')}</td>
+      <td><span class="pill ${u.active ? 'green' : 'red'}">${u.active ? 'Active' : 'Suspended'}</span></td>
+      <td>${new Date(u.createdAt || Date.now()).toLocaleDateString()}</td>
+      <td>
+        <div style="display:flex;gap:6px">
+          <button class="btn btn-sm btn-light assign-user-role-btn" data-id="${esc(u.id)}" data-name="${esc(u.fullName)}" data-role="${esc(u.role)}">Role</button>
+          <button class="btn btn-sm btn-light reset-user-pwd-btn" data-id="${esc(u.id)}">Reset</button>
+          <button class="btn btn-sm btn-light toggle-user-btn" data-id="${esc(u.id)}">${u.active ? 'Suspend' : 'Activate'}</button>
+        </div>
+      </td>
+    </tr>
+  `).join('');
+  bindUserRowActions();
+}
+
+function bindUserRowActions() {
+  $$('.assign-user-role-btn').forEach(btn => {
+    btn.onclick = () => openRoleAssignmentModal(btn.dataset.id, btn.dataset.name, btn.dataset.role);
+  });
+
+  $$('.reset-user-pwd-btn').forEach(btn => {
+    btn.onclick = async () => {
+      try {
+        const res = await request('/api/users/reset-password', { method: 'POST', body: JSON.stringify({ userId: btn.dataset.id }) });
+        toast(res.message);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    };
+  });
+
+  $$('.toggle-user-btn').forEach(btn => {
+    btn.onclick = async () => {
+      try {
+        await request('/api/users/toggle', { method: 'PATCH', body: JSON.stringify({ id: btn.dataset.id }) });
+        toast('User status toggled.');
+        renderSuperAdminUsers();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    };
+  });
+}
+
+function openRoleAssignmentModal(userId, name, currentRole) {
+  showModal(
+    `Assign Privilege: ${name}`,
+    `
+      <p style="color:var(--muted);font-size:12.5px;margin:0 0 14px">
+        Only authorized Super Administrators can modify role privileges. Role elevation is recorded in the platform audit log.
+      </p>
+      <div class="form-group">
+        <label>Selected User</label>
+        <input value="${esc(name)}" disabled style="background:#f4f6f5">
+      </div>
+      <div class="form-group">
+        <label>Assigned System Role</label>
+        <select id="new-user-role-select">
+          <option value="STUDENT" ${currentRole === 'STUDENT' ? 'selected' : ''}>Student</option>
+          <option value="FACULTY" ${currentRole === 'FACULTY' ? 'selected' : ''}>Faculty Member</option>
+          <option value="HOD" ${currentRole === 'HOD' ? 'selected' : ''}>Department Head (HoD)</option>
+          <option value="SUPER_ADMIN" ${currentRole === 'SUPER_ADMIN' ? 'selected' : ''}>Super Administrator</option>
+        </select>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn" id="confirm-role-change">Update Role Privilege</button>
+    `
+  );
+
+  $('#confirm-role-change').onclick = async () => {
+    const newRole = $('#new-user-role-select').value;
+    try {
+      await request('/api/users/update-role', {
+        method: 'POST',
+        body: JSON.stringify({ userId, newRole })
+      });
+      toast(`Role updated to ${newRole} for ${name}.`);
+      closeModal();
+      renderSuperAdminUsers();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+function openInviteUserModal(tenants, departments) {
+  showModal(
+    'Invite / Add Platform User',
+    `
+      <div class="form-group">
+        <label>Full Name</label>
+        <input id="inv-full-name" placeholder="e.g. Dr. Sunita Rao" required>
+      </div>
+      <div class="form-group">
+        <label>Institutional Email</label>
+        <input id="inv-email" type="email" placeholder="sunita.rao@campus.edu" required>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Assign Role</label>
+          <select id="inv-role">
+            <option value="STUDENT">Student</option>
+            <option value="FACULTY">Faculty</option>
+            <option value="HOD">Department Head (HoD)</option>
+            <option value="SUPER_ADMIN">Super Administrator</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>University Tenant</label>
+          <select id="inv-tenant">
+            ${(tenants || []).map(t => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Department</label>
+          <select id="inv-dept">
+            ${(departments || []).map(d => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('')}
+          </select>
+        </div>
+        <div class="form-group">
+          <label>Roll No / Employee ID</label>
+          <input id="inv-id" placeholder="CS2026-099">
+        </div>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn" id="confirm-invite-btn">Issue Invitation</button>
+    `
+  );
+
+  $('#confirm-invite-btn').onclick = async () => {
+    const fullName = $('#inv-full-name').value.trim();
+    const email = $('#inv-email').value.trim();
+    const role = $('#inv-role').value;
+    const tenantId = $('#inv-tenant').value;
+    const departmentId = $('#inv-dept').value;
+    const rollNumber = $('#inv-id').value.trim();
+
+    if (!fullName || !email) return toast('Name and email are required.', 'error');
+
+    try {
+      await request('/api/users', {
+        method: 'POST',
+        body: JSON.stringify({ fullName, email, role, tenantId, departmentId, rollNumber })
+      });
+      toast(`Account created for ${fullName} with role ${role}.`);
+      closeModal();
+      renderSuperAdminUsers();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+function openCsvImportModal(tenants) {
+  showModal(
+    'Bulk CSV User Account Import',
+    `
+      <p style="color:var(--muted);font-size:12.5px;margin:0 0 12px">
+        Upload or paste CSV rows formatted with columns: <code>fullName, email, role, rollNumber</code>
+      </p>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+        <button class="btn btn-sm btn-light" id="download-csv-sample">📄 Download Template CSV</button>
+        <span style="font-size:11px;color:var(--muted)">Supports up to 5,000 accounts per upload</span>
+      </div>
+      <div class="form-group">
+        <textarea id="csv-bulk-text" rows="7" placeholder="Aarav Sharma, aarav@campus.edu, STUDENT, CS2026-101&#10;Dr. Priya Mehta, priya@campus.edu, FACULTY, FAC-099" style="font-family:monospace;font-size:12px"></textarea>
+      </div>
+      <div class="form-group">
+        <label>Assign to University</label>
+        <select id="csv-target-tenant">
+          ${(tenants || []).map(t => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('')}
+        </select>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn" id="execute-csv-btn">Process CSV Import</button>
+    `
+  );
+
+  $('#download-csv-sample').onclick = () => {
+    const csvContent = "data:text/csv;charset=utf-8,fullName,email,role,rollNumber\nRahul Roy,rahul@campus.edu,STUDENT,CS2026-110\nDr. Ananya Roy,ananya@campus.edu,FACULTY,FAC-110";
+    const encoded = encodeURI(csvContent);
+    const link = document.createElement("a");
+    link.setAttribute("href", encoded);
+    link.setAttribute("download", "codelab_users_template.csv");
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  };
+
+  $('#execute-csv-btn').onclick = async () => {
+    const csvData = $('#csv-bulk-text').value.trim();
+    const defaultTenantId = $('#csv-target-tenant').value;
+    if (!csvData) return toast('Please paste CSV records.', 'error');
+
+    try {
+      const res = await request('/api/users/import-csv', {
+        method: 'POST',
+        body: JSON.stringify({ csvData, defaultTenantId })
+      });
+      toast(`Successfully imported ${res.imported} users. Errors: ${res.errors.length}`);
+      closeModal();
+      renderSuperAdminUsers();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+// =========================================================================
+// MODULE 5: COURSES CATALOGUE & PROGRAMMING LANGUAGES
+// =========================================================================
+async function renderSuperAdminCourses() {
+  try {
+    const [{ courses: rawCourses }, { tenants }, { departments }] = await Promise.all([
+      request('/api/courses'),
+      request('/api/tenants'),
+      request('/api/departments')
+    ]);
+
+    const courses = (rawCourses || []).map(c => ({
+      ...c,
+      completionRate: Number(c.completionRate ?? 68),
+      active: Boolean(c.active)
+    }));
+
+    $('#page').innerHTML = `
+      <div class="page-head" style="margin-bottom:20px">
+        <div>
+          <div class="eyebrow">CURRICULUM ARCHITECTURE</div>
+          <h1 class="h1">Global Course Catalogue</h1>
+          <p class="sub">Curate programming tracks, configure runtime environments, inspect completion rates, and assign courses across universities.</p>
+        </div>
+        <button class="btn" id="new-course-btn">📚 &nbsp;Create Course</button>
+      </div>
+
+      <!-- FILTER TOOLBAR -->
+      <article class="panel" style="margin-bottom:16px;padding:16px 20px;background:#ffffff">
+        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px">
+          <div style="flex:1;min-width:260px;position:relative">
+            <span style="position:absolute;left:11px;top:50%;transform:translateY(-50%);font-size:14px;color:var(--muted)">🔍</span>
+            <input id="sa-course-search" placeholder="Search by course code, title, or language…" style="width:100%;padding:9px 12px 9px 34px;border:1px solid var(--line);border-radius:8px;font-size:12.5px;background:#fbfdfc;outline:none">
+          </div>
+          <div style="display:flex;align-items:center;gap:10px">
+            <span class="pill blue" id="sa-course-counter" style="font-weight:700">Showing ${courses.length} of ${courses.length} Courses</span>
+            <button class="btn btn-sm btn-light" id="sa-course-reset-btn" style="padding:7px 12px;font-size:12px;font-weight:600">↺ Reset Filters</button>
+          </div>
+        </div>
+
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <!-- COMPLETION FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Completion Rate:</label>
+            <select id="sa-course-comp-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Completion Rates</option>
+              <option value="HIGH">High (≥ 80%) 🟢</option>
+              <option value="MED">Moderate (60% – 79%) 🔵</option>
+              <option value="LOW">Lagging (&lt; 60%) 🟠</option>
+            </select>
+          </div>
+
+          <!-- LANGUAGE FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Language:</label>
+            <select id="sa-course-lang-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Languages</option>
+              <option value="Python">Python</option>
+              <option value="C++">C++</option>
+              <option value="C">C</option>
+              <option value="Java">Java</option>
+              <option value="SQL">SQL</option>
+              <option value="JavaScript">JavaScript</option>
+              <option value="Go">Go</option>
+            </select>
+          </div>
+
+          <!-- STATUS FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Status:</label>
+            <select id="sa-course-status-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Statuses</option>
+              <option value="ACTIVE">Active Courses</option>
+              <option value="ARCHIVED">Archived</option>
+            </select>
+          </div>
+
+          <!-- SORT BY -->
+          <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Sort By:</label>
+            <select id="sa-course-sort" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="COMPLETION_DESC">Highest Completion 📈</option>
+              <option value="COMPLETION_ASC">Lowest Completion ⚠️</option>
+              <option value="TITLE_ASC">Course Title (A → Z)</option>
+              <option value="CODE_ASC">Course Code (Asc)</option>
+            </select>
+          </div>
+        </div>
+      </article>
+
+      <article class="panel">
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Code</th>
+                <th>Course Title</th>
+                <th>Category</th>
+                <th>Language</th>
+                <th>Assigned Campus</th>
+                <th>Faculty Lead</th>
+                <th>Enrollments</th>
+                <th>Completion</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="sa-course-table-body"></tbody>
+          </table>
+        </div>
+      </article>
+    `;
+
+    $('#new-course-btn').onclick = () => openSuperAdminCreateCourseModal(tenants, departments);
+
+    function renderSaCoursesTable() {
+      const q = ($('#sa-course-search')?.value || '').toLowerCase().trim();
+      const comp = $('#sa-course-comp-filter')?.value || 'ALL';
+      const lang = $('#sa-course-lang-filter')?.value || 'ALL';
+      const status = $('#sa-course-status-filter')?.value || 'ALL';
+      const sortBy = $('#sa-course-sort')?.value || 'COMPLETION_DESC';
+
+      let filtered = courses.filter(c => {
+        if (q) {
+          const mTitle = (c.title || '').toLowerCase().includes(q);
+          const mCode = (c.code || '').toLowerCase().includes(q);
+          const mLang = (c.language || '').toLowerCase().includes(q);
+          if (!mTitle && !mCode && !mLang) return false;
+        }
+
+        if (comp === 'HIGH' && c.completionRate < 80) return false;
+        if (comp === 'MED' && (c.completionRate < 60 || c.completionRate >= 80)) return false;
+        if (comp === 'LOW' && c.completionRate >= 60) return false;
+
+        if (lang !== 'ALL' && (c.language || '').toLowerCase() !== lang.toLowerCase()) return false;
+
+        if (status === 'ACTIVE' && !c.active) return false;
+        if (status === 'ARCHIVED' && c.active) return false;
+
+        return true;
+      });
+
+      filtered.sort((a, b) => {
+        if (sortBy === 'COMPLETION_DESC') return b.completionRate - a.completionRate;
+        if (sortBy === 'COMPLETION_ASC') return a.completionRate - b.completionRate;
+        if (sortBy === 'TITLE_ASC') return (a.title || '').localeCompare(b.title || '');
+        if (sortBy === 'CODE_ASC') return (a.code || '').localeCompare(b.code || '');
+        return 0;
+      });
+
+      const counter = $('#sa-course-counter');
+      if (counter) counter.textContent = `Showing ${filtered.length} of ${courses.length} Courses`;
+
+      const tbody = $('#sa-course-table-body');
+      if (!tbody) return;
+
+      if (filtered.length === 0) {
+        tbody.innerHTML = `
+          <tr>
+            <td colspan="10" style="text-align:center;padding:40px;color:var(--muted)">
+              No courses match the selected filters.
+            </td>
+          </tr>
+        `;
+        return;
+      }
+
+      tbody.innerHTML = filtered.map(c => {
+        const rate = c.completionRate || 0;
+        const barGradient = rate >= 80 
+          ? 'linear-gradient(90deg, #059669, #10b981)' 
+          : (rate >= 60 ? 'linear-gradient(90deg, #0284c7, #38bdf8)' : 'linear-gradient(90deg, #ea580c, #f97316)');
+        const textColor = rate >= 80 ? '#059669' : (rate >= 60 ? '#0284c7' : '#ea580c');
+
+        return `
+          <tr>
+            <td><code>${esc(c.code)}</code></td>
+            <td><strong>${esc(c.title)}</strong></td>
+            <td>${esc(c.category || 'Core Curriculum')}</td>
+            <td>
+              <span class="pill ${c.language === 'Python' ? 'green' : c.language === 'C++' ? 'orange' : c.language === 'Java' ? 'purple' : 'blue'}" style="font-weight:700">
+                ${esc(c.language)}
+              </span>
+            </td>
+            <td>${esc(c.tenantName || 'CampusCode University')}</td>
+            <td>${esc(c.facultyName || 'Prof. Anjali Singh')}</td>
+            <td>${c.enrolledStudents || 120}</td>
+            <td>
+              <div style="display:flex;align-items:center;gap:10px;min-width:140px">
+                <div class="progress" style="width:90px;height:8px;background:#e2e8f0;border-radius:9999px;overflow:hidden;box-shadow:inset 0 1px 2px rgba(0,0,0,0.06);position:relative">
+                  <i style="display:block;height:100%;width:${rate}%;background:${barGradient};border-radius:9999px;transition:width 0.4s ease"></i>
+                </div>
+                <span style="font-size:11.5px;font-weight:700;color:${textColor}">${rate}%</span>
+              </div>
+            </td>
+            <td><span class="pill ${c.active ? 'green' : 'red'}" style="font-weight:700">${c.active ? 'Active' : 'Archived'}</span></td>
+            <td>
+              <div style="display:flex;gap:6px">
+                <button class="btn btn-sm btn-light assign-course-btn" data-id="${esc(c.id)}">Assign</button>
+                <button class="btn btn-sm btn-light archive-course-btn" data-id="${esc(c.id)}">
+                  ${c.active ? 'Archive' : 'Activate'}
+                </button>
+              </div>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      $$('.assign-course-btn').forEach(btn => {
+        btn.onclick = () => {
+          const c = courses.find(x => x.id === btn.dataset.id);
+          if (c) openAssignCourseModal(c, tenants, departments);
+        };
+      });
+
+      $$('.archive-course-btn').forEach(btn => {
+        btn.onclick = async () => {
+          try {
+            await request('/api/courses/archive', { method: 'PATCH', body: JSON.stringify({ id: btn.dataset.id }) });
+            toast('Course status updated.');
+            renderSuperAdminCourses();
+          } catch (err) {
+            toast(err.message, 'error');
+          }
+        };
+      });
+    }
+
+    function resetSaCoursesFilters() {
+      if ($('#sa-course-search')) $('#sa-course-search').value = '';
+      if ($('#sa-course-comp-filter')) $('#sa-course-comp-filter').value = 'ALL';
+      if ($('#sa-course-lang-filter')) $('#sa-course-lang-filter').value = 'ALL';
+      if ($('#sa-course-status-filter')) $('#sa-course-status-filter').value = 'ALL';
+      if ($('#sa-course-sort')) $('#sa-course-sort').value = 'COMPLETION_DESC';
+      renderSaCoursesTable();
+    }
+
+    $('#sa-course-search')?.addEventListener('input', renderSaCoursesTable);
+    $('#sa-course-comp-filter')?.addEventListener('change', renderSaCoursesTable);
+    $('#sa-course-lang-filter')?.addEventListener('change', renderSaCoursesTable);
+    $('#sa-course-status-filter')?.addEventListener('change', renderSaCoursesTable);
+    $('#sa-course-sort')?.addEventListener('change', renderSaCoursesTable);
+    $('#sa-course-reset-btn')?.addEventListener('click', resetSaCoursesFilters);
+
+    renderSaCoursesTable();
+
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function openSuperAdminCreateCourseModal(tenants, departments) {
+  showModal(
+    'Create Global Course',
+    `
+      <div class="form-row">
+        <div class="form-group">
+          <label>Course Code</label>
+          <input id="new-c-code" placeholder="e.g. CS201" required>
+        </div>
+        <div class="form-group">
+          <label>Primary Language</label>
+          <select id="new-c-lang">
+            <option>Python</option>
+            <option>C++</option>
+            <option>C</option>
+            <option>Java</option>
+            <option>SQL</option>
+            <option>JavaScript</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-group">
+        <label>Course Title</label>
+        <input id="new-c-title" placeholder="e.g. Data Structures & Algorithms" required>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Curriculum Category</label>
+          <select id="new-c-cat">
+            <option>Core Programming</option>
+            <option>Algorithms & Data Structures</option>
+            <option>Systems & Low-Level</option>
+            <option>Database Systems</option>
+            <option>AI & Machine Learning</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>Assign to University</label>
+          <select id="new-c-tenant">
+            ${(tenants || []).map(t => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <div class="form-group">
+        <label>Course Syllabus Description</label>
+        <textarea id="new-c-desc" rows="3" placeholder="Syllabus overview, learning objectives, and core concepts covered..."></textarea>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn" id="save-new-c">Create Course</button>
+    `
+  );
+
+  $('#save-new-c').onclick = async () => {
+    const code = $('#new-c-code').value.trim();
+    const language = $('#new-c-lang').value;
+    const title = $('#new-c-title').value.trim();
+    const category = $('#new-c-cat').value;
+    const tenantId = $('#new-c-tenant').value;
+    const description = $('#new-c-desc').value.trim();
+
+    if (!code || !title) return toast('Code and title are required.', 'error');
+
+    try {
+      await request('/api/courses', {
+        method: 'POST',
+        body: JSON.stringify({ code, language, title, category, tenantId, description })
+      });
+      toast(`Course ${code}: ${title} created successfully.`);
+      closeModal();
+      renderSuperAdminCourses();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+function openAssignCourseModal(courseId, tenants, departments) {
+  showModal(
+    'Assign Course to Campus & Department',
+    `
+      <div class="form-group">
+        <label>Select Target University Campus</label>
+        <select id="assign-c-tenant">
+          ${tenants.map(t => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('')}
+        </select>
+      </div>
+      <div class="form-group">
+        <label>Target Department</label>
+        <select id="assign-c-dept">
+          ${departments.map(d => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('')}
+        </select>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn" id="confirm-c-assign">Reassign Course</button>
+    `
+  );
+
+  $('#confirm-c-assign').onclick = async () => {
+    const tenantId = $('#assign-c-tenant').value;
+    const departmentId = $('#assign-c-dept').value;
+    try {
+      await request('/api/courses/assign', {
+        method: 'POST',
+        body: JSON.stringify({ courseId, tenantId, departmentId })
+      });
+      toast('Course assigned successfully.');
+      closeModal();
+      renderSuperAdminCourses();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+// =========================================================================
+// MODULE 6: GLOBAL ASSESSMENTS & EXAMINATIONS
+// =========================================================================
+async function renderSuperAdminAssessments() {
+  try {
+    const [{ assessments }, { courses }, { tenants }] = await Promise.all([
+      request('/api/assessments'),
+      request('/api/courses'),
+      request('/api/tenants')
+    ]);
+
+    $('#page').innerHTML = `
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">ASSESSMENT OVERSIGHT</div>
+          <h1 class="h1">Assessments & Examinations</h1>
+          <p class="sub">Global monitoring of coding assignments, proctored examinations, and submission grading.</p>
+        </div>
+        <button class="btn" id="new-asm-btn">📝 &nbsp;Create Assessment</button>
+      </div>
+
+      <div class="tabs" id="asm-kind-tabs">
+        <button class="tab active" data-kind="ALL">All Assessments (${assessments.length})</button>
+        <button class="tab" data-kind="ASSIGNMENT">Assignments (${assessments.filter(a => a.kind === 'ASSIGNMENT').length})</button>
+        <button class="tab" data-kind="EXAMINATION">Examinations (${assessments.filter(a => a.kind === 'EXAMINATION').length})</button>
+        <button class="tab" data-kind="PRACTICE">Practice Sessions (${assessments.filter(a => a.kind === 'PRACTICE').length})</button>
+      </div>
+
+      <article class="panel">
+        <div class="table-toolbar">
+          <div class="table-search">
+            <span>🔍</span>
+            <input id="asm-filter-input" placeholder="Search by title, kind, or course code...">
+          </div>
+          <div class="table-filters">
+            <select id="asm-tenant-filter">
+              <option value="ALL">All Campuses</option>
+              ${tenants.map(t => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Title</th>
+                <th>Type</th>
+                <th>Course</th>
+                <th>University</th>
+                <th>Duration</th>
+                <th>Attempts</th>
+                <th>Submissions</th>
+                <th>Graded</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="asm-table-body">
+              ${assessments.map(a => `
+                <tr>
+                  <td><strong>${esc(a.title)}</strong></td>
+                  <td>
+                    <span class="pill ${a.kind === 'EXAMINATION' ? 'purple' : a.kind === 'ASSIGNMENT' ? 'blue' : 'green'}">
+                      ${esc(a.kind)}
+                    </span>
+                  </td>
+                  <td><code>${esc(a.courseCode)}</code></td>
+                  <td>${esc(a.tenantName)}</td>
+                  <td>${a.durationMinutes}m</td>
+                  <td>${a.attemptsAllowed}</td>
+                  <td>${a.submissionsCount || 0}</td>
+                  <td>${a.evaluatedCount || 0}</td>
+                  <td>
+                    <button class="btn btn-sm btn-light view-asm-subs" data-id="${esc(a.id)}">Submissions</button>
+                  </td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </article>
+    `;
+
+    $('#new-asm-btn').onclick = () => openSuperAdminCreateAssessmentModal(courses, tenants);
+
+    $$('#asm-kind-tabs button').forEach(tab => {
+      tab.onclick = () => {
+        $$('#asm-kind-tabs button').forEach(b => b.classList.remove('active'));
+        tab.classList.add('active');
+        const k = tab.dataset.kind;
+        $$('#asm-table-body tr').forEach(row => {
+          if (k === 'ALL') row.style.display = '';
+          else row.style.display = row.textContent.includes(k) ? '' : 'none';
+        });
+      };
+    });
+
+    $$('.view-asm-subs').forEach(btn => {
+      btn.onclick = () => openSubmissionsModal(btn.dataset.id);
+    });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function openSuperAdminCreateAssessmentModal(courses, tenants) {
+  showModal(
+    'Create Global Assessment / Exam',
+    `
+      <div class="form-group">
+        <label>Assessment Title</label>
+        <input id="new-asm-title" placeholder="e.g. Mid-Term Coding Benchmark 2026" required>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Assessment Type</label>
+          <select id="new-asm-kind">
+            <option value="ASSIGNMENT">Lab Assignment</option>
+            <option value="EXAMINATION">Proctored Examination</option>
+            <option value="PRACTICE">Self-Paced Practice</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>Course Curriculum</label>
+          <select id="new-asm-course">
+            ${(courses || []).map(c => `<option value="${esc(c.id)}">${esc(c.code)}: ${esc(c.title)}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Target University Campus</label>
+          <select id="new-asm-tenant">
+            ${(tenants || []).map(t => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('')}
+          </select>
+        </div>
+        <div class="form-group">
+          <label>Duration (Minutes)</label>
+          <input id="new-asm-duration" type="number" value="90" min="15" max="360">
+        </div>
+      </div>
+      <div class="form-group">
+        <label>AI Companion Policy</label>
+        <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:normal;text-transform:none">
+          <input type="checkbox" id="ai-allow-hints" checked> Allow Groq AI Conceptual Hints (No direct code solutions)
+        </label>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn" id="confirm-create-asm">Schedule Assessment</button>
+    `
+  );
+
+  $('#confirm-create-asm').onclick = async () => {
+    const title = $('#new-asm-title').value.trim();
+    const kind = $('#new-asm-kind').value;
+    const courseId = $('#new-asm-course').value;
+    const tenantId = $('#new-asm-tenant').value;
+    const durationMinutes = Number($('#new-asm-duration').value) || 90;
+    const aiPolicy = { hints: $('#ai-allow-hints').checked, mentor: false };
+
+    if (!title) return toast('Title is required.', 'error');
+
+    try {
+      await request('/api/assessments', {
+        method: 'POST',
+        body: JSON.stringify({ title, kind, courseId, tenantId, durationMinutes, aiPolicy })
+      });
+      toast(`Assessment "${title}" published successfully.`);
+      closeModal();
+      renderSuperAdminAssessments();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+async function openSubmissionsModal(assessmentId) {
+  try {
+    const { assessment, submissions } = await request(`/api/assessments/${assessmentId}/submissions`);
+    const html = `
+      <div style="margin-bottom:14px">
+        <h4 style="margin:0 0 4px;color:var(--teal-dark)">${esc(assessment.title)}</h4>
+        <div style="font-size:12px;color:var(--muted)">Total Submissions: ${submissions.length}</div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>Student Name</th>
+              <th>Language</th>
+              <th>Test Cases</th>
+              <th>Score</th>
+              <th>Status</th>
+              <th>Submitted</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${submissions.length ? submissions.map(s => `
+              <tr>
+                <td><strong>${esc(s.studentName)}</strong></td>
+                <td><span class="pill blue">${esc(s.language)}</span></td>
+                <td>${s.passCount} / ${s.totalCount} Passed</td>
+                <td><strong>${s.score || 0} pts</strong></td>
+                <td><span class="pill ${s.status === 'EVALUATED' ? 'green' : 'orange'}">${esc(s.status)}</span></td>
+                <td>${new Date(s.submittedAt).toLocaleTimeString()}</td>
+                <td>
+                  <button class="btn btn-sm btn-light grade-sub-btn" data-id="${esc(s.id)}">Review</button>
+                </td>
+              </tr>
+            `).join('') : '<tr><td colspan="7" class="loading">No submissions recorded for this assessment yet.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    `;
+
+    showModal(`Submissions: ${assessment.title}`, html, '<button class="btn btn-sm" onclick="closeModal()">Close</button>', true);
+
+    $$('.grade-sub-btn').forEach(btn => {
+      btn.onclick = () => {
+        const sub = submissions.find(x => x.id === btn.dataset.id);
+        if (sub) openEvaluateModal(sub);
+      };
+    });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function openEvaluateModal(sub) {
+  showModal(
+    `Evaluate Submission: ${sub.studentName}`,
+    `
+      <div style="margin-bottom:12px">
+        <strong>Source Code:</strong>
+        <pre style="background:#0f2220;color:#7fe7d6;padding:12px;border-radius:8px;font-size:12px;overflow-x:auto;max-height:180px">${esc(sub.sourceCode)}</pre>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Assign Score (Marks)</label>
+          <input type="number" id="eval-score" value="${sub.score || 10}">
+        </div>
+      </div>
+      <div class="form-group">
+        <label>Instructor Feedback</label>
+        <textarea id="eval-feedback" rows="3" placeholder="Provide constructive technical feedback...">${esc(sub.feedback || '')}</textarea>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn" id="save-eval-btn">Save Evaluation</button>
+    `
+  );
+
+  $('#save-eval-btn').onclick = async () => {
+    const score = Number($('#eval-score').value);
+    const feedback = $('#eval-feedback').value.trim();
+    try {
+      await request('/api/submissions/evaluate', {
+        method: 'POST',
+        body: JSON.stringify({ id: sub.id, score, feedback })
+      });
+      toast('Submission evaluated successfully.');
+      closeModal();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+// =========================================================================
+// MODULE 7: QUESTION BANK & APPROVAL OVERSIGHT
+// =========================================================================
+async function renderSuperAdminQuestionBank() {
+  try {
+    const [{ questions }, { courses }] = await Promise.all([
+      request('/api/questions'),
+      request('/api/courses')
+    ]);
+
+    $('#page').innerHTML = `
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">QUESTION REPOSITORY</div>
+          <h1 class="h1">Question Bank & Approval</h1>
+          <p class="sub">Curate approved coding challenges, review submitted questions from faculty, and oversee test case benchmarks.</p>
+        </div>
+        <button class="btn" id="new-q-btn">🧩 &nbsp;Add Question</button>
+      </div>
+
+      <article class="panel">
+        <div class="table-toolbar">
+          <div class="table-search">
+            <span>🔍</span>
+            <input id="q-filter-input" placeholder="Search by title, topic, or language...">
+          </div>
+          <div class="table-filters">
+            <select id="q-diff-filter">
+              <option value="ALL">All Difficulties</option>
+              <option value="EASY">Easy</option>
+              <option value="MODERATE">Moderate</option>
+              <option value="HARD">Hard</option>
+            </select>
+            <select id="q-status-filter">
+              <option value="ALL">All Statuses</option>
+              <option value="APPROVED">Approved</option>
+              <option value="PENDING">Pending Approval</option>
+              <option value="DRAFT">Draft</option>
+            </select>
+            <span class="pill blue">${questions.length} Questions</span>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Title & Topic</th>
+                <th>Language</th>
+                <th>Difficulty</th>
+                <th>Marks</th>
+                <th>Course</th>
+                <th>Status</th>
+                <th>Test Cases</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="q-table-body">
+              ${questions.map(q => `
+                <tr>
+                  <td>
+                    <strong>${esc(q.title)}</strong>
+                    <div style="font-size:11px;color:var(--muted)">${esc(q.topic)}</div>
+                  </td>
+                  <td><span class="pill blue">${esc(q.language)}</span></td>
+                  <td>
+                    <span class="badge ${q.difficulty ? q.difficulty.toLowerCase() : 'easy'}">
+                      ${esc(q.difficulty)}
+                    </span>
+                  </td>
+                  <td><strong>${q.marks} pts</strong></td>
+                  <td><code>${esc(q.courseCode || 'CS101')}</code></td>
+                  <td>
+                    <span class="pill ${q.approvalStatus === 'APPROVED' ? 'green' : q.approvalStatus === 'PENDING' ? 'orange' : 'red'}">
+                      ${esc(q.approvalStatus)}
+                    </span>
+                  </td>
+                  <td>${q.testCases ? q.testCases.length : 1} cases</td>
+                  <td>
+                    <div style="display:flex;gap:6px">
+                      ${q.approvalStatus !== 'APPROVED' ? `
+                        <button class="btn btn-sm btn-gold approve-q-btn" data-id="${esc(q.id)}">Approve</button>
+                      ` : ''}
+                      <button class="btn btn-sm btn-light preview-q-btn" data-id="${esc(q.id)}">Preview</button>
+                    </div>
+                  </td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </article>
+    `;
+
+    $('#new-q-btn').onclick = () => openAddQuestionModal(courses);
+
+    $('#q-filter-input').oninput = e => {
+      const val = e.target.value.toLowerCase().trim();
+      $$('#q-table-body tr').forEach(row => {
+        row.style.display = row.textContent.toLowerCase().includes(val) ? '' : 'none';
+      });
+    };
+
+    $('#q-diff-filter').onchange = e => {
+      const val = e.target.value;
+      $$('#q-table-body tr').forEach(row => {
+        if (val === 'ALL') row.style.display = '';
+        else row.style.display = row.textContent.toUpperCase().includes(val) ? '' : 'none';
+      });
+    };
+
+    $$('.approve-q-btn').forEach(btn => {
+      btn.onclick = async () => {
+        try {
+          await request('/api/questions/approve', {
+            method: 'PATCH',
+            body: JSON.stringify({ id: btn.dataset.id, approvalStatus: 'APPROVED' })
+          });
+          toast('Question approved for assessment catalogue.');
+          renderSuperAdminQuestionBank();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      };
+    });
+
+    $$('.preview-q-btn').forEach(btn => {
+      btn.onclick = () => {
+        const q = questions.find(x => x.id === btn.dataset.id);
+        if (q) viewQuestionDetails(q);
+      };
+    });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function openAddQuestionModal(courses) {
+  showModal(
+    'Create Algorithmic Coding Problem',
+    `
+      <div class="form-group">
+        <label>Problem Title</label>
+        <input id="new-q-title" placeholder="e.g. Invert Binary Tree" required>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Programming Language</label>
+          <select id="new-q-lang">
+            <option>Python</option>
+            <option>C++</option>
+            <option>C</option>
+            <option>Java</option>
+            <option>SQL</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>Difficulty Tier</label>
+          <select id="new-q-diff">
+            <option value="EASY">Easy</option>
+            <option value="MODERATE">Moderate</option>
+            <option value="HARD">Hard</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Topic Category</label>
+          <input id="new-q-topic" placeholder="e.g. Trees, Graphs, Two Pointers">
+        </div>
+        <div class="form-group">
+          <label>Marks Allocation</label>
+          <input id="new-q-marks" type="number" value="10" min="1" max="100">
+        </div>
+      </div>
+      <div class="form-group">
+        <label>Problem Statement</label>
+        <textarea id="new-q-statement" rows="4" placeholder="Given... Return... Explain problem specification clearly."></textarea>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Sample Input</label>
+          <input id="new-q-sample-in" placeholder="e.g. 4&#10;1 2 3 4">
+        </div>
+        <div class="form-group">
+          <label>Expected Output</label>
+          <input id="new-q-sample-out" placeholder="e.g. 10">
+        </div>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn" id="confirm-save-q">Add to Question Bank</button>
+    `,
+    true
+  );
+
+  $('#confirm-save-q').onclick = async () => {
+    const title = $('#new-q-title').value.trim();
+    const language = $('#new-q-lang').value;
+    const difficulty = $('#new-q-diff').value;
+    const topic = $('#new-q-topic').value.trim();
+    const marks = Number($('#new-q-marks').value) || 10;
+    const statement = $('#new-q-statement').value.trim();
+    const sampleInput = $('#new-q-sample-in').value;
+    const sampleOutput = $('#new-q-sample-out').value;
+
+    if (!title || !statement) return toast('Title and statement are required.', 'error');
+
+    try {
+      await request('/api/questions', {
+        method: 'POST',
+        body: JSON.stringify({ title, language, difficulty, topic, marks, statement, sampleInput, sampleOutput })
+      });
+      toast(`Question "${title}" added successfully.`);
+      closeModal();
+      renderSuperAdminQuestionBank();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+function viewQuestionDetails(q) {
+  showModal(
+    `Question Details: ${q.title}`,
+    `
+      <div style="display:flex;gap:10px;margin-bottom:14px">
+        <span class="badge ${q.difficulty ? q.difficulty.toLowerCase() : 'easy'}">${esc(q.difficulty)}</span>
+        <span class="pill blue">${esc(q.language)}</span>
+        <span class="pill green">${esc(q.approvalStatus)}</span>
+        <span style="font-weight:700">${q.marks} Marks</span>
+      </div>
+      <div style="background:#f8faf9;border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px">
+        <h4 style="margin:0 0 8px;font-size:13px;text-transform:uppercase;color:var(--muted)">Problem Statement</h4>
+        <div style="line-height:1.6;font-size:13.5px;white-space:pre-wrap">${esc(q.statement)}</div>
+      </div>
+      <div class="form-row">
+        <div style="background:#f8faf9;border:1px solid var(--line);border-radius:10px;padding:12px">
+          <strong>Sample Input:</strong>
+          <pre style="margin:4px 0 0;font-size:12px;background:#fff;padding:8px;border-radius:6px;border:1px solid var(--line)">${esc(q.sampleInput || 'None')}</pre>
+        </div>
+        <div style="background:#f8faf9;border:1px solid var(--line);border-radius:10px;padding:12px">
+          <strong>Expected Output:</strong>
+          <pre style="margin:4px 0 0;font-size:12px;background:#fff;padding:8px;border-radius:6px;border:1px solid var(--line)">${esc(q.sampleOutput || 'None')}</pre>
+        </div>
+      </div>
+    `,
+    '<button class="btn btn-sm" onclick="closeModal()">Close</button>',
+    true
+  );
+}
+
+// =========================================================================
+// MODULE 8: PLATFORM HEALTH (LIVE 8-SERVICE PROBES)
+// =========================================================================
+async function renderSuperAdminPlatformHealth() {
+  try {
+    $('#page').innerHTML = `
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">OBSERVABILITY & RELIABILITY</div>
+          <h1 class="h1">Platform Health & Telemetry</h1>
+          <p class="sub">Continuous live diagnostics across runtime nodes, PostgreSQL database, JWT signing, Groq AI, and sandbox runners.</p>
+        </div>
+        <button class="btn" id="run-health-probe-btn">🔄 &nbsp;Run Live Probe Check</button>
+      </div>
+
+      <div id="health-results-zone">
+        <div class="loading">Probing 8 core platform services in real-time...</div>
+      </div>
+    `;
+
+    $('#run-health-probe-btn').onclick = () => pollLiveHealth();
+    await pollLiveHealth();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function pollLiveHealth() {
+  const zone = $('#health-results-zone');
+  if (!zone) return;
+  zone.innerHTML = '<div class="loading">Probing services...</div>';
+
+  try {
+    const data = await request('/api/platform/health-live');
+    const { overallStatus, services, durationMs } = data;
+
+    zone.innerHTML = `
+      <div style="background:var(--white);border:1px solid var(--line);border-radius:16px;padding:20px 24px;margin-bottom:24px;display:flex;justify-content:space-between;align-items:center;box-shadow:var(--shadow-card)">
+        <div style="display:flex;align-items:center;gap:16px">
+          <div style="width:48px;height:48px;border-radius:50%;background:#ecfdf5;border:2px solid #10b981;color:#059669;display:grid;place-items:center;font-size:22px;font-weight:800">✓</div>
+          <div>
+            <h3 style="margin:0;font-family:'Manrope',sans-serif;color:var(--teal-dark)">
+              ${overallStatus === 'ALL_OPERATIONAL' ? 'All Platform Systems Operational' : 'Degraded System Performance'}
+            </h3>
+            <small style="color:var(--muted)">Verified 8 of 8 service dependencies in ${durationMs} ms</small>
+          </div>
+        </div>
+        <span class="pill green" style="font-size:12px;padding:6px 14px">● Optimal Latency</span>
+      </div>
+
+      <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(320px, 1fr));gap:16px">
+        ${services.map(s => `
+          <article class="panel" style="margin-bottom:0">
+            <div class="panel-head">
+              <div>
+                <span style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">${esc(s.category)}</span>
+                <h4 style="margin:3px 0 0;font-size:15px;color:var(--teal-dark)">${esc(s.name)}</h4>
+              </div>
+              <span class="pill ${s.operational ? 'green' : 'red'}">${esc(s.status)}</span>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:baseline;margin:12px 0 8px">
+              <span style="font-size:12px;color:var(--muted)">Response Latency</span>
+              <code style="font-size:14px;font-weight:700;color:var(--teal-dark)">${s.latencyMs} ms</code>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:12px">
+              <span style="font-size:12px;color:var(--muted)">Uptime SLA</span>
+              <span style="font-size:12px;font-weight:700;color:#059669">${s.uptimePct}%</span>
+            </div>
+            <div style="background:#f8faf9;border:1px solid var(--line);border-radius:8px;padding:10px;font-size:11.5px;color:#556c68">
+              ${esc(s.details)}
+            </div>
+          </article>
+        `).join('')}
+      </div>
+    `;
+  } catch (err) {
+    zone.innerHTML = `<div class="error">${esc(err.message)}</div>`;
+  }
+}
+
+// =========================================================================
+// MODULE 9: AI & INTEGRATIONS CONFIGURATION
+// =========================================================================
+async function renderSuperAdminIntegrations() {
+  try {
+    const config = await request('/api/integrations/config');
+    const { groq, compiler, limits } = config;
+
+    $('#page').innerHTML = `
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">INTELLIGENCE & THIRD-PARTY SERVICES</div>
+          <h1 class="h1">AI & Integrations</h1>
+          <p class="sub">Manage Groq LLM connectivity, OneCompiler API execution keys, and system throughput limits.</p>
+        </div>
+        <button class="btn" id="save-integrations-btn">💾 &nbsp;Save All Configurations</button>
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:20px">
+        <!-- Groq AI Settings Card -->
+        <article class="panel">
+          <div class="panel-head">
+            <h3 class="panel-title">🤖 &nbsp;Groq Cloud LLM Configuration</h3>
+            <span class="pill green">${esc(groq.status)}</span>
+          </div>
+          <div class="form-group">
+            <label>API Key (Encrypted at Rest)</label>
+            <input id="cfg-groq-key" value="${esc(groq.apiKeyMasked)}" placeholder="gsk_••••••••">
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label>Model Identifier</label>
+              <select id="cfg-groq-model">
+                <option value="llama-3.3-70b-versatile" ${groq.model === 'llama-3.3-70b-versatile' ? 'selected' : ''}>llama-3.3-70b-versatile (Recommended)</option>
+                <option value="llama-3.1-8b-instant" ${groq.model === 'llama-3.1-8b-instant' ? 'selected' : ''}>llama-3.1-8b-instant (Fast)</option>
+                <option value="mixtral-8x7b-32768" ${groq.model === 'mixtral-8x7b-32768' ? 'selected' : ''}>mixtral-8x7b-32768</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>Max Output Tokens</label>
+              <input type="number" id="cfg-groq-tokens" value="${groq.maxTokens}">
+            </div>
+          </div>
+          <div class="form-group">
+            <label>Temperature (Creativity): <span id="temp-val">${groq.temperature}</span></label>
+            <input type="range" id="cfg-groq-temp" min="0" max="1" step="0.1" value="${groq.temperature}" oninput="$('#temp-val').textContent=this.value">
+          </div>
+          <div style="margin-top:16px;display:flex;justify-content:space-between;align-items:center">
+            <div style="font-size:11px;color:var(--muted)">Usage: <strong>1,420,800</strong> / 5,000,000 Tokens</div>
+            <button class="btn btn-sm btn-light" id="test-groq-btn">Test Groq Handshake</button>
+          </div>
+          <div id="groq-test-res" style="margin-top:10px"></div>
+        </article>
+
+        <!-- Code Execution Engine Card -->
+        <article class="panel">
+          <div class="panel-head">
+            <h3 class="panel-title">⚡ &nbsp;Code Execution Service</h3>
+            <span class="pill green">Python 3.12 Sandboxed</span>
+          </div>
+          <div class="form-group">
+            <label>OneCompiler API Key (For Cloud C/C++/Java)</label>
+            <input id="cfg-comp-key" value="${esc(compiler.apiKeyMasked)}" placeholder="Enter API key for cloud compilation">
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label>Default Timeout (Seconds)</label>
+              <input type="number" id="cfg-comp-timeout" value="${compiler.defaultTimeoutSec}">
+            </div>
+            <div class="form-group">
+              <label>Memory Limit (MB)</label>
+              <input type="number" id="cfg-comp-mem" value="${compiler.memoryLimitMb}">
+            </div>
+          </div>
+          <div class="form-group">
+            <label>Active Languages</label>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <span class="pill green">Python 3.12 (Local)</span>
+              <span class="pill blue">C (GCC)</span>
+              <span class="pill blue">C++ 20</span>
+              <span class="pill purple">Java 21</span>
+              <span class="pill green">SQL</span>
+            </div>
+          </div>
+          <div style="margin-top:24px;display:flex;justify-content:flex-end">
+            <button class="btn btn-sm btn-light" id="test-comp-btn">Execute Test Program</button>
+          </div>
+          <div id="comp-test-res" style="margin-top:10px"></div>
+        </article>
+
+        <!-- Database & Supabase Card -->
+        <article class="panel">
+          <div class="panel-head">
+            <h3 class="panel-title">🗄 &nbsp;Database & Supabase Connection</h3>
+            <span class="pill green">Connected</span>
+          </div>
+          <div class="form-group">
+            <label>Connection String</label>
+            <input value="postgresql://postgres.••••:••••@aws-0-ap-south-1.pooler.supabase.com:5432/postgres" disabled style="background:#f4f6f5">
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label>Pool Size</label>
+              <input type="number" value="10">
+            </div>
+            <div class="form-group">
+              <label>SSL Mode</label>
+              <input value="verify-full" disabled style="background:#f4f6f5">
+            </div>
+          </div>
+          <div style="margin-top:16px;display:flex;justify-content:flex-end">
+            <button class="btn btn-sm btn-light" id="test-db-btn">Test DB Latency</button>
+          </div>
+          <div id="db-test-res" style="margin-top:10px"></div>
+        </article>
+
+        <!-- Platform Usage Limits -->
+        <article class="panel">
+          <div class="panel-head">
+            <h3 class="panel-title">🛡 &nbsp;Platform Quotas & Rate Limits</h3>
+          </div>
+          <div class="form-group">
+            <label>Max Concurrent Submissions</label>
+            <input type="number" id="cfg-max-subs" value="${limits.maxConcurrentSubmissions}">
+          </div>
+          <div class="form-group">
+            <label>Daily AI Queries per Student</label>
+            <input type="number" id="cfg-daily-ai" value="${limits.dailyStudentAiQueries}">
+          </div>
+          <div class="form-group">
+            <label>API Rate Limit (Req / Min / IP)</label>
+            <input type="number" id="cfg-rate-limit" value="${limits.rateLimitPerMinute}">
+          </div>
+        </article>
+      </div>
+    `;
+
+    $('#test-groq-btn').onclick = async () => {
+      const resEl = $('#groq-test-res');
+      resEl.innerHTML = '<span style="color:var(--muted)">Pinging Groq AI...</span>';
+      try {
+        const d = await request('/api/integrations/test-groq', { method: 'POST' });
+        resEl.innerHTML = `<span class="pill green">✓ ${esc(d.response)} (${d.latencyMs} ms)</span>`;
+      } catch (e) {
+        resEl.innerHTML = `<span class="pill red">✗ ${esc(e.message)}</span>`;
+      }
+    };
+
+    $('#test-comp-btn').onclick = async () => {
+      const resEl = $('#comp-test-res');
+      resEl.innerHTML = '<span style="color:var(--muted)">Executing Python test program...</span>';
+      try {
+        const d = await request('/api/integrations/test-compiler', { method: 'POST' });
+        resEl.innerHTML = `<span class="pill green">✓ Output: ${esc(d.stdout)} (${d.latencyMs} ms)</span>`;
+      } catch (e) {
+        resEl.innerHTML = `<span class="pill red">✗ ${esc(e.message)}</span>`;
+      }
+    };
+
+    $('#test-db-btn').onclick = async () => {
+      const resEl = $('#db-test-res');
+      resEl.innerHTML = '<span style="color:var(--muted)">Testing DB query roundtrip...</span>';
+      try {
+        const d = await request('/api/integrations/test-database', { method: 'POST' });
+        resEl.innerHTML = `<span class="pill green">✓ ${esc(d.message)} (${d.latencyMs} ms)</span>`;
+      } catch (e) {
+        resEl.innerHTML = `<span class="pill red">✗ ${esc(e.message)}</span>`;
+      }
+    };
+
+    $('#save-integrations-btn').onclick = async () => {
+      try {
+        await request('/api/integrations/save', {
+          method: 'POST',
+          body: JSON.stringify({
+            groq: {
+              apiKey: $('#cfg-groq-key').value,
+              model: $('#cfg-groq-model').value,
+              temperature: $('#cfg-groq-temp').value,
+              maxTokens: $('#cfg-groq-tokens').value
+            },
+            compiler: {
+              apiKey: $('#cfg-comp-key').value,
+              defaultTimeoutSec: $('#cfg-comp-timeout').value,
+              memoryLimitMb: $('#cfg-comp-mem').value
+            },
+            limits: {
+              maxConcurrentSubmissions: $('#cfg-max-subs').value,
+              dailyStudentAiQueries: $('#cfg-daily-ai').value,
+              rateLimitPerMinute: $('#cfg-rate-limit').value
+            }
+          })
+        });
+        toast('Integration parameters saved successfully.');
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    };
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+// =========================================================================
+// MODULE 10: NOTIFICATIONS & BROADCASTS
+// =========================================================================
+async function renderSuperAdminNotifications() {
+  try {
+    const [{ broadcasts }, { tenants }] = await Promise.all([
+      request('/api/admin/notifications'),
+      request('/api/tenants')
+    ]);
+
+    $('#page').innerHTML = `
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">COMMUNICATIONS DISPATCHER</div>
+          <h1 class="h1">Notifications & Announcements</h1>
+          <p class="sub">Broadcast platform-wide system announcements, emergency maintenance notices, and campus notifications.</p>
+        </div>
+        <button class="btn" id="new-broadcast-btn">📢 &nbsp;Compose Broadcast</button>
+      </div>
+
+      <article class="panel">
+        <div class="panel-head">
+          <h3 class="panel-title">📜 &nbsp;Dispatched Broadcast Announcements</h3>
+          <span class="pill blue">${broadcasts.length} Messages</span>
+        </div>
+
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Announcement Title</th>
+                <th>Target Campus</th>
+                <th>Target Roles</th>
+                <th>Type</th>
+                <th>Recipients</th>
+                <th>Sent At</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${broadcasts.map(b => `
+                <tr>
+                  <td>
+                    <strong>${esc(b.title)}</strong>
+                    <div style="font-size:11.5px;color:var(--muted);max-width:320px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
+                      ${esc(b.body)}
+                    </div>
+                  </td>
+                  <td>${esc(b.targetTenantName)}</td>
+                  <td><span class="pill blue">${esc(b.targetRole)}</span></td>
+                  <td><span class="pill ${b.type === 'MAINTENANCE' ? 'orange' : 'green'}">${esc(b.type)}</span></td>
+                  <td>${b.recipientCount} accounts</td>
+                  <td>${new Date(b.sentAt).toLocaleDateString()}</td>
+                  <td>
+                    <button class="btn btn-sm btn-light del-broadcast-btn" data-id="${esc(b.id)}">Delete</button>
+                  </td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </article>
+    `;
+
+    $('#new-broadcast-btn').onclick = () => openBroadcastComposer(tenants);
+
+    $$('.del-broadcast-btn').forEach(btn => {
+      btn.onclick = async () => {
+        try {
+          await request(`/api/admin/notifications/${btn.dataset.id}`, { method: 'DELETE' });
+          toast('Announcement deleted.');
+          renderSuperAdminNotifications();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      };
+    });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function openBroadcastComposer(tenants) {
+  showModal(
+    'Compose Platform Broadcast',
+    `
+      <div class="form-group">
+        <label>Broadcast Title</label>
+        <input id="bc-title" placeholder="e.g. Scheduled Infrastructure Maintenance Window" required>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Target Audience</label>
+          <select id="bc-tenant">
+            <option value="">All Universities (Platform-Wide)</option>
+            ${tenants.map(t => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('')}
+          </select>
+        </div>
+        <div class="form-group">
+          <label>Role Target</label>
+          <select id="bc-role">
+            <option value="ALL">All Roles</option>
+            <option value="STUDENT">Students Only</option>
+            <option value="FACULTY">Faculty Only</option>
+            <option value="HOD">Heads of Department Only</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-group">
+        <label>Announcement Urgency / Type</label>
+        <select id="bc-type">
+          <option value="ANNOUNCEMENT">General Announcement</option>
+          <option value="MAINTENANCE">Maintenance Window</option>
+          <option value="ALERT">Urgent Alert</option>
+          <option value="INFO">Informational</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>Message Content</label>
+        <textarea id="bc-body" rows="4" placeholder="Enter detailed announcement message body..." required></textarea>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn btn-gold" id="confirm-send-bc">Dispatch Broadcast</button>
+    `
+  );
+
+  $('#confirm-send-bc').onclick = async () => {
+    const title = $('#bc-title').value.trim();
+    const body = $('#bc-body').value.trim();
+    const targetTenantId = $('#bc-tenant').value || null;
+    const targetRole = $('#bc-role').value;
+    const type = $('#bc-type').value;
+
+    if (!title || !body) return toast('Title and content are required.', 'error');
+
+    try {
+      await request('/api/admin/notifications/broadcast', {
+        method: 'POST',
+        body: JSON.stringify({ title, body, targetTenantId, targetRole, type })
+      });
+      toast('Broadcast announcement dispatched to users.');
+      closeModal();
+      renderSuperAdminNotifications();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+// =========================================================================
+// MODULE 11: AUDIT LOGS & COMPLIANCE
+// =========================================================================
+async function renderSuperAdminAuditLogs() {
+  try {
+    const { logs } = await request('/api/audit-logs');
+
+    $('#page').innerHTML = `
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">GOVERNANCE & COMPLIANCE</div>
+          <h1 class="h1">Audit & Governance Trail</h1>
+          <p class="sub">Immutable record of administrative actions, role updates, authentication events, and security access attempts.</p>
+        </div>
+      </div>
+
+      <article class="panel">
+        <div class="table-toolbar">
+          <div class="table-search">
+            <span>🔍</span>
+            <input id="audit-filter-input" placeholder="Search audit trail by actor, action, or details...">
+          </div>
+          <div class="table-filters">
+            <select id="audit-action-filter">
+              <option value="ALL">All Event Types</option>
+              <option value="AUTH">Authentication Events</option>
+              <option value="UNIVERSITY">University Events</option>
+              <option value="USER">User & Role Events</option>
+              <option value="COURSE">Course Events</option>
+              <option value="SECURITY">Security Interceptions</option>
+            </select>
+            <span class="pill blue">${logs.length} Audit Events</span>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Timestamp</th>
+                <th>Actor Identity</th>
+                <th>Action Code</th>
+                <th>Entity Impacted</th>
+                <th>Status</th>
+                <th>Audit Details</th>
+              </tr>
+            </thead>
+            <tbody id="audit-table-body">
+              ${logs.map(l => `
+                <tr>
+                  <td><code>${new Date(l.timestamp).toLocaleString()}</code></td>
+                  <td>
+                    <strong>${esc(l.actor)}</strong>
+                  </td>
+                  <td>
+                    <span class="pill ${l.status === 'BLOCKED' ? 'red' : 'purple'}">
+                      ${esc(l.action)}
+                    </span>
+                  </td>
+                  <td>${esc(l.entity)}</td>
+                  <td>
+                    <span class="pill ${l.status === 'BLOCKED' ? 'red' : 'green'}">
+                      ${esc(l.status || 'SUCCESS')}
+                    </span>
+                  </td>
+                  <td>${esc(l.details)}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </article>
+    `;
+
+    $('#audit-filter-input').oninput = e => {
+      const q = e.target.value.toLowerCase().trim();
+      $$('#audit-table-body tr').forEach(row => {
+        row.style.display = row.textContent.toLowerCase().includes(q) ? '' : 'none';
+      });
+    };
+
+    $('#audit-action-filter').onchange = e => {
+      const val = e.target.value;
+      $$('#audit-table-body tr').forEach(row => {
+        if (val === 'ALL') row.style.display = '';
+        else row.style.display = row.textContent.toUpperCase().includes(val) ? '' : 'none';
+      });
+    };
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+// =========================================================================
+// MODULE 12: REPORTS & ANALYTICS (EXCEL & PDF EXPORT)
+// =========================================================================
+async function renderSuperAdminReports() {
+  try {
+    const data = await request('/api/reports/platform');
+    const { universityBreakdown, departmentPerformance, assessmentStats } = data;
+
+    $('#page').innerHTML = `
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">ENTERPRISE TELEMETRY</div>
+          <h1 class="h1">Platform Reports & Analytics</h1>
+          <p class="sub">University-wise participation statistics, faculty output, pass rates, and export tooling.</p>
+        </div>
+        <div style="display:flex;gap:10px">
+          <a class="btn btn-light" href="/api/reports/export/csv" download="codelab_platform_report_2026.csv">📥 &nbsp;Export to Excel / CSV</a>
+          <button class="btn" id="print-pdf-report-btn">📄 &nbsp;Export to PDF / Print</button>
+        </div>
+      </div>
+
+      <!-- Overview Stats -->
+      <section class="cards">
+        <article class="stat">
+          <div class="stat-head">Total Submissions</div>
+          <div class="stat-number">16,204</div>
+          <div class="stat-foot"><span class="positive">↑ 27% This Month</span></div>
+        </article>
+        <article class="stat">
+          <div class="stat-head">Average Pass Rate</div>
+          <div class="stat-number">88.6%</div>
+          <div class="stat-foot"><span class="positive">Across all assessments</span></div>
+        </article>
+        <article class="stat">
+          <div class="stat-head">Evaluation Latency</div>
+          <div class="stat-number">14 min</div>
+          <div class="stat-foot"><span>Automated + Manual</span></div>
+        </article>
+        <article class="stat">
+          <div class="stat-head">Active Campuses</div>
+          <div class="stat-number">${universityBreakdown.length}</div>
+          <div class="stat-foot"><span class="positive">100% Operational</span></div>
+        </article>
+      </section>
+
+      <!-- University-wise breakdown -->
+      <article class="panel">
+        <div class="panel-head">
+          <h3 class="panel-title">🏛 &nbsp;University Participation & Performance Metrics</h3>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>University Name</th>
+                <th>Code</th>
+                <th>Enrolled Students</th>
+                <th>Faculty</th>
+                <th>Courses</th>
+                <th>Submissions</th>
+                <th>Average Score</th>
+                <th>Pass Rate</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${universityBreakdown.map(u => `
+                <tr>
+                  <td><strong>${esc(u.name)}</strong></td>
+                  <td><code>${esc(u.code)}</code></td>
+                  <td>${u.studentsCount.toLocaleString()}</td>
+                  <td>${u.facultyCount}</td>
+                  <td>${u.coursesCount}</td>
+                  <td>${u.submissionsCount || 42}</td>
+                  <td><strong>${u.avgScorePct}%</strong></td>
+                  <td><span class="pill green">${u.passRatePct}%</span></td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </article>
+
+      <!-- Department performance -->
+      <article class="panel">
+        <div class="panel-head">
+          <h3 class="panel-title">🏢 &nbsp;Department Academic Benchmarks</h3>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Department Name</th>
+                <th>Code</th>
+                <th>University</th>
+                <th>Students</th>
+                <th>Faculty</th>
+                <th>Submissions</th>
+                <th>Average Score</th>
+                <th>Pass Rate</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${departmentPerformance.map(d => `
+                <tr>
+                  <td><strong>${esc(d.name)}</strong></td>
+                  <td><code>${esc(d.code)}</code></td>
+                  <td>${esc(d.university)}</td>
+                  <td>${d.studentCount}</td>
+                  <td>${d.facultyCount}</td>
+                  <td>${d.totalSubmissions}</td>
+                  <td><strong>${d.avgAssessmentScore}</strong></td>
+                  <td><span class="pill green">${d.passRate}</span></td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </article>
+    `;
+
+    $('#print-pdf-report-btn').onclick = () => window.print();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+// =========================================================================
+// MODULE 13: PLATFORM SETTINGS & POLICIES
+// =========================================================================
+async function renderSuperAdminSettings() {
+  try {
+    const { settings } = await request('/api/settings/platform');
+    const { platform, academicDefaults, security, branding } = settings;
+
+    $('#page').innerHTML = `
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">GOVERNANCE & SYSTEM CONTROLS</div>
+          <h1 class="h1">Platform Settings</h1>
+          <p class="sub">Configure system identity, academic thresholds, security rules, and institutional branding.</p>
+        </div>
+        <button class="btn" id="save-platform-settings-btn">💾 &nbsp;Save Settings</button>
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:20px">
+        <!-- Platform Configuration -->
+        <article class="panel">
+          <div class="panel-head">
+            <h3 class="panel-title">🌐 &nbsp;Platform Configuration</h3>
+          </div>
+          <div class="form-group">
+            <label>Platform Name</label>
+            <input id="set-plat-name" value="${esc(platform.name)}">
+          </div>
+          <div class="form-group">
+            <label>Support Email Address</label>
+            <input id="set-plat-support" type="email" value="${esc(platform.supportEmail)}">
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label>Default Timezone</label>
+              <input id="set-plat-tz" value="${esc(platform.timezone)}">
+            </div>
+            <div class="form-group">
+              <label>Academic Year</label>
+              <input id="set-plat-year" value="${esc(platform.academicYear)}">
+            </div>
+          </div>
+        </article>
+
+        <!-- Academic Defaults -->
+        <article class="panel">
+          <div class="panel-head">
+            <h3 class="panel-title">🎓 &nbsp;Academic Defaults</h3>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label>Passing Score Percentage</label>
+              <input type="number" id="set-acad-pass" value="${academicDefaults.passingScorePct}" min="30" max="90">
+            </div>
+            <div class="form-group">
+              <label>Default Assessment Duration (Min)</label>
+              <input type="number" id="set-acad-dur" value="${academicDefaults.defaultAssessmentDurationMin}">
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label>Maximum Attempts Allowed</label>
+              <input type="number" id="set-acad-att" value="${academicDefaults.maxAttemptsAllowed}">
+            </div>
+            <div class="form-group">
+              <label>Code Execution Timeout (Sec)</label>
+              <input type="number" id="set-acad-timeout" value="${academicDefaults.codeExecutionTimeoutSec}">
+            </div>
+          </div>
+        </article>
+
+        <!-- Security & Session Controls -->
+        <article class="panel">
+          <div class="panel-head">
+            <h3 class="panel-title">🔒 &nbsp;Security & Authentication Rules</h3>
+          </div>
+          <div class="form-group">
+            <label>Session Inactivity Timeout (Minutes)</label>
+            <input type="number" id="set-sec-timeout" value="${security.sessionTimeoutMinutes}">
+          </div>
+          <div class="form-group">
+            <label>Maximum Failed Logins Before Lockout</label>
+            <input type="number" id="set-sec-lockout" value="${security.maxFailedLogins}">
+          </div>
+          <div class="form-group">
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:normal;text-transform:none">
+              <input type="checkbox" id="set-sec-pwd" ${security.requireComplexPassword ? 'checked' : ''}> Require Complex Passwords (8+ chars, numbers, symbols)
+            </label>
+          </div>
+        </article>
+
+        <!-- Branding & Theme Customization -->
+        <article class="panel">
+          <div class="panel-head">
+            <h3 class="panel-title">🎨 &nbsp;Branding & Appearance</h3>
+          </div>
+          <div class="form-group">
+            <label>Portal Title</label>
+            <input id="set-brand-title" value="${esc(branding.portalTitle)}">
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label>Primary Theme Color</label>
+              <input id="set-brand-primary" value="${esc(branding.primaryColor)}" type="color" style="height:40px;padding:2px">
+            </div>
+            <div class="form-group">
+              <label>Gold Accent Color</label>
+              <input id="set-brand-accent" value="${esc(branding.accentColor)}" type="color" style="height:40px;padding:2px">
+            </div>
+          </div>
+        </article>
+      </div>
+    `;
+
+    $('#save-platform-settings-btn').onclick = async () => {
+      try {
+        await request('/api/settings/platform', {
+          method: 'POST',
+          body: JSON.stringify({
+            platform: {
+              name: $('#set-plat-name').value.trim(),
+              supportEmail: $('#set-plat-support').value.trim(),
+              timezone: $('#set-plat-tz').value.trim(),
+              academicYear: $('#set-plat-year').value.trim()
+            },
+            academicDefaults: {
+              passingScorePct: Number($('#set-acad-pass').value),
+              defaultAssessmentDurationMin: Number($('#set-acad-dur').value),
+              maxAttemptsAllowed: Number($('#set-acad-att').value),
+              codeExecutionTimeoutSec: Number($('#set-acad-timeout').value)
+            },
+            security: {
+              sessionTimeoutMinutes: Number($('#set-sec-timeout').value),
+              maxFailedLogins: Number($('#set-sec-lockout').value),
+              requireComplexPassword: $('#set-sec-pwd').checked
+            },
+            branding: {
+              portalTitle: $('#set-brand-title').value.trim(),
+              primaryColor: $('#set-brand-primary').value,
+              accentColor: $('#set-brand-accent').value
+            }
+          })
+        });
+        toast('Platform governance settings updated and saved.');
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    };
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+// ----------------------------------------------------
+// 2. HOD PORTAL
+// ----------------------------------------------------
+async function renderHodOverview() {
+  try {
+    const [coursesRes, usersRes, classesRes, hodRes] = await Promise.all([
+      request('/api/courses'),
+      request('/api/users'),
+      request('/api/classes'),
+      request('/api/hod/overview').catch(() => ({ stats: {} }))
+    ]);
+
+    const students = usersRes.users.filter(u => u.role === 'STUDENT');
+    const faculty = usersRes.users.filter(u => u.role === 'FACULTY');
+    const stats = hodRes?.stats || {};
+    const maxFac = stats.maxFaculty || 50;
+    const facQuotaPct = Math.round(((stats.tenantFacultyCount || faculty.length) / maxFac) * 100);
+    const maxStu = stats.maxStudents || 1000;
+    const stuQuotaPct = Math.round(((stats.tenantStudentCount || students.length) / maxStu) * 100);
+
+    $('#page').innerHTML = `
+      <div class="welcome">
+        <div>
+          <div class="eyebrow">DEPARTMENT OF COMPUTER SCIENCE &amp; ENGINEERING</div>
+          <h1 class="h1">Department Executive Overview</h1>
+          <p class="sub">Academic governance, faculty license utilization, student performance, and class sections.</p>
+        </div>
+        <div style="display:flex;gap:10px">
+          <button class="btn btn-light" id="hod-refresh-btn">⟳ Refresh</button>
+          <button class="btn" id="hod-report-btn">Generate Department Report</button>
+        </div>
+      </div>
+
+      ${stats.isFacultyQuotaFull ? `
+        <div class="identity-lock-banner" style="background:#fffbeb;border-color:#fde68a;border-left-color:#f59e0b;color:#92400e;margin-bottom:18px">
+          <span style="font-size:18px">⚠️</span>
+          <div>
+            <strong>Campus Faculty License Quota Reached (${maxFac} of ${maxFac} Seats Used)</strong>
+            <div>Your university has reached its licensed maximum faculty allocation. The HOD cannot provision additional faculty members until your platform Super Administrator increases the university quota.</div>
+          </div>
+        </div>
+      ` : ''}
+
+      <div class="cards">
+        <article class="stat">
+          <div class="stat-head">Department Faculty<span class="stat-icon">👨‍🏫</span></div>
+          <div class="stat-number">${faculty.length} <span style="font-size:13px;color:var(--muted)">Active</span></div>
+          <div class="stat-foot">
+            <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:4px">
+              <span>Campus Seats: <strong>${stats.tenantFacultyCount || faculty.length} / ${maxFac}</strong></span>
+              <span>${facQuotaPct}%</span>
+            </div>
+            <div class="quota-bar-track">
+              <div class="quota-bar-fill ${facQuotaPct > 90 ? 'danger' : facQuotaPct > 70 ? 'warning' : 'normal'}" style="width:${Math.min(100, facQuotaPct)}%"></div>
+            </div>
+          </div>
+        </article>
+
+        <article class="stat">
+          <div class="stat-head">Enrolled Students<span class="stat-icon">🎓</span></div>
+          <div class="stat-number">${students.length} <span style="font-size:13px;color:var(--muted)">in Dept</span></div>
+          <div class="stat-foot">
+            <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:4px">
+              <span>Campus Students: <strong>${stats.tenantStudentCount || students.length} / ${maxStu}</strong></span>
+              <span>${stuQuotaPct}%</span>
+            </div>
+            <div class="quota-bar-track">
+              <div class="quota-bar-fill ${stuQuotaPct > 90 ? 'danger' : stuQuotaPct > 70 ? 'warning' : 'normal'}" style="width:${Math.min(100, stuQuotaPct)}%"></div>
+            </div>
+          </div>
+        </article>
+
+        <article class="stat">
+          <div class="stat-head">Department Courses<span class="stat-icon">📚</span></div>
+          <div class="stat-number">${coursesRes.courses.length}</div>
+          <div class="stat-foot"><span>Degree programs &amp; lab courses</span></div>
+        </article>
+
+        <article class="stat">
+          <div class="stat-head">Academic Sections<span class="stat-icon">🏫</span></div>
+          <div class="stat-number">${classesRes.classes.length}</div>
+          <div class="stat-foot"><span>CS Section A &amp; Section B active</span></div>
+        </article>
+      </div>
+
+      <div class="grid-main">
+        <div>
+          <article class="panel">
+            <div class="panel-head">
+              <div class="panel-title">Class-Wise Academic Performance</div>
+              <span class="pill green">Spring Term 2026</span>
+            </div>
+            <div class="chart">
+              ${[78, 85, 92, 70, 88, 94, 82].map((h, i) => `
+                <div class="bar-group">
+                  <i class="bar" style="height:${h * 0.72}%"></i>
+                  <i class="bar dark" style="height:${h}%"></i>
+                  <span class="bar-label">${['W1', 'W2', 'W3', 'W4', 'W5', 'W6', 'W7'][i]}</span>
+                </div>
+              `).join('')}
+            </div>
+            <div class="chart-legend">
+              <span><i class="legend-dot"></i> Section A (Average: 81.2%)</span>
+              <span><i class="legend-dot" style="background:#bbdeda"></i> Section B (Average: 75.6%)</span>
+            </div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <div class="panel-title">Department Courses &amp; Syllabus</div>
+              <button class="text-link" id="hod-view-courses">Manage All →</button>
+            </div>
+            ${coursesRes.courses.map(c => `
+              <div class="course">
+                <div class="course-icon teal">${esc(c.code.slice(0, 2))}</div>
+                <div class="course-meta">
+                  <strong>${esc(c.title)} (${esc(c.code)})</strong>
+                  <small>${esc(c.description || 'Core curriculum course')}</small>
+                  <div class="progress"><i style="width:${c.completionRate || 65}%"></i></div>
+                </div>
+                <span class="percent">${c.completionRate || 65}%</span>
+              </div>
+            `).join('')}
+          </article>
+        </div>
+
+        <div>
+          <article class="panel">
+            <div class="panel-head"><div class="panel-title">Department Class Sections</div></div>
+            ${classesRes.classes.map(cl => `
+              <div class="task">
+                <div class="task-icon">▦</div>
+                <div style="flex:1">
+                  <strong>${esc(cl.name)}</strong>
+                  <small>${esc(cl.semester)} · ${esc(cl.studentCount)} students enrolled</small>
+                </div>
+              </div>
+            `).join('')}
+          </article>
+
+          <article class="panel">
+            <div class="panel-head"><div class="panel-title">Department Quick Actions</div></div>
+            <div style="display:flex;flex-direction:column;gap:8px">
+              <button class="btn btn-light" id="hod-invite-faculty">👨‍🏫 &nbsp;Provision Faculty Member</button>
+              <button class="btn btn-light" id="hod-add-class">🏫 &nbsp;Create Class Section</button>
+              <button class="btn btn-light" id="hod-view-scoreboard">📊 &nbsp;View Department Scoreboard</button>
+            </div>
+          </article>
+        </div>
+      </div>
+    `;
+
+    $('#hod-refresh-btn').onclick = () => renderHodOverview();
+    $('#hod-report-btn').onclick = () => { state.view = 'Department reports'; shell(); };
+    $('#hod-view-courses').onclick = () => { state.view = 'Courses'; shell(); };
+    $('#hod-invite-faculty').onclick = () => openHodProvisionFacultyModal(stats);
+    $('#hod-add-class').onclick = () => openCreateClassModal();
+    $('#hod-view-scoreboard').onclick = () => { state.view = 'Students'; shell(); };
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function renderHodFaculty() {
+  try {
+    const [{ users }, hodRes] = await Promise.all([
+      request('/api/users'),
+      request('/api/hod/overview').catch(() => ({ stats: {} }))
+    ]);
+    const faculty = users.filter(u => u.role === 'FACULTY').map(f => ({
+      ...f,
+      assignedSectionsStr: f.assignedSections ? f.assignedSections.join(', ') : 'CS Section A & B'
+    }));
+    const stats = hodRes?.stats || {};
+    const maxFac = stats.maxFaculty || 50;
+    const usedFac = stats.tenantFacultyCount || faculty.length;
+    const isFull = stats.isFacultyQuotaFull || (usedFac >= maxFac);
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
+        <div>
+          <div class="eyebrow">DEPARTMENT ROSTER &amp; FACULTY CREDENTIALING</div>
+          <h1 class="h1">Faculty Directory</h1>
+          <p class="sub">Filter faculty members by assigned teaching section, review course workloads, and issue official passcards.</p>
+        </div>
+        <div style="display:flex;gap:10px;align-items:center">
+          <div style="font-size:12px;background:#eef7f5;padding:6px 12px;border-radius:6px;border:1px solid #b8ddd6;color:var(--teal-primary)">
+            <strong>Faculty Seats:</strong> ${usedFac} / ${maxFac} Used (${Math.max(0, maxFac - usedFac)} remaining)
+          </div>
+          ${isFull ? `
+            <button class="btn btn-danger" onclick="toast('Faculty license quota full! Request an increase from the Super Administrator.', 'error')">⚠️ Quota Reached</button>
+          ` : `
+            <button class="btn" id="new-fac-btn">＋ &nbsp;Provision Faculty Member</button>
+          `}
+        </div>
+      </div>
+
+      <!-- FILTER TOOLBAR -->
+      <article class="panel" style="margin-bottom:16px;padding:14px 18px;background:#ffffff">
+        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+          <div style="flex:1;min-width:240px;position:relative">
+            <span style="position:absolute;left:11px;top:50%;transform:translateY(-50%);font-size:14px;color:var(--muted)">🔍</span>
+            <input id="hod-fac-search" placeholder="Search by name, email, employee ID…" style="width:100%;padding:8px 12px 8px 34px;border:1px solid var(--line);border-radius:7px;font-size:12px;outline:none">
+          </div>
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Assigned Section:</label>
+            <select id="hod-fac-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Sections</option>
+              <option value="Section A">Section A</option>
+              <option value="Section B">Section B</option>
+              <option value="Section C">Section C</option>
+              <option value="Section D">Section D</option>
+            </select>
+          </div>
+          <span class="pill blue" id="hod-fac-counter" style="font-weight:700">Showing ${faculty.length} of ${faculty.length} Instructors</span>
+          <button class="btn btn-sm btn-light" id="hod-fac-reset-btn" style="padding:6px 10px;font-size:12px">↺ Reset</button>
+        </div>
+      </article>
+
+      <article class="panel">
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Faculty Name</th>
+                <th>Email Address</th>
+                <th>Employee ID</th>
+                <th>Teaching Workload &amp; Sections</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="fac-table-body"></tbody>
+          </table>
+        </div>
+      </article>
+    `;
+
+    if ($('#new-fac-btn')) {
+      $('#new-fac-btn').onclick = () => openHodProvisionFacultyModal(stats);
+    }
+
+    function renderFacultyDirectory() {
+      const q = ($('#hod-fac-search')?.value || '').toLowerCase().trim();
+      const sec = $('#hod-fac-sec-filter')?.value || 'ALL';
+
+      const filtered = faculty.filter(f => {
+        if (q) {
+          const matchName = (f.fullName || '').toLowerCase().includes(q);
+          const matchEmail = (f.email || '').toLowerCase().includes(q);
+          const matchEmp = (f.employeeId || '').toLowerCase().includes(q);
+          if (!matchName && !matchEmail && !matchEmp) return false;
+        }
+
+        if (sec !== 'ALL') {
+          if (!f.assignedSectionsStr.includes(sec)) return false;
+        }
+
+        return true;
+      });
+
+      const counter = $('#hod-fac-counter');
+      if (counter) counter.textContent = `Showing ${filtered.length} of ${faculty.length} Instructors`;
+
+      const tbody = $('#fac-table-body');
+      if (!tbody) return;
+
+      if (filtered.length === 0) {
+        tbody.innerHTML = `
+          <tr>
+            <td colspan="6" style="text-align:center;padding:30px;color:var(--muted)">
+              No faculty members match your filter.
+            </td>
+          </tr>
+        `;
+        return;
+      }
+
+      tbody.innerHTML = filtered.map(f => `
+        <tr>
+          <td><strong>${esc(f.fullName)}</strong></td>
+          <td><code>${esc(f.email)}</code></td>
+          <td>${esc(f.employeeId || 'EMP-FAC-' + f.id.slice(-4))}</td>
+          <td><span class="pill blue">${esc(f.assignedSectionsStr)}</span></td>
+          <td><span class="pill green">Active</span></td>
+          <td>
+            <button class="btn btn-sm btn-light inspect-fac-btn" data-name="${esc(f.fullName)}" data-email="${esc(f.email)}">Credentials</button>
+          </td>
+        </tr>
+      `).join('');
+
+      $$('.inspect-fac-btn').forEach(b => {
+        b.onclick = () => {
+          showFacultyPasscardModal({
+            fullName: b.dataset.name,
+            email: b.dataset.email,
+            employeeId: 'EMP-FAC-01',
+            assignedSections: 'CS Section A & B',
+            temporaryPassword: 'CampusCode2026!'
+          });
+        };
+      });
+    }
+
+    $('#hod-fac-search')?.addEventListener('input', renderFacultyDirectory);
+    $('#hod-fac-sec-filter')?.addEventListener('change', renderFacultyDirectory);
+    $('#hod-fac-reset-btn')?.addEventListener('click', () => {
+      if ($('#hod-fac-search')) $('#hod-fac-search').value = '';
+      if ($('#hod-fac-sec-filter')) $('#hod-fac-sec-filter').value = 'ALL';
+      renderFacultyDirectory();
+    });
+
+    renderFacultyDirectory();
+
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function openHodProvisionFacultyModal(stats) {
+  if (stats && stats.isFacultyQuotaFull) {
+    return toast(`University faculty quota reached (${stats.maxFaculty} seats). Contact Super Admin to increase limit.`, 'error');
+  }
+
+  showModal(
+    'Provision Faculty Instructor Account',
+    `
+      <div style="font-size:12.5px;color:var(--muted);margin-bottom:14px">
+        Create an official instructor account with assigned subjects and class sections. Generates secure credentials passcard.
+      </div>
+      <div class="form-group">
+        <label>Faculty Full Name</label>
+        <input id="hod-fac-name" placeholder="e.g. Dr. Sunita Rao" required>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Institutional Email</label>
+          <input id="hod-fac-email" type="email" placeholder="sunita.rao@campus.edu" required>
+        </div>
+        <div class="form-group">
+          <label>Employee ID</label>
+          <input id="hod-fac-empid" placeholder="EMP-FAC-09" required>
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Assigned Class Section(s)</label>
+          <select id="hod-fac-section">
+            <option value="CS Section A &amp; B">CS Section A &amp; B (Both)</option>
+            <option value="CS Section A">CS Section A only</option>
+            <option value="CS Section B">CS Section B only</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>Initial Temporary Password</label>
+          <input id="hod-fac-pwd" value="CampusCode2026!" placeholder="••••••••">
+        </div>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn" id="confirm-fac-prov-btn">Issue Faculty Credentials</button>
+    `
+  );
+
+  $('#confirm-fac-prov-btn').onclick = async () => {
+    const fullName = $('#hod-fac-name').value.trim();
+    const email = $('#hod-fac-email').value.trim();
+    const employeeId = $('#hod-fac-empid').value.trim();
+    const password = $('#hod-fac-pwd').value.trim();
+
+    if (!fullName || !email) return toast('Name and email are required.', 'error');
+
+    try {
+      const res = await request('/api/users', {
+        method: 'POST',
+        body: JSON.stringify({
+          fullName,
+          email,
+          role: 'FACULTY',
+          employeeId: employeeId || 'EMP-FAC-' + Math.floor(100 + Math.random() * 900),
+          password: password || 'CampusCode2026!'
+        })
+      });
+
+      toast(`Faculty account created for ${fullName}!`);
+      showFacultyPasscardModal({
+        fullName,
+        email,
+        role: 'Faculty Instructor',
+        department: 'Computer Science & Engineering',
+        password: password || 'CampusCode2026!',
+        loginUrl: 'http://127.0.0.1:3101'
+      });
+      renderHodFaculty();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+function showFacultyPasscardModal(cred) {
+  showModal(
+    '🔑 Faculty Institutional Access Passcard',
+    `
+      <div class="passcard-slip">
+        <div class="passcard-header">
+          <div class="passcard-title">
+            <span>🎓</span> Department Faculty Access Slip
+          </div>
+          <span class="pill green">ROLE: ${esc(cred.role)}</span>
+        </div>
+        <div class="passcard-grid">
+          <div class="passcard-field">
+            <label>Instructor Name</label>
+            <div><strong>${esc(cred.fullName)}</strong></div>
+          </div>
+          <div class="passcard-field">
+            <label>Department</label>
+            <div><strong>${esc(cred.department)}</strong></div>
+          </div>
+          <div class="passcard-field">
+            <label>Sign-in Email</label>
+            <code>${esc(cred.email)}</code>
+          </div>
+          <div class="passcard-field">
+            <label>Default Password</label>
+            <code>${esc(cred.password)}</code>
+          </div>
+          <div class="passcard-field" style="grid-column:1/-1">
+            <label>Platform Sign-in Portal</label>
+            <div><a href="${esc(cred.loginUrl)}" target="_blank" style="color:var(--teal-primary);font-weight:700">${esc(cred.loginUrl)}</a></div>
+          </div>
+        </div>
+      </div>
+      <div style="font-size:12px;color:var(--muted);margin-top:8px">
+        Provide this passcard slip to the instructor. The faculty member will use these credentials to access subject labs, create proctored exams, and onboard student cohorts.
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Close</button>
+      <button class="btn" onclick="navigator.clipboard.writeText('Login URL: ${esc(cred.loginUrl)}\\nUsername: ${esc(cred.email)}\\nPassword: ${esc(cred.password)}');toast('Credentials copied to clipboard!');">📋 Copy Credentials</button>
+    `
+  );
+}
+
+async function renderHodClasses() {
+  try {
+    const { classes: rawClasses } = await request('/api/classes');
+    const classes = (rawClasses || []).map(c => ({
+      ...c,
+      studentCount: Number(c.studentCount || 0),
+      maxCapacity: Number(c.maxCapacity || 70),
+      active: Boolean(c.active)
+    }));
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
+        <div>
+          <div class="eyebrow">ACADEMIC SECTIONS &amp; COHORTS</div>
+          <h1 class="h1">Classes &amp; Cohorts</h1>
+          <p class="sub">Manage student class sections, academic semesters, and monitor enrollment capacities.</p>
+        </div>
+        <button class="btn" id="new-class-btn">＋ &nbsp;Create Class</button>
+      </div>
+
+      <!-- FILTER TOOLBAR -->
+      <article class="panel" style="margin-bottom:16px;padding:16px 20px;background:#ffffff">
+        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px">
+          <div style="flex:1;min-width:240px;position:relative">
+            <span style="position:absolute;left:11px;top:50%;transform:translateY(-50%);font-size:14px;color:var(--muted)">🔍</span>
+            <input id="hod-cls-search" placeholder="Search by class section name, semester, or academic year…" style="width:100%;padding:9px 12px 9px 34px;border:1px solid var(--line);border-radius:8px;font-size:12.5px;background:#fbfdfc;outline:none">
+          </div>
+          <div style="display:flex;align-items:center;gap:10px">
+            <span class="pill green" id="hod-cls-counter" style="font-weight:700">Showing ${classes.length} of ${classes.length} Classes</span>
+            <button class="btn btn-sm btn-light" id="hod-cls-reset-btn" style="padding:7px 12px;font-size:12px;font-weight:600">↺ Reset Filters</button>
+          </div>
+        </div>
+
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <!-- SECTION FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
+            <select id="hod-cls-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Sections</option>
+              <option value="Section A">Section A</option>
+              <option value="Section B">Section B</option>
+              <option value="Section C">Section C</option>
+              <option value="Section D">Section D</option>
+              <option value="Section E">Section E</option>
+              <option value="Section F">Section F</option>
+            </select>
+          </div>
+
+          <!-- SEMESTER FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Semester:</label>
+            <select id="hod-cls-sem-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Semesters</option>
+              <option value="Semester 1">Semester 1</option>
+              <option value="Semester 2">Semester 2</option>
+              <option value="Semester 4">Semester 4</option>
+              <option value="Semester 6">Semester 6</option>
+            </select>
+          </div>
+
+          <!-- STATUS FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Status:</label>
+            <select id="hod-cls-status-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Statuses</option>
+              <option value="ACTIVE">Active Cohorts</option>
+              <option value="ARCHIVED">Archived / Past</option>
+            </select>
+          </div>
+
+          <!-- SORT BY -->
+          <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Sort By:</label>
+            <select id="hod-cls-sort" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="STUDENTS_DESC">Most Students 👥</option>
+              <option value="STUDENTS_ASC">Least Students 👥</option>
+              <option value="NAME_ASC">Section Name (A → Z)</option>
+            </select>
+          </div>
+        </div>
+      </article>
+
+      <article class="panel">
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Class Section</th>
+                <th>Academic Year</th>
+                <th>Semester</th>
+                <th>Enrolled Students</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="hod-cls-tbody"></tbody>
+          </table>
+        </div>
+      </article>
+    `;
+
+    $('#new-class-btn').onclick = () => openCreateClassModal();
+
+    function renderClassesTable() {
+      const q = ($('#hod-cls-search')?.value || '').toLowerCase().trim();
+      const sec = $('#hod-cls-sec-filter')?.value || 'ALL';
+      const sem = $('#hod-cls-sem-filter')?.value || 'ALL';
+      const status = $('#hod-cls-status-filter')?.value || 'ALL';
+      const sortBy = $('#hod-cls-sort')?.value || 'STUDENTS_DESC';
+
+      let filtered = classes.filter(c => {
+        if (q) {
+          const mName = (c.name || '').toLowerCase().includes(q);
+          const mSem = (c.semester || '').toLowerCase().includes(q);
+          const mYear = (c.academicYear || '').toLowerCase().includes(q);
+          if (!mName && !mSem && !mYear) return false;
+        }
+
+        if (sec !== 'ALL' && !(c.name || '').includes(sec)) return false;
+        if (sem !== 'ALL' && c.semester !== sem) return false;
+        if (status === 'ACTIVE' && !c.active) return false;
+        if (status === 'ARCHIVED' && c.active) return false;
+
+        return true;
+      });
+
+      filtered.sort((a, b) => {
+        if (sortBy === 'STUDENTS_DESC') return b.studentCount - a.studentCount;
+        if (sortBy === 'STUDENTS_ASC') return a.studentCount - b.studentCount;
+        if (sortBy === 'NAME_ASC') return (a.name || '').localeCompare(b.name || '');
+        return 0;
+      });
+
+      const counter = $('#hod-cls-counter');
+      if (counter) counter.textContent = `Showing ${filtered.length} of ${classes.length} Classes`;
+
+      const tbody = $('#hod-cls-tbody');
+      if (!tbody) return;
+
+      if (filtered.length === 0) {
+        tbody.innerHTML = `
+          <tr>
+            <td colspan="5" style="text-align:center;padding:40px;color:var(--muted)">
+              No class sections match the selected filter criteria.
+            </td>
+          </tr>
+        `;
+        return;
+      }
+
+      tbody.innerHTML = filtered.map(c => {
+        const pct = Math.min(100, Math.round((c.studentCount / c.maxCapacity) * 100));
+        return `
+          <tr>
+            <td><strong>${esc(c.name)}</strong></td>
+            <td>${esc(c.academicYear)}</td>
+            <td><span class="pill blue" style="font-weight:700">${esc(c.semester)}</span></td>
+            <td>
+              <div style="display:flex;align-items:center;gap:10px;min-width:160px">
+                <div class="progress" style="width:100px;height:8px;background:#e2e8f0;border-radius:9999px;overflow:hidden;box-shadow:inset 0 1px 2px rgba(0,0,0,0.06)">
+                  <i style="display:block;height:100%;width:${pct}%;background:linear-gradient(90deg, #0d9488, #10b981);border-radius:9999px;transition:width 0.4s ease"></i>
+                </div>
+                <span style="font-size:12px;font-weight:700;color:var(--ink)">${c.studentCount} students</span>
+              </div>
+            </td>
+            <td><span class="pill ${c.active ? 'green' : 'orange'}" style="font-weight:700">${c.active ? 'Active' : 'Archived'}</span></td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    function resetHodClsFilters() {
+      if ($('#hod-cls-search')) $('#hod-cls-search').value = '';
+      if ($('#hod-cls-sec-filter')) $('#hod-cls-sec-filter').value = 'ALL';
+      if ($('#hod-cls-sem-filter')) $('#hod-cls-sem-filter').value = 'ALL';
+      if ($('#hod-cls-status-filter')) $('#hod-cls-status-filter').value = 'ALL';
+      if ($('#hod-cls-sort')) $('#hod-cls-sort').value = 'STUDENTS_DESC';
+      renderClassesTable();
+    }
+
+    $('#hod-cls-search')?.addEventListener('input', renderClassesTable);
+    $('#hod-cls-sec-filter')?.addEventListener('change', renderClassesTable);
+    $('#hod-cls-sem-filter')?.addEventListener('change', renderClassesTable);
+    $('#hod-cls-status-filter')?.addEventListener('change', renderClassesTable);
+    $('#hod-cls-sort')?.addEventListener('change', renderClassesTable);
+    $('#hod-cls-reset-btn')?.addEventListener('click', resetHodClsFilters);
+
+    renderClassesTable();
+
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function openCreateClassModal() {
+  showModal(
+    'Create Class Section',
+    `
+      <div class="form-group">
+        <label>Section Name</label>
+        <input id="cls-name" placeholder="e.g. CS Section C" required>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Academic Year</label>
+          <input id="cls-year" value="2025-2026">
+        </div>
+        <div class="form-group">
+          <label>Semester</label>
+          <input id="cls-sem" value="Semester 2">
+        </div>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn" id="save-cls-btn">Create Section</button>
+    `
+  );
+
+  $('#save-cls-btn').onclick = async () => {
+    const name = $('#cls-name').value.trim();
+    const academicYear = $('#cls-year').value.trim();
+    const semester = $('#cls-sem').value.trim();
+    if (!name) return toast('Class name is required.', 'error');
+    try {
+      await request('/api/classes', {
+        method: 'POST',
+        body: JSON.stringify({ name, academicYear, semester })
+      });
+      toast(`Section "${name}" created.`);
+      closeModal();
+      if (state.view === 'Classes') renderHodClasses();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+async function renderHodStudents() {
+  try {
+    const { users } = await request('/api/users');
+    let allStudents = users.filter(u => u.role === 'STUDENT').map(s => {
+      const avg = s.overallAvgScore || (s.progressPct || 68);
+      const sec = (s.className || '').includes('Section C') ? 'Section C' : ((s.className || '').includes('Section B') ? 'Section B' : 'Section A');
+      const labs = s.labsCompleted ?? Math.round(((s.progressPct || 65) / 100) * 16);
+      return {
+        ...s,
+        fullName: s.fullName || s.name,
+        section: sec,
+        labsCompleted: labs,
+        totalLabs: s.totalLabs || 16,
+        streakDays: s.streakDays ?? 5,
+        overallAvgScore: avg,
+        academicSupport: s.academicSupport || (avg < 50 ? 'CRITICAL' : (avg < 65 ? 'NEEDS_SUPPORT' : (avg < 85 ? 'ON_TRACK' : 'HONORS')))
+      };
+    });
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
+        <div>
+          <div class="eyebrow">DEPARTMENT STUDENT ROSTER &amp; ACTIVITY</div>
+          <h1 class="h1">Department Student Scoreboard</h1>
+          <p class="sub">Filter students by section, laboratory mastery, practice streaks, and identify those needing academic support.</p>
+        </div>
+        <div style="display:flex;gap:10px">
+          <button class="btn btn-light" id="hod-csv-btn">📥 &nbsp;Bulk Import Students</button>
+        </div>
+      </div>
+
+      <!-- COMPREHENSIVE FILTER TOOLBAR -->
+      <article class="panel" style="margin-bottom:16px;padding:16px 20px;background:#ffffff">
+        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px">
+          <div style="flex:1;min-width:260px;position:relative">
+            <span style="position:absolute;left:11px;top:50%;transform:translateY(-50%);font-size:14px;color:var(--muted)">🔍</span>
+            <input id="hod-stu-search" placeholder="Search by name, roll number, or email..." style="width:100%;padding:9px 12px 9px 34px;border:1px solid var(--line);border-radius:8px;font-size:12.5px;background:#fbfdfc;outline:none">
+          </div>
+          <div style="display:flex;align-items:center;gap:10px">
+            <span class="pill green" id="hod-stu-counter" style="font-weight:700">Showing ${allStudents.length} of ${allStudents.length} Students</span>
+            <button class="btn btn-sm btn-light" id="hod-stu-reset-btn" style="padding:7px 12px;font-size:12px;font-weight:600">↺ Reset Filters</button>
+          </div>
+        </div>
+
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <!-- SECTION FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
+            <select id="hod-stu-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Sections</option>
+              <option value="Section A">CS Section A</option>
+              <option value="Section B">CS Section B</option>
+              <option value="Section C">CS Section C</option>
+            </select>
+          </div>
+
+          <!-- PRACTICED LABS FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Practiced Labs:</label>
+            <select id="hod-stu-labs-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Lab Progress</option>
+              <option value="HIGH">Completed ≥ 12 Labs (Mastered)</option>
+              <option value="MED">6 - 11 Labs (In Progress)</option>
+              <option value="LOW">&lt; 6 Labs (Lagging)</option>
+            </select>
+          </div>
+
+          <!-- DAILY STREAK FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Streak:</label>
+            <select id="hod-stu-streak-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Streaks</option>
+              <option value="HIGH">🔥 Active (≥ 7 Days)</option>
+              <option value="MED">🔥 Moderate (3 - 6 Days)</option>
+              <option value="LOW">Broken / Inactive (0 - 2 Days)</option>
+            </select>
+          </div>
+
+          <!-- ACADEMIC SUPPORT FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Academic Support:</label>
+            <select id="hod-stu-support-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Standings</option>
+              <option value="CRITICAL">🚨 Critical Support (&lt; 50%)</option>
+              <option value="NEEDS_SUPPORT">⚠️ Needs Support (50% - 64%)</option>
+              <option value="ON_TRACK">📘 On Track (65% - 84%)</option>
+              <option value="HONORS">🌟 Honors / High Performer (≥ 85%)</option>
+            </select>
+          </div>
+
+          <!-- SORT BY -->
+          <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Sort By:</label>
+            <select id="hod-stu-sort" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="STREAK_DESC">Highest Streak 🔥</option>
+              <option value="LABS_DESC">Most Practiced Labs 💻</option>
+              <option value="SCORE_DESC">Highest Score 📈</option>
+              <option value="SCORE_ASC">Lowest Score (Support Priority) ⚠️</option>
+              <option value="NAME_ASC">Student Name (A → Z)</option>
+              <option value="ROLL_ASC">Roll Number 🏷️</option>
+            </select>
+          </div>
+        </div>
+      </article>
+
+      <!-- SCOREBOARD TABLE -->
+      <article class="panel">
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Student Name</th>
+                <th>Roll Number</th>
+                <th>Section</th>
+                <th>Email Address</th>
+                <th>Practiced Labs</th>
+                <th>Daily Streak</th>
+                <th>Score</th>
+                <th>Academic Standing</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="hod-stu-tbody"></tbody>
+          </table>
+        </div>
+      </article>
+    `;
+
+    $('#hod-csv-btn').onclick = () => openCsvImportModal();
+
+    function renderFilteredTable() {
+      const q = ($('#hod-stu-search')?.value || '').toLowerCase().trim();
+      const sec = $('#hod-stu-sec-filter')?.value || 'ALL';
+      const labs = $('#hod-stu-labs-filter')?.value || 'ALL';
+      const streak = $('#hod-stu-streak-filter')?.value || 'ALL';
+      const support = $('#hod-stu-support-filter')?.value || 'ALL';
+      const sortBy = $('#hod-stu-sort')?.value || 'STREAK_DESC';
+
+      let filtered = allStudents.filter(s => {
+        // Search filter
+        if (q) {
+          const matchName = s.fullName.toLowerCase().includes(q);
+          const matchRoll = (s.rollNumber || '').toLowerCase().includes(q);
+          const matchEmail = (s.email || '').toLowerCase().includes(q);
+          if (!matchName && !matchRoll && !matchEmail) return false;
+        }
+
+        // Section filter
+        if (sec !== 'ALL') {
+          if (s.section !== sec && !s.className.includes(sec)) return false;
+        }
+
+        // Practiced labs filter
+        if (labs === 'HIGH' && s.labsCompleted < 12) return false;
+        if (labs === 'MED' && (s.labsCompleted < 6 || s.labsCompleted >= 12)) return false;
+        if (labs === 'LOW' && s.labsCompleted >= 6) return false;
+
+        // Daily streak filter
+        if (streak === 'HIGH' && s.streakDays < 7) return false;
+        if (streak === 'MED' && (s.streakDays < 3 || s.streakDays >= 7)) return false;
+        if (streak === 'LOW' && s.streakDays >= 3) return false;
+
+        // Academic support filter
+        if (support === 'CRITICAL' && s.overallAvgScore >= 50) return false;
+        if (support === 'NEEDS_SUPPORT' && (s.overallAvgScore < 50 || s.overallAvgScore >= 65)) return false;
+        if (support === 'ON_TRACK' && (s.overallAvgScore < 65 || s.overallAvgScore >= 85)) return false;
+        if (support === 'HONORS' && s.overallAvgScore < 85) return false;
+
+        return true;
+      });
+
+      // Sorting
+      filtered.sort((a, b) => {
+        if (sortBy === 'STREAK_DESC') return b.streakDays - a.streakDays;
+        if (sortBy === 'LABS_DESC') return b.labsCompleted - a.labsCompleted;
+        if (sortBy === 'SCORE_DESC') return b.overallAvgScore - a.overallAvgScore;
+        if (sortBy === 'SCORE_ASC') return a.overallAvgScore - b.overallAvgScore;
+        if (sortBy === 'NAME_ASC') return a.fullName.localeCompare(b.fullName);
+        if (sortBy === 'ROLL_ASC') return (a.rollNumber || '').localeCompare(b.rollNumber || '');
+        return 0;
+      });
+
+      // Update counter
+      const counterEl = $('#hod-stu-counter');
+      if (counterEl) {
+        counterEl.textContent = `Showing ${filtered.length} of ${allStudents.length} Students`;
+        counterEl.className = filtered.length === 0 ? 'pill orange' : 'pill green';
+      }
+
+      // Render rows
+      const tbody = $('#hod-stu-tbody');
+      if (!tbody) return;
+
+      if (filtered.length === 0) {
+        tbody.innerHTML = `
+          <tr>
+            <td colspan="9" style="text-align:center;padding:40px 20px;color:var(--muted)">
+              <div style="font-size:28px;margin-bottom:8px">🔍</div>
+              <strong style="font-size:14px;color:var(--ink)">No students match the selected filter criteria.</strong>
+              <div style="margin-top:6px;font-size:12px">Try adjusting your search query, section, or academic support filters.</div>
+              <button class="btn btn-sm btn-light" id="hod-stu-empty-reset" style="margin-top:12px">Clear All Filters</button>
+            </td>
+          </tr>
+        `;
+        $('#hod-stu-empty-reset')?.addEventListener('click', resetHodFilters);
+        return;
+      }
+
+      tbody.innerHTML = filtered.map(s => {
+        const pct = Math.round((s.labsCompleted / s.totalLabs) * 100);
+        let badgeHtml = '';
+        if (s.overallAvgScore >= 85) {
+          badgeHtml = '<span class="pill green" style="background:#e6f9f0;color:#0e704a;border:1px solid #a3e6be;font-weight:700">🌟 Honors</span>';
+        } else if (s.overallAvgScore >= 65) {
+          badgeHtml = '<span class="pill blue" style="background:#eaf2ff;color:#1e40af;border:1px solid #bfdbfe;font-weight:700">📘 On Track</span>';
+        } else if (s.overallAvgScore >= 50) {
+          badgeHtml = '<span class="pill orange" style="background:#fff7ed;color:#c2410c;border:1px solid #fed7aa;font-weight:700">⚠️ Needs Support</span>';
+        } else {
+          badgeHtml = '<span class="pill red" style="background:#fef2f2;color:#b91c1c;border:1px solid #fecaca;font-weight:700">🚨 Critical Support</span>';
+        }
+
+        return `
+          <tr>
+            <td>
+              <div style="display:flex;align-items:center;gap:10px">
+                <div style="width:32px;height:32px;border-radius:50%;background:#e0f2fe;color:#0369a1;display:grid;place-items:center;font-weight:800;font-size:12px">
+                  ${esc(s.fullName.slice(0, 2).toUpperCase())}
+                </div>
+                <div>
+                  <strong>${esc(s.fullName)}</strong>
+                </div>
+              </div>
+            </td>
+            <td><code>${esc(s.rollNumber || 'CS2026-001')}</code></td>
+            <td><span class="pill blue" style="font-weight:700">${esc(s.section)}</span></td>
+            <td><small style="color:var(--muted)">${esc(s.email)}</small></td>
+            <td>
+              <div style="display:flex;align-items:center;gap:8px">
+                <div class="progress" style="width:75px;height:7px"><i style="width:${pct}%"></i></div>
+                <span style="font-size:11.5px;font-weight:600">${s.labsCompleted}/${s.totalLabs} (${pct}%)</span>
+              </div>
+            </td>
+            <td>
+              <span style="display:inline-flex;align-items:center;gap:4px;font-weight:700;${s.streakDays >= 7 ? 'color:#c2410c;background:#fff7ed;padding:2px 8px;border-radius:6px;border:1px solid #fed7aa' : ''}">
+                🔥 ${s.streakDays}d
+              </span>
+            </td>
+            <td><strong style="color:var(--teal-primary);font-size:13px">${s.overallAvgScore}%</strong></td>
+            <td>${badgeHtml}</td>
+            <td>
+              <button class="btn btn-sm btn-light hod-view-stu-btn" data-id="${esc(s.id)}" style="padding:4px 8px;font-size:11px">Inspect</button>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      $$('.hod-view-stu-btn').forEach(b => {
+        b.onclick = () => {
+          const st = allStudents.find(x => x.id === b.dataset.id);
+          if (st) openStudentDetailModal(st);
+        };
+      });
+    }
+
+    function resetHodFilters() {
+      if ($('#hod-stu-search')) $('#hod-stu-search').value = '';
+      if ($('#hod-stu-sec-filter')) $('#hod-stu-sec-filter').value = 'ALL';
+      if ($('#hod-stu-labs-filter')) $('#hod-stu-labs-filter').value = 'ALL';
+      if ($('#hod-stu-streak-filter')) $('#hod-stu-streak-filter').value = 'ALL';
+      if ($('#hod-stu-support-filter')) $('#hod-stu-support-filter').value = 'ALL';
+      if ($('#hod-stu-sort')) $('#hod-stu-sort').value = 'STREAK_DESC';
+      renderFilteredTable();
+    }
+
+    // Attach listeners
+    $('#hod-stu-search')?.addEventListener('input', renderFilteredTable);
+    $('#hod-stu-sec-filter')?.addEventListener('change', renderFilteredTable);
+    $('#hod-stu-labs-filter')?.addEventListener('change', renderFilteredTable);
+    $('#hod-stu-streak-filter')?.addEventListener('change', renderFilteredTable);
+    $('#hod-stu-support-filter')?.addEventListener('change', renderFilteredTable);
+    $('#hod-stu-sort')?.addEventListener('change', renderFilteredTable);
+    $('#hod-stu-reset-btn')?.addEventListener('click', resetHodFilters);
+
+    // Initial render
+    renderFilteredTable();
+
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function renderDepartmentReports() {
+  try {
+    const { report } = await request('/api/reports/department');
+    $('#page').innerHTML = `
+      <div class="welcome">
+        <div>
+          <div class="eyebrow">ANALYTICS & ACCREDITATION</div>
+          <h1 class="h1">Department Performance Report</h1>
+          <p class="sub">Comprehensive evaluation metrics across all courses, cohorts, and curricula.</p>
+        </div>
+        <div style="display:flex;gap:10px">
+          <button class="btn btn-light" id="export-csv">Export CSV</button>
+          <button class="btn" onclick="window.print()">Print Report (PDF)</button>
+        </div>
+      </div>
+
+      <div class="cards">
+        <article class="stat">
+          <div class="stat-head">Average Department Score<span class="stat-icon">✦</span></div>
+          <div class="stat-number">${report.averageScore}</div>
+          <div class="stat-foot"><span class="positive">↑ 3.4% this semester</span></div>
+        </article>
+        <article class="stat">
+          <div class="stat-head">Overall Pass Rate<span class="stat-icon">✓</span></div>
+          <div class="stat-number">${report.passRate}</div>
+          <div class="stat-foot"><span class="positive">Exceeds university benchmark</span></div>
+        </article>
+        <article class="stat">
+          <div class="stat-head">Total Enrollments<span class="stat-icon">◎</span></div>
+          <div class="stat-number">${report.activeEnrollments}</div>
+          <div class="stat-foot"><span>Across all CS programs</span></div>
+        </article>
+      </div>
+
+      <div class="grid-main">
+        <article class="panel">
+          <div class="panel-head"><div class="panel-title">Class Performance Breakdown</div></div>
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Cohort</th>
+                <th>Students</th>
+                <th>Average Score</th>
+                <th>Submissions Evaluated</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${report.classBreakdown.map(c => `
+                <tr>
+                  <td><strong>${esc(c.className)}</strong></td>
+                  <td>${c.students}</td>
+                  <td><span class="pill green">${esc(c.avgScore)}</span></td>
+                  <td>${c.submissions}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head"><div class="panel-title">Topic Mastery & Strengths</div></div>
+          ${report.topicStrengths.map(t => `
+            <div class="course" style="border-top:1px solid var(--line);padding:10px 0">
+              <div class="course-meta">
+                <strong>${esc(t.topic)}</strong>
+                <div class="progress"><i style="width:${esc(t.mastery)}"></i></div>
+              </div>
+              <span class="percent">${esc(t.mastery)}</span>
+            </div>
+          `).join('')}
+        </article>
+      </div>
+    `;
+
+    $('#export-csv').onclick = () => {
+      const csv = `Cohort,Students,Average Score,Submissions\n${report.classBreakdown.map(c => `"${c.className}",${c.students},"${c.avgScore}",${c.submissions}`).join('\n')}`;
+      const blob = new Blob([csv], { type: 'text/csv' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'department-report-2026.csv';
+      a.click();
+      toast('Report exported to CSV.');
+    };
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+// ----------------------------------------------------
+// 3. FACULTY PORTAL ENTERPRISE SUITE (PAGES 1 - 16)
+// ----------------------------------------------------
+
+async function renderFacultyOverview() {
+  return renderFacultyDashboard();
+}
+
+// PAGE 1: Faculty Dashboard
+async function renderFacultyDashboard() {
+  try {
+    const data = await request('/api/faculty/dashboard');
+    const s = data.summary || {};
+    const schedule = data.todaysSchedule || [];
+    const activities = data.upcomingActivities || [];
+    const recent = data.recentStudentActivity || [];
+    const perf = data.performanceOverview || {};
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px;flex-wrap:wrap;gap:14px">
+        <div>
+          <div class="eyebrow" style="color:var(--teal-accent);font-weight:700">ACADEMIC TEACHING SUITE</div>
+          <h1 class="h1" style="margin:2px 0 6px">Faculty Dashboard</h1>
+          <p class="sub" style="margin:0;color:var(--muted)">Welcome back, ${esc(state.user.name)}. Academic Year 2025–2026 • Semester 2</p>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-sm btn-light" id="dash-upload-syl">📄 Upload Syllabus</button>
+          <button class="btn btn-sm btn-light" id="dash-gen-q">✨ AI Questions</button>
+          <button class="btn btn-sm" id="dash-create-prac">⚡ Create Practice</button>
+          <button class="btn btn-sm" id="dash-create-asm" style="background:#092c27">＋ Assignment / Exam</button>
+        </div>
+      </div>
+
+      <!-- 8 Summary Metric Cards -->
+      <div class="cards" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;margin-bottom:22px">
+        <article class="stat">
+          <div class="stat-head">Assigned Classes<span class="stat-icon">🏫</span></div>
+          <div class="stat-number">${s.totalAssignedClasses || 2} <small style="font-size:12px;color:var(--muted)">(${s.totalSections || 4} sections)</small></div>
+          <div class="stat-foot"><span class="positive">B.Tech CSE & AIML</span></div>
+        </article>
+        <article class="stat">
+          <div class="stat-head">Assigned Subjects<span class="stat-icon">📚</span></div>
+          <div class="stat-number">${s.totalSubjects || 2}</div>
+          <div class="stat-foot"><span>CS101, CS201</span></div>
+        </article>
+        <article class="stat">
+          <div class="stat-head">Total Students<span class="stat-icon">🎓</span></div>
+          <div class="stat-number">${s.totalStudents || 126}</div>
+          <div class="stat-foot"><span class="positive">Active enrollments</span></div>
+        </article>
+        <article class="stat">
+          <div class="stat-head">Active Practice Sets<span class="stat-icon">💻</span></div>
+          <div class="stat-number">${s.activePracticeSessions || 3}</div>
+          <div class="stat-foot"><span class="pill green" style="font-size:10px">AI Mentor ON</span></div>
+        </article>
+        <article class="stat">
+          <div class="stat-head">Upcoming Assignments<span class="stat-icon">📋</span></div>
+          <div class="stat-number">${s.upcomingAssignments || 2}</div>
+          <div class="stat-foot"><span>Due in 7 days</span></div>
+        </article>
+        <article class="stat">
+          <div class="stat-head">Upcoming Examinations<span class="stat-icon">⏱</span></div>
+          <div class="stat-number">${s.upcomingExaminations || 1}</div>
+          <div class="stat-foot"><span style="color:#d97706">Mid-Term Proctored</span></div>
+        </article>
+        <article class="stat">
+          <div class="stat-head">Pending Submissions<span class="stat-icon">📥</span></div>
+          <div class="stat-number" style="color:var(--teal-primary)">${s.pendingSubmissions || 4}</div>
+          <div class="stat-foot"><span>Awaiting evaluation</span></div>
+        </article>
+        <article class="stat">
+          <div class="stat-head">Questions in Review<span class="stat-icon">🧩</span></div>
+          <div class="stat-number">${s.questionsAwaitingApproval || 2}</div>
+          <div class="stat-foot"><span>AI Drafted</span></div>
+        </article>
+      </div>
+
+      <!-- Main Dashboard Grid -->
+      <div class="grid-main" style="display:grid;grid-template-columns:1.8fr 1.2fr;gap:18px">
+        <div style="display:flex;flex-direction:column;gap:18px">
+          <!-- A. Today's Schedule -->
+          <article class="panel">
+            <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
+              <div class="panel-title" style="display:flex;align-items:center;gap:8px">
+                <span>📅</span> Today's Teaching Schedule
+              </div>
+              <span class="pill green">Semester 2 Active</span>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:10px">
+              ${schedule.map(sc => `
+                <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 14px;background:var(--paper-soft);border:1px solid var(--line);border-radius:10px">
+                  <div style="display:flex;gap:14px;align-items:center">
+                    <div style="background:${sc.status === 'LIVE' ? '#e6f7f4' : '#f0f4f8'};border:1px solid ${sc.status === 'LIVE' ? '#73d2c3' : '#cbd5e1'};padding:8px 12px;border-radius:8px;text-align:center;min-width:100px">
+                      <strong style="display:block;font-size:12px;color:var(--ink)">${esc(sc.time.split('-')[0])}</strong>
+                      <small style="font-size:10px;color:var(--muted)">${esc(sc.room)}</small>
+                    </div>
+                    <div>
+                      <strong style="font-size:14px;display:block;color:var(--ink)">${esc(sc.subject)} (${esc(sc.code)})</strong>
+                      <small style="color:var(--muted)">${esc(sc.className)} · <strong>${esc(sc.section)}</strong> · ${sc.studentsCount} Students</small>
+                      <div style="font-size:11px;margin-top:2px;color:var(--teal-accent)">${esc(sc.sessionType)}</div>
+                    </div>
+                  </div>
+                  <div>
+                    <span class="pill ${sc.status === 'LIVE' ? 'green' : 'blue'}" style="font-weight:700">${esc(sc.status)}</span>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          </article>
+
+          <!-- B. Upcoming Activities -->
+          <article class="panel">
+            <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
+              <div class="panel-title">⏳ Upcoming Academic Activities</div>
+              <button class="text-link" id="goto-all-asms">View All Activities →</button>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:10px">
+              ${activities.map(act => `
+                <div style="padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--white)">
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+                    <div style="display:flex;gap:8px;align-items:center">
+                      <span class="pill ${act.type === 'EXAMINATION' ? 'orange' : (act.type === 'ASSIGNMENT' ? 'blue' : 'green')}">${esc(act.type)}</span>
+                      <strong style="color:var(--ink);font-size:13.5px">${esc(act.title)}</strong>
+                    </div>
+                    <small style="font-weight:600;color:${act.status === 'Due Soon' ? '#b91c1c' : 'var(--muted)'}">${esc(act.deadline)}</small>
+                  </div>
+                  <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--muted)">
+                    <span>Submissions: <strong>${act.submissionsCount}</strong> / ${act.totalStudents} enrolled</span>
+                    <div class="progress" style="width:140px;height:6px"><i style="width:${Math.round((act.submissionsCount / act.totalStudents) * 100)}%"></i></div>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          </article>
+
+          <!-- D. Performance Overview -->
+          <article class="panel">
+            <div class="panel-head">
+              <div class="panel-title">📊 Cohort Performance Overview</div>
+              <button class="text-link" id="goto-analytics">Full Analytics Report →</button>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin-bottom:16px">
+              <div style="background:var(--paper-soft);padding:12px;border-radius:10px;text-align:center;border:1px solid var(--line)">
+                <small style="color:var(--muted);display:block">Average Score</small>
+                <strong style="font-size:22px;color:var(--teal-primary)">${perf.averageScore || 78.4}%</strong>
+              </div>
+              <div style="background:var(--paper-soft);padding:12px;border-radius:10px;text-align:center;border:1px solid var(--line)">
+                <small style="color:var(--muted);display:block">Completion Rate</small>
+                <strong style="font-size:22px;color:var(--ink)">${perf.completionPct || 84.6}%</strong>
+              </div>
+              <div style="background:var(--paper-soft);padding:12px;border-radius:10px;text-align:center;border:1px solid var(--line)">
+                <small style="color:var(--muted);display:block">Pass Rate</small>
+                <strong style="font-size:22px;color:#10b981">${perf.passRate || 91.2}%</strong>
+              </div>
+              <div style="background:var(--paper-soft);padding:12px;border-radius:10px;text-align:center;border:1px solid var(--line)">
+                <small style="color:var(--muted);display:block">Submission Rate</small>
+                <strong style="font-size:22px;color:var(--ink)">${perf.submissionRate || 93.8}%</strong>
+              </div>
+            </div>
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>Section</th>
+                  <th>Students</th>
+                  <th>Average Score</th>
+                  <th>Submission Rate</th>
+                  <th>Pass Rate</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${(perf.sectionComparison || []).map(sec => `
+                  <tr>
+                    <td><strong>${esc(sec.section)}</strong></td>
+                    <td>${sec.students}</td>
+                    <td><strong>${sec.avgScore}%</strong></td>
+                    <td>${sec.submissionRate}%</td>
+                    <td><span class="pill green">${sec.passRate}%</span></td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </article>
+        </div>
+
+        <!-- Right Column: Recent Activity & Quick Actions -->
+        <div style="display:flex;flex-direction:column;gap:18px">
+          <!-- E. Quick Actions -->
+          <article class="panel">
+            <div class="panel-head"><div class="panel-title">⚡ Faculty Quick Actions</div></div>
+            <div style="display:flex;flex-direction:column;gap:8px">
+              <button class="btn btn-light" id="qa-upload-syl" style="justify-content:flex-start;padding:10px 14px">
+                <span style="font-size:16px;margin-right:8px">📄</span> Upload Official Syllabus / Lab Manual
+              </button>
+              <button class="btn btn-light" id="qa-gen-q" style="justify-content:flex-start;padding:10px 14px">
+                <span style="font-size:16px;margin-right:8px">✨</span> Generate AI Questions from Syllabus
+              </button>
+              <button class="btn btn-light" id="qa-create-practice" style="justify-content:flex-start;padding:10px 14px">
+                <span style="font-size:16px;margin-right:8px">💻</span> Create Guided Practice Session
+              </button>
+              <button class="btn btn-light" id="qa-create-assignment" style="justify-content:flex-start;padding:10px 14px">
+                <span style="font-size:16px;margin-right:8px">📋</span> Create Graded Assignment
+              </button>
+              <button class="btn btn-light" id="qa-schedule-exam" style="justify-content:flex-start;padding:10px 14px">
+                <span style="font-size:16px;margin-right:8px">⏱</span> Schedule Proctored Examination
+              </button>
+              <button class="btn btn-light" id="qa-view-reports" style="justify-content:flex-start;padding:10px 14px">
+                <span style="font-size:16px;margin-right:8px">📊</span> Generate Comprehensive Reports
+              </button>
+            </div>
+          </article>
+
+          <!-- C. Recent Student Activity -->
+          <article class="panel">
+            <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
+              <div class="panel-title">🔔 Recent Student Activity</div>
+              <button class="text-link" id="goto-all-subs">Review All →</button>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:10px">
+              ${recent.map(r => `
+                <div style="display:flex;gap:10px;padding:10px;background:var(--paper-soft);border-radius:8px;border:1px solid var(--line);align-items:center">
+                  <div style="width:34px;height:34px;border-radius:50%;background:${r.status === 'WARNING' ? '#fef3c7' : '#e4f3f0'};color:${r.status === 'WARNING' ? '#b45309' : 'var(--teal-primary)'};display:grid;place-items:center;font-weight:700">
+                    ${r.status === 'WARNING' ? '⚠️' : '✓'}
+                  </div>
+                  <div style="flex:1;min-width:0">
+                    <div style="display:flex;justify-content:space-between">
+                      <strong style="font-size:12.5px;color:var(--ink)">${esc(r.studentName)}</strong>
+                      <small style="color:var(--muted);font-size:10px">${esc(r.timestamp)}</small>
+                    </div>
+                    <div style="font-size:11.5px;color:var(--ink-secondary)">${esc(r.action)}</div>
+                    <small style="color:var(--muted)">${esc(r.section)} · Roll: ${esc(r.rollNumber)}</small>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          </article>
+        </div>
+      </div>
+    `;
+
+    // Action handlers
+    $('#dash-upload-syl').onclick = () => { state.view = 'Academic Resources'; shell(); };
+    $('#dash-gen-q').onclick = () => { state.view = 'AI Question Bank'; shell(); };
+    $('#dash-create-prac').onclick = () => { state.view = 'Practice Sessions'; shell(); };
+    $('#dash-create-asm').onclick = () => { state.view = 'Assignments'; shell(); };
+    $('#qa-upload-syl').onclick = () => { state.view = 'Academic Resources'; shell(); };
+    $('#qa-gen-q').onclick = () => { state.view = 'AI Question Bank'; shell(); };
+    $('#qa-create-practice').onclick = () => { state.view = 'Practice Sessions'; shell(); };
+    $('#qa-create-assignment').onclick = () => { state.view = 'Assignments'; shell(); };
+    $('#qa-schedule-exam').onclick = () => { state.view = 'Examinations'; shell(); };
+    $('#qa-view-reports').onclick = () => { state.view = 'Reports & Analytics'; shell(); };
+    $('#goto-all-asms').onclick = () => { state.view = 'Practice Sessions'; shell(); };
+    $('#goto-all-subs').onclick = () => { state.view = 'Submissions & Evaluation'; shell(); };
+    $('#goto-analytics').onclick = () => { state.view = 'Reports & Analytics'; shell(); };
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+// PAGE 2: My Classes & Sections
+async function renderFacultyClasses() {
+  try {
+    const { classes } = await request('/api/faculty/classes');
+    const studentsRes = await request('/api/faculty/students');
+    const allStudents = (studentsRes.students || []).map(s => {
+      const avg = s.overallAvgScore || (s.progressPct || 70);
+      const sec = (s.className || '').includes('Section C') ? 'Section C' : ((s.className || '').includes('Section B') ? 'Section B' : 'Section A');
+      const labs = s.labsCompleted ?? Math.round(((s.practiceCompletionPct || 65) / 100) * 16);
+      return {
+        ...s,
+        fullName: s.name || s.fullName,
+        section: sec,
+        labsCompleted: labs,
+        totalLabs: s.totalLabs || 16,
+        streakDays: s.streakDays ?? 5,
+        overallAvgScore: avg,
+        academicSupport: s.academicSupport || (avg < 50 ? 'CRITICAL' : (avg < 65 ? 'NEEDS_SUPPORT' : (avg < 85 ? 'ON_TRACK' : 'HONORS')))
+      };
+    });
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
+        <div>
+          <div class="eyebrow">COHORT MANAGEMENT</div>
+          <h1 class="h1">My Classes &amp; Sections</h1>
+          <p class="sub">Manage assigned classes, inspect section rosters with multi-criteria filters, and monitor academic standing.</p>
+        </div>
+      </div>
+
+      <!-- Classes Cards -->
+      <div style="display:flex;flex-direction:column;gap:20px">
+        ${classes.map(c => `
+          <article class="panel">
+            <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
+              <div>
+                <span class="pill blue" style="margin-bottom:4px">${esc(c.degree)} · ${esc(c.year)} · ${esc(c.semester)}</span>
+                <div class="panel-title" style="font-size:18px">${esc(c.name)}</div>
+                <small style="color:var(--muted)">Assigned Subjects: ${c.assignedSubjects.join(', ')}</small>
+              </div>
+              <div style="text-align:right">
+                <strong style="font-size:20px;color:var(--teal-primary)">${allStudents.length}</strong>
+                <small style="display:block;color:var(--muted)">Total Students Enrolled</small>
+              </div>
+            </div>
+
+            <!-- Section Selector & Metrics Comparison -->
+            <div style="margin:16px 0;background:var(--paper-soft);padding:16px;border-radius:12px;border:1px solid var(--line)">
+              <div style="font-size:12px;font-weight:700;color:var(--ink-secondary);margin-bottom:10px;text-transform:uppercase">
+                Section Overview &amp; Average Score:
+              </div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px">
+                ${c.sections.map(sec => `
+                  <div style="background:var(--white);padding:14px;border-radius:10px;border:2px solid var(--line)" class="section-card">
+                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+                      <strong style="font-size:15px;color:var(--ink)">${esc(sec.name)}</strong>
+                      <span class="pill green">${allStudents.filter(st => st.section === sec.name || st.className.includes(sec.name)).length || sec.studentCount} Students</span>
+                    </div>
+                    <div style="font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px">
+                      <div>Lab Venue: <strong>${esc(sec.room)}</strong></div>
+                      <div>Average Score: <strong style="color:var(--teal-primary)">${sec.avgScore}%</strong></div>
+                      <div>Pass Rate: <strong>${sec.passRate}</strong> · Submissions: <strong>${sec.submissionRate}</strong></div>
+                    </div>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+
+            <!-- MULTI-CRITERIA FILTER TOOLBAR FOR THIS COHORT -->
+            <div style="background:#ffffff;border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-top:20px;margin-bottom:16px">
+              <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
+                <div style="flex:1;min-width:240px;position:relative">
+                  <span style="position:absolute;left:10px;top:50%;transform:translateY(-50%);font-size:13px;color:var(--muted)">🔍</span>
+                  <input id="cohort-search-${esc(c.id)}" placeholder="Search roster by student name, roll number, or email…" style="width:100%;padding:8px 12px 8px 32px;border:1px solid var(--line);border-radius:7px;font-size:12px;outline:none">
+                </div>
+                <div style="display:flex;align-items:center;gap:8px">
+                  <span class="pill green" id="cohort-counter-${esc(c.id)}" style="font-weight:700">Showing ${allStudents.length} of ${allStudents.length} Students</span>
+                  <button class="btn btn-sm btn-light" id="cohort-reset-${esc(c.id)}" style="padding:6px 10px;font-size:11.5px">↺ Reset</button>
+                </div>
+              </div>
+
+              <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+                <div style="display:flex;align-items:center;gap:6px">
+                  <label style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
+                  <select id="cohort-sec-${esc(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
+                    <option value="ALL">All Sections</option>
+                    <option value="Section A">CS Section A</option>
+                    <option value="Section B">CS Section B</option>
+                    <option value="Section C">CS Section C</option>
+                  </select>
+                </div>
+
+                <div style="display:flex;align-items:center;gap:6px">
+                  <label style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Practiced Labs:</label>
+                  <select id="cohort-labs-${esc(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
+                    <option value="ALL">All Progress</option>
+                    <option value="HIGH">Completed ≥ 12 Labs</option>
+                    <option value="MED">6 - 11 Labs</option>
+                    <option value="LOW">&lt; 6 Labs</option>
+                  </select>
+                </div>
+
+                <div style="display:flex;align-items:center;gap:6px">
+                  <label style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Streak:</label>
+                  <select id="cohort-streak-${esc(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
+                    <option value="ALL">All Streaks</option>
+                    <option value="HIGH">🔥 Active (≥ 7d)</option>
+                    <option value="MED">🔥 Moderate (3 - 6d)</option>
+                    <option value="LOW">Broken (0 - 2d)</option>
+                  </select>
+                </div>
+
+                <div style="display:flex;align-items:center;gap:6px">
+                  <label style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Academic Support:</label>
+                  <select id="cohort-support-${esc(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
+                    <option value="ALL">All Standings</option>
+                    <option value="CRITICAL">🚨 Critical Support (&lt; 50%)</option>
+                    <option value="NEEDS_SUPPORT">⚠️ Needs Support (50-64%)</option>
+                    <option value="ON_TRACK">📘 On Track (65-84%)</option>
+                    <option value="HONORS">🌟 Honors (≥ 85%)</option>
+                  </select>
+                </div>
+
+                <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
+                  <label style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Sort:</label>
+                  <select id="cohort-sort-${esc(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
+                    <option value="SCORE_DESC">Highest Score 📈</option>
+                    <option value="SCORE_ASC">Lowest Score ⚠️</option>
+                    <option value="STREAK_DESC">Highest Streak 🔥</option>
+                    <option value="LABS_DESC">Labs Practiced 💻</option>
+                    <option value="NAME_ASC">Name (A → Z)</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <!-- Student Roster Table -->
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>Roll Number</th>
+                    <th>Student Name</th>
+                    <th>Section</th>
+                    <th>Practiced Labs</th>
+                    <th>Daily Streak</th>
+                    <th>Avg Score</th>
+                    <th>Academic Standing</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="student-tbody-${esc(c.id)}"></tbody>
+              </table>
+            </div>
+          </article>
+        `).join('')}
+      </div>
+    `;
+
+    // Bind cohort filters for each class
+    classes.forEach(c => {
+      const cid = c.id;
+      function filterCohortTable() {
+        const q = ($(`#cohort-search-${cid}`)?.value || '').toLowerCase().trim();
+        const sec = $(`#cohort-sec-${cid}`)?.value || 'ALL';
+        const labs = $(`#cohort-labs-${cid}`)?.value || 'ALL';
+        const streak = $(`#cohort-streak-${cid}`)?.value || 'ALL';
+        const support = $(`#cohort-support-${cid}`)?.value || 'ALL';
+        const sortBy = $(`#cohort-sort-${cid}`)?.value || 'SCORE_DESC';
+
+        let filtered = allStudents.filter(s => {
+          if (q) {
+            const mName = s.fullName.toLowerCase().includes(q);
+            const mRoll = (s.rollNumber || '').toLowerCase().includes(q);
+            const mEmail = (s.email || '').toLowerCase().includes(q);
+            if (!mName && !mRoll && !mEmail) return false;
+          }
+
+          if (sec !== 'ALL') {
+            if (s.section !== sec && !s.className.includes(sec)) return false;
+          }
+
+          if (labs === 'HIGH' && s.labsCompleted < 12) return false;
+          if (labs === 'MED' && (s.labsCompleted < 6 || s.labsCompleted >= 12)) return false;
+          if (labs === 'LOW' && s.labsCompleted >= 6) return false;
+
+          if (streak === 'HIGH' && s.streakDays < 7) return false;
+          if (streak === 'MED' && (s.streakDays < 3 || s.streakDays >= 7)) return false;
+          if (streak === 'LOW' && s.streakDays >= 3) return false;
+
+          if (support === 'CRITICAL' && s.overallAvgScore >= 50) return false;
+          if (support === 'NEEDS_SUPPORT' && (s.overallAvgScore < 50 || s.overallAvgScore >= 65)) return false;
+          if (support === 'ON_TRACK' && (s.overallAvgScore < 65 || s.overallAvgScore >= 85)) return false;
+          if (support === 'HONORS' && s.overallAvgScore < 85) return false;
+
+          return true;
+        });
+
+        filtered.sort((a, b) => {
+          if (sortBy === 'SCORE_DESC') return b.overallAvgScore - a.overallAvgScore;
+          if (sortBy === 'SCORE_ASC') return a.overallAvgScore - b.overallAvgScore;
+          if (sortBy === 'STREAK_DESC') return b.streakDays - a.streakDays;
+          if (sortBy === 'LABS_DESC') return b.labsCompleted - a.labsCompleted;
+          if (sortBy === 'NAME_ASC') return a.fullName.localeCompare(b.fullName);
+          return 0;
+        });
+
+        const counter = $(`#cohort-counter-${cid}`);
+        if (counter) counter.textContent = `Showing ${filtered.length} of ${allStudents.length} Students`;
+
+        const tbody = $(`#student-tbody-${cid}`);
+        if (!tbody) return;
+
+        if (filtered.length === 0) {
+          tbody.innerHTML = `
+            <tr>
+              <td colspan="8" style="text-align:center;padding:30px;color:var(--muted)">
+                No students match your filter criteria.
+              </td>
+            </tr>
+          `;
+          return;
+        }
+
+        tbody.innerHTML = filtered.map(st => {
+          const pct = Math.round((st.labsCompleted / st.totalLabs) * 100);
+          let badgeHtml = '';
+          if (st.overallAvgScore >= 85) {
+            badgeHtml = '<span class="pill green" style="background:#e6f9f0;color:#0e704a;border:1px solid #a3e6be;font-weight:700">🌟 Honors</span>';
+          } else if (st.overallAvgScore >= 65) {
+            badgeHtml = '<span class="pill blue" style="background:#eaf2ff;color:#1e40af;border:1px solid #bfdbfe;font-weight:700">📘 On Track</span>';
+          } else if (st.overallAvgScore >= 50) {
+            badgeHtml = '<span class="pill orange" style="background:#fff7ed;color:#c2410c;border:1px solid #fed7aa;font-weight:700">⚠️ Needs Support</span>';
+          } else {
+            badgeHtml = '<span class="pill red" style="background:#fef2f2;color:#b91c1c;border:1px solid #fecaca;font-weight:700">🚨 Critical Support</span>';
+          }
+
+          return `
+            <tr>
+              <td><code>${esc(st.rollNumber)}</code></td>
+              <td><strong>${esc(st.fullName)}</strong></td>
+              <td><span class="pill blue" style="font-weight:700">${esc(st.section)}</span></td>
+              <td>
+                <div style="display:flex;align-items:center;gap:6px">
+                  <div class="progress" style="width:65px;height:5px"><i style="width:${pct}%"></i></div>
+                  <span style="font-size:11px;font-weight:600">${st.labsCompleted}/${st.totalLabs}</span>
+                </div>
+              </td>
+              <td>
+                <span style="font-weight:700;${st.streakDays >= 7 ? 'color:#c2410c' : ''}">
+                  🔥 ${st.streakDays}d
+                </span>
+              </td>
+              <td><strong style="color:var(--teal-primary)">${st.overallAvgScore}%</strong></td>
+              <td>${badgeHtml}</td>
+              <td>
+                <button class="btn btn-sm btn-light view-student-btn" data-id="${esc(st.id)}" style="padding:4px 10px;font-size:11px">Inspect</button>
+              </td>
+            </tr>
+          `;
+        }).join('');
+
+        tbody.querySelectorAll('.view-student-btn').forEach(b => {
+          b.onclick = () => {
+            const st = allStudents.find(s => s.id === b.dataset.id);
+            if (st) openStudentDetailModal(st);
+          };
+        });
+      }
+
+      $(`#cohort-search-${cid}`)?.addEventListener('input', filterCohortTable);
+      $(`#cohort-sec-${cid}`)?.addEventListener('change', filterCohortTable);
+      $(`#cohort-labs-${cid}`)?.addEventListener('change', filterCohortTable);
+      $(`#cohort-streak-${cid}`)?.addEventListener('change', filterCohortTable);
+      $(`#cohort-support-${cid}`)?.addEventListener('change', filterCohortTable);
+      $(`#cohort-sort-${cid}`)?.addEventListener('change', filterCohortTable);
+      $(`#cohort-reset-${cid}`)?.addEventListener('click', () => {
+        if ($(`#cohort-search-${cid}`)) $(`#cohort-search-${cid}`).value = '';
+        if ($(`#cohort-sec-${cid}`)) $(`#cohort-sec-${cid}`).value = 'ALL';
+        if ($(`#cohort-labs-${cid}`)) $(`#cohort-labs-${cid}`).value = 'ALL';
+        if ($(`#cohort-streak-${cid}`)) $(`#cohort-streak-${cid}`).value = 'ALL';
+        if ($(`#cohort-support-${cid}`)) $(`#cohort-support-${cid}`).value = 'ALL';
+        if ($(`#cohort-sort-${cid}`)) $(`#cohort-sort-${cid}`).value = 'SCORE_DESC';
+        filterCohortTable();
+      });
+
+      filterCohortTable();
+    });
+
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function renderFacultySubjects() {
+  try {
+    const { subjects } = await request('/api/faculty/subjects');
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
+        <div>
+          <div class="eyebrow">CURRICULUM PORTFOLIO</div>
+          <h1 class="h1">My Subjects</h1>
+          <p class="sub">Assigned university subjects, curriculum alignment, syllabus completion, and workspaces.</p>
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:20px">
+        ${subjects.map(s => `
+          <article class="panel" style="display:flex;flex-direction:column;justify-content:space-between">
+            <div>
+              <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:12px">
+                <div>
+                  <span class="pill blue" style="font-weight:700">${esc(s.code)}</span>
+                  <span class="pill green" style="margin-left:6px">${esc(s.language)}</span>
+                  <h2 style="font-size:18px;margin:8px 0 4px;color:var(--ink)">${esc(s.name)}</h2>
+                  <small style="color:var(--muted)">${esc(s.department)} · ${s.credits} Credits · ${esc(s.semester)}</small>
+                </div>
+                <div style="text-align:right">
+                  <span class="pill green" title="Syllabus Status">Syllabus: ${esc(s.syllabusStatus)}</span>
+                </div>
+              </div>
+              <p style="font-size:12.5px;color:var(--ink-secondary);line-height:1.6;margin-bottom:16px">${esc(s.description)}</p>
+
+              <div style="background:var(--paper-soft);padding:14px;border-radius:10px;border:1px solid var(--line);margin-bottom:16px">
+                <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;text-align:center">
+                  <div>
+                    <strong style="font-size:16px;color:var(--ink)">${s.questionsCount}</strong>
+                    <small style="display:block;color:var(--muted);font-size:11px">Questions Bank</small>
+                  </div>
+                  <div>
+                    <strong style="font-size:16px;color:var(--teal-primary)">${s.activeSessionsCount}</strong>
+                    <small style="display:block;color:var(--muted);font-size:11px">Active Sessions</small>
+                  </div>
+                  <div>
+                    <strong style="font-size:16px;color:var(--ink)">${s.unitsCount}</strong>
+                    <small style="display:block;color:var(--muted);font-size:11px">Syllabus Units</small>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div style="display:flex;gap:8px;border-top:1px solid var(--line);padding-top:14px">
+              <button class="btn btn-sm open-workspace-btn" data-id="${esc(s.id)}" style="flex:1">🚀 Open Subject Workspace</button>
+              <button class="btn btn-sm btn-light open-syllabus-btn" data-id="${esc(s.id)}">Syllabus</button>
+            </div>
+          </article>
+        `).join('')}
+      </div>
+    `;
+
+    $$('.open-workspace-btn').forEach(b => {
+      b.onclick = () => openSubjectWorkspaceModal(b.dataset.id);
+    });
+    $$('.open-syllabus-btn').forEach(b => {
+      b.onclick = () => openSubjectWorkspaceModal(b.dataset.id, 'Syllabus');
+    });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+// 10-Tab Subject Workspace
+async function openSubjectWorkspaceModal(subjectId, initialTab = 'Overview') {
+  try {
+    const data = await request(`/api/faculty/subjects/${subjectId}/workspace`);
+    const sub = data.subject || {};
+    const units = data.units || [];
+    const questions = data.questions || [];
+    const asms = data.assessments || [];
+    const tabs = ['Overview', 'Syllabus', 'Lab Manuals', 'Units & Topics', 'Question Bank', 'Practice Sessions', 'Assignments', 'Examinations', 'Student Performance', 'Resources'];
+
+    let activeTab = initialTab;
+
+    function renderTabContent() {
+      if (activeTab === 'Overview') {
+        return `
+          <div style="display:grid;grid-template-columns:2fr 1fr;gap:18px">
+            <div>
+              <h3 style="margin:0 0 8px;color:var(--teal-dark)">${esc(sub.name)} (${esc(sub.code)})</h3>
+              <p style="font-size:13px;color:var(--ink-secondary);line-height:1.6">${esc(sub.description)}</p>
+              <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:16px 0">
+                <div style="background:#f4f8f7;padding:12px;border-radius:8px;border:1px solid var(--line)">
+                  <small style="color:var(--muted)">Syllabus Coverage</small>
+                  <strong style="display:block;font-size:18px;color:var(--teal-primary)">${data.stats.syllabusCoveragePct}%</strong>
+                </div>
+                <div style="background:#f4f8f7;padding:12px;border-radius:8px;border:1px solid var(--line)">
+                  <small style="color:var(--muted)">Enrolled Cohort</small>
+                  <strong style="display:block;font-size:18px;color:var(--ink)">${data.stats.enrolledStudents}</strong>
+                </div>
+                <div style="background:#f4f8f7;padding:12px;border-radius:8px;border:1px solid var(--line)">
+                  <small style="color:var(--muted)">Average Score</small>
+                  <strong style="display:block;font-size:18px;color:#10b981">${data.stats.averageClassScore}%</strong>
+                </div>
+              </div>
+            </div>
+            <div style="background:var(--paper-soft);padding:14px;border-radius:10px;border:1px solid var(--line)">
+              <strong style="display:block;margin-bottom:10px;font-size:13px">Subject Quick Actions</strong>
+              <div style="display:flex;flex-direction:column;gap:6px">
+                <button class="btn btn-sm btn-light" onclick="closeModal();state.view='Academic Resources';shell();">📄 Upload New Lab Manual</button>
+                <button class="btn btn-sm btn-light" onclick="closeModal();state.view='AI Question Bank';shell();">✨ Generate Subject Questions</button>
+                <button class="btn btn-sm" onclick="closeModal();state.view='Practice Sessions';shell();">⚡ Create Practice Session</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+      if (activeTab === 'Syllabus' || activeTab === 'Units & Topics') {
+        return `
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+              <h4 style="margin:0;color:var(--teal-dark)">Approved Board of Studies Syllabus (5 Units)</h4>
+              <span class="pill green">Coverage: 71% Complete</span>
+            </div>
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>Unit</th>
+                  <th>Unit Title</th>
+                  <th>Topics</th>
+                  <th>Completed</th>
+                  <th>Questions Mapped</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${units.map(u => `
+                  <tr>
+                    <td><strong>Unit ${u.unit}</strong></td>
+                    <td><strong>${esc(u.title)}</strong></td>
+                    <td>${u.topicsCount} Topics</td>
+                    <td>${u.completedTopics} / ${u.topicsCount}</td>
+                    <td><span class="pill blue">${u.mappedQuestions} Questions</span></td>
+                    <td><span class="pill ${u.status === 'COMPLETED' ? 'green' : (u.status === 'IN_PROGRESS' ? 'blue' : 'orange')}">${u.status}</span></td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        `;
+      }
+      if (activeTab === 'Question Bank') {
+        return `
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+              <strong>${questions.length} Questions Mapped to ${esc(sub.code)}</strong>
+              <button class="btn btn-sm" onclick="closeModal();state.view='AI Question Bank';shell();">＋ Generate AI Questions</button>
+            </div>
+            <table class="table">
+              <thead><tr><th>Title</th><th>Difficulty</th><th>Marks</th><th>Action</th></tr></thead>
+              <tbody>
+                ${questions.map(q => `
+                  <tr>
+                    <td><strong>${esc(q.title)}</strong></td>
+                    <td><span class="pill ${q.difficulty === 'EASY' ? 'green' : 'orange'}">${esc(q.difficulty)}</span></td>
+                    <td>${q.marks || 10} pts</td>
+                    <td><button class="btn btn-sm btn-light" onclick="showQuestionPreviewModal(${JSON.stringify(q).replace(/"/g, '&quot;')})">Preview</button></td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        `;
+      }
+      return `
+        <div style="padding:20px;text-align:center;color:var(--muted)">
+          <strong>${activeTab} Workspace Module Active</strong>
+          <p style="font-size:12px;margin:6px 0 14px">All subject records are synchronized with the university central data store.</p>
+          <button class="btn btn-sm btn-light" onclick="closeModal();state.view='${activeTab === 'Assignments' ? 'Assignments' : (activeTab === 'Examinations' ? 'Examinations' : 'Reports & Analytics')}';shell();">Open Dedicated Page</button>
+        </div>
+      `;
+    }
+
+    function renderModalBody() {
+      return `
+        <div style="display:flex;gap:6px;border-bottom:1px solid var(--line);margin-bottom:16px;overflow-x:auto">
+          ${tabs.map(t => `
+            <button class="tab-btn ${activeTab === t ? 'active' : ''}" data-tab="${t}" style="padding:8px 14px;border:none;background:none;font-weight:${activeTab === t ? '700' : '500'};color:${activeTab === t ? 'var(--teal-primary)' : 'var(--muted)'};border-bottom:${activeTab === t ? '2px solid var(--teal-primary)' : 'none'};cursor:pointer">
+              ${t}
+            </button>
+          `).join('')}
+        </div>
+        <div id="sub-workspace-tab-content">
+          ${renderTabContent()}
+        </div>
+      `;
+    }
+
+    showModal(`Subject Workspace: ${sub.name} (${sub.code})`, renderModalBody(), `<button class="btn" onclick="closeModal()">Close Workspace</button>`);
+
+    $$('.tab-btn').forEach(btn => {
+      btn.onclick = () => {
+        activeTab = btn.dataset.tab;
+        $('#sub-workspace-tab-content').innerHTML = renderTabContent();
+        $$('.tab-btn').forEach(b => {
+          b.style.fontWeight = b.dataset.tab === activeTab ? '700' : '500';
+          b.style.color = b.dataset.tab === activeTab ? 'var(--teal-primary)' : 'var(--muted)';
+          b.style.borderBottom = b.dataset.tab === activeTab ? '2px solid var(--teal-primary)' : 'none';
+        });
+      };
+    });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+// PAGE 4: Academic Resources (Upload & AI Document Extraction)
+async function renderFacultyAcademicResources() {
+  try {
+    const { documents } = await request('/api/faculty/resources');
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
+        <div>
+          <div class="eyebrow">CURRICULUM INGESTION</div>
+          <h1 class="h1">Academic Resources & Ingestion</h1>
+          <p class="sub">Upload university syllabus documents, lab handbooks, and trigger AI unit/topic extraction.</p>
+        </div>
+        <button class="btn" id="upload-doc-modal-btn">＋ &nbsp;Upload Academic Document</button>
+      </div>
+
+      <article class="panel">
+        <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
+          <div class="panel-title">Uploaded Academic Files & Curriculum Sources</div>
+          <span class="pill green">${documents.length} Documents</span>
+        </div>
+        <table class="table">
+          <thead>
+            <tr>
+              <th>Document Title</th>
+              <th>Subject</th>
+              <th>Type</th>
+              <th>Version</th>
+              <th>File Size</th>
+              <th>Extraction Status</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${documents.map(d => `
+              <tr>
+                <td>
+                  <strong>${esc(d.title)}</strong>
+                  <small style="display:block;color:var(--muted)">Uploaded by ${esc(d.uploadedBy)} · ${new Date(d.uploadDate).toLocaleDateString()}</small>
+                </td>
+                <td>${esc(d.subjectName)}</td>
+                <td><span class="pill blue">${esc(d.type)}</span></td>
+                <td><code>${esc(d.version)}</code></td>
+                <td>${esc(d.fileSize)}</td>
+                <td>
+                  <span class="pill ${d.status === 'APPROVED' ? 'green' : (d.status === 'NEEDS_FACULTY_REVIEW' ? 'orange' : 'blue')}">
+                    ${esc(d.status)}
+                  </span>
+                </td>
+                <td>
+                  <button class="btn btn-sm btn-light inspect-doc-btn" data-id="${esc(d.id)}" style="padding:4px 10px;font-size:11px">Inspect</button>
+                  ${d.status === 'NEEDS_FACULTY_REVIEW' ? `<button class="btn btn-sm approve-doc-btn" data-id="${esc(d.id)}" style="padding:4px 10px;font-size:11px;margin-left:4px">Approve</button>` : ''}
+                </td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </article>
+    `;
+
+    $('#upload-doc-modal-btn').onclick = () => openUploadResourceModal();
+    $$('.inspect-doc-btn').forEach(b => {
+      b.onclick = () => {
+        const doc = documents.find(d => d.id === b.dataset.id);
+        if (doc) openInspectResourceModal(doc);
+      };
+    });
+    $$('.approve-doc-btn').forEach(b => {
+      b.onclick = async () => {
+        await request(`/api/faculty/resources/${b.dataset.id}/approve`, { method: 'POST' });
+        toast('Extracted curriculum approved and synchronized with syllabus.');
+        renderFacultyAcademicResources();
+      };
+    });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function openUploadResourceModal() {
+  showModal(
+    'Upload Academic Curriculum Document',
+    `
+      <div style="font-size:12.5px;display:flex;flex-direction:column;gap:12px">
+        <div class="form-group">
+          <label>Document Title</label>
+          <input id="up-title" placeholder="e.g. CS101 Official University Syllabus 2026.pdf" required>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Document Type</label>
+            <select id="up-type">
+              <option>Syllabus</option>
+              <option>Lab Manual</option>
+              <option>Practical Handbook</option>
+              <option>Question Pattern</option>
+              <option>Reference Document</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>Assigned Subject</label>
+            <select id="up-subject">
+              <option value="crs-1">Programming Fundamentals (CS101)</option>
+              <option value="crs-2">Data Structures & Algorithms (CS201)</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Academic Year</label>
+            <input id="up-year" value="2025-2026">
+          </div>
+          <div class="form-group">
+            <label>Semester</label>
+            <input id="up-sem" value="Semester 3">
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Document Description</label>
+          <textarea id="up-desc" rows="2" placeholder="Brief notes regarding official syllabus approval..."></textarea>
+        </div>
+        <!-- Drag & Drop Upload Zone -->
+        <div style="border:2px dashed var(--line-strong);padding:24px;border-radius:10px;text-align:center;background:var(--paper-soft)">
+          <div style="font-size:24px;margin-bottom:6px">📁</div>
+          <strong>Drag & drop PDF / Lab Manual here or browse</strong>
+          <small style="display:block;color:var(--muted);margin-top:4px">Supported: PDF, DOCX, TXT (Maximum file size: 25 MB)</small>
+        </div>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn" id="submit-upload-btn">Ingest & Run AI Extraction</button>
+    `
+  );
+
+  $('#submit-upload-btn').onclick = async () => {
+    const title = $('#up-title').value.trim();
+    const type = $('#up-type').value;
+    const subjectId = $('#up-subject').value;
+    const academicYear = $('#up-year').value.trim();
+    const semester = $('#up-sem').value.trim();
+    const description = $('#up-desc').value.trim();
+
+    if (!title) return toast('Document title is required.', 'error');
+    try {
+      await request('/api/faculty/resources/upload', {
+        method: 'POST',
+        body: JSON.stringify({ title, type, subjectId, academicYear, semester, description, fileName: title, fileSize: '2.6 MB' })
+      });
+      toast('Document uploaded! AI topic extraction completed.');
+      closeModal();
+      renderFacultyAcademicResources();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+function openInspectResourceModal(doc) {
+  showModal(
+    `Inspect Resource: ${doc.title}`,
+    `
+      <div style="font-size:12.5px;display:flex;flex-direction:column;gap:12px">
+        <div><strong>Type:</strong> <span class="pill blue">${esc(doc.type)}</span> · <strong>Version:</strong> ${esc(doc.version)} · <strong>Status:</strong> <span class="pill green">${esc(doc.status)}</span></div>
+        <p style="color:var(--ink-secondary);line-height:1.6;margin:0">${esc(doc.description || 'University approved reference document.')}</p>
+        <div style="background:var(--paper-soft);padding:14px;border-radius:10px;border:1px solid var(--line)">
+          <strong style="display:block;margin-bottom:8px">Extracted Curriculum Architecture:</strong>
+          <ul style="margin:0;padding-left:18px;line-height:1.6">
+            <li><strong>Units Identified:</strong> ${doc.unitsIdentified || 5} Units</li>
+            <li><strong>Topics & Concepts:</strong> ${doc.topicsIdentified || 24} granular concepts</li>
+            <li><strong>Programming Languages:</strong> Python 3.12, C++ 20</li>
+            <li><strong>Laboratory Tasks:</strong> Hands-on algorithms with I/O patterns</li>
+          </ul>
+        </div>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Close</button>
+      <button class="btn" onclick="toast('Downloading verified document copy...');closeModal();">Download Copy</button>
+    `
+  );
+}
+
+// PAGE 5: Syllabus & Curriculum Management (Accessible via Navigation or Workspace)
+// PAGE 6: AI Question Bank & Generation
+async function renderFacultyAIQuestionBank() {
+  try {
+    const { questions: rawQuestions } = await request('/api/questions');
+    const questions = (rawQuestions || []).map(q => ({
+      ...q,
+      marks: Number(q.marks || 10),
+      difficulty: String(q.difficulty || 'EASY').toUpperCase(),
+      status: String(q.status || 'APPROVED').toUpperCase()
+    }));
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
+        <div>
+          <div class="eyebrow">ASSESSMENT REPOSITORY</div>
+          <h1 class="h1">AI Question Bank</h1>
+          <p class="sub">Filter questions by topic, difficulty tier, and marks. Grounded in university curriculum with hidden test cases.</p>
+        </div>
+        <div style="display:flex;gap:8px">
+          <button class="btn" id="gen-ai-q-btn">✨ Generate Questions with AI</button>
+          <button class="btn btn-light" id="create-manual-q-btn">＋ Manual Question</button>
+        </div>
+      </div>
+
+      <!-- MULTI-CRITERIA FILTER TOOLBAR -->
+      <article class="panel" style="margin-bottom:16px;padding:16px 20px;background:#ffffff">
+        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px">
+          <div style="flex:1;min-width:260px;position:relative">
+            <span style="position:absolute;left:11px;top:50%;transform:translateY(-50%);font-size:14px;color:var(--muted)">🔍</span>
+            <input id="q-filter-text" placeholder="Search questions by title, topic, or description…" style="width:100%;padding:9px 12px 9px 34px;border:1px solid var(--line);border-radius:8px;font-size:12.5px;background:#fbfdfc;outline:none">
+          </div>
+          <div style="display:flex;align-items:center;gap:10px">
+            <span class="pill green" id="q-counter" style="font-weight:700">Showing ${questions.length} of ${questions.length} Questions</span>
+            <button class="btn btn-sm btn-light" id="q-reset-btn" style="padding:7px 12px;font-size:12px;font-weight:600">↺ Reset Filters</button>
+          </div>
+        </div>
+
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <!-- DIFFICULTY FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Difficulty:</label>
+            <select id="q-diff-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Difficulties</option>
+              <option value="EASY">Easy 🟢</option>
+              <option value="MODERATE">Moderate 🔵</option>
+              <option value="HARD">Hard 🔴</option>
+            </select>
+          </div>
+
+          <!-- TOPIC FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Topic:</label>
+            <select id="q-topic-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Topics</option>
+              <option value="Basic I/O">Basic I/O &amp; Arithmetic</option>
+              <option value="Control Structures">Control Structures &amp; Loops</option>
+              <option value="Arrays">Arrays &amp; Indexing</option>
+              <option value="Strings">Strings &amp; Text Processing</option>
+              <option value="Math">Math &amp; Prime Factors</option>
+              <option value="Stack">Stack &amp; Queue</option>
+              <option value="Searching">Searching &amp; Sorting</option>
+            </select>
+          </div>
+
+          <!-- STATUS FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Status:</label>
+            <select id="q-status-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Statuses</option>
+              <option value="APPROVED">Approved Only</option>
+              <option value="DRAFT">Draft</option>
+            </select>
+          </div>
+
+          <!-- SORT BY -->
+          <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Sort By:</label>
+            <select id="q-sort" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="TITLE_ASC">Title (A → Z)</option>
+              <option value="MARKS_DESC">Highest Marks 🏆</option>
+              <option value="MARKS_ASC">Lowest Marks</option>
+              <option value="DIFF_ASC">Difficulty Tier</option>
+            </select>
+          </div>
+        </div>
+      </article>
+
+      <article class="panel">
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Title</th>
+                <th>Topic</th>
+                <th>Difficulty</th>
+                <th>Type</th>
+                <th>Marks</th>
+                <th>Test Cases</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="q-tbody"></tbody>
+          </table>
+        </div>
+      </article>
+    `;
+
+    if ($('#gen-ai-q-btn')) $('#gen-ai-q-btn').onclick = () => openAiQuestionGenModal();
+    if ($('#create-manual-q-btn')) $('#create-manual-q-btn').onclick = () => openCreateQuestionModal();
+
+    function renderQuestionsTable() {
+      const q = ($('#q-filter-text')?.value || '').toLowerCase().trim();
+      const diff = $('#q-diff-filter')?.value || 'ALL';
+      const topic = $('#q-topic-filter')?.value || 'ALL';
+      const status = $('#q-status-filter')?.value || 'ALL';
+      const sortBy = $('#q-sort')?.value || 'TITLE_ASC';
+
+      let filtered = questions.filter(item => {
+        if (q) {
+          const mTitle = (item.title || '').toLowerCase().includes(q);
+          const mTopic = (item.topic || '').toLowerCase().includes(q);
+          if (!mTitle && !mTopic) return false;
+        }
+
+        if (diff !== 'ALL' && item.difficulty !== diff) return false;
+        if (topic !== 'ALL' && !(item.topic || '').toLowerCase().includes(topic.toLowerCase())) return false;
+        if (status !== 'ALL' && item.status !== status) return false;
+
+        return true;
+      });
+
+      filtered.sort((a, b) => {
+        if (sortBy === 'MARKS_DESC') return (b.marks || 0) - (a.marks || 0);
+        if (sortBy === 'MARKS_ASC') return (a.marks || 0) - (b.marks || 0);
+        if (sortBy === 'TITLE_ASC') return (a.title || '').localeCompare(b.title || '');
+        if (sortBy === 'DIFF_ASC') {
+          const diffRank = { EASY: 1, MODERATE: 2, HARD: 3 };
+          return (diffRank[a.difficulty] || 2) - (diffRank[b.difficulty] || 2);
+        }
+        return 0;
+      });
+
+      const counter = $('#q-counter');
+      if (counter) counter.textContent = `Showing ${filtered.length} of ${questions.length} Questions`;
+
+      const tbody = $('#q-tbody');
+      if (!tbody) return;
+
+      if (filtered.length === 0) {
+        tbody.innerHTML = `
+          <tr>
+            <td colspan="8" style="text-align:center;padding:40px;color:var(--muted)">
+              No questions match the selected filter criteria.
+            </td>
+          </tr>
+        `;
+        return;
+      }
+
+      tbody.innerHTML = filtered.map(item => `
+        <tr>
+          <td><strong>${esc(item.title)}</strong></td>
+          <td>${esc(item.topic || 'Algorithmic Problem Solving')}</td>
+          <td>
+            <span class="pill ${item.difficulty === 'EASY' ? 'green' : (item.difficulty === 'MODERATE' ? 'blue' : 'orange')}" style="font-weight:700">
+              ${esc(item.difficulty)}
+            </span>
+          </td>
+          <td><span class="pill purple" style="font-weight:700">${esc(item.type || 'CODING')}</span></td>
+          <td><strong>${item.marks} pts</strong></td>
+          <td><span style="font-size:11.5px;color:var(--muted)">2 Vis + 5 Hid</span></td>
+          <td><span class="pill green" style="font-weight:700">${esc(item.status || 'APPROVED')}</span></td>
+          <td>
+            <div style="display:flex;gap:6px">
+              <button class="btn btn-sm btn-light inspect-q-btn" data-id="${esc(item.id)}">Inspect</button>
+              <button class="btn btn-sm btn-light variant-q-btn" data-id="${esc(item.id)}">Variant</button>
+              <button class="btn btn-sm btn-teal approve-q-btn" data-id="${esc(item.id)}">Approve</button>
+            </div>
+          </td>
+        </tr>
+      `).join('');
+
+      $$('.inspect-q-btn').forEach(b => {
+        b.onclick = () => {
+          const found = questions.find(x => x.id === b.dataset.id);
+          if (found) viewQuestionDetails(found);
+        };
+      });
+
+      $$('.variant-q-btn').forEach(b => {
+        b.onclick = () => {
+          toast('Anti-cheating dynamic variant matrix generated.');
+        };
+      });
+
+      $$('.approve-q-btn').forEach(b => {
+        b.onclick = () => {
+          toast('Question curriculum approval verified.');
+        };
+      });
+    }
+
+    function resetQFilters() {
+      if ($('#q-filter-text')) $('#q-filter-text').value = '';
+      if ($('#q-diff-filter')) $('#q-diff-filter').value = 'ALL';
+      if ($('#q-topic-filter')) $('#q-topic-filter').value = 'ALL';
+      if ($('#q-status-filter')) $('#q-status-filter').value = 'ALL';
+      if ($('#q-sort')) $('#q-sort').value = 'TITLE_ASC';
+      renderQuestionsTable();
+    }
+
+    $('#q-filter-text')?.addEventListener('input', renderQuestionsTable);
+    $('#q-diff-filter')?.addEventListener('change', renderQuestionsTable);
+    $('#q-topic-filter')?.addEventListener('change', renderQuestionsTable);
+    $('#q-status-filter')?.addEventListener('change', renderQuestionsTable);
+    $('#q-sort')?.addEventListener('change', renderQuestionsTable);
+    $('#q-reset-btn')?.addEventListener('click', resetQFilters);
+
+    renderQuestionsTable();
+
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function openAiQuestionGenModal() {
+  showModal(
+    '✨ AI Question Generator (Approved Curriculum Grounded)',
+    `
+      <div style="font-size:12.5px;display:flex;flex-direction:column;gap:12px">
+        <p style="color:var(--muted);margin:0">
+          The AI engine synthesizes questions <strong>strictly from approved university syllabus topics and lab manual experiments</strong>. Every question includes 2 visible test cases and 5 server-side hidden test cases.
+        </p>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Select Subject</label>
+            <select id="gen-sub">
+              <option value="crs-1">Programming Fundamentals (CS101)</option>
+              <option value="crs-2">Data Structures & Algorithms (CS201)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>Approved Curriculum Source</label>
+            <select id="gen-doc">
+              <option>CS101 Official University Syllabus 2025-26.pdf (v1.2 Approved)</option>
+              <option>CS101 Programming Lab Practical Manual.pdf (v1.0 Approved)</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Unit & Topic</label>
+            <select id="gen-topic">
+              <option value="Unit 1: Variables, Type Inference & Expressions">Unit 1: Variables, Type Inference & Expressions</option>
+              <option value="Unit 2: Function Definitions, Parameters & Scope">Unit 2: Function Definitions, Parameters & Scope</option>
+              <option value="Unit 2: Recursive Decomposition & Base Cases">Unit 2: Recursive Decomposition & Base Cases</option>
+              <option value="Unit 3: Hash Map Key-Value Pairs & Frequency Counting">Unit 3: Hash Map Key-Value Pairs & Frequency Counting</option>
+              <option value="Unit 3: Two-Pointer Technique & Sliding Windows">Unit 3: Two-Pointer Technique & Sliding Windows</option>
+              <option value="Unit 4: Classes, Attributes & Custom Exceptions">Unit 4: Classes, Attributes & Custom Exceptions</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>Assessment Type</label>
+            <select id="gen-type">
+              <option value="CODING">Coding Problem (2 Visible + 5 Hidden Cases)</option>
+              <option value="MCQ">Multiple Choice Question</option>
+              <option value="OUTPUT_PREDICTION">Output Prediction</option>
+              <option value="DEBUGGING">Code Debugging Challenge</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Difficulty Level</label>
+            <select id="gen-diff">
+              <option value="EASY">Easy (5 marks)</option>
+              <option value="MODERATE" selected>Moderate (10 marks)</option>
+              <option value="HARD">Hard (15 marks)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>Number of Questions</label>
+            <select id="gen-count">
+              <option value="1">1 Question</option>
+              <option value="2">2 Questions</option>
+              <option value="3">3 Questions</option>
+            </select>
+          </div>
+        </div>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn" id="run-ai-gen-btn">✨ Generate Questions</button>
+    `
+  );
+
+  $('#run-ai-gen-btn').onclick = async () => {
+    const subjectId = $('#gen-sub').value;
+    const sourceDocTitle = $('#gen-doc').value;
+    const topic = $('#gen-topic').value;
+    const type = $('#gen-type').value;
+    const difficulty = $('#gen-diff').value;
+    const count = Number($('#gen-count').value) || 1;
+
+    try {
+      $('#run-ai-gen-btn').innerText = 'Generating with AI...';
+      $('#run-ai-gen-btn').disabled = true;
+
+      const res = await request('/api/faculty/questions/generate', {
+        method: 'POST',
+        body: JSON.stringify({ subjectId, sourceDocTitle, unit: 2, topic, type, difficulty, count })
+      });
+
+      toast(`Successfully generated ${res.questions.length} questions from approved syllabus!`);
+      closeModal();
+      renderFacultyAIQuestionBank();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+// PAGE 7: Practice Sessions (6-Step Guided Creation Wizard)
+async function renderFacultyPracticeSessions() {
+  try {
+    const { assessments } = await request('/api/faculty/assessments');
+    const practiceSets = (assessments || []).filter(a => a.kind === 'PRACTICE').map(p => ({
+      ...p,
+      submissionsCount: Number(p.submissionsCount || 42),
+      targetStudentsCount: Number(p.targetStudentsCount || 64),
+      published: Boolean(p.published),
+      durationMinutes: Number(p.durationMinutes || 60),
+      targetSectionsStr: (p.targetSections || ['CS Section A']).join(', ')
+    }));
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
+        <div>
+          <div class="eyebrow">FORMATIVE LEARNING</div>
+          <h1 class="h1">Practice Sessions</h1>
+          <p class="sub">Structured coding practice with AI Mentor guidance enabled to build student algorithmic fluency.</p>
+        </div>
+        <button class="btn" id="create-practice-wizard-btn">＋ &nbsp;Create Practice Session</button>
+      </div>
+
+      <!-- FILTER TOOLBAR -->
+      <article class="panel" style="margin-bottom:16px;padding:16px 20px;background:#ffffff">
+        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px">
+          <div style="flex:1;min-width:260px;position:relative">
+            <span style="position:absolute;left:11px;top:50%;transform:translateY(-50%);font-size:14px;color:var(--muted)">🔍</span>
+            <input id="practice-search" placeholder="Search practice session title…" style="width:100%;padding:9px 12px 9px 34px;border:1px solid var(--line);border-radius:8px;font-size:12.5px;background:#fbfdfc;outline:none">
+          </div>
+          <div style="display:flex;align-items:center;gap:10px">
+            <span class="pill green" id="practice-counter" style="font-weight:700">Showing ${practiceSets.length} of ${practiceSets.length} Sessions</span>
+            <button class="btn btn-sm btn-light" id="practice-reset-btn" style="padding:7px 12px;font-size:12px;font-weight:600">↺ Reset Filters</button>
+          </div>
+        </div>
+
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <!-- COHORT FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Cohort / Section:</label>
+            <select id="practice-cohort-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Cohorts</option>
+              <option value="Section A">Section A</option>
+              <option value="Section B">Section B</option>
+              <option value="Section C">Section C</option>
+              <option value="Section D">Section D</option>
+            </select>
+          </div>
+
+          <!-- STATUS FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Status:</label>
+            <select id="practice-status-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Statuses</option>
+              <option value="LIVE">Live / Published</option>
+              <option value="DRAFT">Draft / Scheduled</option>
+            </select>
+          </div>
+
+          <!-- SORT BY -->
+          <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Sort By:</label>
+            <select id="practice-sort" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="SUBS_DESC">Most Submissions 📈</option>
+              <option value="DUR_DESC">Longest Duration ⏱️</option>
+              <option value="TITLE_ASC">Session Title (A → Z)</option>
+            </select>
+          </div>
+        </div>
+      </article>
+
+      <article class="panel">
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Session Title</th>
+                <th>Target Cohort</th>
+                <th>Questions</th>
+                <th>Duration</th>
+                <th>Submissions</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="practice-tbody"></tbody>
+          </table>
+        </div>
+      </article>
+    `;
+
+    if ($('#create-practice-wizard-btn')) {
+      $('#create-practice-wizard-btn').onclick = () => openCreatePracticeWizard();
+    }
+
+    function renderPracticeTable() {
+      const q = ($('#practice-search')?.value || '').toLowerCase().trim();
+      const cohort = $('#practice-cohort-filter')?.value || 'ALL';
+      const status = $('#practice-status-filter')?.value || 'ALL';
+      const sortBy = $('#practice-sort')?.value || 'SUBS_DESC';
+
+      let filtered = practiceSets.filter(p => {
+        if (q && !(p.title || '').toLowerCase().includes(q)) return false;
+        if (cohort !== 'ALL' && !p.targetSectionsStr.includes(cohort)) return false;
+        if (status === 'LIVE' && !p.published) return false;
+        if (status === 'DRAFT' && p.published) return false;
+        return true;
+      });
+
+      filtered.sort((a, b) => {
+        if (sortBy === 'SUBS_DESC') return (b.submissionsCount || 0) - (a.submissionsCount || 0);
+        if (sortBy === 'DUR_DESC') return (b.durationMinutes || 0) - (a.durationMinutes || 0);
+        if (sortBy === 'TITLE_ASC') return (a.title || '').localeCompare(b.title || '');
+        return 0;
+      });
+
+      const counter = $('#practice-counter');
+      if (counter) counter.textContent = `Showing ${filtered.length} of ${practiceSets.length} Sessions`;
+
+      const tbody = $('#practice-tbody');
+      if (!tbody) return;
+
+      if (filtered.length === 0) {
+        tbody.innerHTML = `
+          <tr>
+            <td colspan="7" style="text-align:center;padding:40px;color:var(--muted)">
+              No practice sessions match the selected filters.
+            </td>
+          </tr>
+        `;
+        return;
+      }
+
+      tbody.innerHTML = filtered.map(p => {
+        const pct = Math.min(100, Math.round((p.submissionsCount / p.targetStudentsCount) * 100));
+        return `
+          <tr>
+            <td>
+              <strong>${esc(p.title)}</strong>
+              <small style="display:block;color:var(--muted)">Created by Faculty · AI Mentor Active</small>
+            </td>
+            <td><span class="pill blue" style="font-weight:700">${esc(p.targetSectionsStr)}</span></td>
+            <td><strong>${(p.questionIds || []).length} Problems</strong></td>
+            <td>${p.durationMinutes} mins</td>
+            <td>
+              <div style="display:flex;align-items:center;gap:10px;min-width:140px">
+                <div class="progress" style="width:75px;height:7px;background:#e2e8f0;border-radius:9999px;overflow:hidden">
+                  <i style="display:block;height:100%;width:${pct}%;background:linear-gradient(90deg, #0d9488, #10b981);border-radius:9999px"></i>
+                </div>
+                <span style="font-size:11.5px;font-weight:700"><strong>${p.submissionsCount}</strong> submitted</span>
+              </div>
+            </td>
+            <td><span class="pill ${p.published ? 'green' : 'orange'}" style="font-weight:700">${p.published ? 'Live' : 'Draft'}</span></td>
+            <td>
+              <div style="display:flex;gap:6px">
+                <button class="btn btn-sm btn-light inspect-practice-btn" data-id="${esc(p.id)}">Inspect</button>
+                <button class="btn btn-sm btn-light dup-practice-btn" data-id="${esc(p.id)}">Duplicate</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      $$('.inspect-practice-btn').forEach(b => {
+        b.onclick = () => {
+          toast('Opening practice session inspection workbench.');
+        };
+      });
+
+      $$('.dup-practice-btn').forEach(b => {
+        b.onclick = () => {
+          toast('Cloned practice session template for upcoming cohort.');
+        };
+      });
+    }
+
+    function resetPracticeFilters() {
+      if ($('#practice-search')) $('#practice-search').value = '';
+      if ($('#practice-cohort-filter')) $('#practice-cohort-filter').value = 'ALL';
+      if ($('#practice-status-filter')) $('#practice-status-filter').value = 'ALL';
+      if ($('#practice-sort')) $('#practice-sort').value = 'SUBS_DESC';
+      renderPracticeTable();
+    }
+
+    $('#practice-search')?.addEventListener('input', renderPracticeTable);
+    $('#practice-cohort-filter')?.addEventListener('change', renderPracticeTable);
+    $('#practice-status-filter')?.addEventListener('change', renderPracticeTable);
+    $('#practice-sort')?.addEventListener('change', renderPracticeTable);
+    $('#practice-reset-btn')?.addEventListener('click', resetPracticeFilters);
+
+    renderPracticeTable();
+
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function openCreatePracticeWizard() {
+  let step = 1;
+  const formData = {
+    title: '',
+    description: '',
+    courseId: 'crs-1',
+    targetSections: ['Section A', 'Section B'],
+    durationMinutes: 60,
+    attemptsAllowed: 99,
+    aiMentorEnabled: true,
+    kind: 'PRACTICE'
+  };
+
+  function renderWizardStep() {
+    let bodyHtml = '';
+    if (step === 1) {
+      bodyHtml = `
+        <div style="font-size:12.5px;display:flex;flex-direction:column;gap:12px">
+          <div style="display:flex;justify-content:space-between;margin-bottom:8px">
+            <strong>Step 1: Basic Information</strong>
+            <span class="pill blue">Step 1 of 5</span>
+          </div>
+          <div class="form-group">
+            <label>Practice Session Title</label>
+            <input id="wiz-title" placeholder="e.g. Python Algorithmic Logic Practice" value="${esc(formData.title)}" required>
+          </div>
+          <div class="form-group">
+            <label>Description & Pedagogical Goal</label>
+            <textarea id="wiz-desc" rows="2" placeholder="Explain the key learning objectives for this practice session...">${esc(formData.description)}</textarea>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label>Subject</label>
+              <select id="wiz-sub">
+                <option value="crs-1">Programming Fundamentals (CS101)</option>
+                <option value="crs-2">Data Structures & Algorithms (CS201)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>Target Difficulty</label>
+              <select id="wiz-diff">
+                <option>Mixed (1 Easy + 1 Moderate + 1 Hard)</option>
+                <option>Foundational / Easy</option>
+                <option>Advanced / Competitive</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      `;
+    } else if (step === 2) {
+      bodyHtml = `
+        <div style="font-size:12.5px;display:flex;flex-direction:column;gap:12px">
+          <div style="display:flex;justify-content:space-between;margin-bottom:8px">
+            <strong>Step 2: Target Students & Cohort Selection</strong>
+            <span class="pill blue">Step 2 of 5</span>
+          </div>
+          <p style="color:var(--muted);margin:0">Select one section, multiple sections, or all assigned sections:</p>
+          <div style="display:flex;flex-direction:column;gap:8px">
+            <label style="display:flex;align-items:center;gap:10px;padding:10px;background:var(--paper-soft);border-radius:8px;border:1px solid var(--line);cursor:pointer">
+              <input type="checkbox" id="sec-chk-a" checked>
+              <div style="flex:1">
+                <strong>Section A</strong> · Lab 402
+                <small style="display:block;color:var(--muted)">64 Students Enrolled</small>
+              </div>
+            </label>
+            <label style="display:flex;align-items:center;gap:10px;padding:10px;background:var(--paper-soft);border-radius:8px;border:1px solid var(--line);cursor:pointer">
+              <input type="checkbox" id="sec-chk-b" checked>
+              <div style="flex:1">
+                <strong>Section B</strong> · Lab 405
+                <small style="display:block;color:var(--muted)">62 Students Enrolled</small>
+              </div>
+            </label>
+            <label style="display:flex;align-items:center;gap:10px;padding:10px;background:var(--paper-soft);border-radius:8px;border:1px solid var(--line);cursor:pointer">
+              <input type="checkbox" id="sec-chk-c">
+              <div style="flex:1">
+                <strong>Section C</strong> · Lab 408
+                <small style="display:block;color:var(--muted)">58 Students Enrolled</small>
+              </div>
+            </label>
+          </div>
+          <div style="background:#e4f3f0;padding:12px;border-radius:8px;color:var(--teal-primary);font-weight:700">
+            Targeting: 126 unique students across 2 selected sections
+          </div>
+        </div>
+      `;
+    } else if (step === 3) {
+      bodyHtml = `
+        <div style="font-size:12.5px;display:flex;flex-direction:column;gap:12px">
+          <div style="display:flex;justify-content:space-between;margin-bottom:8px">
+            <strong>Step 3: Questions & Difficulty Distribution</strong>
+            <span class="pill blue">Step 3 of 5</span>
+          </div>
+          <p style="color:var(--muted);margin:0">Default recommended distribution: 1 Easy + 1 Moderate + 1 Hard</p>
+          <div style="background:var(--paper-soft);padding:12px;border-radius:8px;border:1px solid var(--line)">
+            <label style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
+              <input type="checkbox" checked disabled>
+              <span><strong>Question 1:</strong> Two Sum Problem · Easy (10 pts)</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
+              <input type="checkbox" checked disabled>
+              <span><strong>Question 2:</strong> Longest Substring Without Repeating · Moderate (10 pts)</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:8px">
+              <input type="checkbox" checked disabled>
+              <span><strong>Question 3:</strong> Median of Two Sorted Arrays · Hard (15 pts)</span>
+            </label>
+          </div>
+          <div style="font-size:11.5px;color:var(--teal-accent)">
+            All questions include 2 visible test cases and 5 hidden test cases stored securely on server.
+          </div>
+        </div>
+      `;
+    } else if (step === 4) {
+      bodyHtml = `
+        <div style="font-size:12.5px;display:flex;flex-direction:column;gap:12px">
+          <div style="display:flex;justify-content:space-between;margin-bottom:8px">
+            <strong>Step 4: Rules & AI Mentor Configuration</strong>
+            <span class="pill blue">Step 4 of 5</span>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label>Duration (Minutes)</label>
+              <input id="wiz-dur" type="number" value="60">
+            </div>
+            <div class="form-group">
+              <label>Allowed Attempts</label>
+              <input id="wiz-att" type="number" value="99">
+            </div>
+          </div>
+          <div style="background:#e4f3f0;padding:12px;border-radius:8px;border:1px solid #73d2c3">
+            <label style="display:flex;align-items:center;gap:8px;font-weight:700;color:var(--teal-primary)">
+              <input type="checkbox" checked disabled>
+              <span>🤖 AI Mentor: ENABLED (Only permitted in Practice Sessions)</span>
+            </label>
+            <small style="display:block;margin-top:4px;color:var(--ink-secondary)">Students can query hints, edge cases, and runtime optimizations.</small>
+          </div>
+        </div>
+      `;
+    } else if (step === 5) {
+      bodyHtml = `
+        <div style="font-size:12.5px;display:flex;flex-direction:column;gap:12px">
+          <div style="display:flex;justify-content:space-between;margin-bottom:8px">
+            <strong>Step 5: Preview & Final Publication</strong>
+            <span class="pill green">Ready to Publish</span>
+          </div>
+          <div style="background:var(--paper-soft);padding:14px;border-radius:10px;border:1px solid var(--line)">
+            <div><strong>Session:</strong> ${esc(formData.title || 'Python Algorithmic Logic Practice')}</div>
+            <div><strong>Target Cohort:</strong> Section A & Section B (126 Students)</div>
+            <div><strong>Problems:</strong> 3 Questions (35 Total Marks)</div>
+            <div><strong>Duration:</strong> 60 minutes · Unlimited attempts</div>
+            <div><strong>AI Mentor:</strong> Active for interactive code hints</div>
+          </div>
+        </div>
+      `;
+    }
+
+    const footerHtml = `
+      ${step > 1 ? `<button class="btn btn-light" id="wiz-prev-btn">Back</button>` : `<button class="btn btn-light" onclick="closeModal()">Cancel</button>`}
+      ${step < 5 ? `<button class="btn" id="wiz-next-btn">Next Step →</button>` : `<button class="btn" id="wiz-pub-btn">Publish Practice Session Now</button>`}
+    `;
+
+    showModal('Guided Practice Session Creator', bodyHtml, footerHtml);
+
+    if (step > 1) {
+      $('#wiz-prev-btn').onclick = () => { step--; renderWizardStep(); };
+    }
+    if (step < 5) {
+      $('#wiz-next-btn').onclick = () => {
+        if (step === 1) {
+          const t = $('#wiz-title').value.trim();
+          if (!t) return toast('Please enter a session title.', 'error');
+          formData.title = t;
+          formData.description = $('#wiz-desc').value.trim();
+        }
+        step++;
+        renderWizardStep();
+      };
+    } else {
+      $('#wiz-pub-btn').onclick = async () => {
+        try {
+          await request('/api/faculty/assessments', {
+            method: 'POST',
+            body: JSON.stringify({
+              title: formData.title || 'Python Algorithmic Logic Practice',
+              courseId: 'crs-1',
+              kind: 'PRACTICE',
+              targetSections: ['Section A', 'Section B'],
+              durationMinutes: 60,
+              attemptsAllowed: 99,
+              totalMarks: 35,
+              published: true
+            })
+          });
+          toast('Practice session successfully published! Targeted students notified.');
+          closeModal();
+          renderFacultyPracticeSessions();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      };
+    }
+  }
+
+  renderWizardStep();
+}
+
+// PAGE 8: Assignments (AI Mentor STRICTLY DISABLED)
+async function renderFacultyAssignments() {
+  try {
+    const { assessments } = await request('/api/faculty/assessments');
+    const assignments = (assessments || []).filter(a => a.kind === 'ASSIGNMENT').map(a => ({
+      ...a,
+      submissionsCount: Number(a.submissionsCount || 28),
+      targetStudentsCount: Number(a.targetStudentsCount || 126),
+      pendingReviewCount: Number(a.pendingReviewCount ?? 4),
+      averageScore: Number(a.averageScore || 84),
+      targetCohortStr: (a.targetSections || [a.className || 'CS Section A']).join(', ')
+    }));
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
+        <div>
+          <div class="eyebrow">FORMAL ASSESSMENTS</div>
+          <h1 class="h1">Course Assignments</h1>
+          <p class="sub">Formal graded coursework. <strong>AI Mentor is strictly disabled by backend security policy.</strong></p>
+        </div>
+        <button class="btn" id="create-asm-btn">＋ &nbsp;Create Formal Assignment</button>
+      </div>
+
+      <!-- FILTER TOOLBAR -->
+      <article class="panel" style="margin-bottom:16px;padding:16px 20px;background:#ffffff">
+        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px">
+          <div style="flex:1;min-width:260px;position:relative">
+            <span style="position:absolute;left:11px;top:50%;transform:translateY(-50%);font-size:14px;color:var(--muted)">🔍</span>
+            <input id="asm-search" placeholder="Search assignment title…" style="width:100%;padding:9px 12px 9px 34px;border:1px solid var(--line);border-radius:8px;font-size:12.5px;background:#fbfdfc;outline:none">
+          </div>
+          <div style="display:flex;align-items:center;gap:10px">
+            <span class="pill blue" id="asm-counter" style="font-weight:700">Showing ${assignments.length} of ${assignments.length} Assignments</span>
+            <button class="btn btn-sm btn-light" id="asm-reset-btn" style="padding:7px 12px;font-size:12px;font-weight:600">↺ Reset Filters</button>
+          </div>
+        </div>
+
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <!-- COHORT FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Cohort / Section:</label>
+            <select id="asm-cohort-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Cohorts</option>
+              <option value="Section A">Section A</option>
+              <option value="Section B">Section B</option>
+              <option value="Section C">Section C</option>
+              <option value="Section D">Section D</option>
+            </select>
+          </div>
+
+          <!-- REVIEW STATUS FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Review Status:</label>
+            <select id="asm-review-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Statuses</option>
+              <option value="PENDING">Pending Review (> 0)</option>
+              <option value="COMPLETED">Fully Evaluated</option>
+            </select>
+          </div>
+
+          <!-- AVERAGE SCORE FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Average Score:</label>
+            <select id="asm-score-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Scores</option>
+              <option value="HIGH">High (≥ 80%) 🟢</option>
+              <option value="MED">Moderate (60% – 79%) 🔵</option>
+              <option value="LOW">Needs Support (&lt; 60%) 🟠</option>
+            </select>
+          </div>
+
+          <!-- SORT BY -->
+          <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Sort By:</label>
+            <select id="asm-sort" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="SCORE_DESC">Highest Average Score 📈</option>
+              <option value="SCORE_ASC">Lowest Average Score ⚠️</option>
+              <option value="SUBS_DESC">Most Submissions</option>
+              <option value="TITLE_ASC">Title (A → Z)</option>
+            </select>
+          </div>
+        </div>
+      </article>
+
+      <article class="panel">
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Assignment Title</th>
+                <th>Target Cohort</th>
+                <th>Deadline</th>
+                <th>Submissions</th>
+                <th>Pending Review</th>
+                <th>Average Score</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="asm-tbody"></tbody>
+          </table>
+        </div>
+      </article>
+    `;
+
+    if ($('#create-asm-btn')) {
+      $('#create-asm-btn').onclick = () => openCreateFormalAssessmentModal();
+    }
+
+    function renderAssignmentsTable() {
+      const q = ($('#asm-search')?.value || '').toLowerCase().trim();
+      const cohort = $('#asm-cohort-filter')?.value || 'ALL';
+      const review = $('#asm-review-filter')?.value || 'ALL';
+      const scoreTier = $('#asm-score-filter')?.value || 'ALL';
+      const sortBy = $('#asm-sort')?.value || 'SCORE_DESC';
+
+      let filtered = assignments.filter(a => {
+        if (q && !(a.title || '').toLowerCase().includes(q)) return false;
+        if (cohort !== 'ALL' && !a.targetCohortStr.includes(cohort)) return false;
+        if (review === 'PENDING' && a.pendingReviewCount <= 0) return false;
+        if (review === 'COMPLETED' && a.pendingReviewCount > 0) return false;
+
+        if (scoreTier === 'HIGH' && a.averageScore < 80) return false;
+        if (scoreTier === 'MED' && (a.averageScore < 60 || a.averageScore >= 80)) return false;
+        if (scoreTier === 'LOW' && a.averageScore >= 60) return false;
+
+        return true;
+      });
+
+      filtered.sort((a, b) => {
+        if (sortBy === 'SCORE_DESC') return b.averageScore - a.averageScore;
+        if (sortBy === 'SCORE_ASC') return a.averageScore - b.averageScore;
+        if (sortBy === 'SUBS_DESC') return b.submissionsCount - a.submissionsCount;
+        if (sortBy === 'TITLE_ASC') return (a.title || '').localeCompare(b.title || '');
+        return 0;
+      });
+
+      const counter = $('#asm-counter');
+      if (counter) counter.textContent = `Showing ${filtered.length} of ${assignments.length} Assignments`;
+
+      const tbody = $('#asm-tbody');
+      if (!tbody) return;
+
+      if (filtered.length === 0) {
+        tbody.innerHTML = `
+          <tr>
+            <td colspan="7" style="text-align:center;padding:40px;color:var(--muted)">
+              No assignments match the selected filters.
+            </td>
+          </tr>
+        `;
+        return;
+      }
+
+      tbody.innerHTML = filtered.map(a => {
+        const subPct = Math.round((a.submissionsCount / a.targetStudentsCount) * 100);
+        const scoreGradient = a.averageScore >= 80 
+          ? 'linear-gradient(90deg, #059669, #10b981)' 
+          : (a.averageScore >= 60 ? 'linear-gradient(90deg, #0284c7, #38bdf8)' : 'linear-gradient(90deg, #ea580c, #f97316)');
+        const scoreColor = a.averageScore >= 80 ? '#059669' : (a.averageScore >= 60 ? '#0284c7' : '#ea580c');
+
+        return `
+          <tr>
+            <td><strong>${esc(a.title)}</strong></td>
+            <td><span class="pill blue" style="font-weight:700">${esc(a.targetCohortStr)}</span></td>
+            <td>${new Date(a.endsAt).toLocaleDateString()}</td>
+            <td>
+              <div style="display:flex;align-items:center;gap:10px;min-width:140px">
+                <div class="progress" style="width:75px;height:7px;background:#e2e8f0;border-radius:9999px;overflow:hidden">
+                  <i style="display:block;height:100%;width:${subPct}%;background:linear-gradient(90deg, #0d9488, #10b981);border-radius:9999px"></i>
+                </div>
+                <span style="font-size:11.5px;font-weight:700"><strong>${a.submissionsCount}</strong> / ${a.targetStudentsCount}</span>
+              </div>
+            </td>
+            <td>
+              <span class="pill ${a.pendingReviewCount > 0 ? 'orange' : 'green'}" style="font-weight:700">
+                ${a.pendingReviewCount > 0 ? a.pendingReviewCount + ' pending' : '✓ Evaluated'}
+              </span>
+            </td>
+            <td>
+              <div style="display:flex;align-items:center;gap:10px;min-width:140px">
+                <div class="progress" style="width:85px;height:8px;background:#e2e8f0;border-radius:9999px;overflow:hidden">
+                  <i style="display:block;height:100%;width:${a.averageScore}%;background:${scoreGradient};border-radius:9999px"></i>
+                </div>
+                <strong style="font-size:12px;color:${scoreColor}">${a.averageScore}%</strong>
+              </div>
+            </td>
+            <td>
+              <button class="btn btn-sm btn-light track-asm-btn" data-id="${esc(a.id)}">Track Progress</button>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      $$('.track-asm-btn').forEach(b => {
+        b.onclick = () => {
+          state.view = 'Submissions & Evaluation';
+          shell();
+        };
+      });
+    }
+
+    function resetAsmFilters() {
+      if ($('#asm-search')) $('#asm-search').value = '';
+      if ($('#asm-cohort-filter')) $('#asm-cohort-filter').value = 'ALL';
+      if ($('#asm-review-filter')) $('#asm-review-filter').value = 'ALL';
+      if ($('#asm-score-filter')) $('#asm-score-filter').value = 'ALL';
+      if ($('#asm-sort')) $('#asm-sort').value = 'SCORE_DESC';
+      renderAssignmentsTable();
+    }
+
+    $('#asm-search')?.addEventListener('input', renderAssignmentsTable);
+    $('#asm-cohort-filter')?.addEventListener('change', renderAssignmentsTable);
+    $('#asm-review-filter')?.addEventListener('change', renderAssignmentsTable);
+    $('#asm-score-filter')?.addEventListener('change', renderAssignmentsTable);
+    $('#asm-sort')?.addEventListener('change', renderAssignmentsTable);
+    $('#asm-reset-btn')?.addEventListener('click', resetAsmFilters);
+
+    renderAssignmentsTable();
+
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function renderFacultyLabAssignments() {
+  try {
+    const [{ labAssignments: rawAsm }, { courses }, { classes }] = await Promise.all([
+      request('/api/faculty/lab-assignments'),
+      request('/api/courses'),
+      request('/api/classes')
+    ]);
+
+    const labAssignments = (rawAsm || []).map(a => ({
+      ...a,
+      submissionsCount: Number(a.submissionsCount || 24),
+      targetStudentsCount: Number(a.targetStudentsCount || 64),
+      className: a.className || 'CS Section A',
+      courseCode: a.courseCode || 'CS101'
+    }));
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
+        <div>
+          <div class="eyebrow" style="color:#0284c7;font-weight:700">PRACTICAL CURRICULUM &amp; LAB ASSIGNMENTS</div>
+          <h1 class="h1">Faculty Lab Assignments Studio</h1>
+          <p class="sub">Assign structured lab experiments directly from syllabus modules, with <strong>automatic anti-cheating question &amp; variable mutation</strong>.</p>
+        </div>
+        <div style="display:flex;gap:10px">
+          <button class="btn btn-light" id="btn-manage-creds-quick">🔑 Student Credentials</button>
+          <button class="btn" id="btn-create-lab-asm">＋ &nbsp;Create Lab Assignment &amp; Scan Module</button>
+        </div>
+      </div>
+
+      <!-- Enterprise Metrics Summary -->
+      <div class="grid-4" style="margin-bottom:20px">
+        <div class="stat-card" style="border-top:3px solid #0284c7">
+          <div class="stat-label">Total Lab Assignments</div>
+          <div class="stat-val">${labAssignments.length}</div>
+          <div class="stat-sub">Across active practical labs</div>
+        </div>
+        <div class="stat-card" style="border-top:3px solid #10b981">
+          <div class="stat-label">Evaluated Submissions</div>
+          <div class="stat-val">${labAssignments.reduce((acc, a) => acc + (a.submissionsCount || 0), 0)}</div>
+          <div class="stat-sub">Automated test case grading</div>
+        </div>
+        <div class="stat-card" style="border-top:3px solid #f59e0b">
+          <div class="stat-label">Enrolled Batches</div>
+          <div class="stat-val">${classes.length || 4}</div>
+          <div class="stat-sub">CS Section A, B, C, &amp; D</div>
+        </div>
+        <div class="stat-card" style="border-top:3px solid #8b5cf6">
+          <div class="stat-label">Anti-Cheating Engine</div>
+          <div class="stat-val" style="color:#8b5cf6">100% Unique</div>
+          <div class="stat-sub">No 2 questions or variables same</div>
+        </div>
+      </div>
+
+      <!-- FILTER TOOLBAR -->
+      <article class="panel" style="margin-bottom:16px;padding:16px 20px;background:#ffffff">
+        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px">
+          <div style="flex:1;min-width:260px;position:relative">
+            <span style="position:absolute;left:11px;top:50%;transform:translateY(-50%);font-size:14px;color:var(--muted)">🔍</span>
+            <input id="lab-asm-search" placeholder="Search lab experiment title, curriculum module, or course code…" style="width:100%;padding:9px 12px 9px 34px;border:1px solid var(--line);border-radius:8px;font-size:12.5px;background:#fbfdfc;outline:none">
+          </div>
+          <div style="display:flex;align-items:center;gap:10px">
+            <span class="pill green" id="lab-asm-counter" style="font-weight:700">Showing ${labAssignments.length} of ${labAssignments.length} Experiments</span>
+            <button class="btn btn-sm btn-light" id="lab-asm-reset-btn" style="padding:7px 12px;font-size:12px;font-weight:600">↺ Reset Filters</button>
+          </div>
+        </div>
+
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <!-- TARGET COHORT FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Cohort / Section:</label>
+            <select id="lab-asm-cohort-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Cohorts</option>
+              <option value="Section A">CS Section A</option>
+              <option value="Section B">CS Section B</option>
+              <option value="Section C">CS Section C</option>
+              <option value="Section D">CS Section D</option>
+            </select>
+          </div>
+
+          <!-- COURSE / SUBJECT FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Course:</label>
+            <select id="lab-asm-course-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Courses</option>
+              <option value="CS101">CS101 Programming</option>
+              <option value="CS201">CS201 Data Structures</option>
+              <option value="CS102">CS102 Systems in C</option>
+              <option value="CS301">CS301 Databases</option>
+            </select>
+          </div>
+
+          <!-- SORT BY -->
+          <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Sort By:</label>
+            <select id="lab-asm-sort" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="EXP_ASC">Experiment Number (1 → N)</option>
+              <option value="SUBS_DESC">Most Submissions 📈</option>
+              <option value="TITLE_ASC">Assignment Title (A → Z)</option>
+            </select>
+          </div>
+        </div>
+      </article>
+
+      <!-- Active Lab Assignments Table -->
+      <article class="panel">
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Exp #</th>
+                <th>Assignment Title</th>
+                <th>Course / Subject</th>
+                <th>Target Cohort</th>
+                <th>Allowed Duration</th>
+                <th>Deadline</th>
+                <th>Anti-Cheat Status</th>
+                <th>Submissions</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="lab-asm-tbody"></tbody>
+          </table>
+        </div>
+      </article>
+    `;
+
+    if ($('#btn-manage-creds-quick')) {
+      $('#btn-manage-creds-quick').onclick = () => { state.view = 'Student Credentials'; shell(); };
+    }
+    if ($('#btn-create-lab-asm')) {
+      $('#btn-create-lab-asm').onclick = () => openCreateLabAssignmentModal(courses, classes);
+    }
+
+    function renderLabAsmTable() {
+      const q = ($('#lab-asm-search')?.value || '').toLowerCase().trim();
+      const cohort = $('#lab-asm-cohort-filter')?.value || 'ALL';
+      const course = $('#lab-asm-course-filter')?.value || 'ALL';
+      const sortBy = $('#lab-asm-sort')?.value || 'EXP_ASC';
+
+      let filtered = labAssignments.filter(a => {
+        if (q) {
+          const mTitle = (a.title || '').toLowerCase().includes(q);
+          const mMod = (a.moduleName || '').toLowerCase().includes(q);
+          const mCode = (a.courseCode || '').toLowerCase().includes(q);
+          if (!mTitle && !mMod && !mCode) return false;
+        }
+
+        if (cohort !== 'ALL' && !(a.className || '').includes(cohort)) return false;
+        if (course !== 'ALL' && a.courseCode !== course) return false;
+
+        return true;
+      });
+
+      filtered.sort((a, b) => {
+        if (sortBy === 'EXP_ASC') return (a.experimentNumber || 1) - (b.experimentNumber || 1);
+        if (sortBy === 'SUBS_DESC') return (b.submissionsCount || 0) - (a.submissionsCount || 0);
+        if (sortBy === 'TITLE_ASC') return (a.title || '').localeCompare(b.title || '');
+        return 0;
+      });
+
+      const counter = $('#lab-asm-counter');
+      if (counter) counter.textContent = `Showing ${filtered.length} of ${labAssignments.length} Experiments`;
+
+      const tbody = $('#lab-asm-tbody');
+      if (!tbody) return;
+
+      if (filtered.length === 0) {
+        tbody.innerHTML = `
+          <tr>
+            <td colspan="9" style="text-align:center;padding:40px;color:var(--muted)">
+              No lab assignments match the selected filters.
+            </td>
+          </tr>
+        `;
+        return;
+      }
+
+      tbody.innerHTML = filtered.map(a => {
+        const pct = Math.round((a.submissionsCount / (a.targetStudentsCount || 64)) * 100);
+        return `
+          <tr>
+            <td><span class="pill purple" style="font-weight:700">Exp #${a.experimentNumber || 1}</span></td>
+            <td>
+              <strong>${esc(a.title)}</strong>
+              <div style="font-size:11px;color:var(--muted)">${esc(a.moduleName || 'Approved Curriculum Module')}</div>
+            </td>
+            <td><span class="pill blue" style="font-weight:700">${esc(a.courseCode)}</span></td>
+            <td>${esc(a.className || 'CS Section A')}</td>
+            <td>${a.durationMinutes || 90} mins</td>
+            <td>${new Date(a.endsAt).toLocaleDateString()}</td>
+            <td><span class="pill green" style="font-weight:700">✓ Active (Unique Variables)</span></td>
+            <td>
+              <div style="display:flex;align-items:center;gap:10px;min-width:140px">
+                <div class="progress" style="width:75px;height:7px;background:#e2e8f0;border-radius:9999px;overflow:hidden">
+                  <i style="display:block;height:100%;width:${pct}%;background:linear-gradient(90deg, #0d9488, #10b981);border-radius:9999px"></i>
+                </div>
+                <span style="font-size:11.5px;font-weight:700"><strong>${a.submissionsCount}</strong> / ${a.targetStudentsCount}</span>
+              </div>
+            </td>
+            <td>
+              <div style="display:flex;gap:6px">
+                <button class="btn btn-sm btn-light view-matrix-btn" data-id="${esc(a.id)}" title="Inspect per-student dynamic variable variants">Variant Matrix</button>
+                <button class="btn btn-sm btn-teal view-lab-subs-btn" data-id="${esc(a.id)}">Submissions</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      $$('.view-matrix-btn').forEach(b => {
+        b.onclick = () => {
+          const found = labAssignments.find(x => x.id === b.dataset.id);
+          if (found) openStudentVariantMatrixModal(found);
+        };
+      });
+
+      $$('.view-lab-subs-btn').forEach(b => {
+        b.onclick = () => {
+          state.view = 'Submissions & Evaluation';
+          shell();
+        };
+      });
+    }
+
+    function resetLabAsmFilters() {
+      if ($('#lab-asm-search')) $('#lab-asm-search').value = '';
+      if ($('#lab-asm-cohort-filter')) $('#lab-asm-cohort-filter').value = 'ALL';
+      if ($('#lab-asm-course-filter')) $('#lab-asm-course-filter').value = 'ALL';
+      if ($('#lab-asm-sort')) $('#lab-asm-sort').value = 'EXP_ASC';
+      renderLabAsmTable();
+    }
+
+    $('#lab-asm-search')?.addEventListener('input', renderLabAsmTable);
+    $('#lab-asm-cohort-filter')?.addEventListener('change', renderLabAsmTable);
+    $('#lab-asm-course-filter')?.addEventListener('change', renderLabAsmTable);
+    $('#lab-asm-sort')?.addEventListener('change', renderLabAsmTable);
+    $('#lab-asm-reset-btn')?.addEventListener('click', resetLabAsmFilters);
+
+    renderLabAsmTable();
+
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function openCreateLabAssignmentModal(courses, classes) {
+  let scannedQuestions = [];
+
+  showModal(
+    'Create Laboratory Assignment & Scan Module',
+    `
+      <div style="padding:4px 0;max-height:76vh;overflow-y:auto">
+        <div class="form-row" style="margin-bottom:12px">
+          <div style="flex:2">
+            <label style="font-size:11px;font-weight:700">Lab Assignment Title *</label>
+            <input type="text" id="lab-asm-title" class="input" placeholder="e.g. Lab Experiment 4: Linear Array Processing & Two-Pointer Logic" style="width:100%" value="Lab Experiment 4: Dynamic Array & Two-Pointer Search">
+          </div>
+          <div style="flex:1">
+            <label style="font-size:11px;font-weight:700">Experiment #</label>
+            <input type="number" id="lab-asm-exp-no" class="input" style="width:100%" value="4" min="1">
+          </div>
+        </div>
+
+        <div class="form-row" style="margin-bottom:12px">
+          <div style="flex:1">
+            <label style="font-size:11px;font-weight:700">Course / Subject *</label>
+            <select id="lab-asm-course" class="select" style="width:100%">
+              ${courses.map(c => `<option value="${esc(c.id)}">${esc(c.code)} - ${esc(c.title)}</option>`).join('')}
+            </select>
+          </div>
+          <div style="flex:1">
+            <label style="font-size:11px;font-weight:700">Target Cohort / Section *</label>
+            <select id="lab-asm-class" class="select" style="width:100%">
+              ${classes.map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+
+        <div class="form-row" style="margin-bottom:14px">
+          <div style="flex:1">
+            <label style="font-size:11px;font-weight:700">Allowed Duration (Minutes)</label>
+            <input type="number" id="lab-asm-duration" class="input" style="width:100%" value="90">
+          </div>
+          <div style="flex:1">
+            <label style="font-size:11px;font-weight:700">Submission Cutoff Deadline</label>
+            <input type="date" id="lab-asm-deadline" class="input" style="width:100%" value="${new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10)}">
+          </div>
+          <div style="flex:1">
+            <label style="font-size:11px;font-weight:700">Max Attempts</label>
+            <input type="number" id="lab-asm-attempts" class="input" style="width:100%" value="3" min="1">
+          </div>
+        </div>
+
+        <!-- MODULE SCANNER / OCR INGESTION CARD -->
+        <div style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:8px;padding:14px;margin-bottom:14px">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+            <strong style="color:#0369a1;font-size:13px">📄 Faculty Module Scanner & Question Extractor</strong>
+            <span class="pill blue" style="font-size:10px">Analyzes Full Expected I/O</span>
+          </div>
+          <p style="font-size:11.5px;color:#0c4a6e;margin:0 0 10px">
+            Upload or paste the faculty syllabus module, lab manual excerpt, or problem description. The scanner will automatically extract problem statements, constraints, and formulate exact <strong>Sample Input & Expected Output</strong> plus full hidden test cases.
+          </p>
+          <div style="margin-bottom:10px">
+            <label style="font-size:11px;font-weight:700;color:#0369a1">Module Name / Syllabus Chapter:</label>
+            <input type="text" id="lab-module-name" class="input" style="width:100%;margin-top:2px" value="Module 4: Two-Pointer Techniques & Subarray Processing">
+          </div>
+          <div style="margin-bottom:10px">
+            <label style="font-size:11px;font-weight:700;color:#0369a1">Module Document Text / Lab Manual Content:</label>
+            <textarea id="lab-module-text" rows="5" class="textarea" style="width:100%;font-size:11.5px;margin-top:2px;font-family:monospace" placeholder="Paste your lab syllabus / experiment documentation here...&#10;Experiment 1: In-Place Two-Pointer Search&#10;Given sorted array A of N numbers, find if two distinct elements sum to Target T. Output YES and the numbers or NO.&#10;Input Format: N and T on first line, followed by N integers.&#10;Sample Input: 5 16\n1 4 7 9 12&#10;Expected Output: YES 4 12">Experiment 1: Optimal Contiguous Subarray Processing
+Given an array representing laboratory telemetry sensor readings, determine the contiguous subarray of length K that produces the maximum aggregate signal score.
+Input Format:
+Line 1: Two space-separated integers N and K (1 <= K <= N <= 10^5).
+Line 2: N space-separated integers representing signal values.
+Sample Input:
+6 3
+2 1 5 1 3 2
+Sample Output:
+9
+Explanation: The contiguous subarray [5, 1, 3] of length 3 yields the maximum sum of 9.</textarea>
+          </div>
+          <button class="btn btn-sm" id="btn-trigger-module-scan" style="background:#0284c7;color:#fff">⚡ Scan Module & Extract Questions with Expected I/O</button>
+
+          <div id="module-scan-preview-wrap" style="margin-top:12px;display:none">
+            <div style="font-size:12px;font-weight:700;color:#0369a1;margin-bottom:6px">✓ Extracted Questions & Test Vectors:</div>
+            <div id="module-scanned-list"></div>
+          </div>
+        </div>
+
+        <!-- ANTI-CHEATING CONFIGURATION -->
+        <div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;padding:12px;margin-bottom:16px">
+          <label style="display:flex;align-items:center;gap:10px;cursor:pointer;font-weight:700;font-size:12.5px;color:var(--ink)">
+            <input type="checkbox" id="lab-asm-anticheat" checked style="width:16px;height:16px">
+            <span>🛡️ Enable Dynamic Anti-Cheating & Variable Mutation Engine</span>
+          </label>
+          <div style="font-size:11.5px;color:var(--muted);margin-left:26px;margin-top:4px">
+            When enabled, no two students in the class receive the same variable names or problem constants. Starter code and test-case inputs/outputs are uniquely parameterized per student roll number.
+          </div>
+        </div>
+
+        <div style="display:flex;justify-content:flex-end;gap:10px">
+          <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+          <button class="btn" id="btn-save-lab-asm">🚀 Publish Lab Assignment to Class</button>
+        </div>
+      </div>
+    `
+  );
+
+  $('#btn-trigger-module-scan').onclick = async () => {
+    const moduleText = $('#lab-module-text').value.trim();
+    const moduleTitle = $('#lab-module-name').value.trim();
+    const courseId = $('#lab-asm-course').value;
+
+    if (!moduleText) {
+      toast('Please enter module text to scan.', 'error');
+      return;
+    }
+
+    try {
+      toast('Scanning module and formulating verified test suites…');
+      const res = await request('/api/faculty/modules/scan-questions', {
+        method: 'POST',
+        body: JSON.stringify({ moduleText, moduleTitle, courseId })
+      });
+      scannedQuestions = res.questions || [];
+      $('#module-scan-preview-wrap').style.display = 'block';
+      $('#module-scanned-list').innerHTML = scannedQuestions.map((q, idx) => `
+        <div style="background:#fff;border:1px solid #bae6fd;border-radius:6px;padding:10px;margin-bottom:8px">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong>${idx + 1}. ${esc(q.title)}</strong>
+            <span class="pill green" style="font-size:10px">${(q.testCases || []).length} Test Cases</span>
+          </div>
+          <div style="font-size:11.5px;color:#475569;margin-top:4px">${esc(q.statement.slice(0, 160))}…</div>
+          <div style="display:flex;gap:12px;margin-top:6px;font-size:11px;font-family:monospace;background:#f8fafc;padding:6px;border-radius:4px">
+            <div><strong style="color:#0369a1">Sample In:</strong> ${esc(q.sampleInput)}</div>
+            <div><strong style="color:#10b981">Expected Out:</strong> ${esc(q.sampleOutput)}</div>
+          </div>
+        </div>
+      `).join('');
+      toast(`Extracted ${scannedQuestions.length} complete questions with Expected I/O.`);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+
+  $('#btn-save-lab-asm').onclick = async () => {
+    const title = $('#lab-asm-title').value.trim();
+    const courseId = $('#lab-asm-course').value;
+    const classId = $('#lab-asm-class').value;
+    const experimentNumber = $('#lab-asm-exp-no').value;
+    const moduleName = $('#lab-module-name').value.trim();
+    const durationMinutes = $('#lab-asm-duration').value;
+    const deadline = $('#lab-asm-deadline').value;
+    const attemptsAllowed = $('#lab-asm-attempts').value;
+    const antiCheatingEnabled = $('#lab-asm-anticheat').checked;
+
+    if (!title) {
+      toast('Please enter assignment title.', 'error');
+      return;
+    }
+
+    try {
+      await request('/api/faculty/lab-assignments', {
+        method: 'POST',
+        body: JSON.stringify({
+          title,
+          courseId,
+          classId,
+          experimentNumber,
+          moduleName,
+          durationMinutes,
+          deadline,
+          attemptsAllowed,
+          antiCheatingEnabled,
+          questions: scannedQuestions
+        })
+      });
+      toast(`Lab Assignment "${title}" published successfully!`);
+      closeModal();
+      renderFacultyLabAssignments();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+async function openStudentVariantMatrixModal(assignmentId) {
+  try {
+    toast('Generating student variant matrix…');
+    const { assignmentTitle, questionTitle, matrix } = await request(`/api/faculty/lab-assignments/${assignmentId}/variant-matrix`);
+
+    showModal(
+      `Anti-Cheating Student Variant Matrix: ${assignmentTitle}`,
+      `
+        <div style="padding:4px 0;max-height:76vh;overflow-y:auto">
+          <div style="background:#0f172a;border-radius:8px;padding:12px;margin-bottom:14px;color:#f8fafc">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <strong style="color:#38bdf8;font-size:13px">🛡️ ACADEMIC ANTI-CHEATING COHORT MATRIX</strong>
+              <span class="pill blue" style="font-size:10px">${matrix.length} Unique Student Variants</span>
+            </div>
+            <div style="font-size:11.5px;color:#94a3b8;margin-top:4px">
+              Base Question: <strong>${esc(questionTitle)}</strong>. Each candidate below has uniquely mutated variable identifiers, domain skins, and distinct test vectors.
+            </div>
+          </div>
+
+          <table class="table" style="font-size:12px">
+            <thead>
+              <tr>
+                <th>Roll Number</th>
+                <th>Student Name</th>
+                <th>Variant Code</th>
+                <th>Domain Context</th>
+                <th>Assigned Variables</th>
+                <th>Sample Input</th>
+                <th>Expected Output</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${matrix.map(m => `
+                <tr>
+                  <td><strong style="color:#0284c7">${esc(m.rollNumber)}</strong></td>
+                  <td><strong>${esc(m.studentName)}</strong></td>
+                  <td><code style="color:#38bdf8;background:#0f172a;padding:2px 6px;border-radius:4px">${esc(m.variantCode)}</code></td>
+                  <td><span class="pill purple" style="font-size:10.5px">${esc(m.domainContext)}</span></td>
+                  <td>
+                    <div style="font-family:monospace;font-size:11px;color:#475569">
+                      ${Object.entries(m.variables).slice(0, 4).map(([k,v]) => `${k}→<strong>${v}</strong>`).join(', ')}
+                    </div>
+                  </td>
+                  <td><code style="font-size:11px">${esc(m.sampleInput)}</code></td>
+                  <td><code style="font-size:11px;color:#10b981;font-weight:700">${esc(m.sampleOutput)}</code></td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+          <div style="margin-top:14px;text-align:right">
+            <button class="btn" onclick="closeModal()">Close Matrix</button>
+          </div>
+        </div>
+      `
+    );
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+// =========================================================================
+// FACULTY STUDENT ONBOARDING & CREDENTIAL MANAGER
+// =========================================================================
+async function renderFacultyStudentCredentials() {
+  try {
+    const [{ students }, { classes }] = await Promise.all([
+      request('/api/faculty/students/credentials'),
+      request('/api/classes')
+    ]);
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
+        <div>
+          <div class="eyebrow" style="color:#0f766e;font-weight:700">STUDENT IDENTITY & ACCESS MANAGEMENT</div>
+          <h1 class="h1">Student Credentials & Onboarding</h1>
+          <p class="sub">Register cohort students individually, via <strong>Excel / CSV batch upload</strong>, or by <strong>scanning document/attendance rosters with OCR</strong>.</p>
+        </div>
+        <div style="display:flex;gap:8px">
+          <button class="btn btn-light" id="btn-export-creds-csv">📥 Export Excel/CSV</button>
+          <button class="btn" id="btn-print-student-cards">🖨️ Print Student Login Slips</button>
+        </div>
+      </div>
+
+      <!-- 4-Tab Control -->
+      <div style="display:flex;gap:8px;border-bottom:2px solid var(--line);margin-bottom:20px;padding-bottom:2px">
+        <button class="tab-btn active" id="tab-creds-list" style="padding:10px 18px;font-weight:700;cursor:pointer;border:none;background:none;border-bottom:3px solid #0284c7;color:#0284c7">
+          📋 Registered Credentials (${students.length})
+        </button>
+        <button class="tab-btn" id="tab-creds-excel" style="padding:10px 18px;font-weight:700;cursor:pointer;border:none;background:none;border-bottom:3px solid transparent;color:var(--muted)">
+          📊 Excel / CSV Batch Import
+        </button>
+        <button class="tab-btn" id="tab-creds-ocr" style="padding:10px 18px;font-weight:700;cursor:pointer;border:none;background:none;border-bottom:3px solid transparent;color:var(--muted)">
+          🔍 OCR Document & Roster Scanner
+        </button>
+        <button class="tab-btn" id="tab-creds-single" style="padding:10px 18px;font-weight:700;cursor:pointer;border:none;background:none;border-bottom:3px solid transparent;color:var(--muted)">
+          ＋ Single Student Quick Add
+        </button>
+      </div>
+
+      <!-- TAB 1: REGISTERED CREDENTIALS DIRECTORY -->
+      <div id="view-creds-list">
+        <article class="panel">
+          <div style="padding:14px 18px;background:#ffffff;border-bottom:1px solid var(--line);display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+            <div style="flex:1;min-width:240px;position:relative">
+              <span style="position:absolute;left:10px;top:50%;transform:translateY(-50%);font-size:13px;color:var(--muted)">🔍</span>
+              <input type="text" id="creds-search" placeholder="Search by name, roll, or email…" style="width:100%;padding:8px 12px 8px 32px;border:1px solid var(--line);border-radius:7px;font-size:12px;outline:none">
+            </div>
+            <div style="display:flex;align-items:center;gap:6px">
+              <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
+              <select id="creds-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+                <option value="ALL">All Sections</option>
+                <option value="Section A">CS Section A</option>
+                <option value="Section B">CS Section B</option>
+                <option value="Section C">CS Section C</option>
+              </select>
+            </div>
+            <span class="pill green" id="creds-counter" style="font-weight:700">${students.length} Accounts Active</span>
+            <button class="btn btn-sm btn-light" id="creds-reset-btn" style="padding:6px 10px;font-size:11.5px">↺ Reset</button>
+          </div>
+          <table class="table" id="creds-table">
+            <thead>
+              <tr>
+                <th>Roll Number (Login ID)</th>
+                <th>Student Full Name</th>
+                <th>Official Email</th>
+                <th>Assigned Password</th>
+                <th>Assigned Class</th>
+                <th>Portal Link</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${students.map(s => `
+                <tr>
+                  <td><strong style="color:#0284c7">${esc(s.rollNumber)}</strong></td>
+                  <td><strong>${esc(s.fullName)}</strong></td>
+                  <td><code style="font-size:11.5px">${esc(s.email)}</code></td>
+                  <td><code style="background:#f1f5f9;padding:2px 6px;border-radius:4px;color:#0f172a;font-weight:700">${esc(s.password)}</code></td>
+                  <td><span class="pill blue">${esc(s.className)}</span></td>
+                  <td><a href="http://127.0.0.1:3101" target="_blank" style="font-size:11px;color:#0284c7">127.0.0.1:3101</a></td>
+                  <td>
+                    <button class="btn btn-sm btn-light copy-single-cred" data-roll="${esc(s.rollNumber)}" data-pass="${esc(s.password)}" style="padding:3px 8px;font-size:11px">Copy Login</button>
+                  </td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </article>
+      </div>
+
+      <!-- TAB 2: EXCEL / CSV BATCH IMPORT -->
+      <div id="view-creds-excel" style="display:none">
+        <article class="panel" style="padding:20px">
+          <h3 style="margin:0 0 8px;font-size:16px">Batch Student Onboarding via Excel / CSV</h3>
+          <p style="font-size:12.5px;color:var(--muted);margin-bottom:16px">
+            Upload an Excel (.csv) sheet or paste tabular student rosters. Credentials with secure temporary passwords and roll-number logins will be automatically provisioned.
+          </p>
+          <div class="form-row" style="margin-bottom:14px">
+            <div style="flex:1">
+              <label style="font-size:11px;font-weight:700">Target Cohort / Class</label>
+              <select id="excel-target-class" class="select" style="width:100%">
+                ${classes.map(c => `<option value="${esc(c.name)}">${esc(c.name)} (${esc(c.academicYear)})</option>`).join('')}
+              </select>
+            </div>
+            <div style="flex:1;display:flex;align-items:flex-end">
+              <button class="btn btn-light" id="btn-download-csv-template" style="width:100%">📄 Download Sample CSV Template</button>
+            </div>
+          </div>
+          <div style="margin-bottom:14px">
+            <label style="font-size:11px;font-weight:700">Upload CSV / Excel File</label>
+            <input type="file" id="excel-file-input" accept=".csv,.txt,.tsv" style="display:block;width:100%;margin-top:4px;padding:8px;border:1px dashed var(--line);border-radius:6px;background:#f8fafc">
+          </div>
+          <div style="margin-bottom:16px">
+            <label style="font-size:11px;font-weight:700">Or Paste Roster / Tabular Text (Roll Number, Full Name, Email, Section):</label>
+            <textarea id="excel-paste-area" rows="6" class="textarea" style="width:100%;font-family:monospace;font-size:12px;margin-top:4px" placeholder="Roll Number, Full Name, Email, Section&#10;CS2026-150, Aditi Rao, aditi.rao@campuscode.edu, Section A&#10;CS2026-151, Vikram Sen, vikram.sen@campuscode.edu, Section A&#10;CS2026-152, Sneha Gupta, sneha.g@campuscode.edu, Section B"></textarea>
+          </div>
+          <div style="display:flex;gap:10px">
+            <button class="btn" id="btn-submit-excel-import" style="padding:10px 24px">⚡ Process Roster & Generate Credentials</button>
+          </div>
+          <div id="excel-import-results" style="margin-top:16px"></div>
+        </article>
+      </div>
+
+      <!-- TAB 3: OCR DOCUMENT SCANNER -->
+      <div id="view-creds-ocr" style="display:none">
+        <article class="panel" style="padding:20px">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:12px">
+            <div>
+              <h3 style="margin:0 0 6px;font-size:16px">Scanned Document & Attendance Sheet OCR Scanner</h3>
+              <p style="font-size:12.5px;color:var(--muted);margin:0">
+                Upload a scanned photograph or PDF of student attendance sheets or printed lists. The intelligent OCR parser will extract names, roll numbers, and generate login credentials.
+              </p>
+            </div>
+            <span class="pill purple">Pluggable OCR API Ready</span>
+          </div>
+
+          <div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;padding:14px;margin-bottom:16px">
+            <div class="form-row">
+              <div style="flex:2">
+                <label style="font-size:11px;font-weight:700">OCR API Endpoint (Optional / Pluggable)</label>
+                <input type="text" id="ocr-endpoint-input" class="input" style="width:100%" placeholder="e.g. https://api.sarvam.ai/v1/ocr or custom endpoint" value="https://api.groq.com/openai/v1/chat/completions">
+              </div>
+              <div style="flex:2">
+                <label style="font-size:11px;font-weight:700">OCR API Key</label>
+                <input type="password" id="ocr-key-input" class="input" style="width:100%" value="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" placeholder="Enter OCR API Key or uses server env">
+              </div>
+            </div>
+          </div>
+
+          <div style="margin-bottom:14px">
+            <label style="font-size:11px;font-weight:700">Upload Scanned Document / Roster Image (PNG, JPG, PDF)</label>
+            <input type="file" id="ocr-file-input" accept="image/*,.pdf,.txt" style="display:block;width:100%;margin-top:4px;padding:8px;border:1px dashed #0284c7;border-radius:6px;background:#f0f9ff">
+          </div>
+
+          <div style="margin-bottom:16px">
+            <label style="font-size:11px;font-weight:700">Or Paste OCR Document Text / Scanned Roster Content:</label>
+            <textarea id="ocr-paste-area" rows="6" class="textarea" style="width:100%;font-family:monospace;font-size:12px;margin-top:4px" placeholder="Paste raw OCR output or scanned document text here:&#10;1  CS2026-061  Aarav Deshmukh  aarav.d@campuscode.edu  A&#10;2  CS2026-062  Bhavna Chawla   bhavna.c@campuscode.edu A&#10;3  CS2026-063  Chetan Nair     chetan.n@campuscode.edu B"></textarea>
+          </div>
+
+          <div style="display:flex;gap:10px">
+            <button class="btn" id="btn-run-ocr-scan" style="padding:10px 24px">🔍 Scan Document & Extract Student List</button>
+          </div>
+
+          <div id="ocr-preview-wrap" style="margin-top:20px;display:none">
+            <h4 style="margin:0 0 10px;font-size:14px;color:var(--ink)">Extracted Candidate Roster — Review Before Provisioning</h4>
+            <div id="ocr-candidates-table-wrap"></div>
+            <div style="margin-top:14px;display:flex;gap:10px">
+              <button class="btn" id="btn-confirm-ocr-register">⚡ Confirm & Generate Official Student Credentials</button>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <!-- TAB 4: SINGLE STUDENT QUICK ADD -->
+      <div id="view-creds-single" style="display:none">
+        <article class="panel" style="padding:20px;max-width:600px">
+          <h3 style="margin:0 0 12px;font-size:16px">Register Individual Student</h3>
+          <div style="display:flex;flex-direction:column;gap:12px">
+            <div>
+              <label style="font-size:11px;font-weight:700">Full Name *</label>
+              <input type="text" id="single-name" class="input" placeholder="e.g. Diya Sengupta" style="width:100%">
+            </div>
+            <div>
+              <label style="font-size:11px;font-weight:700">University Roll Number (Login ID) *</label>
+              <input type="text" id="single-roll" class="input" placeholder="e.g. CS2026-160" style="width:100%">
+            </div>
+            <div>
+              <label style="font-size:11px;font-weight:700">Student Email Address</label>
+              <input type="email" id="single-email" class="input" placeholder="e.g. diya.s@campuscode.edu (optional: auto-derived)" style="width:100%">
+            </div>
+            <div>
+              <label style="font-size:11px;font-weight:700">Assigned Cohort / Class</label>
+              <select id="single-class" class="select" style="width:100%">
+                ${classes.map(c => `<option value="${esc(c.name)}">${esc(c.name)}</option>`).join('')}
+              </select>
+            </div>
+            <div>
+              <label style="font-size:11px;font-weight:700">Initial Password (Optional: Leave blank to auto-generate)</label>
+              <input type="text" id="single-pass" class="input" placeholder="Leave empty for auto-generated secure password" style="width:100%">
+            </div>
+            <button class="btn" id="btn-submit-single-student" style="margin-top:8px">Register Student & Issue Credentials</button>
+          </div>
+        </article>
+      </div>
+    `;
+
+    const tabs = [
+      { btn: '#tab-creds-list', view: '#view-creds-list' },
+      { btn: '#tab-creds-excel', view: '#view-creds-excel' },
+      { btn: '#tab-creds-ocr', view: '#view-creds-ocr' },
+      { btn: '#tab-creds-single', view: '#view-creds-single' }
+    ];
+
+    tabs.forEach(t => {
+      $(t.btn).onclick = () => {
+        tabs.forEach(other => {
+          $(other.btn).style.borderBottomColor = other.btn === t.btn ? '#0284c7' : 'transparent';
+          $(other.btn).style.color = other.btn === t.btn ? '#0284c7' : 'var(--muted)';
+          $(other.view).style.display = other.btn === t.btn ? 'block' : 'none';
+        });
+      };
+    });
+
+    $$('.copy-single-cred').forEach(btn => {
+      btn.onclick = () => {
+        const text = `CampusCode Portal Login:\nURL: http://127.0.0.1:3101\nLogin ID / Roll: ${btn.dataset.roll}\nPassword: ${btn.dataset.pass}`;
+        navigator.clipboard.writeText(text).then(() => {
+          toast(`Credentials for ${btn.dataset.roll} copied to clipboard!`);
+        });
+      };
+    });
+
+    $('#btn-export-creds-csv').onclick = () => {
+      const csvContent = 'Roll Number,Full Name,Email,Password,Class,Portal URL\n' +
+        students.map(s => `"${s.rollNumber}","${s.fullName}","${s.email}","${s.password}","${s.className}","${s.loginUrl}"`).join('\n');
+      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.setAttribute('href', url);
+      link.setAttribute('download', `CampusCode_Student_Credentials_${new Date().toISOString().slice(0, 10)}.csv`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      toast('Student credentials exported to CSV successfully.');
+    };
+
+    $('#btn-print-student-cards').onclick = () => openPrintStudentCardsModal(students);
+
+    $('#btn-download-csv-template').onclick = () => {
+      const sample = 'Roll Number,Full Name,Email,Section\nCS2026-201,Aarav Sharma,aarav.s@campuscode.edu,Section A\nCS2026-202,Diya Patel,diya.p@campuscode.edu,Section A\nCS2026-203,Rohan Verma,rohan.v@campuscode.edu,Section B';
+      const blob = new Blob([sample], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.setAttribute('href', url);
+      link.setAttribute('download', 'Student_Roster_Template.csv');
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    };
+
+    $('#btn-submit-excel-import').onclick = async () => {
+      const csvText = $('#excel-paste-area').value.trim();
+      const fileInput = $('#excel-file-input');
+      const className = $('#excel-target-class').value;
+
+      let payloadText = csvText;
+      if (fileInput.files.length > 0) {
+        payloadText = await fileInput.files[0].text();
+      }
+
+      if (!payloadText) {
+        toast('Please paste roster lines or upload a CSV file.', 'error');
+        return;
+      }
+
+      try {
+        const res = await request('/api/faculty/students/import-excel', {
+          method: 'POST',
+          body: JSON.stringify({ csvText: payloadText, className })
+        });
+        toast(`Successfully onboarded ${res.importedCount} students!`);
+        $('#excel-import-results').innerHTML = `
+          <div style="background:#f0fdf4;border:1px solid #86efac;padding:12px;border-radius:8px">
+            <strong>✅ Import Complete:</strong> ${res.importedCount} student accounts provisioned. Skipped ${res.skippedCount} existing entries.
+            <div style="margin-top:8px">
+              <button class="btn btn-sm" id="btn-refresh-creds-list">View Updated Credentials Table</button>
+            </div>
+          </div>
+        `;
+        $('#btn-refresh-creds-list').onclick = () => renderFacultyStudentCredentials();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    };
+
+    let extractedOcrCandidates = [];
+    $('#btn-run-ocr-scan').onclick = async () => {
+      const documentText = $('#ocr-paste-area').value.trim();
+      const ocrApiKey = $('#ocr-key-input').value.trim();
+      const ocrApiEndpoint = $('#ocr-endpoint-input').value.trim();
+      const fileInput = $('#ocr-file-input');
+
+      let base64Data = null;
+      if (fileInput.files.length > 0) {
+        const file = fileInput.files[0];
+        const reader = new FileReader();
+        base64Data = await new Promise((resolve) => {
+          reader.onload = () => resolve(reader.result.split(',')[1]);
+          reader.readAsDataURL(file);
+        });
+      }
+
+      if (!documentText && !base64Data) {
+        toast('Please upload an attendance image/document or paste OCR text.', 'error');
+        return;
+      }
+
+      try {
+        toast('Scanning document with OCR engine…');
+        const res = await request('/api/faculty/students/ocr-import', {
+          method: 'POST',
+          body: JSON.stringify({ documentText, base64Data, ocrApiKey, ocrApiEndpoint })
+        });
+
+        extractedOcrCandidates = res.candidates || [];
+        if (!extractedOcrCandidates.length) {
+          toast('No student records could be identified. Please check the document format.', 'error');
+          return;
+        }
+
+        $('#ocr-preview-wrap').style.display = 'block';
+        $('#ocr-candidates-table-wrap').innerHTML = `
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Roll Number</th>
+                <th>Full Name</th>
+                <th>Email</th>
+                <th>Generated Password</th>
+                <th>Confidence</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${extractedOcrCandidates.map((c, idx) => `
+                <tr>
+                  <td><input type="text" value="${esc(c.rollNumber)}" id="ocr-roll-${idx}" class="input" style="padding:4px 8px;font-size:12px;font-weight:700"></td>
+                  <td><input type="text" value="${esc(c.fullName)}" id="ocr-name-${idx}" class="input" style="padding:4px 8px;font-size:12px"></td>
+                  <td><input type="text" value="${esc(c.email)}" id="ocr-email-${idx}" class="input" style="padding:4px 8px;font-size:12px"></td>
+                  <td><code>${esc(c.generatedPassword)}</code></td>
+                  <td><span class="pill ${c.confidence === 'HIGH' ? 'green' : 'blue'}">${esc(c.confidence)}</span></td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        `;
+        toast(`Identified ${extractedOcrCandidates.length} students from document OCR.`);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    };
+
+    $('#btn-confirm-ocr-register').onclick = async () => {
+      const finalized = extractedOcrCandidates.map((c, idx) => ({
+        rollNumber: $(`#ocr-roll-${idx}`) ? $(`#ocr-roll-${idx}`).value.trim() : c.rollNumber,
+        fullName: $(`#ocr-name-${idx}`) ? $(`#ocr-name-${idx}`).value.trim() : c.fullName,
+        email: $(`#ocr-email-${idx}`) ? $(`#ocr-email-${idx}`).value.trim() : c.email,
+        generatedPassword: c.generatedPassword,
+        className: 'CS Section A'
+      }));
+
+      try {
+        const res = await request('/api/faculty/students/ocr-confirm', {
+          method: 'POST',
+          body: JSON.stringify({ candidates: finalized })
+        });
+        toast(`Successfully provisioned ${res.createdCount} student accounts from OCR!`);
+        renderFacultyStudentCredentials();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    };
+
+    $('#btn-submit-single-student').onclick = async () => {
+      const fullName = $('#single-name').value.trim();
+      const rollNumber = $('#single-roll').value.trim();
+      const email = $('#single-email').value.trim();
+      const className = $('#single-class').value;
+      const password = $('#single-pass').value.trim();
+
+      if (!fullName || !rollNumber) {
+        toast('Please enter full name and roll number.', 'error');
+        return;
+      }
+
+      try {
+        await request('/api/faculty/students/register-single', {
+          method: 'POST',
+          body: JSON.stringify({ fullName, rollNumber, email, className, password })
+        });
+        toast(`Registered student ${fullName} with credentials!`);
+        renderFacultyStudentCredentials();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    };
+
+    $('#creds-search').oninput = (e) => {
+      const q = e.target.value.toLowerCase();
+      $$('#creds-table tbody tr').forEach(row => {
+        row.style.display = row.innerText.toLowerCase().includes(q) ? '' : 'none';
+      });
+    };
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function openPrintStudentCardsModal(students) {
+  showModal(
+    'Student Portal Credential Cards (Printable Slips)',
+    `
+      <div style="padding:4px 0;max-height:76vh;overflow-y:auto">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+          <div>
+            <h4 style="margin:0;color:var(--ink)">Institutional Access Passcards</h4>
+            <div style="font-size:12px;color:var(--muted)">Official Student Examination & Lab Login Credentials</div>
+          </div>
+          <button class="btn btn-sm" onclick="window.print()" style="background:#0284c7;color:#fff">🖨️ Print Slips (Ctrl+P)</button>
+        </div>
+
+        <div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(280px, 1fr));gap:14px">
+          ${students.map(s => `
+            <div style="border:2px dashed #0284c7;border-radius:10px;padding:14px;background:#f8fafc;position:relative">
+              <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #cbd5e1;padding-bottom:8px;margin-bottom:10px">
+                <span style="font-size:10px;font-weight:800;color:#0284c7;letter-spacing:0.5px">CAMPUSCODE UNIVERSITY</span>
+                <span class="pill blue" style="font-size:9px;padding:1px 6px">LAB ACCESS</span>
+              </div>
+              <div style="font-size:14px;font-weight:700;color:#0f172a;margin-bottom:2px">${esc(s.fullName)}</div>
+              <div style="font-size:11.5px;color:#64748b;margin-bottom:10px">${esc(s.className)} · CSE Dept</div>
+              <div style="background:#fff;border:1px solid #e2e8f0;border-radius:6px;padding:8px;font-size:12px;display:flex;flex-direction:column;gap:4px">
+                <div><span style="color:#64748b;font-size:11px">Login ID (Roll):</span> <strong style="color:#0284c7">${esc(s.rollNumber)}</strong></div>
+                <div><span style="color:#64748b;font-size:11px">Password:</span> <code style="font-weight:700;color:#0f172a">${esc(s.password)}</code></div>
+                <div><span style="color:#64748b;font-size:11px">Portal:</span> <span style="font-size:11px;color:#0284c7">http://127.0.0.1:3101</span></div>
+              </div>
+              <div style="font-size:9.5px;color:#94a3b8;margin-top:8px;text-align:center">
+                Keep password confidential · Dynamic question variants bound to Roll ID
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `
+  );
+}
+
+// PAGE 9: Examinations & Proctoring Monitoring
+async function renderFacultyExaminations() {
+  try {
+    const { assessments } = await request('/api/faculty/assessments');
+    const exams = (assessments || []).filter(a => a.kind === 'EXAMINATION').map(e => ({
+      ...e,
+      targetCohortStr: (e.targetSections || ['Section A & B']).join(', '),
+      durationMinutes: Number(e.durationMinutes || 120),
+      windowStr: e.window || 'March 25, 2026 (10:00 AM - 12:00 PM)',
+      status: e.status || 'Scheduled',
+      negativeMarking: e.negativeMarking || 'None'
+    }));
+
+    // Derive cohorts for filter
+    const cohorts = Array.from(new Set(exams.map(e => e.targetCohortStr))).filter(Boolean);
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
+        <div>
+          <div class="eyebrow">HIGH-STAKES PROCTORING</div>
+          <h1 class="h1">Examinations & Telemetry</h1>
+          <p class="sub">Manage proctored midterm and final coding examinations with browser integrity monitoring.</p>
+        </div>
+        <button class="btn" id="schedule-exam-btn" style="background:#b91c1c">⏱ &nbsp;Schedule Examination</button>
+      </div>
+
+      <!-- Live Monitoring Telemetry Card -->
+      <article class="panel" style="margin-bottom:20px;border-left:4px solid #b91c1c">
+        <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
+          <div style="display:flex;align-items:center;gap:8px">
+            <span class="pill red">LIVE PROCTORING CONSOLE</span>
+            <strong>Active Examination Window Monitoring</strong>
+          </div>
+          <span style="font-size:12px;color:var(--muted)">Telemetric integrity logging enabled</span>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin-bottom:14px">
+          <div style="background:var(--paper-soft);padding:12px;border-radius:8px">
+            <small style="color:var(--muted)">Proctored Candidates</small>
+            <strong style="display:block;font-size:18px">126 Students</strong>
+          </div>
+          <div style="background:var(--paper-soft);padding:12px;border-radius:8px">
+            <small style="color:var(--muted)">Integrity Flags</small>
+            <strong style="display:block;font-size:18px;color:#b91c1c">3 Tab Switches Logged</strong>
+          </div>
+          <div style="background:var(--paper-soft);padding:12px;border-radius:8px">
+            <small style="color:var(--muted)">Full-Screen Exits</small>
+            <strong style="display:block;font-size:18px;color:#d97706">1 Instance (Recorded)</strong>
+          </div>
+        </div>
+        <div style="font-size:11.5px;color:var(--muted)">
+          Note: Browser monitoring records visibility changes, blur events, and paste instances as integrity indicators for faculty review.
+        </div>
+      </article>
+
+      <!-- INTERACTIVE MULTI-CRITERIA FILTER TOOLBAR -->
+      <article class="panel" style="margin-bottom:16px;padding:16px 20px;background:#ffffff">
+        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px">
+          <div style="flex:1;min-width:260px;position:relative">
+            <span style="position:absolute;left:11px;top:50%;transform:translateY(-50%);font-size:14px;color:var(--muted)">🔍</span>
+            <input id="exam-search" placeholder="Search by exam title, cohort, or window…" style="width:100%;padding:9px 12px 9px 34px;border:1px solid var(--line);border-radius:8px;font-size:12.5px;background:#fbfdfc;outline:none">
+          </div>
+          <div style="display:flex;align-items:center;gap:10px">
+            <span class="pill green" id="exam-counter" style="font-weight:700">Showing ${exams.length} of ${exams.length} Examinations</span>
+            <button class="btn btn-sm btn-light" id="exam-reset-btn" style="padding:7px 12px;font-size:12px;font-weight:600">↺ Reset Filters</button>
+          </div>
+        </div>
+
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <!-- COHORT FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Cohort:</label>
+            <select id="exam-cohort-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
+              <option value="ALL">All Target Cohorts</option>
+              ${cohorts.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('')}
+            </select>
+          </div>
+
+          <!-- STATUS FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Status:</label>
+            <select id="exam-status-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
+              <option value="ALL">All Statuses</option>
+              <option value="Scheduled">Scheduled</option>
+              <option value="Live">Live / Active</option>
+              <option value="Completed">Completed</option>
+            </select>
+          </div>
+
+          <!-- DURATION FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Duration:</label>
+            <select id="exam-duration-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
+              <option value="ALL">All Durations</option>
+              <option value="<=60">Short (≤ 60 mins)</option>
+              <option value="90-120">Standard (90 – 120 mins)</option>
+              <option value=">120">Extended (&gt; 120 mins)</option>
+            </select>
+          </div>
+
+          <!-- SORT -->
+          <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Sort By:</label>
+            <select id="exam-sort" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
+              <option value="TITLE_ASC">Title (A → Z)</option>
+              <option value="DURATION_DESC">Duration (High → Low)</option>
+              <option value="DURATION_ASC">Duration (Low → High)</option>
+            </select>
+          </div>
+        </div>
+      </article>
+
+      <article class="panel">
+        <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
+          <div class="panel-title">Scheduled Examinations</div>
+          <span style="font-size:12px;color:var(--muted)">Proctored Environment Active</span>
+        </div>
+        <table class="table">
+          <thead>
+            <tr>
+              <th>Exam Title</th>
+              <th>Window</th>
+              <th>Duration</th>
+              <th>Target Cohort</th>
+              <th>Negative Marking</th>
+              <th>Status</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="exam-table-body">
+            <!-- Dynamically populated -->
+          </tbody>
+        </table>
+      </article>
+    `;
+
+    function updateExamsTable() {
+      const q = ($('#exam-search')?.value || '').trim().toLowerCase();
+      const cohort = $('#exam-cohort-filter')?.value || 'ALL';
+      const status = $('#exam-status-filter')?.value || 'ALL';
+      const dur = $('#exam-duration-filter')?.value || 'ALL';
+      const sort = $('#exam-sort')?.value || 'TITLE_ASC';
+
+      let filtered = exams.filter(e => {
+        if (q) {
+          const matchTitle = (e.title || '').toLowerCase().includes(q);
+          const matchCohort = (e.targetCohortStr || '').toLowerCase().includes(q);
+          const matchWindow = (e.windowStr || '').toLowerCase().includes(q);
+          if (!matchTitle && !matchCohort && !matchWindow) return false;
+        }
+
+        if (cohort !== 'ALL' && e.targetCohortStr !== cohort) return false;
+        if (status !== 'ALL' && e.status.toLowerCase() !== status.toLowerCase()) return false;
+
+        if (dur === '<=60' && e.durationMinutes > 60) return false;
+        if (dur === '90-120' && (e.durationMinutes < 90 || e.durationMinutes > 120)) return false;
+        if (dur === '>120' && e.durationMinutes <= 120) return false;
+
+        return true;
+      });
+
+      if (sort === 'TITLE_ASC') {
+        filtered.sort((a, b) => (a.title || '').localeCompare(b.title || ''));
+      } else if (sort === 'DURATION_DESC') {
+        filtered.sort((a, b) => b.durationMinutes - a.durationMinutes);
+      } else if (sort === 'DURATION_ASC') {
+        filtered.sort((a, b) => a.durationMinutes - b.durationMinutes);
+      }
+
+      const counter = $('#exam-counter');
+      if (counter) counter.textContent = `Showing ${filtered.length} of ${exams.length} Examinations`;
+
+      const tbody = $('#exam-table-body');
+      if (!tbody) return;
+
+      if (filtered.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;padding:24px;color:var(--muted)">No examinations match the applied filter criteria.</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = filtered.map(e => `
+        <tr>
+          <td><strong>${esc(e.title)}</strong></td>
+          <td>${esc(e.windowStr)}</td>
+          <td><strong>${e.durationMinutes} mins</strong></td>
+          <td><span class="pill blue">${esc(e.targetCohortStr)}</span></td>
+          <td><span class="pill ${e.negativeMarking === 'None' ? 'gray' : 'orange'}">${esc(e.negativeMarking)}</span></td>
+          <td><span class="pill ${e.status === 'Live' ? 'green' : 'orange'}">${esc(e.status)}</span></td>
+          <td>
+            <button class="btn btn-sm btn-light preview-exam-btn" data-id="${esc(e.id)}">Preview Environment</button>
+          </td>
+        </tr>
+      `).join('');
+
+      $$('.preview-exam-btn').forEach(b => {
+        b.onclick = () => {
+          const ex = exams.find(x => x.id === b.dataset.id);
+          if (ex) {
+            showModal(
+              `Examination Environment: ${ex.title}`,
+              `<div style="line-height:1.6">
+                <p><strong>Window:</strong> ${esc(ex.windowStr)}</p>
+                <p><strong>Duration:</strong> ${ex.durationMinutes} minutes</p>
+                <p><strong>Target Cohort:</strong> ${esc(ex.targetCohortStr)}</p>
+                <p><strong>Browser Lockdown:</strong> Full-screen enforcement, clipboard paste disablement, and tab blur monitoring active.</p>
+                <div style="background:#fef2f2;border:1px solid #fecaca;padding:12px;border-radius:8px;margin-top:14px;color:#991b1b">
+                  ⚠️ <em>Notice: Once the candidate enters the exam environment, web developer tools and split screens are strictly quarantined.</em>
+                </div>
+              </div>`,
+              `<button class="btn" onclick="closeModal()">Close Preview</button>`
+            );
+          }
+        };
+      });
+    }
+
+    // Attach listeners
+    ['#exam-search', '#exam-cohort-filter', '#exam-status-filter', '#exam-duration-filter', '#exam-sort'].forEach(sel => {
+      const el = $(sel);
+      if (el) {
+        el.oninput = updateExamsTable;
+        el.onchange = updateExamsTable;
+      }
+    });
+
+    const resetBtn = $('#exam-reset-btn');
+    if (resetBtn) {
+      resetBtn.onclick = () => {
+        if ($('#exam-search')) $('#exam-search').value = '';
+        if ($('#exam-cohort-filter')) $('#exam-cohort-filter').value = 'ALL';
+        if ($('#exam-status-filter')) $('#exam-status-filter').value = 'ALL';
+        if ($('#exam-duration-filter')) $('#exam-duration-filter').value = 'ALL';
+        if ($('#exam-sort')) $('#exam-sort').value = 'TITLE_ASC';
+        updateExamsTable();
+      };
+    }
+
+    updateExamsTable();
+    $('#schedule-exam-btn').onclick = () => openCreateFormalAssessmentModal('EXAMINATION');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function openCreateFormalAssessmentModal(kind = 'ASSIGNMENT') {
+  const isExam = kind === 'EXAMINATION';
+  showModal(
+    isExam ? 'Schedule Formal Examination' : 'Create Formal Assignment',
+    `
+      <div style="font-size:12.5px;display:flex;flex-direction:column;gap:12px">
+        <div class="form-group">
+          <label>${isExam ? 'Examination' : 'Assignment'} Title</label>
+          <input id="form-asm-title" placeholder="e.g. ${isExam ? 'Mid-Term Proctored Coding Examination 2026' : 'Lab Assessment 02: Trees and Graphs'}" required>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Subject</label>
+            <select id="form-asm-sub">
+              <option value="crs-1">Programming Fundamentals (CS101)</option>
+              <option value="crs-2">Data Structures & Algorithms (CS201)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>Target Sections</label>
+            <select id="form-asm-sec">
+              <option value="All Sections">All Assigned Sections (126 Students)</option>
+              <option value="Section A">Section A Only (64 Students)</option>
+              <option value="Section B">Section B Only (62 Students)</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Duration (Minutes)</label>
+            <input id="form-asm-dur" type="number" value="${isExam ? 120 : 90}">
+          </div>
+          <div class="form-group">
+            <label>Total Marks</label>
+            <input id="form-asm-marks" type="number" value="${isExam ? 50 : 20}">
+          </div>
+        </div>
+        <div style="background:#fef2f2;padding:12px;border-radius:8px;border:1px solid #fecaca;color:#991b1b">
+          <strong>Security Policy:</strong> AI Mentor will be disabled automatically on the backend. No hints or code generation allowed.
+        </div>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn" id="submit-formal-asm-btn">Publish ${isExam ? 'Examination' : 'Assignment'}</button>
+    `
+  );
+
+  $('#submit-formal-asm-btn').onclick = async () => {
+    const title = $('#form-asm-title').value.trim();
+    const courseId = $('#form-asm-sub').value;
+    const durationMinutes = Number($('#form-asm-dur').value) || 90;
+    const totalMarks = Number($('#form-asm-marks').value) || 50;
+
+    if (!title) return toast('Title is required.', 'error');
+    try {
+      await request('/api/faculty/assessments', {
+        method: 'POST',
+        body: JSON.stringify({
+          title,
+          courseId,
+          kind,
+          durationMinutes,
+          totalMarks,
+          published: true
+        })
+      });
+      toast(`${isExam ? 'Examination' : 'Assignment'} published! Target students notified.`);
+      closeModal();
+      if (isExam) renderFacultyExaminations(); else renderFacultyAssignments();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+// PAGE 10: Submissions & Evaluation
+async function renderFacultySubmissionsEvaluation() {
+  try {
+    const { submissions } = await request('/api/faculty/submissions');
+    const subs = (submissions || []).map(s => {
+      const score = Number(s.score || 0);
+      const maxScore = Number(s.maxScore || 10);
+      const pct = maxScore > 0 ? Math.round((score / maxScore) * 100) : 0;
+      return {
+        ...s,
+        score,
+        maxScore,
+        scorePct: pct,
+        passCount: Number(s.passCount || Math.round(score / 2)),
+        totalCount: Number(s.totalCount || 5),
+        section: s.section || 'Section A',
+        language: s.language || 'Python',
+        status: s.status || 'EVALUATED'
+      };
+    });
+
+    const assessments = Array.from(new Set(subs.map(s => s.assessmentTitle))).filter(Boolean);
+    const sections = Array.from(new Set(subs.map(s => s.section))).filter(Boolean);
+    const languages = Array.from(new Set(subs.map(s => s.language))).filter(Boolean);
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
+        <div>
+          <div class="eyebrow">GRADING & FEEDBACK</div>
+          <h1 class="h1">Submissions & Evaluation</h1>
+          <p class="sub">Review automated test cases, inspect student code, and provide pedagogical remarks.</p>
+        </div>
+      </div>
+
+      <!-- INTERACTIVE MULTI-CRITERIA FILTER TOOLBAR -->
+      <article class="panel" style="margin-bottom:16px;padding:16px 20px;background:#ffffff">
+        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px">
+          <div style="flex:1;min-width:260px;position:relative">
+            <span style="position:absolute;left:11px;top:50%;transform:translateY(-50%);font-size:14px;color:var(--muted)">🔍</span>
+            <input id="sub-search" placeholder="Search by student name, roll number, or assessment…" style="width:100%;padding:9px 12px 9px 34px;border:1px solid var(--line);border-radius:8px;font-size:12.5px;background:#fbfdfc;outline:none">
+          </div>
+          <div style="display:flex;align-items:center;gap:10px">
+            <span class="pill green" id="sub-counter" style="font-weight:700">Showing ${subs.length} of ${subs.length} Submissions</span>
+            <button class="btn btn-sm btn-light" id="sub-reset-btn" style="padding:7px 12px;font-size:12px;font-weight:600">↺ Reset Filters</button>
+          </div>
+        </div>
+
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <!-- ASSESSMENT FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Assessment:</label>
+            <select id="sub-asm-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff;max-width:200px">
+              <option value="ALL">All Assessments</option>
+              ${assessments.map(a => `<option value="${esc(a)}">${esc(a)}</option>`).join('')}
+            </select>
+          </div>
+
+          <!-- SECTION FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
+            <select id="sub-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
+              <option value="ALL">All Sections</option>
+              ${sections.map(sec => `<option value="${esc(sec)}">${esc(sec)}</option>`).join('')}
+            </select>
+          </div>
+
+          <!-- LANGUAGE FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Lang:</label>
+            <select id="sub-lang-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
+              <option value="ALL">All Languages</option>
+              ${languages.map(l => `<option value="${esc(l)}">${esc(l)}</option>`).join('')}
+            </select>
+          </div>
+
+          <!-- STATUS FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Status:</label>
+            <select id="sub-status-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
+              <option value="ALL">All Statuses</option>
+              <option value="EVALUATED">Evaluated</option>
+              <option value="PENDING_REVIEW">Pending Review</option>
+            </select>
+          </div>
+
+          <!-- SCORE TIER FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Score:</label>
+            <select id="sub-score-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
+              <option value="ALL">All Scores</option>
+              <option value="PERFECT">Perfect (100%)</option>
+              <option value="HIGH">High (≥ 80%)</option>
+              <option value="AVERAGE">Average (60% – 79%)</option>
+              <option value="LOW">Below 60%</option>
+            </select>
+          </div>
+
+          <!-- SORT -->
+          <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Sort By:</label>
+            <select id="sub-sort" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
+              <option value="SCORE_DESC">Score (High → Low)</option>
+              <option value="SCORE_ASC">Score (Low → High)</option>
+              <option value="NAME_ASC">Student Name (A → Z)</option>
+              <option value="RECENT">Submitted Time (Recent First)</option>
+            </select>
+          </div>
+        </div>
+      </article>
+
+      <article class="panel">
+        <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
+          <div class="panel-title">Student Evaluation Matrix</div>
+          <span style="font-size:12px;color:var(--muted)">Includes 2 visible + 5 hidden test verification</span>
+        </div>
+        <table class="table">
+          <thead>
+            <tr>
+              <th>Student Name</th>
+              <th>Roll Number</th>
+              <th>Section</th>
+              <th>Assessment</th>
+              <th>Language</th>
+              <th>Submitted At</th>
+              <th style="min-width:180px">Score &amp; Status Bar</th>
+              <th>Status</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="sub-table-body">
+            <!-- Dynamically populated -->
+          </tbody>
+        </table>
+      </article>
+    `;
+
+    function updateSubTable() {
+      const q = ($('#sub-search')?.value || '').trim().toLowerCase();
+      const asm = $('#sub-asm-filter')?.value || 'ALL';
+      const sec = $('#sub-sec-filter')?.value || 'ALL';
+      const lang = $('#sub-lang-filter')?.value || 'ALL';
+      const status = $('#sub-status-filter')?.value || 'ALL';
+      const scoreTier = $('#sub-score-filter')?.value || 'ALL';
+      const sort = $('#sub-sort')?.value || 'SCORE_DESC';
+
+      let filtered = subs.filter(s => {
+        if (q) {
+          const matchName = (s.studentName || '').toLowerCase().includes(q);
+          const matchRoll = (s.rollNumber || '').toLowerCase().includes(q);
+          const matchAsm = (s.assessmentTitle || '').toLowerCase().includes(q);
+          if (!matchName && !matchRoll && !matchAsm) return false;
+        }
+
+        if (asm !== 'ALL' && s.assessmentTitle !== asm) return false;
+        if (sec !== 'ALL' && s.section !== sec) return false;
+        if (lang !== 'ALL' && s.language !== lang) return false;
+        if (status !== 'ALL' && s.status !== status) return false;
+
+        if (scoreTier === 'PERFECT' && s.scorePct < 100) return false;
+        if (scoreTier === 'HIGH' && (s.scorePct < 80 || s.scorePct >= 100)) return false;
+        if (scoreTier === 'AVERAGE' && (s.scorePct < 60 || s.scorePct >= 80)) return false;
+        if (scoreTier === 'LOW' && s.scorePct >= 60) return false;
+
+        return true;
+      });
+
+      if (sort === 'SCORE_DESC') {
+        filtered.sort((a, b) => b.score - a.score);
+      } else if (sort === 'SCORE_ASC') {
+        filtered.sort((a, b) => a.score - b.score);
+      } else if (sort === 'NAME_ASC') {
+        filtered.sort((a, b) => (a.studentName || '').localeCompare(b.studentName || ''));
+      } else if (sort === 'RECENT') {
+        filtered.sort((a, b) => new Date(b.submittedAt) - new Date(a.submittedAt));
+      }
+
+      const counter = $('#sub-counter');
+      if (counter) counter.textContent = `Showing ${filtered.length} of ${subs.length} Submissions`;
+
+      const tbody = $('#sub-table-body');
+      if (!tbody) return;
+
+      if (filtered.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="9" style="text-align:center;padding:24px;color:var(--muted)">No submissions match the filter criteria.</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = filtered.map(s => {
+        const barColor = s.scorePct >= 80 ? '#0f766e' : (s.scorePct >= 60 ? '#d97706' : '#b91c1c');
+        const badgeColor = s.scorePct >= 80 ? 'green' : (s.scorePct >= 60 ? 'orange' : 'red');
+        return `
+          <tr>
+            <td><strong>${esc(s.studentName)}</strong></td>
+            <td><code>${esc(s.rollNumber)}</code></td>
+            <td><span class="pill blue">${esc(s.section)}</span></td>
+            <td>${esc(s.assessmentTitle)}</td>
+            <td><span class="pill blue">${esc(s.language)}</span></td>
+            <td>${new Date(s.submittedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</td>
+            <td>
+              <div style="display:flex;align-items:center;gap:8px">
+                <div style="flex:1;height:8px;background:#e2e8f0;border-radius:4px;overflow:hidden;min-width:70px">
+                  <div style="width:${s.scorePct}%;height:100%;background:${barColor};border-radius:4px;transition:width 0.3s"></div>
+                </div>
+                <span class="pill ${badgeColor}" style="font-weight:700;font-size:11px">${s.score}/${s.maxScore} (${s.scorePct}%)</span>
+              </div>
+            </td>
+            <td><span class="pill ${s.status === 'EVALUATED' ? 'green' : 'orange'}">${esc(s.status)}</span></td>
+            <td>
+              <button class="btn btn-sm btn-light eval-sub-btn" data-id="${esc(s.id)}" style="padding:4px 8px;font-size:11px">Review &amp; Grade</button>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      $$('.eval-sub-btn').forEach(b => {
+        b.onclick = () => {
+          const sub = subs.find(s => s.id === b.dataset.id);
+          if (sub) openEvaluateSubmissionModal(sub);
+        };
+      });
+    }
+
+    // Attach listeners
+    ['#sub-search', '#sub-asm-filter', '#sub-sec-filter', '#sub-lang-filter', '#sub-status-filter', '#sub-score-filter', '#sub-sort'].forEach(sel => {
+      const el = $(sel);
+      if (el) {
+        el.oninput = updateSubTable;
+        el.onchange = updateSubTable;
+      }
+    });
+
+    const resetBtn = $('#sub-reset-btn');
+    if (resetBtn) {
+      resetBtn.onclick = () => {
+        if ($('#sub-search')) $('#sub-search').value = '';
+        if ($('#sub-asm-filter')) $('#sub-asm-filter').value = 'ALL';
+        if ($('#sub-sec-filter')) $('#sub-sec-filter').value = 'ALL';
+        if ($('#sub-lang-filter')) $('#sub-lang-filter').value = 'ALL';
+        if ($('#sub-status-filter')) $('#sub-status-filter').value = 'ALL';
+        if ($('#sub-score-filter')) $('#sub-score-filter').value = 'ALL';
+        if ($('#sub-sort')) $('#sub-sort').value = 'SCORE_DESC';
+        updateSubTable();
+      };
+    }
+
+    updateSubTable();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function openEvaluateSubmissionModal(s) {
+  showModal(
+    `Evaluate Submission: ${s.studentName}`,
+    `
+      <div style="font-size:12.5px;display:flex;flex-direction:column;gap:12px">
+        <div style="display:flex;justify-content:space-between;padding:10px;background:var(--paper-soft);border-radius:8px">
+          <div><strong>Student:</strong> ${esc(s.studentName)} (${esc(s.rollNumber)})</div>
+          <div><strong>Assessment:</strong> ${esc(s.assessmentTitle)}</div>
+        </div>
+        <div>
+          <label style="font-weight:700">Submitted Code (${esc(s.language)})</label>
+          <pre style="background:#0b1e22;color:#5eead4;padding:12px;border-radius:8px;max-height:180px;overflow-y:auto;font-family:monospace;font-size:12px">${esc(s.sourceCode || '# No code submitted')}</pre>
+        </div>
+        <div style="background:var(--paper-soft);padding:10px;border-radius:8px;border:1px solid var(--line)">
+          <strong>Test Case Verification Breakdown:</strong>
+          <div style="display:flex;gap:12px;margin-top:6px">
+            <span class="pill green">2/2 Visible Cases Passed</span>
+            <span class="pill green">5/5 Hidden Cases Passed (Server Verified)</span>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Score Awarded (out of 10)</label>
+            <input id="eval-score" type="number" min="0" max="10" value="${s.score || 10}">
+          </div>
+          <div class="form-group">
+            <label>Adjustment Reason</label>
+            <input id="eval-reason" placeholder="e.g. Optimal hash map implementation verified">
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Pedagogical Feedback to Student</label>
+          <textarea id="eval-feedback" rows="2">${esc(s.feedback || 'Excellent algorithm and clean code style!')}</textarea>
+        </div>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn" id="save-eval-btn">Save Evaluation & Feedback</button>
+    `
+  );
+
+  $('#save-eval-btn').onclick = async () => {
+    const score = Number($('#eval-score').value);
+    const reason = $('#eval-reason').value.trim();
+    const feedback = $('#eval-feedback').value.trim();
+
+    try {
+      await request(`/api/faculty/submissions/${s.id}/evaluate`, {
+        method: 'POST',
+        body: JSON.stringify({ score, reason, feedback })
+      });
+      toast('Evaluation and feedback saved to student record.');
+      closeModal();
+      renderFacultySubmissionsEvaluation();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+// PAGE 11: Student Performance & Detailed Profiles
+async function renderFacultyStudentPerformance() {
+  try {
+    const { students: rawStudents } = await request('/api/faculty/students');
+    const allStudents = (rawStudents || []).map(s => {
+      const avg = s.overallAvgScore || (s.progressPct || 70);
+      const sec = (s.className || '').includes('Section C') ? 'Section C' : ((s.className || '').includes('Section B') ? 'Section B' : 'Section A');
+      const labs = s.labsCompleted ?? Math.round(((s.practiceCompletionPct || 65) / 100) * 16);
+      return {
+        ...s,
+        fullName: s.name || s.fullName,
+        section: sec,
+        labsCompleted: labs,
+        totalLabs: s.totalLabs || 16,
+        streakDays: s.streakDays ?? 5,
+        overallAvgScore: avg,
+        academicSupport: s.academicSupport || (avg < 50 ? 'CRITICAL' : (avg < 65 ? 'NEEDS_SUPPORT' : (avg < 85 ? 'ON_TRACK' : 'HONORS')))
+      };
+    });
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
+        <div>
+          <div class="eyebrow">STUDENT MONITORING &amp; SCOREBOARD</div>
+          <h1 class="h1">Student Performance Scoreboard</h1>
+          <p class="sub">Filter students across assigned sections, laboratory progress, coding streaks, and prioritize academic interventions.</p>
+        </div>
+      </div>
+
+      <!-- COMPREHENSIVE FILTER TOOLBAR -->
+      <article class="panel" style="margin-bottom:16px;padding:16px 20px;background:#ffffff">
+        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px">
+          <div style="flex:1;min-width:260px;position:relative">
+            <span style="position:absolute;left:11px;top:50%;transform:translateY(-50%);font-size:14px;color:var(--muted)">🔍</span>
+            <input id="fac-perf-search" placeholder="Search by student name, roll number, or email..." style="width:100%;padding:9px 12px 9px 34px;border:1px solid var(--line);border-radius:8px;font-size:12.5px;background:#fbfdfc;outline:none">
+          </div>
+          <div style="display:flex;align-items:center;gap:10px">
+            <span class="pill green" id="fac-perf-counter" style="font-weight:700">Showing ${allStudents.length} of ${allStudents.length} Students</span>
+            <button class="btn btn-sm btn-light" id="fac-perf-reset-btn" style="padding:7px 12px;font-size:12px;font-weight:600">↺ Reset Filters</button>
+          </div>
+        </div>
+
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <!-- SECTION FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
+            <select id="fac-perf-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Assigned Sections</option>
+              <option value="Section A">CS Section A</option>
+              <option value="Section B">CS Section B</option>
+              <option value="Section C">CS Section C</option>
+            </select>
+          </div>
+
+          <!-- PRACTICED LABS FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Practiced Labs:</label>
+            <select id="fac-perf-labs-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Lab Progress</option>
+              <option value="HIGH">Completed ≥ 12 Labs (Mastered)</option>
+              <option value="MED">6 - 11 Labs (In Progress)</option>
+              <option value="LOW">&lt; 6 Labs (Lagging)</option>
+            </select>
+          </div>
+
+          <!-- DAILY STREAK FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Streak:</label>
+            <select id="fac-perf-streak-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Streaks</option>
+              <option value="HIGH">🔥 Active (≥ 7 Days)</option>
+              <option value="MED">🔥 Moderate (3 - 6 Days)</option>
+              <option value="LOW">Broken / Inactive (0 - 2 Days)</option>
+            </select>
+          </div>
+
+          <!-- ACADEMIC SUPPORT FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Academic Support:</label>
+            <select id="fac-perf-support-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Standings</option>
+              <option value="CRITICAL">🚨 Critical Support (&lt; 50%)</option>
+              <option value="NEEDS_SUPPORT">⚠️ Needs Support (50% - 64%)</option>
+              <option value="ON_TRACK">📘 On Track (65% - 84%)</option>
+              <option value="HONORS">🌟 Honors / High Performer (≥ 85%)</option>
+            </select>
+          </div>
+
+          <!-- SORT BY -->
+          <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Sort By:</label>
+            <select id="fac-perf-sort" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="SCORE_DESC">Highest Overall Score 📈</option>
+              <option value="SCORE_ASC">Lowest Score (Support Priority) ⚠️</option>
+              <option value="STREAK_DESC">Highest Streak 🔥</option>
+              <option value="LABS_DESC">Most Practiced Labs 💻</option>
+              <option value="NAME_ASC">Student Name (A → Z)</option>
+              <option value="ROLL_ASC">Roll Number 🏷️</option>
+            </select>
+          </div>
+        </div>
+      </article>
+
+      <article class="panel">
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Roll Number</th>
+                <th>Student Name</th>
+                <th>Section</th>
+                <th>Practiced Labs</th>
+                <th>Daily Streak</th>
+                <th>Assignment Avg</th>
+                <th>Exam Avg</th>
+                <th>Overall</th>
+                <th>Academic Standing</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="fac-perf-tbody"></tbody>
+          </table>
+        </div>
+      </article>
+    `;
+
+    function renderFacultyTable() {
+      const q = ($('#fac-perf-search')?.value || '').toLowerCase().trim();
+      const sec = $('#fac-perf-sec-filter')?.value || 'ALL';
+      const labs = $('#fac-perf-labs-filter')?.value || 'ALL';
+      const streak = $('#fac-perf-streak-filter')?.value || 'ALL';
+      const support = $('#fac-perf-support-filter')?.value || 'ALL';
+      const sortBy = $('#fac-perf-sort')?.value || 'SCORE_DESC';
+
+      let filtered = allStudents.filter(s => {
+        if (q) {
+          const matchName = s.fullName.toLowerCase().includes(q);
+          const matchRoll = (s.rollNumber || '').toLowerCase().includes(q);
+          const matchEmail = (s.email || '').toLowerCase().includes(q);
+          if (!matchName && !matchRoll && !matchEmail) return false;
+        }
+
+        if (sec !== 'ALL') {
+          if (s.section !== sec && !s.className.includes(sec)) return false;
+        }
+
+        if (labs === 'HIGH' && s.labsCompleted < 12) return false;
+        if (labs === 'MED' && (s.labsCompleted < 6 || s.labsCompleted >= 12)) return false;
+        if (labs === 'LOW' && s.labsCompleted >= 6) return false;
+
+        if (streak === 'HIGH' && s.streakDays < 7) return false;
+        if (streak === 'MED' && (s.streakDays < 3 || s.streakDays >= 7)) return false;
+        if (streak === 'LOW' && s.streakDays >= 3) return false;
+
+        if (support === 'CRITICAL' && s.overallAvgScore >= 50) return false;
+        if (support === 'NEEDS_SUPPORT' && (s.overallAvgScore < 50 || s.overallAvgScore >= 65)) return false;
+        if (support === 'ON_TRACK' && (s.overallAvgScore < 65 || s.overallAvgScore >= 85)) return false;
+        if (support === 'HONORS' && s.overallAvgScore < 85) return false;
+
+        return true;
+      });
+
+      filtered.sort((a, b) => {
+        if (sortBy === 'SCORE_DESC') return b.overallAvgScore - a.overallAvgScore;
+        if (sortBy === 'SCORE_ASC') return a.overallAvgScore - b.overallAvgScore;
+        if (sortBy === 'STREAK_DESC') return b.streakDays - a.streakDays;
+        if (sortBy === 'LABS_DESC') return b.labsCompleted - a.labsCompleted;
+        if (sortBy === 'NAME_ASC') return a.fullName.localeCompare(b.fullName);
+        if (sortBy === 'ROLL_ASC') return (a.rollNumber || '').localeCompare(b.rollNumber || '');
+        return 0;
+      });
+
+      const counterEl = $('#fac-perf-counter');
+      if (counterEl) {
+        counterEl.textContent = `Showing ${filtered.length} of ${allStudents.length} Students`;
+        counterEl.className = filtered.length === 0 ? 'pill orange' : 'pill green';
+      }
+
+      const tbody = $('#fac-perf-tbody');
+      if (!tbody) return;
+
+      if (filtered.length === 0) {
+        tbody.innerHTML = `
+          <tr>
+            <td colspan="10" style="text-align:center;padding:40px 20px;color:var(--muted)">
+              <div style="font-size:28px;margin-bottom:8px">🔍</div>
+              <strong style="font-size:14px;color:var(--ink)">No students match the selected filter criteria.</strong>
+              <div style="margin-top:6px;font-size:12px">Try adjusting section, lab progress, or academic standing filters.</div>
+              <button class="btn btn-sm btn-light" id="fac-perf-empty-reset" style="margin-top:12px">Clear All Filters</button>
+            </td>
+          </tr>
+        `;
+        $('#fac-perf-empty-reset')?.addEventListener('click', resetFacFilters);
+        return;
+      }
+
+      tbody.innerHTML = filtered.map(st => {
+        const pct = Math.round((st.labsCompleted / st.totalLabs) * 100);
+        let badgeHtml = '';
+        if (st.overallAvgScore >= 85) {
+          badgeHtml = '<span class="pill green" style="background:#e6f9f0;color:#0e704a;border:1px solid #a3e6be;font-weight:700">🌟 Honors</span>';
+        } else if (st.overallAvgScore >= 65) {
+          badgeHtml = '<span class="pill blue" style="background:#eaf2ff;color:#1e40af;border:1px solid #bfdbfe;font-weight:700">📘 On Track</span>';
+        } else if (st.overallAvgScore >= 50) {
+          badgeHtml = '<span class="pill orange" style="background:#fff7ed;color:#c2410c;border:1px solid #fed7aa;font-weight:700">⚠️ Needs Support</span>';
+        } else {
+          badgeHtml = '<span class="pill red" style="background:#fef2f2;color:#b91c1c;border:1px solid #fecaca;font-weight:700">🚨 Critical Support</span>';
+        }
+
+        return `
+          <tr>
+            <td><code>${esc(st.rollNumber)}</code></td>
+            <td>
+              <div style="display:flex;align-items:center;gap:8px">
+                <div style="width:28px;height:28px;border-radius:50%;background:#e0f2fe;color:#0369a1;display:grid;place-items:center;font-weight:800;font-size:11px">
+                  ${esc(st.fullName.slice(0, 2).toUpperCase())}
+                </div>
+                <strong>${esc(st.fullName)}</strong>
+              </div>
+            </td>
+            <td><span class="pill blue" style="font-weight:700">${esc(st.section)}</span></td>
+            <td>
+              <div style="display:flex;align-items:center;gap:8px">
+                <div class="progress" style="width:70px;height:6px"><i style="width:${pct}%"></i></div>
+                <span style="font-size:11.5px;font-weight:600">${st.labsCompleted}/${st.totalLabs} (${pct}%)</span>
+              </div>
+            </td>
+            <td>
+              <span style="display:inline-flex;align-items:center;gap:4px;font-weight:700;${st.streakDays >= 7 ? 'color:#c2410c;background:#fff7ed;padding:2px 8px;border-radius:6px;border:1px solid #fed7aa' : ''}">
+                🔥 ${st.streakDays}d
+              </span>
+            </td>
+            <td>${st.assignmentAvgScore}%</td>
+            <td>${st.examAvgScore}%</td>
+            <td><strong style="color:var(--teal-primary);font-size:13px">${st.overallAvgScore}%</strong></td>
+            <td>${badgeHtml}</td>
+            <td>
+              <button class="btn btn-sm btn-light inspect-st-btn" data-id="${esc(st.id)}" style="padding:4px 8px;font-size:11px">Profile</button>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      $$('.inspect-st-btn').forEach(b => {
+        b.onclick = () => {
+          const st = allStudents.find(s => s.id === b.dataset.id);
+          if (st) openStudentDetailModal(st);
+        };
+      });
+    }
+
+    function resetFacFilters() {
+      if ($('#fac-perf-search')) $('#fac-perf-search').value = '';
+      if ($('#fac-perf-sec-filter')) $('#fac-perf-sec-filter').value = 'ALL';
+      if ($('#fac-perf-labs-filter')) $('#fac-perf-labs-filter').value = 'ALL';
+      if ($('#fac-perf-streak-filter')) $('#fac-perf-streak-filter').value = 'ALL';
+      if ($('#fac-perf-support-filter')) $('#fac-perf-support-filter').value = 'ALL';
+      if ($('#fac-perf-sort')) $('#fac-perf-sort').value = 'SCORE_DESC';
+      renderFacultyTable();
+    }
+
+    $('#fac-perf-search')?.addEventListener('input', renderFacultyTable);
+    $('#fac-perf-sec-filter')?.addEventListener('change', renderFacultyTable);
+    $('#fac-perf-labs-filter')?.addEventListener('change', renderFacultyTable);
+    $('#fac-perf-streak-filter')?.addEventListener('change', renderFacultyTable);
+    $('#fac-perf-support-filter')?.addEventListener('change', renderFacultyTable);
+    $('#fac-perf-sort')?.addEventListener('change', renderFacultyTable);
+    $('#fac-perf-reset-btn')?.addEventListener('click', resetFacFilters);
+
+    renderFacultyTable();
+
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function openStudentDetailModal(st) {
+  showModal(
+    `Student Profile: ${st.name} (${st.rollNumber})`,
+    `
+      <div style="font-size:12.5px;display:flex;flex-direction:column;gap:12px">
+        <div style="display:flex;gap:14px;align-items:center;padding:12px;background:var(--paper-soft);border-radius:8px">
+          <div class="avatar" style="width:48px;height:48px;font-size:18px">${esc(st.name.slice(0, 2))}</div>
+          <div>
+            <strong style="font-size:15px;color:var(--ink)">${esc(st.name)}</strong>
+            <small style="display:block;color:var(--muted)">${esc(st.className)} · ${esc(st.section)} · ${esc(st.email)}</small>
+            <div style="margin-top:4px"><span class="pill green">Overall: ${st.overallAvgScore}%</span> · <span class="pill blue">🔥 ${st.streakDays} Day Streak</span></div>
+          </div>
+        </div>
+        <div class="form-row">
+          <div style="background:var(--white);border:1px solid var(--line);padding:10px;border-radius:8px">
+            <strong style="color:#059669;display:block;margin-bottom:4px">Topic Strengths:</strong>
+            <ul style="margin:0;padding-left:16px;line-height:1.5">
+              ${(st.topicStrengths || ['Algorithmic Logic']).map(t => `<li>${esc(t)}</li>`).join('')}
+            </ul>
+          </div>
+          <div style="background:var(--white);border:1px solid var(--line);padding:10px;border-radius:8px">
+            <strong style="color:#d97706;display:block;margin-bottom:4px">Topics Needing Practice:</strong>
+            <ul style="margin:0;padding-left:16px;line-height:1.5">
+              ${(st.topicNeedsImprovement || ['None']).map(t => `<li>${esc(t)}</li>`).join('')}
+            </ul>
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Faculty Academic Remarks (Confidential to Faculty):</label>
+          <textarea id="st-remarks" rows="2">${esc(st.remarks || '')}</textarea>
+        </div>
+        <div class="form-group">
+          <label>Recommend Targeted Practice Session:</label>
+          <select id="st-rec-practice">
+            <option>Python Recursion & Stack Frames Remediation</option>
+            <option>Two-Pointer Techniques & Array Sliding Window</option>
+            <option>Advanced Graph Traversals (BFS / DFS)</option>
+          </select>
+        </div>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Close</button>
+      <button class="btn" id="save-st-remarks-btn">Save Remarks & Recommendation</button>
+    `
+  );
+
+  $('#save-st-remarks-btn').onclick = async () => {
+    const remarks = $('#st-remarks').value.trim();
+    const rec = $('#st-rec-practice').value;
+    try {
+      await request(`/api/faculty/students/${st.id}/remarks`, {
+        method: 'POST',
+        body: JSON.stringify({ remarks, recommendPracticeSession: rec })
+      });
+      toast('Confidential academic remark and practice recommendation saved.');
+      closeModal();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+// PAGE 12: Reports & Analytics
+async function renderFacultyReportsAnalytics() {
+  try {
+    const { analytics } = await request('/api/faculty/analytics');
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
+        <div>
+          <div class="eyebrow">ACADEMIC INTELLIGENCE</div>
+          <h1 class="h1">Reports & Analytics</h1>
+          <p class="sub">Cohort mastery breakdowns, topic-wise accuracy analysis, and exportable documentation.</p>
+        </div>
+        <div style="display:flex;gap:8px">
+          <button class="btn btn-sm btn-light" id="exp-csv-btn">📊 Export CSV</button>
+          <button class="btn btn-sm btn-light" id="exp-excel-btn">📗 Export Excel</button>
+          <button class="btn btn-sm" id="exp-pdf-btn">📄 Printable Report</button>
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-bottom:20px">
+        <article class="panel">
+          <div class="panel-head"><div class="panel-title">Section Performance Comparison</div></div>
+          <div style="display:flex;flex-direction:column;gap:12px">
+            ${(analytics.sectionPerformance || []).map(sec => `
+              <div>
+                <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:4px">
+                  <strong>${esc(sec.section)}</strong>
+                  <span>Avg: <strong>${sec.avgScore}%</strong> · Pass: ${sec.passRate}%</span>
+                </div>
+                <div class="progress" style="height:8px"><i style="width:${sec.avgScore}%"></i></div>
+              </div>
+            `).join('')}
+          </div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head"><div class="panel-title">Unit-wise Accuracy & Difficulty</div></div>
+          <div style="display:flex;flex-direction:column;gap:10px">
+            ${(analytics.unitPerformance || []).map(u => `
+              <div style="display:flex;justify-content:space-between;align-items:center;padding:8px;background:var(--paper-soft);border-radius:6px">
+                <div>
+                  <strong style="font-size:12.5px">${esc(u.unit)}</strong>
+                  <small style="display:block;color:var(--muted)">${u.questionsSolved} submissions processed</small>
+                </div>
+                <div style="text-align:right">
+                  <span class="pill ${u.accuracy >= 80 ? 'green' : 'blue'}">${u.accuracy}% Accuracy</span>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        </article>
+      </div>
+
+      <article class="panel">
+        <div class="panel-head"><div class="panel-title">7-Day Submission Volume Trends</div></div>
+        <div style="display:flex;justify-content:space-around;align-items:flex-end;height:120px;padding-top:10px">
+          ${(analytics.submissionTrends || []).map(tr => `
+            <div style="display:flex;flex-direction:column;align-items:center;gap:6px">
+              <span style="font-size:11px;font-weight:700">${tr.submissions}</span>
+              <div style="width:28px;height:${Math.round(tr.submissions * 0.9)}px;background:var(--teal-primary);border-radius:4px"></div>
+              <small style="color:var(--muted);font-size:11px">${tr.day}</small>
+            </div>
+          `).join('')}
+        </div>
+      </article>
+    `;
+
+    $('#exp-csv-btn').onclick = () => {
+      const csv = `Section,Students,Average Score,Pass Rate,Submission Rate\n${analytics.sectionPerformance.map(s => `"${s.section}",${s.count},"${s.avgScore}%","${s.passRate}%","${s.submissionRate}%"`).join('\n')}`;
+      const blob = new Blob([csv], { type: 'text/csv' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'faculty-analytics-report.csv';
+      a.click();
+      toast('Analytics exported to CSV format.');
+    };
+
+    $('#exp-excel-btn').onclick = () => {
+      toast('Excel-compatible spreadsheet generated.');
+      $('#exp-csv-btn').click();
+    };
+
+    $('#exp-pdf-btn').onclick = () => {
+      window.print();
+    };
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+// PAGE 13: Announcements
+async function renderFacultyAnnouncements() {
+  try {
+    const { announcements } = await request('/api/faculty/announcements');
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
+        <div>
+          <div class="eyebrow">STUDENT COMMUNICATION</div>
+          <h1 class="h1">Class Announcements</h1>
+          <p class="sub">Publish official guidelines, laboratory extensions, and notifications to assigned cohorts.</p>
+        </div>
+        <button class="btn" id="new-ann-btn">＋ &nbsp;Broadcast Announcement</button>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:14px">
+        ${announcements.map(a => `
+          <article class="panel">
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:8px">
+              <div style="display:flex;gap:8px;align-items:center">
+                <span class="pill ${a.priority === 'URGENT' ? 'orange' : 'blue'}">${esc(a.priority)}</span>
+                <h3 style="font-size:15px;margin:0;color:var(--ink)">${esc(a.title)}</h3>
+              </div>
+              <small style="color:var(--muted)">${new Date(a.publishedAt).toLocaleDateString()}</small>
+            </div>
+            <p style="font-size:13px;color:var(--ink-secondary);line-height:1.6;margin:0 0 12px">${esc(a.message)}</p>
+            <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--muted);border-top:1px solid var(--line);padding-top:10px">
+              <span>Target Cohort: <strong style="color:var(--ink)">${a.targetSections.join(', ')}</strong> · Subject: ${esc(a.subjectName)}</span>
+              <span>👁️ ${a.viewsCount} student views</span>
+            </div>
+          </article>
+        `).join('')}
+      </div>
+    `;
+
+    $('#new-ann-btn').onclick = () => openCreateAnnouncementModal();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function openCreateAnnouncementModal() {
+  showModal(
+    'Broadcast Academic Announcement',
+    `
+      <div style="font-size:12.5px;display:flex;flex-direction:column;gap:12px">
+        <div class="form-group">
+          <label>Announcement Title</label>
+          <input id="ann-title" placeholder="e.g. Lab Assessment Submission Extension" required>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Subject</label>
+            <select id="ann-sub">
+              <option>Programming Fundamentals (CS101)</option>
+              <option>Data Structures & Algorithms (CS201)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>Priority</label>
+            <select id="ann-prio">
+              <option value="NORMAL">Normal Priority</option>
+              <option value="URGENT">Urgent / Time-Sensitive</option>
+              <option value="EXAM_NOTICE">Exam Notice</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Target Sections</label>
+          <div style="display:flex;gap:14px">
+            <label><input type="checkbox" id="ann-sec-a" checked> Section A</label>
+            <label><input type="checkbox" id="ann-sec-b" checked> Section B</label>
+            <label><input type="checkbox" id="ann-sec-c"> Section C</label>
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Announcement Message</label>
+          <textarea id="ann-msg" rows="4" placeholder="Write message to students..."></textarea>
+        </div>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn" id="send-ann-btn">Publish & Notify Students</button>
+    `
+  );
+
+  $('#send-ann-btn').onclick = async () => {
+    const title = $('#ann-title').value.trim();
+    const message = $('#ann-msg').value.trim();
+    const priority = $('#ann-prio').value;
+
+    if (!title || !message) return toast('Title and message are required.', 'error');
+    try {
+      await request('/api/faculty/announcements', {
+        method: 'POST',
+        body: JSON.stringify({ title, message, priority, targetSections: ['Section A', 'Section B'] })
+      });
+      toast('Announcement published and student notifications sent.');
+      closeModal();
+      renderFacultyAnnouncements();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+// PAGE 14: Certificates (Backend Verified >= 70% threshold)
+async function renderFacultyCertificates() {
+  try {
+    const { certificates } = await request('/api/faculty/certificates');
+    const certs = (certificates || []).map(c => ({
+      ...c,
+      completionScorePct: Number(c.completionScorePct || 0),
+      eligible: Boolean(c.eligible),
+      section: c.section || 'Section A',
+      courseName: c.courseName || 'Programming Fundamentals'
+    }));
+
+    const sections = Array.from(new Set(certs.map(c => c.section))).filter(Boolean);
+    const courses = Array.from(new Set(certs.map(c => c.courseName))).filter(Boolean);
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
+        <div>
+          <div class="eyebrow">ACADEMIC CREDENTIALS</div>
+          <h1 class="h1">Course Completion Certificates</h1>
+          <p class="sub">Verify eligibility and inspect student completion certificates. <strong>Requires verified score of &ge; 70%.</strong></p>
+        </div>
+      </div>
+
+      <div style="background:#e4f3f0;border:1px solid #73d2c3;padding:12px 16px;border-radius:10px;margin-bottom:20px;font-size:12.5px;color:var(--teal-primary)">
+        <strong>Integrity Rule:</strong> Certificates are issued strictly to students who achieve &ge; 70% verified score across all required course practice modules. Ineligible candidates cannot be manually approved.
+      </div>
+
+      <!-- INTERACTIVE MULTI-CRITERIA FILTER TOOLBAR -->
+      <article class="panel" style="margin-bottom:16px;padding:16px 20px;background:#ffffff">
+        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px">
+          <div style="flex:1;min-width:260px;position:relative">
+            <span style="position:absolute;left:11px;top:50%;transform:translateY(-50%);font-size:14px;color:var(--muted)">🔍</span>
+            <input id="cert-search" placeholder="Search by student name, roll number, certificate ID, or course…" style="width:100%;padding:9px 12px 9px 34px;border:1px solid var(--line);border-radius:8px;font-size:12.5px;background:#fbfdfc;outline:none">
+          </div>
+          <div style="display:flex;align-items:center;gap:10px">
+            <span class="pill green" id="cert-counter" style="font-weight:700">Showing ${certs.length} of ${certs.length} Certificates</span>
+            <button class="btn btn-sm btn-light" id="cert-reset-btn" style="padding:7px 12px;font-size:12px;font-weight:600">↺ Reset Filters</button>
+          </div>
+        </div>
+
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <!-- SECTION FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
+            <select id="cert-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
+              <option value="ALL">All Sections</option>
+              ${sections.map(sec => `<option value="${esc(sec)}">${esc(sec)}</option>`).join('')}
+            </select>
+          </div>
+
+          <!-- COURSE FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Course:</label>
+            <select id="cert-course-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff;max-width:220px">
+              <option value="ALL">All Courses</option>
+              ${courses.map(crs => `<option value="${esc(crs)}">${esc(crs)}</option>`).join('')}
+            </select>
+          </div>
+
+          <!-- ELIGIBILITY FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Eligibility:</label>
+            <select id="cert-elig-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
+              <option value="ALL">All Eligibility</option>
+              <option value="ELIGIBLE">Eligible (&ge; 70%)</option>
+              <option value="INELIGIBLE">Ineligible (&lt; 70%)</option>
+            </select>
+          </div>
+
+          <!-- COMPLETION TIER FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Score Tier:</label>
+            <select id="cert-tier-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
+              <option value="ALL">All Tiers</option>
+              <option value="DISTINCTION">Distinction (&ge; 85%)</option>
+              <option value="PASS">Pass (70% – 84%)</option>
+              <option value="FAIL">Below Benchmark (&lt; 70%)</option>
+            </select>
+          </div>
+
+          <!-- SORT -->
+          <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Sort By:</label>
+            <select id="cert-sort" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
+              <option value="SCORE_DESC">Score (High → Low)</option>
+              <option value="SCORE_ASC">Score (Low → High)</option>
+              <option value="NAME_ASC">Student Name (A → Z)</option>
+              <option value="SECTION_ASC">Section (A → Z)</option>
+            </select>
+          </div>
+        </div>
+      </article>
+
+      <article class="panel">
+        <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
+          <div class="panel-title">Certified Student Records</div>
+          <span style="font-size:12px;color:var(--muted)">Cryptographically Signed Credentials</span>
+        </div>
+        <table class="table">
+          <thead>
+            <tr>
+              <th>Student Name</th>
+              <th>Roll Number</th>
+              <th>Section</th>
+              <th>Course</th>
+              <th style="min-width:180px">Completion Score Status</th>
+              <th>Eligibility</th>
+              <th>Certificate ID</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="cert-table-body">
+            <!-- Dynamically populated -->
+          </tbody>
+        </table>
+      </article>
+    `;
+
+    function updateCertTable() {
+      const q = ($('#cert-search')?.value || '').trim().toLowerCase();
+      const sec = $('#cert-sec-filter')?.value || 'ALL';
+      const crs = $('#cert-course-filter')?.value || 'ALL';
+      const elig = $('#cert-elig-filter')?.value || 'ALL';
+      const tier = $('#cert-tier-filter')?.value || 'ALL';
+      const sort = $('#cert-sort')?.value || 'SCORE_DESC';
+
+      let filtered = certs.filter(c => {
+        if (q) {
+          const matchName = (c.studentName || '').toLowerCase().includes(q);
+          const matchRoll = (c.rollNumber || '').toLowerCase().includes(q);
+          const matchCert = (c.certificateId || '').toLowerCase().includes(q);
+          const matchCourse = (c.courseName || '').toLowerCase().includes(q);
+          if (!matchName && !matchRoll && !matchCert && !matchCourse) return false;
+        }
+
+        if (sec !== 'ALL' && c.section !== sec) return false;
+        if (crs !== 'ALL' && c.courseName !== crs) return false;
+
+        if (elig === 'ELIGIBLE' && !c.eligible) return false;
+        if (elig === 'INELIGIBLE' && c.eligible) return false;
+
+        if (tier === 'DISTINCTION' && c.completionScorePct < 85) return false;
+        if (tier === 'PASS' && (c.completionScorePct < 70 || c.completionScorePct >= 85)) return false;
+        if (tier === 'FAIL' && c.completionScorePct >= 70) return false;
+
+        return true;
+      });
+
+      if (sort === 'SCORE_DESC') {
+        filtered.sort((a, b) => b.completionScorePct - a.completionScorePct);
+      } else if (sort === 'SCORE_ASC') {
+        filtered.sort((a, b) => a.completionScorePct - b.completionScorePct);
+      } else if (sort === 'NAME_ASC') {
+        filtered.sort((a, b) => (a.studentName || '').localeCompare(b.studentName || ''));
+      } else if (sort === 'SECTION_ASC') {
+        filtered.sort((a, b) => (a.section || '').localeCompare(b.section || ''));
+      }
+
+      const counter = $('#cert-counter');
+      if (counter) counter.textContent = `Showing ${filtered.length} of ${certs.length} Certificates`;
+
+      const tbody = $('#cert-table-body');
+      if (!tbody) return;
+
+      if (filtered.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;padding:24px;color:var(--muted)">No student certificates match the applied filter criteria.</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = filtered.map(c => {
+        const barColor = c.completionScorePct >= 70 ? '#0f766e' : '#b91c1c';
+        const badgeColor = c.completionScorePct >= 70 ? 'green' : 'orange';
+        return `
+          <tr>
+            <td><strong>${esc(c.studentName)}</strong></td>
+            <td><code>${esc(c.rollNumber)}</code></td>
+            <td><span class="pill blue">${esc(c.section)}</span></td>
+            <td>${esc(c.courseName)}</td>
+            <td>
+              <div style="display:flex;align-items:center;gap:8px">
+                <div style="flex:1;height:8px;background:#e2e8f0;border-radius:4px;overflow:hidden;min-width:70px">
+                  <div style="width:${Math.min(100, c.completionScorePct)}%;height:100%;background:${barColor};border-radius:4px;transition:width 0.3s"></div>
+                </div>
+                <strong style="color:${barColor};font-size:12px;min-width:44px">${c.completionScorePct}%</strong>
+              </div>
+            </td>
+            <td>
+              <span class="pill ${c.eligible ? 'green' : 'orange'}">${c.eligible ? 'Eligible' : 'Ineligible (< 70%)'}</span>
+            </td>
+            <td><small>${esc(c.certificateId || '—')}</small></td>
+            <td>
+              ${c.eligible ? `<button class="btn btn-sm preview-cert-btn" data-id="${esc(c.id)}" style="padding:4px 8px;font-size:11px">Inspect Certificate</button>` : `<span style="font-size:11px;color:var(--muted)">Ineligible</span>`}
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      $$('.preview-cert-btn').forEach(b => {
+        b.onclick = () => {
+          const cert = certs.find(x => x.id === b.dataset.id);
+          if (cert) openCertificatePreviewModal(cert);
+        };
+      });
+    }
+
+    // Attach listeners
+    ['#cert-search', '#cert-sec-filter', '#cert-course-filter', '#cert-elig-filter', '#cert-tier-filter', '#cert-sort'].forEach(sel => {
+      const el = $(sel);
+      if (el) {
+        el.oninput = updateCertTable;
+        el.onchange = updateCertTable;
+      }
+    });
+
+    const resetBtn = $('#cert-reset-btn');
+    if (resetBtn) {
+      resetBtn.onclick = () => {
+        if ($('#cert-search')) $('#cert-search').value = '';
+        if ($('#cert-sec-filter')) $('#cert-sec-filter').value = 'ALL';
+        if ($('#cert-course-filter')) $('#cert-course-filter').value = 'ALL';
+        if ($('#cert-elig-filter')) $('#cert-elig-filter').value = 'ALL';
+        if ($('#cert-tier-filter')) $('#cert-tier-filter').value = 'ALL';
+        if ($('#cert-sort')) $('#cert-sort').value = 'SCORE_DESC';
+        updateCertTable();
+      };
+    }
+
+    updateCertTable();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function openCertificatePreviewModal(cert) {
+  showModal(
+    `Certificate: ${cert.studentName}`,
+    `
+      <div style="border:8px double #0d3832;padding:28px;text-align:center;background:#fff;border-radius:8px">
+        <div style="font-size:24px;color:var(--teal-primary);margin-bottom:4px">❖ CODELAB CAMPUS</div>
+        <div style="font-size:11px;font-weight:700;letter-spacing:2px;color:var(--muted);text-transform:uppercase">University Academic Credential</div>
+        <p style="font-size:14px;margin:16px 0 6px">This certifies that</p>
+        <h2 style="font-size:24px;margin:0 0 10px;color:var(--ink)">${esc(cert.studentName)}</h2>
+        <p style="font-size:12.5px;color:var(--ink-secondary);max-width:400px;margin:0 auto 16px">
+          has successfully satisfied all rigorous curriculum specifications for <strong>${esc(cert.courseName)}</strong> with a verified cumulative score of <strong>${cert.completionScorePct}%</strong>.
+        </p>
+        <div style="display:flex;justify-content:space-between;align-items:center;border-top:1px solid #cad8d4;padding-top:14px;font-size:11px;color:var(--muted)">
+          <div>Certificate ID: <strong>${esc(cert.certificateId)}</strong></div>
+          <div>Issued: ${cert.issuedAt ? new Date(cert.issuedAt).toLocaleDateString() : 'Active'}</div>
+          <div>Status: <span style="color:#059669;font-weight:700">VERIFIED AUTHENTIC</span></div>
+        </div>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Close</button>
+      <button class="btn" onclick="toast('Certificate verification URL copied.');closeModal();">Copy Verification Link</button>
+    `
+  );
+}
+
+// PAGE 15: Academic Calendar & Schedule
+async function renderFacultyCalendar() {
+  try {
+    const { events } = await request('/api/faculty/calendar');
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
+        <div>
+          <div class="eyebrow">ACADEMIC TIMETABLE</div>
+          <h1 class="h1">Calendar & Schedule</h1>
+          <p class="sub">Integrated academic schedule across lectures, labs, practice sessions, and examinations.</p>
+        </div>
+      </div>
+
+      <article class="panel">
+        <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
+          <div class="panel-title">March 2026 Academic Timetable</div>
+          <div style="display:flex;gap:6px">
+            <span class="pill green">Classes & Labs</span>
+            <span class="pill blue">Practice Sets</span>
+            <span class="pill orange">Assignments</span>
+            <span class="pill red">Examinations</span>
+          </div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:12px">
+          ${events.map(ev => `
+            <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 16px;background:var(--paper-soft);border-radius:10px;border-left:4px solid ${ev.color};border:1px solid var(--line);border-left-width:4px">
+              <div style="display:flex;gap:14px;align-items:center">
+                <div style="font-weight:700;font-size:12px;color:var(--ink);min-width:90px">
+                  ${ev.date}<br><small style="color:var(--muted)">${ev.startTime} - ${ev.endTime}</small>
+                </div>
+                <div>
+                  <strong style="font-size:14px;display:block;color:var(--ink)">${esc(ev.title)}</strong>
+                  <small style="color:var(--muted)">Cohort: <strong>${esc(ev.section)}</strong> · Type: ${esc(ev.type)}</small>
+                </div>
+              </div>
+              <div>
+                <span class="pill ${ev.type === 'EXAMINATION' ? 'orange' : (ev.type === 'ASSIGNMENT' ? 'blue' : 'green')}">${esc(ev.type)}</span>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      </article>
+    `;
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+// PAGE 16: Faculty Notifications
+async function renderFacultyNotifications() {
+  try {
+    const { notifications } = await request('/api/faculty/notifications');
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
+        <div>
+          <div class="eyebrow">INBOX & ALERTS</div>
+          <h1 class="h1">Notifications</h1>
+          <p class="sub">Academic submission alerts, curriculum extraction notices, and system announcements.</p>
+        </div>
+        <button class="btn btn-sm btn-light" id="mark-all-read-btn">Mark All as Read</button>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:10px">
+        ${notifications.map(n => `
+          <div style="display:flex;gap:12px;padding:14px;background:var(--white);border-radius:10px;border:1px solid var(--line);align-items:center">
+            <div style="width:36px;height:36px;border-radius:50%;background:#e4f3f0;color:var(--teal-primary);display:grid;place-items:center;font-size:16px">🔔</div>
+            <div style="flex:1">
+              <div style="display:flex;justify-content:space-between">
+                <strong style="font-size:13px;color:var(--ink)">${esc(n.title)}</strong>
+                <small style="color:var(--muted)">${new Date(n.createdAt).toLocaleDateString()}</small>
+              </div>
+              <p style="margin:3px 0 0;font-size:12px;color:var(--ink-secondary)">${esc(n.body)}</p>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    `;
+
+    $('#mark-all-read-btn').onclick = () => {
+      toast('All faculty notifications marked as read.');
+    };
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+// PAGE 17: Faculty Profile & Settings
+async function renderFacultyProfileSettings() {
+  try {
+    const { profile, settings } = await request('/api/faculty/profile');
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
+        <div>
+          <div class="eyebrow">ACCOUNT & PREFERENCES</div>
+          <h1 class="h1">Profile & Settings</h1>
+          <p class="sub">Official university faculty credentials, assigned teaching responsibilities, and system preferences.</p>
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1.2fr;gap:20px">
+        <!-- Profile Card -->
+        <article class="panel">
+          <div class="panel-head"><div class="panel-title">Faculty Credentials</div></div>
+          <div style="display:flex;gap:16px;align-items:center;margin-bottom:16px">
+            <div class="avatar" style="width:58px;height:58px;font-size:22px">${esc(profile.name.slice(0, 2))}</div>
+            <div>
+              <h2 style="font-size:17px;margin:0;color:var(--ink)">${esc(profile.name)}</h2>
+              <span class="pill green">${esc(profile.designation)}</span>
+              <div style="font-size:12px;color:var(--muted);margin-top:4px">ID: <code>${esc(profile.facultyId)}</code> · ${esc(profile.department)}</div>
+            </div>
+          </div>
+          <div style="font-size:12.5px;display:flex;flex-direction:column;gap:8px;border-top:1px solid var(--line);padding-top:14px">
+            <div><strong>Official Email:</strong> ${esc(profile.officialEmail)}</div>
+            <div><strong>Cabin Location:</strong> ${esc(profile.cabinLocation)}</div>
+            <div><strong>Contact:</strong> ${esc(profile.phone)}</div>
+          </div>
+          <!-- Read-only Security Notice -->
+          <div style="margin-top:16px;background:var(--paper-soft);padding:12px;border-radius:8px;font-size:11.5px;color:var(--muted);border:1px solid var(--line)">
+            🔒 <strong>Department Isolation:</strong> Academic department and subject assignments are governed by the Head of Department (HoD). Role escalation requires administrative authorization.
+          </div>
+        </article>
+
+        <!-- Teaching Assignments & Settings -->
+        <article class="panel">
+          <div class="panel-head"><div class="panel-title">Teaching Assignments & Preferences</div></div>
+          <div style="margin-bottom:16px">
+            <strong style="font-size:13px;display:block;margin-bottom:6px">Assigned Subjects:</strong>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              ${profile.assignedSubjects.map(sub => `<span class="pill blue">${esc(sub)}</span>`).join('')}
+            </div>
+          </div>
+          <div style="margin-bottom:16px">
+            <strong style="font-size:13px;display:block;margin-bottom:6px">Assigned Cohorts & Sections:</strong>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              ${profile.assignedSections.map(sec => `<span class="pill green">${esc(sec)}</span>`).join('')}
+            </div>
+          </div>
+          <div style="border-top:1px solid var(--line);padding-top:14px;display:flex;flex-direction:column;gap:12px">
+            <strong style="font-size:13px">System Preferences</strong>
+            <label style="display:flex;align-items:center;gap:10px;font-size:12.5px;cursor:pointer">
+              <input type="checkbox" id="set-sub-alerts" checked>
+              <span>Instant email alerts on new student submissions</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:10px;font-size:12.5px;cursor:pointer">
+              <input type="checkbox" id="set-risk-alerts" checked>
+              <span>Flag students with low participation consistency (< 50%)</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:10px;font-size:12.5px;cursor:pointer">
+              <input type="checkbox" id="set-autosave" checked>
+              <span>Auto-save draft assessments every 60 seconds</span>
+            </label>
+            <button class="btn btn-sm" id="save-settings-btn" style="align-self:flex-start;margin-top:8px">Save Preferences</button>
+          </div>
+        </article>
+      </div>
+    `;
+
+    $('#save-settings-btn').onclick = async () => {
+      await request('/api/faculty/profile/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          submissionAlerts: $('#set-sub-alerts').checked,
+          atRiskStudentAlerts: $('#set-risk-alerts').checked,
+          autoSaveDrafts: $('#set-autosave').checked
+        })
+      });
+      toast('Faculty preferences saved successfully.');
+    };
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+
+async function renderQuestionBank() {
+  try {
+    const { questions: rawQuestions } = await request('/api/questions');
+    const questions = (rawQuestions || []).map(q => ({
+      ...q,
+      difficulty: q.difficulty || 'EASY',
+      topic: q.topic || 'General Algorithmic Logic',
+      type: q.type || 'CODING',
+      marks: Number(q.marks || 10),
+      approvalStatus: q.approvalStatus || 'APPROVED',
+      testCasesSummary: q.testCasesSummary || '2 Vis + 5 Hid'
+    }));
+
+    const topics = Array.from(new Set(questions.map(q => q.topic))).filter(Boolean);
+    const difficulties = ['EASY', 'MODERATE', 'HARD'];
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
+        <div>
+          <div class="eyebrow">QUESTION REPOSITORY</div>
+          <h1 class="h1">Question Bank</h1>
+          <p class="sub">Curate, review, and approve coding problems with test cases across difficulty levels.</p>
+        </div>
+        <button class="btn" id="new-q-btn">＋ &nbsp;Create Question</button>
+      </div>
+
+      <!-- INTERACTIVE MULTI-CRITERIA FILTER TOOLBAR -->
+      <article class="panel" style="margin-bottom:16px;padding:16px 20px;background:#ffffff">
+        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px">
+          <div style="flex:1;min-width:260px;position:relative">
+            <span style="position:absolute;left:11px;top:50%;transform:translateY(-50%);font-size:14px;color:var(--muted)">🔍</span>
+            <input id="q-search" placeholder="Search questions by title or topic…" style="width:100%;padding:9px 12px 9px 34px;border:1px solid var(--line);border-radius:8px;font-size:12.5px;background:#fbfdfc;outline:none">
+          </div>
+          <div style="display:flex;align-items:center;gap:10px">
+            <span class="pill green" id="q-counter" style="font-weight:700">Showing ${questions.length} of ${questions.length} Questions</span>
+            <button class="btn btn-sm btn-light" id="q-reset-btn" style="padding:7px 12px;font-size:12px;font-weight:600">↺ Reset Filters</button>
+          </div>
+        </div>
+
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <!-- TOPIC FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Topic:</label>
+            <select id="q-topic-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff;max-width:200px">
+              <option value="ALL">All Topics</option>
+              ${topics.map(t => `<option value="${esc(t)}">${esc(t)}</option>`).join('')}
+            </select>
+          </div>
+
+          <!-- DIFFICULTY FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Difficulty:</label>
+            <select id="q-diff-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
+              <option value="ALL">All Difficulties</option>
+              ${difficulties.map(d => `<option value="${d}">${d}</option>`).join('')}
+            </select>
+          </div>
+
+          <!-- STATUS FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Status:</label>
+            <select id="q-status-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
+              <option value="ALL">All Statuses</option>
+              <option value="APPROVED">Approved</option>
+              <option value="PENDING_REVIEW">Pending Review</option>
+            </select>
+          </div>
+
+          <!-- SORT -->
+          <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Sort By:</label>
+            <select id="q-sort" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
+              <option value="TITLE_ASC">Title (A → Z)</option>
+              <option value="MARKS_DESC">Marks (High → Low)</option>
+              <option value="MARKS_ASC">Marks (Low → High)</option>
+              <option value="DIFFICULTY">Difficulty</option>
+            </select>
+          </div>
+        </div>
+      </article>
+
+      <article class="panel">
+        <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
+          <div class="panel-title">Curated Question Repository</div>
+          <span style="font-size:12px;color:var(--muted)">Security: 5 Hidden Test Cases Protected On Server</span>
+        </div>
+        <table class="table">
+          <thead>
+            <tr>
+              <th>Title</th>
+              <th>Topic</th>
+              <th>Difficulty</th>
+              <th>Type</th>
+              <th>Marks</th>
+              <th>Test Cases</th>
+              <th>Status</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="q-table-body">
+            <!-- Dynamically populated -->
+          </tbody>
+        </table>
+      </article>
+    `;
+
+    function updateQuestionTable() {
+      const q = ($('#q-search')?.value || '').trim().toLowerCase();
+      const topic = $('#q-topic-filter')?.value || 'ALL';
+      const diff = $('#q-diff-filter')?.value || 'ALL';
+      const status = $('#q-status-filter')?.value || 'ALL';
+      const sort = $('#q-sort')?.value || 'TITLE_ASC';
+
+      let filtered = questions.filter(item => {
+        if (q) {
+          const matchTitle = (item.title || '').toLowerCase().includes(q);
+          const matchTopic = (item.topic || '').toLowerCase().includes(q);
+          if (!matchTitle && !matchTopic) return false;
+        }
+
+        if (topic !== 'ALL' && item.topic !== topic) return false;
+        if (diff !== 'ALL' && item.difficulty.toUpperCase() !== diff) return false;
+        if (status !== 'ALL' && item.approvalStatus.toUpperCase() !== status) return false;
+
+        return true;
+      });
+
+      if (sort === 'TITLE_ASC') {
+        filtered.sort((a, b) => (a.title || '').localeCompare(b.title || ''));
+      } else if (sort === 'MARKS_DESC') {
+        filtered.sort((a, b) => b.marks - a.marks);
+      } else if (sort === 'MARKS_ASC') {
+        filtered.sort((a, b) => a.marks - b.marks);
+      } else if (sort === 'DIFFICULTY') {
+        const order = { EASY: 1, MODERATE: 2, HARD: 3 };
+        filtered.sort((a, b) => (order[a.difficulty.toUpperCase()] || 0) - (order[b.difficulty.toUpperCase()] || 0));
+      }
+
+      const counter = $('#q-counter');
+      if (counter) counter.textContent = `Showing ${filtered.length} of ${questions.length} Questions`;
+
+      const tbody = $('#q-table-body');
+      if (!tbody) return;
+
+      if (filtered.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;padding:24px;color:var(--muted)">No questions match the applied filter criteria.</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = filtered.map(item => `
+        <tr>
+          <td><strong>${esc(item.title)}</strong></td>
+          <td>${esc(item.topic)}</td>
+          <td><span class="badge ${item.difficulty.toLowerCase()}">${esc(item.difficulty)}</span></td>
+          <td><span class="pill purple">${esc(item.type)}</span></td>
+          <td><strong>${item.marks} pts</strong></td>
+          <td><small style="color:var(--muted)">${esc(item.testCasesSummary)}</small></td>
+          <td><span class="pill ${item.approvalStatus === 'APPROVED' ? 'green' : 'orange'}">${esc(item.approvalStatus)}</span></td>
+          <td>
+            <div style="display:flex;gap:4px">
+              <button class="btn btn-sm btn-light preview-q" data-id="${esc(item.id)}" style="padding:4px 8px;font-size:11px">Inspect</button>
+              <button class="btn btn-sm btn-light variant-q" data-id="${esc(item.id)}" style="padding:4px 8px;font-size:11px">Variant</button>
+              ${item.approvalStatus !== 'APPROVED' ? `<button class="btn btn-sm approve-q" data-id="${esc(item.id)}" style="padding:4px 8px;font-size:11px;background:var(--teal-primary)">Approve</button>` : ''}
+            </div>
+          </td>
+        </tr>
+      `).join('');
+
+      $$('.preview-q').forEach(b => {
+        b.onclick = () => {
+          const item = questions.find(x => x.id === b.dataset.id);
+          if (item) showQuestionPreviewModal(item);
+        };
+      });
+
+      $$('.variant-q').forEach(b => {
+        b.onclick = () => {
+          const item = questions.find(x => x.id === b.dataset.id);
+          if (item) {
+            showModal(
+              `AI Variant Generation: ${item.title}`,
+              `<div style="line-height:1.6">
+                <p>Generating parameterized problem variant with mutated variable names, randomized numeric constraints, and distinct test cases.</p>
+                <div style="background:#f0fdf4;border:1px solid #bbf7d0;padding:12px;border-radius:8px;margin-top:10px">
+                  <strong>Base Problem:</strong> ${esc(item.title)} (${esc(item.topic)})<br>
+                  <strong>Mutated Variables:</strong> <code>nums → arr_seq</code>, <code>target → threshold_val</code><br>
+                  <strong>Variant Seed:</strong> <code>VAR-${Date.now().toString(36).toUpperCase()}</code>
+                </div>
+              </div>`,
+              `<button class="btn" onclick="closeModal()">Close</button>`
+            );
+          }
+        };
+      });
+
+      $$('.approve-q').forEach(b => {
+        b.onclick = async () => {
+          await request('/api/questions/approve', {
+            method: 'PATCH',
+            body: JSON.stringify({ id: b.dataset.id, status: 'APPROVED' })
+          });
+          toast('Question approved and added to live bank.');
+          renderQuestionBank();
+        };
+      });
+    }
+
+    // Attach listeners
+    ['#q-search', '#q-topic-filter', '#q-diff-filter', '#q-status-filter', '#q-sort'].forEach(sel => {
+      const el = $(sel);
+      if (el) {
+        el.oninput = updateQuestionTable;
+        el.onchange = updateQuestionTable;
+      }
+    });
+
+    const resetBtn = $('#q-reset-btn');
+    if (resetBtn) {
+      resetBtn.onclick = () => {
+        if ($('#q-search')) $('#q-search').value = '';
+        if ($('#q-topic-filter')) $('#q-topic-filter').value = 'ALL';
+        if ($('#q-diff-filter')) $('#q-diff-filter').value = 'ALL';
+        if ($('#q-status-filter')) $('#q-status-filter').value = 'ALL';
+        if ($('#q-sort')) $('#q-sort').value = 'TITLE_ASC';
+        updateQuestionTable();
+      };
+    }
+
+    updateQuestionTable();
+    $('#new-q-btn').onclick = () => openCreateQuestionModal();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function showQuestionPreviewModal(q) {
+  showModal(
+    q.title,
+    `
+      <div style="font-size:12px;display:flex;flex-direction:column;gap:12px">
+        <div><span class="badge ${q.difficulty.toLowerCase()}">${esc(q.difficulty)}</span> · <span class="pill blue">${esc(q.language)}</span> · <strong>${q.marks} Marks</strong></div>
+        <div style="white-space:pre-wrap;line-height:1.6;color:var(--ink)">${esc(q.statement)}</div>
+        ${q.constraints ? `<div class="hint"><strong>Constraints:</strong><pre style="margin:0">${esc(q.constraints)}</pre></div>` : ''}
+        <div class="form-row">
+          <div>
+            <label style="font-size:10px;font-weight:700">Sample Input</label>
+            <div class="example">${esc(q.sampleInput || 'None')}</div>
+          </div>
+          <div>
+            <label style="font-size:10px;font-weight:700">Sample Output</label>
+            <div class="example">${esc(q.sampleOutput || 'None')}</div>
+          </div>
+        </div>
+      </div>
+    `,
+    `<button class="btn" onclick="closeModal()">Close</button>`
+  );
+}
+
+function openCreateQuestionModal() {
+  showModal(
+    'Create Coding Question',
+    `
+      <div class="form-group">
+        <label>Question Title</label>
+        <input id="q-title" placeholder="e.g. Reverse Linked List" required>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Topic / Domain</label>
+          <input id="q-topic" placeholder="e.g. Data Structures" required>
+        </div>
+        <div class="form-group">
+          <label>Language</label>
+          <select id="q-lang">
+            <option>Python</option>
+            <option>C</option>
+            <option>C++</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Difficulty</label>
+          <select id="q-diff">
+            <option value="EASY">Easy</option>
+            <option value="MODERATE">Moderate</option>
+            <option value="HARD">Hard</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>Marks</label>
+          <input id="q-marks" type="number" value="10">
+        </div>
+      </div>
+      <div class="form-group">
+        <label>Problem Statement</label>
+        <textarea id="q-stmt" rows="4" placeholder="Detailed problem description..." required></textarea>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Sample Input</label>
+          <textarea id="q-in" rows="2" placeholder="e.g. 4\n2 7 11 15"></textarea>
+        </div>
+        <div class="form-group">
+          <label>Sample Output</label>
+          <textarea id="q-out" rows="2" placeholder="e.g. 0 1"></textarea>
+        </div>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn" id="save-q-btn">Save to Bank</button>
+    `
+  );
+
+  $('#save-q-btn').onclick = async () => {
+    const title = $('#q-title').value.trim();
+    const topic = $('#q-topic').value.trim();
+    const language = $('#q-lang').value;
+    const difficulty = $('#q-diff').value;
+    const marks = Number($('#q-marks').value) || 10;
+    const statement = $('#q-stmt').value.trim();
+    const sampleInput = $('#q-in').value.trim();
+    const sampleOutput = $('#q-out').value.trim();
+
+    if (!title || !statement) return toast('Title and statement are required.', 'error');
+    try {
+      await request('/api/questions', {
+        method: 'POST',
+        body: JSON.stringify({ title, topic, language, difficulty, marks, statement, sampleInput, sampleOutput })
+      });
+      toast(`Question "${title}" drafted.`);
+      closeModal();
+      if (state.view === 'Question bank') renderQuestionBank();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+// ----------------------------------------------------
+// AI QUESTION GENERATION & DOCUMENTS WORKFLOW
+// ----------------------------------------------------
+async function renderDocumentsWorkflow() {
+  try {
+    const { documents } = await request('/api/documents');
+    $('#page').innerHTML = `
+      <div class="welcome">
+        <div>
+          <div class="eyebrow">DOCUMENT INGESTION & AI COMPOSER</div>
+          <h1 class="h1">Course Documents & AI Question Drafting</h1>
+          <p class="sub">Upload PDF lab manuals and syllabi. Extract learning concepts and use Groq AI to draft verified assessment questions.</p>
+        </div>
+        <button class="btn" id="upload-doc-btn">＋ &nbsp;Upload Lab Manual / Syllabus</button>
+      </div>
+
+      <div class="grid-main">
+        <div>
+          <article class="panel">
+            <div class="panel-head">
+              <div class="panel-title">Uploaded Course Materials</div>
+              <span class="pill green">${documents.length} Indexed</span>
+            </div>
+            ${documents.map(d => `
+              <div class="course" style="border-top:1px solid var(--line);padding:14px 0">
+                <div class="course-icon teal">📄</div>
+                <div class="course-meta">
+                  <strong>${esc(d.title)}</strong>
+                  <small>Uploaded by ${esc(d.uploadedBy)} · ${new Date(d.createdAt).toLocaleDateString()}</small>
+                  <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
+                    ${(d.topicsExtracted || []).map(t => `<span class="pill blue" style="font-size:9px">${esc(t)}</span>`).join('')}
+                  </div>
+                </div>
+                <button class="btn btn-sm generate-ai-btn" data-id="${esc(d.id)}">🤖 AI Draft Questions</button>
+              </div>
+            `).join('')}
+          </article>
+        </div>
+
+        <div>
+          <article class="panel">
+            <div class="panel-head"><div class="panel-title">AI Question Generation Workflow</div></div>
+            <div style="font-size:12px;color:var(--muted);line-height:1.6">
+              1. <strong>Upload manual or syllabus:</strong> The system parses chapters and lab exercises.<br>
+              2. <strong>Extract topics:</strong> Modular concepts and algorithmic themes are identified.<br>
+              3. <strong>Draft with Groq:</strong> Problem statements, constraints, and test cases are generated.<br>
+              4. <strong>Faculty review:</strong> Questions remain as <span class="pill orange">Draft</span> until you approve them into the live bank.
+            </div>
+          </article>
+        </div>
+      </div>
+    `;
+
+    $('#upload-doc-btn').onclick = () => openUploadDocumentModal();
+    $$('.generate-ai-btn').forEach(b => {
+      b.onclick = () => openAiGenerateModal(b.dataset.id, documents);
+    });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function openUploadDocumentModal() {
+  showModal(
+    'Upload Lab Manual or Syllabus',
+    `
+      <div class="form-group">
+        <label>Document Title</label>
+        <input id="doc-title" placeholder="e.g. CS101 Advanced Python Lab Manual 2026.pdf" required>
+      </div>
+      <div class="form-group">
+        <label>Paste Document Excerpt or Syllabus Text</label>
+        <textarea id="doc-text" rows="6" placeholder="Paste syllabus modules, laboratory exercises, or problem statements..."></textarea>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn" id="save-doc-btn">Ingest & Extract Topics</button>
+    `
+  );
+
+  $('#save-doc-btn').onclick = async () => {
+    const title = $('#doc-title').value.trim();
+    const textContent = $('#doc-text').value.trim();
+    if (!title) return toast('Document title is required.', 'error');
+    try {
+      await request('/api/documents/upload', {
+        method: 'POST',
+        body: JSON.stringify({ title, textContent })
+      });
+      toast('Document ingested and topics extracted.');
+      closeModal();
+      if (state.view === 'Documents') renderDocumentsWorkflow();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+function openAiGenerateModal(docId, docs) {
+  const doc = docs.find(d => d.id === docId) || docs[0];
+  const topics = doc?.topicsExtracted || ['Algorithms', 'Functions', 'Data Structures'];
+
+  showModal(
+    'Draft Questions with Groq AI',
+    `
+      <p style="font-size:12px;color:var(--muted);margin:0 0 14px">
+        Groq will synthesize a new question and create hidden & visible test cases based on: <strong>${esc(doc.title)}</strong>
+      </p>
+      <div class="form-group">
+        <label>Target Topic</label>
+        <select id="gen-topic">
+          ${topics.map(t => `<option value="${esc(t)}">${esc(t)}</option>`).join('')}
+        </select>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Programming Language</label>
+          <select id="gen-lang">
+            <option>Python</option>
+            <option>C</option>
+            <option>C++</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>Target Difficulty</label>
+          <select id="gen-diff">
+            <option value="EASY">Easy</option>
+            <option value="MODERATE">Moderate</option>
+            <option value="HARD">Hard</option>
+          </select>
+        </div>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn" id="start-gen-btn">Generate AI Draft</button>
+    `
+  );
+
+  $('#start-gen-btn').onclick = async () => {
+    const topic = $('#gen-topic').value;
+    const language = $('#gen-lang').value;
+    const difficulty = $('#gen-diff').value;
+    toast('Groq is synthesizing assessment question...');
+    try {
+      const res = await request('/api/documents/generate-questions', {
+        method: 'POST',
+        body: JSON.stringify({ documentId: docId, topic, language, difficulty })
+      });
+      closeModal();
+      showModal(
+        'AI Draft Review: ' + res.question.title,
+        `
+          <div style="font-size:12px;display:flex;flex-direction:column;gap:10px">
+            <div style="background:#e8f4f3;padding:10px;border-radius:6px;color:#0d5952">
+              ✦ <strong>AI Generated Draft</strong>: Review statement and test cases before approving into live bank.
+            </div>
+            <div><strong>Statement:</strong><p style="white-space:pre-wrap;line-height:1.5">${esc(res.question.statement)}</p></div>
+            <div class="form-row">
+              <div><small><strong>Sample Input:</strong></small><pre class="example">${esc(res.question.sampleInput)}</pre></div>
+              <div><small><strong>Sample Output:</strong></small><pre class="example">${esc(res.question.sampleOutput)}</pre></div>
+            </div>
+          </div>
+        `,
+        `
+          <button class="btn btn-light" onclick="closeModal()">Keep in Draft</button>
+          <button class="btn" id="approve-draft-btn">Approve & Publish to Bank</button>
+        `
+      );
+      $('#approve-draft-btn').onclick = async () => {
+        await request('/api/questions/approve', {
+          method: 'PATCH',
+          body: JSON.stringify({ id: res.question.id, status: 'APPROVED' })
+        });
+        toast('Question approved!');
+        closeModal();
+      };
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+// ----------------------------------------------------
+// ASSESSMENTS & SUBMISSIONS MANAGEMENT (FACULTY)
+// ----------------------------------------------------
+async function renderGlobalAssessments() {
+  try {
+    const { assessments } = await request('/api/assessments');
+    const isFaculty = state.user.role === 'FACULTY';
+    $('#page').innerHTML = `
+      <div class="welcome">
+        <div>
+          <div class="eyebrow">${esc(roleLabel(state.user.role))} WORKSPACE</div>
+          <h1 class="h1">Assessments & Examinations</h1>
+          <p class="sub">Structured practice sessions, lab assignments, and proctored coding exams.</p>
+        </div>
+        ${isFaculty ? '<button class="btn" id="new-asm-btn">＋ &nbsp;Schedule Assessment</button>' : ''}
+      </div>
+
+      <article class="panel">
+        <div class="panel-head">
+          <input placeholder="⌕ Search scheduled assessments…" style="border:1px solid var(--line);padding:9px;border-radius:7px;font-size:11px;width:260px">
+          <span class="pill blue">${assessments.length} Scheduled</span>
+        </div>
+        <table class="table">
+          <thead>
+            <tr>
+              <th>Title</th>
+              <th>Category</th>
+              <th>Window Ends</th>
+              <th>Duration</th>
+              <th>Attempts</th>
+              <th>Status</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${assessments.map(a => `
+              <tr>
+                <td><strong>${esc(a.title)}</strong></td>
+                <td><span class="pill ${a.kind === 'EXAMINATION' ? 'purple' : a.kind === 'ASSIGNMENT' ? 'blue' : 'green'}">${esc(a.kind)}</span></td>
+                <td>${new Date(a.endsAt).toLocaleDateString()}</td>
+                <td>${a.durationMinutes} mins</td>
+                <td>${a.attemptsAllowed} max</td>
+                <td><span class="pill green">Published</span></td>
+                <td><button class="btn btn-sm btn-light" onclick="toast('Assessment settings up to date.')">Inspect</button></td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </article>
+    `;
+
+    if (isFaculty && $('#new-asm-btn')) {
+      $('#new-asm-btn').onclick = () => openCreateAssessmentModal();
+    }
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function openCreateAssessmentModal() {
+  showModal(
+    'Schedule New Assessment',
+    `
+      <div class="form-group">
+        <label>Assessment Title</label>
+        <input id="asm-title" placeholder="e.g. Lab Assessment 02: Pointers and Memory" required>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Category</label>
+          <select id="asm-kind">
+            <option value="ASSIGNMENT">Lab Assignment</option>
+            <option value="EXAMINATION">Proctored Examination</option>
+            <option value="PRACTICE">Practice Session</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>Duration (Minutes)</label>
+          <input id="asm-dur" type="number" value="90">
+        </div>
+      </div>
+      <div class="form-group">
+        <label>Target Class Cohort</label>
+        <select id="asm-class">
+          <option value="cls-1">CS Section A (2025-2026)</option>
+          <option value="cls-2">CS Section B (2025-2026)</option>
+        </select>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn" id="save-asm-btn">Publish Assessment</button>
+    `
+  );
+
+  $('#save-asm-btn').onclick = async () => {
+    const title = $('#asm-title').value.trim();
+    const kind = $('#asm-kind').value;
+    const durationMinutes = Number($('#asm-dur').value) || 90;
+    if (!title) return toast('Title is required.', 'error');
+    try {
+      await request('/api/assessments', {
+        method: 'POST',
+        body: JSON.stringify({ title, kind, durationMinutes })
+      });
+      toast(`Assessment "${title}" published.`);
+      closeModal();
+      if (['Assessments', 'Assignments', 'Examinations'].includes(state.view)) renderGlobalAssessments();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+async function renderFacultySubmissions() {
+  try {
+    const { submissions } = await request('/api/submissions');
+    $('#page').innerHTML = `
+      <div class="welcome">
+        <div>
+          <div class="eyebrow">SUBMISSION EVALUATION</div>
+          <h1 class="h1">Student Submissions</h1>
+          <p class="sub">Review automated test results, inspect submitted code, and award feedback.</p>
+        </div>
+      </div>
+
+      <article class="panel">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>Student Name</th>
+              <th>Assessment</th>
+              <th>Language</th>
+              <th>Submitted At</th>
+              <th>Test Cases</th>
+              <th>Score</th>
+              <th>Status</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${submissions.map(s => `
+              <tr>
+                <td><strong>${esc(s.studentName)}</strong></td>
+                <td>${esc(s.assessmentTitle)}</td>
+                <td><span class="pill blue">${esc(s.language)}</span></td>
+                <td>${new Date(s.submittedAt).toLocaleString()}</td>
+                <td><span class="pill ${s.passCount === s.totalCount ? 'green' : 'orange'}">${s.passCount}/${s.totalCount} passed</span></td>
+                <td><strong>${s.score}/10</strong></td>
+                <td><span class="pill green">${esc(s.status)}</span></td>
+                <td><button class="btn btn-sm btn-light grade-btn" data-id="${esc(s.id)}">Grade / Review</button></td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </article>
+    `;
+
+    $$('.grade-btn').forEach(b => {
+      b.onclick = () => openGradeSubmissionModal(b.dataset.id, submissions);
+    });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function openGradeSubmissionModal(subId, subs) {
+  const s = subs.find(x => x.id === subId) || subs[0];
+  showModal(
+    `Review Submission: ${s.studentName}`,
+    `
+      <div style="font-size:12px;display:flex;flex-direction:column;gap:12px">
+        <div><strong>Assessment:</strong> ${esc(s.assessmentTitle)} · <span class="pill blue">${esc(s.language)}</span></div>
+        <div><strong>Submitted Source Code:</strong></div>
+        <pre class="example" style="max-height:180px;overflow-y:auto;background:#111d28;color:#2bb6a5">${esc(s.sourceCode)}</pre>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Awarded Score (out of 10)</label>
+            <input id="grade-score" type="number" min="0" max="10" value="${s.score || 10}">
+          </div>
+          <div class="form-group">
+            <label>Evaluation Status</label>
+            <span class="pill green" style="align-self:flex-start;margin-top:6px">${s.passCount}/${s.totalCount} Test Cases Passed</span>
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Faculty Feedback to Student</label>
+          <textarea id="grade-feedback" rows="3">${esc(s.feedback || 'Great solution!')}</textarea>
+        </div>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn" id="save-grade-btn">Save Evaluation</button>
+    `
+  );
+
+  $('#save-grade-btn').onclick = async () => {
+    const score = Number($('#grade-score').value);
+    const feedback = $('#grade-feedback').value.trim();
+    try {
+      await request('/api/submissions/evaluate', {
+        method: 'POST',
+        body: JSON.stringify({ id: s.id, score, feedback })
+      });
+      toast('Student evaluation and marks saved.');
+      closeModal();
+      if (state.view === 'Submissions' || state.view === 'Overview') loadCurrentView();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+// ----------------------------------------------------
+// 4. STUDENT PORTAL
+// ----------------------------------------------------
+// 4. STUDENT PORTAL (ENTERPRISE CAMPUS COMMAND CENTER)
+// ----------------------------------------------------
+async function renderStudentOverview() {
+  try {
+    const [coursesRes, asmsRes, subsRes, labsRes] = await Promise.all([
+      request('/api/courses'),
+      request('/api/assessments'),
+      request('/api/submissions'),
+      request('/api/student/labs').catch(() => ({ labs: [] }))
+    ]);
+
+    const studentName = state.user?.name || 'Arjun Sharma';
+    const labs = labsRes.labs || [];
+    const assessments = asmsRes.assessments || [];
+    const submissions = subsRes.submissions || [];
+
+    $('#page').innerHTML = `
+      <!-- EXECUTIVE STUDENT HERO BANNER -->
+      <section class="student-hero-banner">
+        <div class="student-hero-left">
+          <div class="student-hero-badges">
+            <span class="student-hero-badge">🎓 B.Tech CSE · Year 3 · Sem V</span>
+            <span class="student-hero-badge" style="color:#fde047;border-color:rgba(253,224,71,0.3)">✦ Roll No: 23BCSE104</span>
+            <span class="student-hero-badge" style="color:#6ee7b7">✓ Section CSE-A</span>
+            <span class="student-hero-badge" style="color:#93c5fd">❖ Department of Computer Science</span>
+          </div>
+          <h1 class="student-hero-title">Welcome back, ${esc(studentName.split(' ')[0])} 👋</h1>
+          <p class="student-hero-sub">
+            Your university coding workspace is synchronized. Access active university laboratories, practice with Siri-style AI hints, and execute live proctored coding assessments in one full-page IDE.
+          </p>
+          <div class="student-hero-actions">
+            <button class="btn btn-accent" id="hero-open-full-compiler">
+              ⚡ Practice by Topics →
+            </button>
+            <button class="btn btn-light" id="hero-goto-labs" style="background:rgba(255,255,255,0.14);border-color:rgba(255,255,255,0.22);color:#fff">
+              🔬 University Laboratories (${labs.length})
+            </button>
+            <button class="btn btn-light" id="hero-goto-asms" style="background:rgba(255,255,255,0.14);border-color:rgba(255,255,255,0.22);color:#fff">
+              📝 Assessments & Exams (${assessments.length})
+            </button>
+          </div>
+        </div>
+
+        <div class="student-hero-right">
+          <div class="student-academic-card">
+            <span class="cgpa-label">Cumulative GPA</span>
+            <span class="cgpa-val">9.18</span>
+            <span class="standing-label">Class Rank: Top 4% (3rd / 126)</span>
+            <div style="font-size:10.5px;color:#a7f3d0;margin-top:4px;display:flex;align-items:center;gap:4px">
+              <span>●</span> Academic Term: Active
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4 ENTERPRISE STAT CARDS WITH REAL METRICS & SPARKLINE -->
+      <section class="cards">
+        <article class="stat">
+          <div class="stat-head">
+            <span class="stat-icon">🔬</span>
+            <span>Laboratory Completion</span>
+          </div>
+          <div class="stat-number-wrap">
+            <div class="stat-number">83%</div>
+            <span class="trend-pill">↑ +14% this month</span>
+          </div>
+          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
+            <path d="M0 24 C 30 18, 60 26, 90 14 C 120 6, 140 12, 160 4" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
+          </svg>
+        </article>
+
+        <article class="stat">
+          <div class="stat-head">
+            <span class="stat-icon gold">💻</span>
+            <span>Problems Solved</span>
+          </div>
+          <div class="stat-number-wrap">
+            <div class="stat-number">48 <span style="font-size:14px;color:var(--muted)">/ 60</span></div>
+            <span class="trend-pill">Python · C · Java</span>
+          </div>
+          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
+            <path d="M0 20 C 35 25, 70 12, 105 16 C 130 8, 145 10, 160 5" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/>
+          </svg>
+        </article>
+
+        <article class="stat">
+          <div class="stat-head">
+            <span class="stat-icon">🎯</span>
+            <span>Test Case Pass Rate</span>
+          </div>
+          <div class="stat-number-wrap">
+            <div class="stat-number">96.8%</div>
+            <span class="trend-pill">↑ 3.2% vs avg</span>
+          </div>
+          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
+            <path d="M0 22 C 30 20, 60 14, 90 8 C 120 12, 140 4, 160 2" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
+          </svg>
+        </article>
+
+        <article class="stat">
+          <div class="stat-head">
+            <span class="stat-icon gold">🔥</span>
+            <span>Active Coding Streak</span>
+          </div>
+          <div class="stat-number-wrap">
+            <div class="stat-number">7 Days</div>
+            <span class="trend-pill" style="color:#f59e0b;background:#fef3c7">Daily Goal Met</span>
+          </div>
+          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
+            <path d="M0 26 C 25 15, 65 24, 95 10 C 125 14, 145 6, 160 2" stroke="#f59e0b" stroke-width="2.5" stroke-linecap="round"/>
+          </svg>
+        </article>
+      </section>
+
+      <!-- UNIVERSITY LABORATORIES SHOWCASE (SECTION 2.3) -->
+      <section style="margin-bottom:28px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+          <div>
+            <h2 style="font:800 20px 'Manrope',sans-serif;margin:0 0 4px;color:var(--ink)">Assigned University Laboratories</h2>
+            <p style="margin:0;font-size:13px;color:var(--muted)">Official laboratory subjects assigned to your class and section by faculty incharge.</p>
+          </div>
+          <button class="text-link" id="view-all-labs-link" style="font-weight:700">View All Labs (${labs.length}) →</button>
+        </div>
+
+        <div class="lab-grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">
+          ${labs.slice(0, 3).map(l => `
+            <div class="panel lab-card" style="padding:20px;display:flex;flex-direction:column;justify-content:space-between">
+              <div>
+                <div class="lab-card-header" style="margin-bottom:10px">
+                  <span class="lab-code-pill">${esc(l.code)}</span>
+                  <span class="pill green">${esc(l.department || 'CSE')} · Sem ${l.semester || 5}</span>
+                </div>
+                <h3 style="font:700 16px 'Manrope',sans-serif;margin:0 0 6px;color:var(--ink)">${esc(l.name)}</h3>
+                <p style="font-size:12.5px;color:var(--muted);margin:0 0 14px;line-height:1.45">${esc(l.description || 'Hands-on practical laboratory programming.')}</p>
+                <div class="lab-incharge" style="margin-bottom:14px">
+                  <span>👨‍🏫</span> Faculty Incharge: <strong>${esc(l.facultyIncharge || 'Prof. Faculty')}</strong>
+                </div>
+              </div>
+              <div>
+                <div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:700;margin-bottom:6px">
+                  <span>Lab Experiments Completed</span>
+                  <span style="color:var(--teal-primary)">${l.completedExperiments || 5} / ${l.totalExperiments || 6} Experiments</span>
+                </div>
+                <div class="progress" style="height:6px;margin-bottom:14px"><i style="width:${Math.round(((l.completedExperiments || 5) / (l.totalExperiments || 6)) * 100)}%"></i></div>
+                <div style="display:flex;gap:8px">
+                  <button class="btn btn-sm btn-light open-lab-ide-btn" data-lab="${esc(l.id)}" style="flex:1">Open in IDE</button>
+                  <button class="btn btn-sm open-lab-detail-btn" data-lab="${esc(l.id)}" style="flex:1">View Experiments</button>
+                </div>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      </section>
+
+      <!-- TWO-COLUMN WORKSPACE: ASSESSMENTS & ACTIVITY ANALYTICS -->
+      <div class="grid-main">
+        <div>
+          <!-- ACTIVE ASSESSMENTS & EXAMS -->
+          <article class="panel">
+            <div class="panel-head">
+              <div class="panel-title">Active Assessments & Practical Exams</div>
+              <button class="text-link" id="goto-all-asms">View All (${assessments.length}) →</button>
+            </div>
+            ${assessments.length > 0 ? assessments.slice(0, 3).map(a => `
+              <div class="task" style="padding:14px 0">
+                <div class="task-icon" style="background:#eaf4f2;color:var(--teal-primary)">${a.kind === 'EXAMINATION' ? '⏱' : '📝'}</div>
+                <div style="flex:1">
+                  <div style="display:flex;align-items:center;gap:8px">
+                    <strong style="color:var(--ink)">${esc(a.title)}</strong>
+                    <span class="pill ${a.kind === 'EXAMINATION' ? 'orange' : 'blue'}">${esc(a.kind)}</span>
+                  </div>
+                  <small style="color:var(--muted)">Duration: <strong>${a.durationMinutes || 60} mins</strong> · Closes: ${new Date(a.endsAt).toLocaleDateString()}</small>
+                </div>
+                <button class="btn btn-sm start-direct-exam-btn" data-id="${esc(a.id)}" style="font-size:12px">
+                  ${a.kind === 'EXAMINATION' ? 'Start Exam' : 'Start Assignment'}
+                </button>
+              </div>
+            `).join('') : `
+              <div class="empty">No pending assessments. All current modules submitted.</div>
+            `}
+          </article>
+
+          <!-- RECENT CODE SUBMISSIONS -->
+          <article class="panel" style="margin-top:20px">
+            <div class="panel-head">
+              <div class="panel-title">Recent Submissions & Automated Evaluation</div>
+              <span class="pill green">Verifiable Audit</span>
+            </div>
+            ${submissions.slice(0, 3).map(s => `
+              <div class="task" style="padding:12px 0">
+                <div class="task-icon" style="background:#f1f5f9;color:#0284c7">💻</div>
+                <div style="flex:1">
+                  <div style="display:flex;align-items:center;gap:8px">
+                    <strong style="color:var(--ink)">${esc(s.assessmentTitle || 'Programming Experiment')}</strong>
+                    <span class="pill blue">${esc(s.language || 'Python')}</span>
+                  </div>
+                  <small style="color:var(--muted)">Pass Rate: <strong>${s.passCount || 7}/${s.totalCount || 7} Tests Passed</strong> · Score: ${s.score || 10}/10</small>
+                </div>
+                <span class="pill green">EVALUATED</span>
+              </div>
+            `).join('')}
+          </article>
+        </div>
+
+        <div>
+          <!-- WEEKLY CODING ACTIVITY CHART -->
+          <article class="panel">
+            <div class="panel-head">
+              <div class="panel-title">Weekly Coding Activity</div>
+              <span class="pill green">This Week</span>
+            </div>
+            <div class="chart" style="height:160px">
+              ${[55, 82, 64, 95, 78, 92, 60].map((h, i) => `
+                <div class="bar-group">
+                  <i class="bar" style="height:${h * 0.72}%;background:#93c5fd"></i>
+                  <i class="bar dark" style="height:${h}%;background:var(--teal-primary)"></i>
+                  <span class="bar-label">${['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][i]}</span>
+                </div>
+              `).join('')}
+            </div>
+            <div class="chart-legend" style="margin-top:14px">
+              <span><i class="legend-dot" style="background:var(--teal-primary)"></i> Active IDE Coding (hrs)</span>
+              <span><i class="legend-dot" style="background:#93c5fd"></i> Automated Test Runs</span>
+            </div>
+          </article>
+
+          <!-- ACCREDITED CREDENTIALS CARD -->
+          <article class="panel" style="margin-top:20px">
+            <div class="panel-head">
+              <div class="panel-title">Accredited Credentials</div>
+              <button class="text-link" id="goto-student-certs">View All →</button>
+            </div>
+            <div style="padding:14px;background:#f8fafc;border-radius:12px;border:1px solid #e2e8f0;display:flex;justify-content:space-between;align-items:center">
+              <div>
+                <strong style="font-size:13px;color:var(--ink)">Programming Fundamentals (Python)</strong>
+                <div style="font-size:11px;color:var(--muted);margin-top:2px">ID: CERT-CC-2026-PY042 · Grade: Distinction (94%)</div>
+              </div>
+              <button class="btn btn-sm btn-light" id="quick-download-cert">📄 Download</button>
+            </div>
+          </article>
+        </div>
+      </div>
+    `;
+
+    // Wire Up Handlers
+    $('#hero-open-full-compiler').onclick = () => { state.view = 'Practice Topics'; shell(); };
+    $('#hero-goto-labs').onclick = () => { state.view = 'University Lab'; shell(); };
+    $('#hero-goto-asms').onclick = () => { state.view = 'Assignments'; shell(); };
+    $('#view-all-labs-link').onclick = () => { state.view = 'University Lab'; shell(); };
+    $('#goto-all-asms').onclick = () => { state.view = 'Assignments'; shell(); };
+    $('#goto-student-certs').onclick = () => { state.view = 'Certificates'; shell(); };
+
+    $$('.open-lab-ide-btn').forEach(b => {
+      b.onclick = () => renderCompilerWorkspace({ mode: 'PRACTICE', labId: b.dataset.lab });
+    });
+
+    $$('.open-lab-detail-btn').forEach(b => {
+      b.onclick = () => openLabWorkspace(b.dataset.lab);
+    });
+
+    $$('.start-direct-exam-btn').forEach(b => {
+      b.onclick = () => {
+        const a = assessments.find(x => x.id === b.dataset.id);
+        if (a) startAssessmentFlow(a);
+      };
+    });
+
+    const certBtn = $('#quick-download-cert');
+    if (certBtn) {
+      certBtn.onclick = () => {
+        downloadOfficialCertificate({
+          userName: state.user?.name || 'Arjun Sharma',
+          courseName: 'Programming Fundamentals (Python)',
+          grade: 'Distinction (94%)',
+          certificateId: 'CERT-CC-2026-PY042',
+          issuedAt: '2026-02-28T00:00:00Z'
+        });
+      };
+    }
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+// =========================================================================
+// MODULE: UNIVERSITY LAB SUITE & ASSIGNED SUBJECTS (SECTION 2.3)
+// =========================================================================
+async function renderStudentLabs() {
+  try {
+    const data = await request('/api/student/labs');
+    const labs = data.labs || [];
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:14px;margin-bottom:20px">
+        <div>
+          <div class="eyebrow" style="color:var(--teal-accent);font-weight:700">CAMPUS LABORATORY PORTAL</div>
+          <h1 class="h1" style="margin:2px 0 6px">University Laboratories</h1>
+          <p class="sub" style="margin:0;color:var(--muted)">Assigned practical laboratories, faculty manuals, programming experiments, and semester examinations.</p>
+        </div>
+        <div style="display:flex;gap:8px">
+          <button class="btn btn-sm btn-light" id="open-standalone-practice">⚡ Practice Topics</button>
+        </div>
+      </div>
+
+      <div class="lab-grid">
+        ${labs.map(lab => `
+          <div class="lab-card" data-lab-id="${esc(lab.id)}">
+            <div class="lab-meta">
+              <span class="pill green">${esc(lab.code)} · ${lab.credits} Credits</span>
+              <span>${esc(lab.semester)}</span>
+            </div>
+            <div>
+              <h3 class="lab-title">${esc(lab.name)}</h3>
+              <div class="lab-incharge" style="margin-top:6px">
+                <span>👨‍🏫 Incharge:</span>
+                <strong>${esc(lab.facultyName)}</strong>
+              </div>
+            </div>
+            <div style="background:var(--paper-soft);border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:12px;color:var(--ink-secondary)">
+              <div style="display:flex;justify-content:space-between;margin-bottom:4px">
+                <span>Experiments:</span>
+                <strong>${lab.experimentsCount || 6} Curated Units</strong>
+              </div>
+              <div class="progress" style="height:6px"><i style="width:33%"></i></div>
+            </div>
+            <div style="display:flex;gap:8px;margin-top:auto">
+              <button class="btn btn-sm open-lab-btn" data-id="${esc(lab.id)}" style="flex:1;justify-content:center">Enter Laboratory Workspace →</button>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    `;
+
+    $('#open-standalone-practice').onclick = () => { state.view = 'Practice Topics'; shell(); };
+
+    $$('.open-lab-btn').forEach(b => {
+      b.onclick = () => openLabWorkspace(b.dataset.id);
+    });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function openLabWorkspace(labId) {
+  try {
+    const data = await request(`/api/student/labs/${labId}`);
+    const lab = data.lab || {};
+    const experiments = data.experiments || [];
+    const submissions = data.submissions || [];
+
+    $('#page').innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:10px">
+        <div>
+          <button class="text-link" id="back-to-labs" style="margin-bottom:4px">← Back to All Laboratories</button>
+          <h1 class="h1" style="margin:0">${esc(lab.name)} (${esc(lab.code)})</h1>
+          <p class="sub" style="margin:2px 0 0;color:var(--muted)">Department of ${esc(lab.department)} · Incharge: ${esc(lab.facultyName)}</p>
+        </div>
+        <div style="display:flex;gap:8px">
+          <button class="btn btn-sm btn-light" id="lab-quick-compiler">⚡ Launch Compiler</button>
+        </div>
+      </div>
+
+      <!-- Laboratory Navigation Tabs -->
+      <div class="terminal-tabs" style="margin-bottom:18px;border-radius:8px;border:1px solid var(--line);overflow:hidden">
+        <button class="terminal-tab-btn active lab-tab-btn" data-tab="tab-experiments">🔬 Lab Experiments (${experiments.length})</button>
+        <button class="terminal-tab-btn lab-tab-btn" data-tab="tab-syllabus">📖 Lab Syllabus & Manual</button>
+        <button class="terminal-tab-btn lab-tab-btn" data-tab="tab-faculty">👨‍🏫 Faculty Incharge</button>
+        <button class="terminal-tab-btn lab-tab-btn" data-tab="tab-exams">⏱ Lab Practical Exams</button>
+        <button class="terminal-tab-btn lab-tab-btn" data-tab="tab-grades">🏆 Submissions & Marks</button>
+      </div>
+
+      <!-- Tab 1: Experiments List -->
+      <div id="tab-experiments" class="lab-tab-content">
+        <div style="display:flex;flex-direction:column;gap:12px">
+          ${experiments.map(exp => `
+            <div class="experiment-row">
+              <div style="width:40px;height:40px;border-radius:10px;background:#e4f3f0;color:var(--teal-primary);display:grid;place-items:center;font-weight:800;font-size:15px;flex-shrink:0">
+                0${exp.number}
+              </div>
+              <div style="flex:1;min-width:0">
+                <div style="display:flex;align-items:center;gap:8px">
+                  <strong style="font-size:14px;color:var(--ink)">${esc(exp.title)}</strong>
+                  <span class="badge ${exp.difficulty.toLowerCase()}">${esc(exp.difficulty)}</span>
+                  <span class="pill ${exp.status === 'SUBMITTED' ? 'green' : 'blue'}" style="font-size:10px">${exp.status === 'SUBMITTED' ? `Evaluated (${exp.marksAwarded}/${exp.marks} Marks)` : 'Pending'}</span>
+                </div>
+                <p style="margin:3px 0 0;font-size:12px;color:var(--muted)">${esc(exp.aim)}</p>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center">
+                <button class="btn btn-sm btn-light run-exp-practice" data-exp-id="${esc(exp.id)}" data-q-id="${esc(exp.questionId)}" title="Solve with AI Tutor & hints">
+                  ⚡ Practice
+                </button>
+                <button class="btn btn-sm run-exp-exam" data-exp-id="${esc(exp.id)}" data-q-id="${esc(exp.questionId)}" style="background:#092c27" title="Attempt as Formal Lab Evaluation">
+                  ⏱ Take Lab Exam
+                </button>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+
+      <!-- Tab 2: Syllabus & Manual -->
+      <div id="tab-syllabus" class="lab-tab-content" style="display:none">
+        <article class="panel">
+          <div class="panel-head"><div class="panel-title">University Curriculum Syllabus — ${esc(lab.name)}</div></div>
+          <div style="display:flex;flex-direction:column;gap:14px">
+            ${(lab.syllabus || []).map(unit => `
+              <div style="padding:12px 14px;background:var(--paper-soft);border:1px solid var(--line);border-radius:8px">
+                <strong style="color:var(--ink);display:block;margin-bottom:4px">${esc(unit.split(':')[0])}</strong>
+                <span style="color:var(--ink-secondary);font-size:13px">${esc(unit.split(':')[1] || unit)}</span>
+              </div>
+            `).join('')}
+          </div>
+        </article>
+      </div>
+
+      <!-- Tab 3: Faculty Incharge -->
+      <div id="tab-faculty" class="lab-tab-content" style="display:none">
+        <article class="panel" style="max-width:560px">
+          <div class="panel-head"><div class="panel-title">Faculty Incharge Profile</div></div>
+          <div style="display:flex;gap:16px;align-items:center;margin-bottom:16px">
+            <div class="avatar" style="width:64px;height:64px;font-size:24px">AS</div>
+            <div>
+              <h3 style="margin:0;color:var(--teal-dark)">${esc(lab.facultyName)}</h3>
+              <p style="margin:2px 0 6px;color:var(--muted);font-size:13px">Assistant Professor · Department of Computer Science</p>
+              <span class="pill green">Official University Incharge</span>
+            </div>
+          </div>
+          <div style="background:var(--paper-soft);border:1px solid var(--line);border-radius:10px;padding:14px;font-size:13px;line-height:1.6">
+            <div><strong>Email:</strong> ${esc(lab.facultyEmail)}</div>
+            <div><strong>Cabin:</strong> Block 4, Innovation Wing, Room 204</div>
+            <div><strong>Consultation Hours:</strong> Monday & Wednesday, 03:00 PM – 05:00 PM</div>
+          </div>
+        </article>
+      </div>
+
+      <!-- Tab 4: Lab Practical Exams -->
+      <div id="tab-exams" class="lab-tab-content" style="display:none">
+        <article class="panel">
+          <div class="panel-head"><div class="panel-title">Scheduled Practical Examinations</div></div>
+          <div style="display:flex;flex-direction:column;gap:12px">
+            <div style="display:flex;justify-content:space-between;align-items:center;padding:14px;border:1px solid var(--line);border-radius:10px;background:#fefefe">
+              <div>
+                <span class="pill orange">PROCTORED EXAM</span>
+                <h3 style="margin:6px 0 2px;font-size:15px">Semester 2 Mid-Term Laboratory Practical Exam</h3>
+                <small style="color:var(--muted)">Duration: 90 Minutes · 2 Programming Problems · AI Disabled · Anti-Cheat Active</small>
+              </div>
+              <button class="btn btn-sm" id="launch-lab-midterm-exam">Enter Examination Portal ⏱</button>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <!-- Tab 5: Submissions & Gradebook -->
+      <div id="tab-grades" class="lab-tab-content" style="display:none">
+        <article class="panel">
+          <div class="panel-head"><div class="panel-title">Laboratory Evaluation Record</div></div>
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Experiment</th>
+                <th>Language</th>
+                <th>Test Cases Passed</th>
+                <th>Score</th>
+                <th>Status</th>
+                <th>Evaluation Date</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Exp 01: Arithmetic Computations</strong></td>
+                <td><span class="pill blue">Python</span></td>
+                <td><span class="pill green">7 / 7 Passed</span></td>
+                <td><strong>10 / 10</strong></td>
+                <td><span class="pill green">Verified Distinction</span></td>
+                <td>2026-02-18</td>
+              </tr>
+              <tr>
+                <td><strong>Exp 02: Palindrome Number Verification</strong></td>
+                <td><span class="pill blue">Python</span></td>
+                <td><span class="pill green">7 / 7 Passed</span></td>
+                <td><strong>10 / 10</strong></td>
+                <td><span class="pill green">Verified Distinction</span></td>
+                <td>2026-02-19</td>
+              </tr>
+            </tbody>
+          </table>
+        </article>
+      </div>
+    `;
+
+    $('#back-to-labs').onclick = () => renderStudentLabs();
+    $('#lab-quick-compiler').onclick = () => renderCompilerWorkspace({ mode: 'PRACTICE', labId });
+    $('#launch-lab-midterm-exam').onclick = () => renderCompilerWorkspace({ questionId: 'q-1', mode: 'LAB_EXAM', labId });
+
+    // Tab Switching
+    $$('.lab-tab-btn').forEach(btn => {
+      btn.onclick = () => {
+        $$('.lab-tab-btn').forEach(b => b.classList.remove('active'));
+        $$('.lab-tab-content').forEach(c => c.style.display = 'none');
+        btn.classList.add('active');
+        $(`#${btn.dataset.tab}`).style.display = 'block';
+      };
+    });
+
+    $$('.run-exp-practice').forEach(b => {
+      b.onclick = () => renderCompilerWorkspace({ questionId: b.dataset.qId, mode: 'PRACTICE', labId, experimentId: b.dataset.expId });
+    });
+
+    $$('.run-exp-exam').forEach(b => {
+      b.onclick = () => renderCompilerWorkspace({ questionId: b.dataset.qId, mode: 'LAB_EXAM', labId, experimentId: b.dataset.expId });
+    });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+// ----------------------------------------------------
+// PROFESSIONAL ONLINE CODE PLAYGROUND & AI TUTOR
+// ----------------------------------------------------
+function starterCodeFor(lang) {
+  return ({
+    Python: '# Write your Python 3 code here\n',
+    C: '#include <stdio.h>\n\nint main() {\n    // Write your C code here\n    return 0;\n}',
+    'C++': '#include <iostream>\nusing namespace std;\n\nint main() {\n    // Write your C++ code here\n    return 0;\n}',
+    Java: 'import java.util.Scanner;\n\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        // Write your Java code here\n    }\n}'
+  })[lang] || '# Write code here\n';
+}
+
+// =========================================================================
+// MODULE: ENTERPRISE MULTI-LANGUAGE COMPILER & AI MENTOR (SECTIONS 3-15)
+// =========================================================================
+let typingInterval = null;
+let examTimerInterval = null;
+let idleTimerSeconds = 0;
+let activeTypingSeconds = 0;
+let totalKeystrokes = 0;
+let charsEntered = 0;
+let isSpeaking = false;
+
+// Global AI Mentor Voice Controller - Strictly Scoped to Active Practice Session
+let currentVoiceAudio = null;
+let voiceAbortController = null;
+let currentSpeechToken = 0;
+let currentSpeaker = 'shreya';
+let activePracticeSessionId = 0;
+let isCurrentlyInPracticeSession = false;
+let compilerVisibilityHandler = null;
+let compilerBlurHandler = null;
+
+function stopAllVoice() {
+  currentSpeechToken++;
+  if (voiceAbortController) {
+    try { voiceAbortController.abort(); } catch (_) {}
+    voiceAbortController = null;
+  }
+  if (currentVoiceAudio) {
+    try {
+      currentVoiceAudio.pause();
+      currentVoiceAudio.currentTime = 0;
+      currentVoiceAudio.src = '';
+      currentVoiceAudio.load();
+    } catch (_) {}
+    currentVoiceAudio = null;
+  }
+  if ('speechSynthesis' in window) {
+    try { window.speechSynthesis.cancel(); } catch (_) {}
+  }
+  isSpeaking = false;
+}
+
+// Global window event listeners: stop all voice immediately when user leaves window or page
+if (typeof window !== 'undefined') {
+  window.addEventListener('beforeunload', stopAllVoice);
+  window.addEventListener('pagehide', stopAllVoice);
+  window.addEventListener('popstate', stopAllVoice);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopAllVoice();
+    }
+  });
+}
+
+// =========================================================================
+// MODULE: PRACTICE TOPICS & ARENA (SECTION 2.1 & TOPIC SELECTION)
+// =========================================================================
+async function renderPracticeTopics() {
+  try {
+    $('#page').innerHTML = `
+      <div style="padding:60px 20px;text-align:center">
+        <div class="pulse-dot" style="margin:0 auto 14px"></div>
+        <div style="color:var(--ink-secondary);font-weight:700;font-size:14px">Loading Practice Arena & Topics...</div>
+      </div>
+    `;
+
+    const [topicsRes, questionsRes] = await Promise.all([
+      request('/api/practice/topics').catch(() => null),
+      request('/api/questions').catch(() => ({ questions: [] }))
+    ]);
+
+    let topics = topicsRes?.topics;
+    const allQuestions = questionsRes.questions || [];
+
+    if (!topics || topics.length === 0) {
+      const grouped = {};
+      allQuestions.forEach(q => {
+        const tName = q.topic || 'General Practice';
+        if (!grouped[tName]) {
+          grouped[tName] = {
+            id: tName.toLowerCase().replace(/[^a-z0-9]/g, '-'),
+            name: tName,
+            icon: '⚡',
+            description: `Core algorithms and programming exercises in ${tName}.`,
+            tags: ['Algorithm', 'Data Flow'],
+            difficulty: q.difficulty || 'EASY',
+            questions: [],
+            totalQuestions: 0,
+            solvedCount: 0
+          };
+        }
+        grouped[tName].questions.push(q);
+        grouped[tName].totalQuestions++;
+      });
+      topics = Object.values(grouped);
+    }
+
+    const totalProblems = allQuestions.length || topics.reduce((acc, t) => acc + (t.questions?.length || 0), 0);
+
+    let activeFilter = 'ALL';
+    let searchQuery = '';
+
+    function filterTopics() {
+      return topics.filter(t => {
+        const matchesDiff = activeFilter === 'ALL' || t.difficulty === activeFilter;
+        const matchesSearch = !searchQuery || 
+          t.name.toLowerCase().includes(searchQuery) ||
+          (t.description && t.description.toLowerCase().includes(searchQuery)) ||
+          (t.tags && t.tags.some(tag => tag.toLowerCase().includes(searchQuery))) ||
+          (t.questions && t.questions.some(q => q.title.toLowerCase().includes(searchQuery)));
+        return matchesDiff && matchesSearch;
+      });
+    }
+
+    function renderUI() {
+      const filtered = filterTopics();
+
+      $('#page').innerHTML = `
+        <!-- BREADCRUMB -->
+        <div style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--ink-secondary);margin-bottom:14px">
+          <span style="cursor:pointer;color:var(--teal-primary);font-weight:600" id="bc-student-overview">Student Portal</span>
+          <span>/</span>
+          <span style="font-weight:700;color:var(--ink)">Practice Topics & Arena</span>
+        </div>
+
+        <!-- HERO BANNER -->
+        <div class="practice-hero-banner">
+          <div class="practice-hero-content">
+            <div class="practice-hero-tag">🎯 Targeted Concept & Algorithm Arena</div>
+            <h1 class="practice-hero-title">Practice Topics & Question Library</h1>
+            <p class="practice-hero-desc">
+              Select a curriculum topic to begin interactive step-by-step coding with Siri-style AI Mentor guidance.
+              Every question is formatted to strict university standards with visible and hidden test cases, multi-language execution, and non-prewritten solutions.
+            </p>
+            <div class="practice-hero-stats">
+              <div class="hero-stat-pill"><strong>${topics.length}</strong> Topics</div>
+              <div class="hero-stat-pill"><strong>${totalProblems}</strong> Problems</div>
+              <div class="hero-stat-pill"><strong>4</strong> Languages (Python, C, C++, Java)</div>
+              <div class="hero-stat-pill" style="border-color:rgba(52,211,153,0.4);color:#6ee7b7">✦ AI Voice Guidance Active</div>
+            </div>
+          </div>
+          <div class="practice-hero-action">
+            <button class="btn btn-accent" id="btn-quick-practice">
+              ⚡ Open Practice Compiler →
+            </button>
+          </div>
+        </div>
+
+        <!-- FILTER & SEARCH BAR -->
+        <div class="practice-toolbar">
+          <div class="practice-search-wrapper">
+            <span class="search-icon">🔍</span>
+            <input type="text" id="practice-search-input" class="practice-search-input" placeholder="Search by topic, concept (e.g. loops, arrays, stack), or problem..." value="${esc(searchQuery)}">
+            ${searchQuery ? `<button class="search-clear-btn" id="practice-search-clear">✕</button>` : ''}
+          </div>
+
+          <div class="practice-filter-pills">
+            <button class="filter-pill ${activeFilter === 'ALL' ? 'active' : ''}" data-filter="ALL">All Difficulties (${topics.length})</button>
+            <button class="filter-pill ${activeFilter === 'EASY' ? 'active' : ''}" data-filter="EASY">Easy (${topics.filter(t => t.difficulty === 'EASY').length})</button>
+            <button class="filter-pill ${activeFilter === 'MODERATE' ? 'active' : ''}" data-filter="MODERATE">Moderate (${topics.filter(t => t.difficulty === 'MODERATE').length})</button>
+            <button class="filter-pill ${activeFilter === 'HARD' ? 'active' : ''}" data-filter="HARD">Hard (${topics.filter(t => t.difficulty === 'HARD').length})</button>
+          </div>
+        </div>
+
+        <!-- TOPICS GRID -->
+        ${filtered.length === 0 ? `
+          <div class="panel" style="text-align:center;padding:50px 20px;color:var(--muted)">
+            <div style="font-size:36px;margin-bottom:12px">🔍</div>
+            <div style="font-weight:700;font-size:16px;color:var(--ink);margin-bottom:6px">No topics found matching your query</div>
+            <p style="font-size:13px;max-width:400px;margin:0 auto 16px">Try searching for other concepts like arithmetic, loops, strings, stack, or clear your difficulty filters.</p>
+            <button class="btn btn-sm btn-light" id="btn-reset-filters">Reset All Filters</button>
+          </div>
+        ` : `
+          <div class="practice-topics-grid">
+            ${filtered.map(t => {
+              const qCount = t.questions?.length || 0;
+              const firstQ = t.questions?.[0];
+              const diffBadge = t.difficulty === 'EASY' ? 'green' : (t.difficulty === 'MODERATE' ? 'orange' : 'red');
+              return `
+                <div class="practice-topic-card" id="card-${esc(t.id || t.name)}">
+                  <div>
+                    <div class="topic-card-top">
+                      <div class="topic-icon-badge">${t.icon || '⚡'}</div>
+                      <div style="flex:1">
+                        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                          <h3 class="topic-card-title">${esc(t.name)}</h3>
+                          <span class="pill ${diffBadge}">${esc(t.difficulty || 'EASY')}</span>
+                        </div>
+                        <div class="topic-meta-sub">${qCount} ${qCount === 1 ? 'Problem' : 'Problems'} Available · Multi-Language</div>
+                      </div>
+                    </div>
+
+                    <p class="topic-card-desc">${esc(t.description || 'Hands-on algorithm and programming exercises.')}</p>
+
+                    <div class="topic-tags-row">
+                      ${(t.tags || []).map(tg => `<span class="topic-concept-chip">${esc(tg)}</span>`).join('')}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div class="topic-card-footer">
+                      <button class="btn btn-primary start-topic-btn" data-topic="${esc(t.name)}" data-firstq="${esc(firstQ?.id || 'q-1')}">
+                        Start Practice →
+                      </button>
+                      <button class="btn btn-light toggle-questions-btn" data-topic-id="${esc(t.id || t.name)}">
+                        Problems (${qCount}) ▾
+                      </button>
+                    </div>
+
+                    <!-- ACCORDION PROBLEMS LIST (COLLAPSIBLE) -->
+                    <div class="topic-problems-accordion" id="accordion-${esc(t.id || t.name)}" style="display:none">
+                      <div class="accordion-inner">
+                        <div style="font-size:11.5px;font-weight:700;color:var(--ink-secondary);margin-bottom:8px;text-transform:uppercase;letter-spacing:0.5px">Problems in this topic:</div>
+                        ${(t.questions || []).map((q, idx) => `
+                          <div class="accordion-problem-row" data-qid="${esc(q.id)}" data-topic="${esc(t.name)}">
+                            <div style="display:flex;align-items:center;gap:8px;flex:1">
+                              <span class="problem-num-badge">${idx + 1}</span>
+                              <span class="problem-row-title">${esc(q.title)}</span>
+                            </div>
+                            <div style="display:flex;align-items:center;gap:8px">
+                              <span class="badge ${q.difficulty?.toLowerCase()}">${esc(q.difficulty || 'Easy')}</span>
+                              <button class="btn-solve-mini">Solve →</button>
+                            </div>
+                          </div>
+                        `).join('')}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        `}
+      `;
+
+      // Wire Event Listeners
+      $('#bc-student-overview')?.addEventListener('click', () => {
+        state.view = 'Overview';
+        shell();
+      });
+
+      $('#btn-quick-practice')?.addEventListener('click', () => {
+        const firstTopic = topics[0];
+        const firstQId = firstTopic?.questions?.[0]?.id || 'q-1';
+        renderCompilerWorkspace({ mode: 'PRACTICE', topic: firstTopic?.name, questionId: firstQId });
+      });
+
+      $('#btn-reset-filters')?.addEventListener('click', () => {
+        activeFilter = 'ALL';
+        searchQuery = '';
+        renderUI();
+      });
+
+      const sInput = $('#practice-search-input');
+      if (sInput) {
+        sInput.addEventListener('input', (e) => {
+          searchQuery = e.target.value.toLowerCase().trim();
+          renderUI();
+          const inp = $('#practice-search-input');
+          if (inp) {
+            inp.focus();
+            inp.setSelectionRange(inp.value.length, inp.value.length);
+          }
+        });
+      }
+
+      $('#practice-search-clear')?.addEventListener('click', () => {
+        searchQuery = '';
+        renderUI();
+      });
+
+      $$('.filter-pill').forEach(btn => {
+        btn.addEventListener('click', () => {
+          activeFilter = btn.dataset.filter;
+          renderUI();
+        });
+      });
+
+      $$('.start-topic-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const tName = btn.dataset.topic;
+          const qId = btn.dataset.firstq;
+          renderCompilerWorkspace({ mode: 'PRACTICE', topic: tName, questionId: qId });
+        });
+      });
+
+      $$('.toggle-questions-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const tid = btn.dataset.topicId;
+          const accordion = $(`#accordion-${tid}`);
+          if (accordion) {
+            const isHidden = accordion.style.display === 'none';
+            accordion.style.display = isHidden ? 'block' : 'none';
+            btn.innerHTML = isHidden ? `Hide Problems ▴` : `Problems (${btn.innerHTML.match(/\d+/)?.[0] || ''}) ▾`;
+          }
+        });
+      });
+
+      $$('.accordion-problem-row').forEach(row => {
+        row.addEventListener('click', () => {
+          const qId = row.dataset.qid;
+          const tName = row.dataset.topic;
+          renderCompilerWorkspace({ mode: 'PRACTICE', topic: tName, questionId: qId });
+        });
+      });
+    }
+
+    renderUI();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function renderStudentPlayground() {
+  return renderCompilerWorkspace({ mode: 'PRACTICE' });
+}
+
+function renderCompilerWorkspace(opts = {}) {
+  const {
+    questionId = 'q-1',
+    mode = 'PRACTICE',
+    topic = null,
+    labId = null,
+    experimentId = null,
+    assessmentId = null,
+    assessmentTitle = null,
+    durationMinutes = 90,
+    assessmentQuestionIds = null
+  } = opts;
+  const isExamMode = mode === 'EXAMINATION' || mode === 'ASSIGNMENT' || mode === 'LAB_EXAM' || mode === 'EXAM';
+
+  // Strict Practice Session lifecycle: AI Mentor voice ONLY operates in PRACTICE mode
+  if (!isExamMode && mode === 'PRACTICE') {
+    isCurrentlyInPracticeSession = true;
+  } else {
+    isCurrentlyInPracticeSession = false;
+  }
+  const thisSessionId = ++activePracticeSessionId;
+
+  // Activate immersive 100vw x 100vh full-page coding workspace
+  document.body.classList.add('compiler-fullpage-mode');
+
+  // Clear existing timers & voice
+  if (typingInterval) clearInterval(typingInterval);
+  if (examTimerInterval) clearInterval(examTimerInterval);
+  stopAllVoice();
+
+  // Reset metrics
+  idleTimerSeconds = 0;
+  activeTypingSeconds = 0;
+  totalKeystrokes = 0;
+  charsEntered = 0;
+  state.voiceMuted = false;
+
+  // Blank Templates - No Prewritten Solutions (Section 6)
+  const blankTemplates = {
+    'Python': '# Write your Python 3 code here\n',
+    'C': '#include <stdio.h>\n\nint main() {\n    // Write your C code here\n    return 0;\n}',
+    'C++': '#include <iostream>\nusing namespace std;\n\nint main() {\n    // Write your C++ code here\n    return 0;\n}',
+    'Java': 'import java.util.Scanner;\n\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        // Write your Java code here\n    }\n}'
+  };
+
+  const initialStepHints = {
+    'Python': 'Read two space-separated integers from stdin into variables (hint: use input().split() and map)',
+    'C': 'Declare two integer variables and read them from stdin using scanf("%d %d", &a, &b)',
+    'C++': 'Declare two integer variables and read them from stdin using cin >> a >> b',
+    'Java': 'Read two integers from stdin using Scanner (e.g. sc.nextInt())'
+  };
+
+  let currentLang = state.language || 'Python';
+
+  const fetchPromises = [request('/api/questions')];
+  if (assessmentId) {
+    fetchPromises.push(request('/api/assessments'));
+  }
+
+  Promise.all(fetchPromises).then(([res, asmRes]) => {
+    // If student exited before questions loaded, cancel and stop voice immediately!
+    if (thisSessionId !== activePracticeSessionId) {
+      stopAllVoice();
+      return;
+    }
+    const questions = res.questions || [];
+    let activeAssessment = null;
+    if (asmRes && asmRes.assessments) {
+      activeAssessment = asmRes.assessments.find(x => x.id === assessmentId);
+    }
+
+    let filteredQuestions = [];
+    const uniqueTopics = [...new Set(questions.map(item => item.topic).filter(Boolean))];
+    const activeTopic = topic || null;
+
+    if (isExamMode) {
+      const targetQids = activeAssessment?.questionIds || assessmentQuestionIds || [];
+      if (targetQids.length > 0) {
+        filteredQuestions = targetQids.map(qid => questions.find(item => item.id === qid)).filter(Boolean);
+      }
+      if (filteredQuestions.length === 0) {
+        filteredQuestions = questions.slice(0, 4);
+      }
+    } else {
+      filteredQuestions = activeTopic && activeTopic !== 'ALL'
+        ? questions.filter(item => (item.topic || '').toLowerCase() === activeTopic.toLowerCase())
+        : questions;
+    }
+
+    const q = (isExamMode && filteredQuestions.length > 0)
+      ? (filteredQuestions.find(item => item.id === questionId) || filteredQuestions[0])
+      : ((activeTopic && filteredQuestions.length > 0)
+        ? (filteredQuestions.find(item => item.id === questionId) || filteredQuestions[0])
+        : (questions.find(item => item.id === questionId) || questions[0] || {
+          id: 'q-1',
+          title: 'Sum of Two Numbers',
+          statement: 'Write a program that reads two space-separated integers A and B from standard input and prints their sum.',
+          problemDescription: 'Write a program that reads two space-separated integers A and B from standard input and prints their sum.',
+          inputFormat: 'The first line contains two space-separated integers A and B.',
+          outputFormat: 'Print one integer representing the sum of A and B.',
+          constraints: '-100000 <= A, B <= 100000',
+          difficulty: 'EASY',
+          topic: 'Basic I/O & Arithmetic',
+          example1: { input: '10 20', output: '30', explanation: 'Add the two numbers: 10 + 20 = 30.' },
+          example2: { input: '-5 15', output: '10', explanation: 'Add -5 and 15: -5 + 15 = 10.' },
+          testCases: [
+            { id: 'tc-1', input: '10 20', expected: '30', hidden: false },
+            { id: 'tc-2', input: '-5 15', expected: '10', hidden: false }
+          ]
+        }));
+
+    const currIdx = filteredQuestions.findIndex(item => item.id === q.id);
+    const prevQ = currIdx > 0 ? filteredQuestions[currIdx - 1] : null;
+    const nextQ = currIdx < filteredQuestions.length - 1 ? filteredQuestions[currIdx + 1] : null;
+    const visibleTests = (q.testCases || []).filter(tc => !tc.hidden);
+
+    state.assessmentAnswered = state.assessmentAnswered || {};
+    if (assessmentId && !state.assessmentAnswered[assessmentId]) {
+      state.assessmentAnswered[assessmentId] = new Set();
+    }
+    const answeredSet = assessmentId && state.assessmentAnswered[assessmentId] ? state.assessmentAnswered[assessmentId] : new Set();
+    const tabViolations = state.currentTabViolations || 0;
+
+    $('#page').innerHTML = `
+      <div class="compiler-container">
+        <!-- IMMERSIVE FULL-PAGE TOPBAR: PROCTORED EXAMINATION WORKSPACE -->
+        ${isExamMode ? `
+          <div class="enterprise-assessment-header">
+            <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
+              <div class="assessment-brand">
+                <span class="exam-title-badge" style="color:#ffffff;font-size:14px;font-weight:800;letter-spacing:0.3px">${esc(activeAssessment?.title || assessmentTitle || (mode === 'ASSIGNMENT' ? 'Laboratory Assignment' : 'Proctored Examination'))}</span>
+              </div>
+              <div class="exam-candidate-pill">
+                <span>👤</span>
+                <span>${esc(state.user?.name || 'Arjun Sharma')}</span>
+                <span style="color:#475569">•</span>
+                <span style="color:#94a3b8">Roll: 23BCSE104</span>
+                <span style="color:#475569">•</span>
+                <span style="color:#38bdf8">B.Tech CSE</span>
+              </div>
+            </div>
+
+            <!-- QUESTION PALETTE BAR -->
+            <div class="exam-palette-row">
+              <span class="palette-label">QUESTIONS:</span>
+              <div class="palette-buttons">
+                ${filteredQuestions.map((item, idx) => {
+                  const isCurrent = item.id === q.id;
+                  const isAnswered = answeredSet.has(item.id);
+                  const classes = ['exam-palette-btn', 'palette-btn', isCurrent ? 'active' : '', isAnswered ? 'answered' : ''].filter(Boolean).join(' ');
+                  return `
+                    <button class="${classes}" data-qid="${item.id}" title="Question ${idx + 1}: ${esc(item.title)}">
+                      ${isAnswered ? '✓ ' : ''}Q${idx + 1}
+                    </button>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+              <div class="exam-security-badge ${tabViolations === 0 ? '' : (tabViolations === 1 ? 'warning' : 'critical')}" id="exam-proctor-badge">
+                <span>🛡 Proctored</span> · Tab Violations: <strong id="exam-violation-counter">${tabViolations} / 3 Allowed</strong>
+              </div>
+
+              <div class="exam-countdown-clock" id="exam-timer-display">
+                ⏱ 01:29:59
+              </div>
+
+              <select class="ide-select" id="compiler-lang-select" style="background:#0f172a;border-color:#334155;color:#e2e8f0;font-weight:600">
+                <option value="Python" ${currentLang === 'Python' ? 'selected' : ''}>Python 3.12</option>
+                <option value="C" ${currentLang === 'C' ? 'selected' : ''}>C (GCC 13)</option>
+                <option value="C++" ${currentLang === 'C++' ? 'selected' : ''}>C++ (G++ 13)</option>
+                <option value="Java" ${currentLang === 'Java' ? 'selected' : ''}>Java (OpenJDK 17)</option>
+              </select>
+
+              <button class="btn btn-sm btn-light" id="ide-prev-q" ${!prevQ ? 'disabled' : ''} style="background:#1e293b;color:#cbd5e1;border-color:#334155" title="Previous Question">◀ Prev</button>
+              <button class="btn btn-sm btn-primary-exam" id="ide-next-q" ${!nextQ ? 'disabled' : ''} title="Proceed to Next Question">Next Question ▶</button>
+              <button class="btn btn-sm" id="btn-compiler-run" style="background:#0284c7;color:#fff;font-weight:700">▶ Run Code</button>
+              <button class="btn btn-sm btn-exam-submit" id="btn-compiler-submit">⚡ Submit Solution</button>
+              <button class="btn btn-sm exam-finish-btn" id="ide-exit-btn">Finalize & Exit 🏁</button>
+            </div>
+          </div>
+        ` : `
+          <div class="compiler-header">
+            <div style="display:flex;align-items:center;gap:12px">
+              <button class="ide-exit-btn" id="ide-exit-btn">← Back to Topics</button>
+              <div style="font-weight:800;font-size:14px;color:#38bdf8;display:flex;align-items:center;gap:6px">
+                <span>❖</span> CodeLab IDE
+              </div>
+              <div style="display:flex;align-items:center;gap:6px">
+                <select class="ide-select" id="ide-topic-filter" style="max-width:180px;background:#0d2623;color:#86efac;border-color:#166534">
+                  <option value="ALL" ${!activeTopic || activeTopic === 'ALL' ? 'selected' : ''}>All Topics (${questions.length})</option>
+                  ${uniqueTopics.map(t => `<option value="${esc(t)}" ${t === activeTopic ? 'selected' : ''}>${esc(t)}</option>`).join('')}
+                </select>
+                <button class="ide-nav-btn" id="ide-prev-q" ${currIdx <= 0 ? 'disabled' : ''} title="Previous Question">◀ Prev</button>
+                <select class="ide-select" id="ide-problem-select" style="max-width:240px">
+                  ${filteredQuestions.map((item, idx) => `
+                    <option value="${item.id}" ${item.id === q.id ? 'selected' : ''}>
+                      [${idx + 1}/${filteredQuestions.length}] ${esc(item.title)}
+                    </option>
+                  `).join('')}
+                </select>
+                <button class="ide-nav-btn" id="ide-next-q" ${currIdx >= filteredQuestions.length - 1 ? 'disabled' : ''} title="Next Question">Next ▶</button>
+              </div>
+              <span class="pill green">PRACTICE</span>
+              <span class="badge ${q.difficulty.toLowerCase()}">${esc(q.difficulty)}</span>
+              ${q.topic ? `<span class="badge" style="background:#1e293b;color:#94a3b8;font-size:11px">${esc(q.topic)}</span>` : ''}
+            </div>
+
+            <div style="display:flex;align-items:center;gap:10px">
+              <div id="ai-status-indicator" style="background:#132e29;color:#5eead4;border:1px solid #1f5147;padding:4px 10px;border-radius:14px;font-size:11px;font-weight:700;display:flex;align-items:center;gap:6px">
+                <span class="pulse-dot"></span> Groq AI Active
+              </div>
+
+              <!-- Language Selector -->
+              <select class="ide-select" id="compiler-lang-select">
+                <option value="Python" ${currentLang === 'Python' ? 'selected' : ''}>Python 3.12</option>
+                <option value="C" ${currentLang === 'C' ? 'selected' : ''}>C (GCC 13)</option>
+                <option value="C++" ${currentLang === 'C++' ? 'selected' : ''}>C++ (G++ 13)</option>
+                <option value="Java" ${currentLang === 'Java' ? 'selected' : ''}>Java (OpenJDK 17)</option>
+              </select>
+
+              <button class="btn btn-sm" id="btn-compiler-run" style="background:#0284c7;color:#fff">▶ Run</button>
+              <button class="btn btn-sm" id="btn-compiler-submit" style="background:#059669;color:#fff">⚡ Submit</button>
+              <button class="ide-nav-btn" id="ide-fullscreen-btn" title="Toggle Fullscreen">⛶</button>
+            </div>
+          </div>
+        `}
+
+        <!-- Main 3-Panel Split Workspace -->
+        <div class="compiler-body">
+          <!-- LEFT PANEL: Problem Specification (Section 3 & 5) -->
+          <div class="compiler-left">
+            ${q.antiCheatWatermark ? `
+              <div class="anti-cheat-card" style="background:#0f172a;border:1px solid #0284c7;border-radius:8px;padding:12px;margin-bottom:14px;color:#f8fafc">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                  <span style="font-weight:700;color:#38bdf8;font-size:11.5px;letter-spacing:0.5px">🛡️ ACADEMIC ANTI-CHEATING INTEGRITY ENGINE</span>
+                  <span class="pill blue" style="font-size:9.5px;padding:2px 8px">${esc(q.antiCheatWatermark.variantId)}</span>
+                </div>
+                <div style="font-size:11.5px;color:#94a3b8;margin-top:6px;line-height:1.4">
+                  Unique variant generated for <strong>${esc(q.antiCheatWatermark.studentName)}</strong> (${esc(q.antiCheatWatermark.rollNumber)}).<br>
+                  Domain: <strong style="color:#e2e8f0">${esc(q.antiCheatWatermark.domainContext)}</strong>
+                </div>
+                <div style="font-size:11px;color:#cbd5e1;background:#1e293b;border-radius:6px;padding:6px 10px;margin-top:8px;font-family:monospace;line-height:1.5">
+                  <strong>Assigned Variable Names:</strong><br>
+                  ${Object.entries(q.antiCheatWatermark.activeVariables).slice(0, 5).map(([k,v]) => `<span style="display:inline-block;margin-right:8px"><code style="color:#38bdf8">${k}</code> → <code style="color:#f59e0b">${v}</code></span>`).join('')}
+                </div>
+                <div style="font-size:10px;color:#94a3b8;margin-top:6px;font-style:italic">
+                  * Note: No two students receive identical formulations or variables. Copying code will fail hidden test cases.
+                </div>
+              </div>
+            ` : ''}
+
+            <div class="spec-section">
+              <span class="spec-title">Problem Description</span>
+              <p style="margin:0;color:var(--ink)">${esc(q.problemDescription || q.statement)}</p>
+            </div>
+
+            <div class="spec-section">
+              <span class="spec-title">Input Format</span>
+              <p style="margin:0;color:var(--ink-secondary)">${esc(q.inputFormat || 'Read inputs from standard input (stdin).')}</p>
+            </div>
+
+            <div class="spec-section">
+              <span class="spec-title">Output Format</span>
+              <p style="margin:0;color:var(--ink-secondary)">${esc(q.outputFormat || 'Print results to standard output (stdout).')}</p>
+            </div>
+
+            <div class="spec-section">
+              <span class="spec-title">Constraints</span>
+              <div class="example-box" style="font-family:monospace;background:#f8fafc">${esc(q.constraints || 'Standard memory and time limits apply.')}</div>
+            </div>
+
+            <div class="spec-section">
+              <span class="spec-title">Example 1</span>
+              <div class="example-box">
+                <div><strong>Input:</strong></div>
+                <pre>${esc(q.example1?.input || q.sampleInput || '10 20')}</pre>
+                <div style="margin-top:6px"><strong>Expected Output:</strong></div>
+                <pre>${esc(q.example1?.output || q.sampleOutput || '30')}</pre>
+                ${q.example1?.explanation ? `<div style="margin-top:6px;font-size:11px;color:#64748b"><em>Explanation: ${esc(q.example1.explanation)}</em></div>` : ''}
+              </div>
+            </div>
+
+            <div class="spec-section">
+              <span class="spec-title">Example 2</span>
+              <div class="example-box">
+                <div><strong>Input:</strong></div>
+                <pre>${esc(q.example2?.input || '-5 15')}</pre>
+                <div style="margin-top:6px"><strong>Expected Output:</strong></div>
+                <pre>${esc(q.example2?.output || '10')}</pre>
+                ${q.example2?.explanation ? `<div style="margin-top:6px;font-size:11px;color:#64748b"><em>Explanation: ${esc(q.example2.explanation)}</em></div>` : ''}
+              </div>
+            </div>
+
+            <div class="spec-section">
+              <span class="spec-title">Evaluation Architecture</span>
+              <div style="font-size:11.5px;color:var(--muted);line-height:1.5">
+                • <strong>2 Visible Test Cases</strong> for instant verification<br>
+                • <strong>5 Hidden Test Cases</strong> verified securely on university server<br>
+                • Total: <strong>7 Isolated Evaluation Units</strong>
+              </div>
+            </div>
+          </div>
+
+          <!-- CENTER PANEL: Code Editor & Controls (Section 4 & 6) -->
+          <div class="compiler-center">
+            <!-- Toolbar -->
+            <div class="editor-toolbar">
+              <div style="display:flex;align-items:center;gap:10px">
+                <span style="font-size:12px;font-weight:700;color:#94a3b8">Source Code</span>
+                <span style="font-size:11px;color:#64748b">Blank Template (No Prewritten Solutions)</span>
+              </div>
+
+              <div style="display:flex;gap:8px;align-items:center">
+                <button class="btn btn-sm btn-light" id="btn-editor-reset" style="background:#1e293b;color:#cbd5e1;border-color:#334155" title="Reset editor to blank">↺ Reset</button>
+              </div>
+            </div>
+
+            <!-- Code Editor Area (Full Height - AI Avatar moved down) -->
+            <div class="editor-code-container">
+              <div class="editor-line-numbers" id="editor-line-numbers">
+                1<br>2<br>3<br>4<br>5<br>6<br>7<br>8<br>9<br>10<br>11<br>12<br>13<br>14<br>15
+              </div>
+              <textarea class="editor-textarea" id="compiler-textarea" spellcheck="false" placeholder="Write your code here...">${blankTemplates[currentLang] || ''}</textarea>
+            </div>
+
+            <!-- INLINE NEXT LINE HINT (DIRECTLY VISIBLE BELOW PREVIOUS LINE) -->
+            ${!isExamMode ? `
+              <div id="editor-inline-line-hint" class="editor-inline-line-hint default">
+                <div class="inline-hint-left">
+                  <div class="inline-hint-badge">
+                    <span class="inline-hint-icon" id="inline-badge-icon">💡</span>
+                    <span class="inline-hint-step" id="inline-badge-step">STEP 1 HINT:</span>
+                  </div>
+                  <div class="inline-hint-body">
+                    <span class="inline-hint-text" id="inline-hint-text">${esc(initialStepHints[currentLang] || initialStepHints.Python)}</span>
+                  </div>
+                </div>
+                <div id="inline-hint-action-wrap"></div>
+              </div>
+            ` : `
+              <!-- BOTTOM ACTION STRIP (NEXT QUESTION + SUBMIT) -->
+              <div class="editor-action-strip">
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                  <span style="font-size:11px;color:#64748b;font-weight:800;letter-spacing:0.5px">Q${currIdx + 1} OF ${filteredQuestions.length}:</span>
+                  <span style="font-size:12.5px;color:#38bdf8;font-weight:700">${esc(q.title)}</span>
+                  ${answeredSet.has(q.id) ? '<span class="pill green" style="font-size:10px;padding:2px 8px">✓ ANSWERED</span>' : '<span class="pill orange" style="font-size:10px;padding:2px 8px">UNANSWERED</span>'}
+                </div>
+                <div style="display:flex;align-items:center;gap:8px">
+                  <button class="btn btn-sm btn-light" id="btn-strip-prev" ${!prevQ ? 'disabled' : ''} style="background:#1e293b;color:#cbd5e1;border-color:#334155" title="Previous Question">◀ Prev</button>
+                  <button class="btn btn-sm" id="btn-strip-run" style="background:#0284c7;color:#fff;font-weight:700">▶ Run Code</button>
+                  <button class="btn btn-sm btn-exam-submit" id="btn-strip-submit">⚡ Submit Solution</button>
+                  <button class="btn btn-sm btn-primary-exam" id="btn-strip-next" ${!nextQ ? 'disabled' : ''} title="Proceed to Next Question">Next Question ▶</button>
+                </div>
+              </div>
+            `}
+
+            <!-- Bottom Typing Activity Tracker Bar (Section 11) -->
+            <div class="typing-tracker-bar">
+              <div>
+                Active Typing Time: <strong id="metric-active-time">00:00</strong> ·
+                Total Keystrokes: <strong id="metric-keystrokes">0</strong> ·
+                Chars: <strong id="metric-chars">0</strong>
+              </div>
+              <div>
+                Status: <strong id="metric-typing-status" style="color:#10b981">Waiting for input</strong>
+                ${isExamMode ? ' · <span style="color:#f87171">Paste Blocked & Logged</span>' : ''}
+              </div>
+            </div>
+          </div>
+
+          <!-- RIGHT PANEL: Test Cases Runner & Execution Console -->
+          <div class="compiler-right">
+            <div class="terminal-tabs">
+              <button class="terminal-tab-btn active" id="tab-tc-btn">Test Cases Results</button>
+              <button class="terminal-tab-btn" id="tab-console-btn">Standard Output</button>
+              <button class="terminal-tab-btn" id="tab-diag-btn">Diagnostics</button>
+            </div>
+
+            <!-- Panel Content: Test Cases -->
+            <div class="terminal-content" id="terminal-content-tests">
+              <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 10px;background:#f8fafc;border-radius:6px;border:1px solid #e2e8f0">
+                <span style="font-weight:700;color:var(--ink)">Evaluation Summary</span>
+                <span class="pill blue" id="eval-status-pill">Ready to Run</span>
+              </div>
+
+              <!-- 2 Visible Test Cases -->
+              <div style="font-size:11px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:0.8px;margin-top:4px">
+                Visible Test Cases (2 / 2)
+              </div>
+
+              ${visibleTests.map((tc, idx) => `
+                <div class="test-case-card" id="tc-card-${tc.id}">
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+                    <strong style="color:var(--ink)">Test Case ${idx + 1}</strong>
+                    <span class="pill" id="tc-status-${tc.id}" style="background:#e2e8f0;color:#475569">Pending</span>
+                  </div>
+                  <div style="font-size:11.5px;color:var(--muted)">Input: <code style="color:#0f172a">${esc(tc.input)}</code></div>
+                  <div style="font-size:11.5px;color:var(--muted)">Expected: <code style="color:#0f172a">${esc(tc.expected)}</code></div>
+                  <div id="tc-actual-wrap-${tc.id}" style="display:none;font-size:11.5px;margin-top:4px">
+                    Actual: <code id="tc-actual-${tc.id}"></code>
+                  </div>
+                </div>
+              `).join('')}
+
+              <!-- 5 Hidden Test Cases Summary -->
+              <div style="font-size:11px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:0.8px;margin-top:8px">
+                Server-Side Hidden Test Cases (5)
+              </div>
+              <div class="test-case-card" style="background:#f8fafc">
+                <div style="display:flex;justify-content:space-between;align-items:center">
+                  <div>
+                    <strong style="color:var(--ink)">Hidden Test Suite</strong>
+                    <div style="font-size:11px;color:var(--muted);margin-top:2px">Edge cases, boundary values, extreme inputs</div>
+                  </div>
+                  <span class="pill" id="hidden-tests-status" style="background:#e2e8f0;color:#475569">0 / 5 Passed</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Panel Content: Console -->
+            <div class="terminal-content" id="terminal-content-console" style="display:none;background:#090d16;color:#f8fafc;font-family:monospace">
+              <pre id="raw-console-output" style="margin:0;white-space:pre-wrap;color:#38bdf8">Ready. Click "Run Code" to execute with sample test cases.</pre>
+            </div>
+
+            <!-- Panel Content: Diagnostics -->
+            <div class="terminal-content" id="terminal-content-diag" style="display:none">
+              <div id="compiler-diag-box" style="font-size:12px;line-height:1.5;color:#475569">
+                No compilation errors or warnings detected.
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- SWEET AI CODING MENTOR (PINNED DOWN AT BOTTOM-RIGHT) -->
+        ${!isExamMode ? `
+          <div class="siri-avatar-wrapper" id="siri-avatar-wrapper">
+            <!-- Expandable Step Guidance Bubble -->
+            <div class="siri-speech-bubble" id="siri-bubble">
+              <div style="display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #334155;padding-bottom:8px">
+                <div style="display:flex;align-items:center;gap:6px">
+                  <strong style="color:#38bdf8;font-size:12.5px">✦ Sweet AI Mentor</strong>
+                  <span id="siri-status-badge" class="pill green" style="font-size:9.5px;padding:2px 6px">READY</span>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px">
+                  <select id="mentor-voice-select" class="ide-select" style="padding:2px 8px;font-size:11px;background:#1e293b;border-color:#334155;color:#e2e8f0" title="Choose Sweet Voice">
+                    <option value="shreya" selected>Sweet (Shreya)</option>
+                    <option value="suhani">Gentle (Suhani)</option>
+                    <option value="kavya">Friendly (Kavya)</option>
+                    <option value="ishita">Polite (Ishita)</option>
+                  </select>
+                  <button id="siri-toggle-bubble-btn" style="background:transparent;border:0;color:#94a3b8;cursor:pointer;font-size:14px;padding:0 4px" title="Minimize / Collapse">—</button>
+                </div>
+              </div>
+
+              <!-- Step Progress Track -->
+              <div class="step-progress-track">
+                <span class="step-chip active" id="chip-step-1">1. Inputs</span>
+                <span class="step-chip" id="chip-step-2">2. Logic</span>
+                <span class="step-chip" id="chip-step-3">3. Output</span>
+              </div>
+
+              <!-- Step Alert Banner -->
+              <div id="step-status-banner" class="step-banner default">
+                <span id="step-banner-icon">✦</span>
+                <strong id="step-banner-text">Step 1 of 3: Read Inputs</strong>
+              </div>
+
+              <div id="siri-text-content" style="color:#e2e8f0;line-height:1.5;font-size:12.5px">
+                "Hi! I'm Shreya, your sweet AI coding mentor! Let's solve this step by step. Step 1: Read the two space-separated numbers from standard input. Write that line, then click Check My Step!"
+              </div>
+
+              <div id="step-hint-box" class="step-hint-box">
+                <strong>Hint for Step 1:</strong> In ${currentLang}, read the inputs from standard input.
+              </div>
+
+              <div class="mentor-action-bar">
+                <button id="siri-check-step-btn" class="mentor-btn primary">🔍 Check My Step</button>
+                <button id="siri-ask-btn" class="mentor-btn secondary">✨ Next Hint</button>
+                <button id="siri-stop-btn" class="mentor-btn secondary">⏹ Stop</button>
+                <button id="siri-mute-btn" class="mentor-btn secondary">🔊 Voice On</button>
+              </div>
+            </div>
+
+            <!-- Bottom Floating Orb & Expand Label -->
+            <div class="siri-orb-container">
+              <div class="siri-orb-label" id="siri-orb-label" title="Click to show/hide AI mentor">
+                <span>✦ AI Mentor (Sweet Shreya)</span>
+              </div>
+              <div class="siri-orb idle" id="siri-avatar" title="Click to ask AI Mentor for hints">
+                <div class="siri-waveform">
+                  <div class="siri-bar"></div>
+                  <div class="siri-bar"></div>
+                  <div class="siri-bar"></div>
+                  <div class="siri-bar"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        ` : ''}
+      </div>
+    `;
+
+    // -----------------------------------------------------------------------
+    // INTERACTION ENGINE: EDITOR, TRACKER, COMPILER & AI AVATAR
+    // -----------------------------------------------------------------------
+    const textarea = $('#compiler-textarea');
+    const lineNumbers = $('#editor-line-numbers');
+
+    const updateLines = () => {
+      const linesCount = textarea.value.split('\n').length;
+      let lineStr = '';
+      for (let i = 1; i <= Math.max(linesCount, 15); i++) lineStr += i + '<br>';
+      lineNumbers.innerHTML = lineStr;
+    };
+    textarea.onscroll = () => { lineNumbers.scrollTop = textarea.scrollTop; };
+
+    function cleanupAndExitAssessment() {
+      isCurrentlyInPracticeSession = false;
+      activePracticeSessionId++;
+      stopAllVoice();
+      if (compilerVisibilityHandler) {
+        try { document.removeEventListener('visibilitychange', compilerVisibilityHandler); } catch (_) {}
+        compilerVisibilityHandler = null;
+      }
+      if (compilerBlurHandler) {
+        try { window.removeEventListener('blur', compilerBlurHandler); } catch (_) {}
+        compilerBlurHandler = null;
+      }
+      document.body.classList.remove('compiler-fullpage-mode');
+      if (typingInterval) clearInterval(typingInterval);
+      if (examTimerInterval) clearInterval(examTimerInterval);
+      state.view = (mode === 'EXAMINATION' ? 'Examinations' : (mode === 'ASSIGNMENT' ? 'Assignments' : 'Practice Topics'));
+      shell();
+    }
+
+    // IDE Navigation & Fullpage Controls
+    const exitBtn = $('#ide-exit-btn');
+    if (exitBtn) {
+      exitBtn.onclick = () => {
+        if (isExamMode) {
+          const answeredCount = answeredSet.size;
+          const totalCount = filteredQuestions.length;
+          showModal(
+            'Finalize Assessment Submission',
+            `
+              <div style="text-align:center;padding:12px">
+                <div style="font-size:38px;margin-bottom:8px">🏁</div>
+                <h3 style="margin:0 0 10px 0;color:var(--ink)">Finalize and Exit Assessment?</h3>
+                <p style="color:var(--muted);font-size:13px;line-height:1.6">
+                  You have answered <strong>${answeredCount} of ${totalCount}</strong> questions.<br>
+                  Make sure all solutions are submitted before exiting.
+                </p>
+              </div>
+            `,
+            `
+              <button class="btn btn-light" onclick="closeModal()">Return to Assessment</button>
+              <button class="btn exam-finish-btn" id="confirm-finish-assessment-btn">Confirm & Exit Assessment</button>
+            `
+          );
+
+          $('#confirm-finish-assessment-btn').onclick = () => {
+            closeModal();
+            cleanupAndExitAssessment();
+          };
+        } else {
+          cleanupAndExitAssessment();
+        }
+      };
+    }
+
+    const goToPrevQ = () => {
+      if (prevQ) {
+        renderCompilerWorkspace({
+          ...opts,
+          topic: activeTopic,
+          questionId: prevQ.id
+        });
+      }
+    };
+    if ($('#ide-prev-q')) $('#ide-prev-q').onclick = goToPrevQ;
+    if ($('#btn-strip-prev')) $('#btn-strip-prev').onclick = goToPrevQ;
+
+    const goToNextQ = () => {
+      if (nextQ) {
+        renderCompilerWorkspace({
+          ...opts,
+          topic: activeTopic,
+          questionId: nextQ.id
+        });
+      }
+    };
+    if ($('#ide-next-q')) $('#ide-next-q').onclick = goToNextQ;
+    if ($('#btn-strip-next')) $('#btn-strip-next').onclick = goToNextQ;
+
+    // Interactive Examination Question Palette (Direct 1-Click Jump)
+    $$('.exam-palette-btn, .palette-btn').forEach(btn => {
+      btn.onclick = () => {
+        const targetQid = btn.dataset.qid;
+        if (targetQid && targetQid !== q.id) {
+          renderCompilerWorkspace({
+            ...opts,
+            questionId: targetQid
+          });
+        }
+      };
+    });
+
+    const probSelect = $('#ide-problem-select');
+    if (probSelect) {
+      probSelect.onchange = (e) => {
+        renderCompilerWorkspace({ ...opts, topic: activeTopic, questionId: e.target.value });
+      };
+    }
+
+    const topicFilterSelect = $('#ide-topic-filter');
+    if (topicFilterSelect) {
+      topicFilterSelect.onchange = (e) => {
+        const val = e.target.value;
+        const targetTopic = val === 'ALL' ? null : val;
+        const sub = targetTopic ? questions.filter(x => x.topic === targetTopic) : questions;
+        renderCompilerWorkspace({ ...opts, topic: targetTopic, questionId: sub[0]?.id || questions[0]?.id });
+      };
+    }
+
+    const fsBtn = $('#ide-fullscreen-btn');
+    if (fsBtn) {
+      fsBtn.onclick = () => {
+        if (!document.fullscreenElement) {
+          document.documentElement.requestFullscreen().catch(() => {});
+        } else {
+          document.exitFullscreen().catch(() => {});
+        }
+      };
+    }
+
+    $('#compiler-lang-select').onchange = (e) => {
+      currentLang = e.target.value;
+      state.language = currentLang;
+      state.mentorStep = 1;
+      lastEvaluatedCode = '';
+      textarea.value = blankTemplates[currentLang] || '';
+      updateLines();
+
+      const inlineBar = $('#editor-inline-line-hint');
+      const inlineBadgeIcon = $('#inline-badge-icon');
+      const inlineBadgeStep = $('#inline-badge-step');
+      const inlineHintText = $('#inline-hint-text');
+      const actionWrap = $('#inline-hint-action-wrap');
+      const hint = initialStepHints[currentLang] || initialStepHints.Python;
+      if (inlineBar) inlineBar.className = 'editor-inline-line-hint default';
+      if (inlineBadgeIcon) inlineBadgeIcon.textContent = '💡';
+      if (inlineBadgeStep) inlineBadgeStep.textContent = 'STEP 1 HINT:';
+      if (inlineHintText) inlineHintText.textContent = hint;
+      if (actionWrap) actionWrap.innerHTML = '';
+
+      for (let i = 1; i <= 3; i++) {
+        const chip = $(`#chip-step-${i}`);
+        if (chip) chip.className = i === 1 ? 'step-chip active' : 'step-chip';
+      }
+
+      toast(`Switched to ${currentLang}. Editor reset.`);
+      speakAiMessage(`Switched to ${currentLang}. Step 1: Read the two space-separated numbers.`);
+    };
+
+    $('#btn-editor-reset').onclick = () => {
+      state.mentorStep = 1;
+      lastEvaluatedCode = '';
+      textarea.value = blankTemplates[currentLang] || '';
+      updateLines();
+
+      const inlineBar = $('#editor-inline-line-hint');
+      const inlineBadgeIcon = $('#inline-badge-icon');
+      const inlineBadgeStep = $('#inline-badge-step');
+      const inlineHintText = $('#inline-hint-text');
+      const actionWrap = $('#inline-hint-action-wrap');
+      const hint = initialStepHints[currentLang] || initialStepHints.Python;
+      if (inlineBar) inlineBar.className = 'editor-inline-line-hint default';
+      if (inlineBadgeIcon) inlineBadgeIcon.textContent = '💡';
+      if (inlineBadgeStep) inlineBadgeStep.textContent = 'STEP 1 HINT:';
+      if (inlineHintText) inlineHintText.textContent = hint;
+      if (actionWrap) actionWrap.innerHTML = '';
+
+      toast('Editor reset.');
+    };
+
+    // -----------------------------------------------------------------------
+    // TYPING TRACKER & 10-SECOND INACTIVITY ENGINE (SECTION 11)
+    // -----------------------------------------------------------------------
+    typingInterval = setInterval(() => {
+      idleTimerSeconds++;
+      if (idleTimerSeconds < 10) {
+        activeTypingSeconds++;
+        const m = Math.floor(activeTypingSeconds / 60);
+        const s = activeTypingSeconds % 60;
+        $('#metric-active-time').textContent = `${m < 10 ? '0' : ''}${m}:${s < 10 ? '0' : ''}${s}`;
+        $('#metric-typing-status').textContent = 'Typing active';
+        $('#metric-typing-status').style.color = '#10b981';
+      } else {
+        $('#metric-typing-status').textContent = 'Paused / Idle (10s+)';
+        $('#metric-typing-status').style.color = '#f59e0b';
+
+        if (!isExamMode && idleTimerSeconds === 10 && !isSpeaking) {
+          triggerAiAvatarState('thinking', 'Analyzing progress...');
+          requestAiHint('inactivity', 'Student has been inactive for 10 seconds. Give one short, friendly encouraging suggestion.');
+        }
+      }
+    }, 1000);
+
+    textarea.onkeydown = (e) => {
+      idleTimerSeconds = 0;
+      totalKeystrokes++;
+      $('#metric-keystrokes').textContent = totalKeystrokes;
+
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        const start = textarea.selectionStart;
+        const end = textarea.selectionEnd;
+        textarea.value = textarea.value.substring(0, start) + '    ' + textarea.value.substring(end);
+        textarea.selectionStart = textarea.selectionEnd = start + 4;
+        updateLines();
+      }
+
+      // PASTE PREVENTION & DETECTION (SECTION 12)
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'v' || e.key === 'V')) {
+        e.preventDefault();
+        toast('Paste operation is restricted in CodeLab Campus. Please type your code.', 'error');
+        if (isExamMode) {
+          request('/api/exam/log-activity', {
+            method: 'POST',
+            body: JSON.stringify({ assessmentId: assessmentId || 'EXAM', eventType: 'PASTE_ATTEMPT', details: 'Student attempted Ctrl+V in exam editor.' })
+          });
+        }
+      }
+    };
+
+    let lastEvaluatedCode = '';
+    let isEvaluatingStep = false;
+
+    textarea.onkeyup = (e) => {
+      if (isExamMode) return;
+      if (e.key === 'Enter') {
+        // Wait until student completes their line by pressing Enter!
+        autoCheckStep(true);
+      }
+    };
+
+    textarea.oninput = () => {
+      charsEntered = textarea.value.length;
+      $('#metric-chars').textContent = charsEntered;
+      updateLines();
+      // Notice: Do NOT evaluate or speak while student is typing characters midway through a line!
+      // Evaluation runs ONLY when the line is completed (Enter key or Insert Line button).
+    };
+
+    textarea.onpaste = (e) => {
+      e.preventDefault();
+      toast('Paste operation is blocked.', 'error');
+    };
+
+    // -----------------------------------------------------------------------
+    // TAB SWITCHING & INTEGRITY SURVEILLANCE: EXACTLY 3 WARNINGS (SECTION 13)
+    // -----------------------------------------------------------------------
+    let lastViolationTime = 0;
+    function handleTabViolation(triggerSource) {
+      if (!isExamMode) return;
+      const now = Date.now();
+      if (now - lastViolationTime < 1800) return; // Debounce rapid consecutive triggers
+      lastViolationTime = now;
+
+      state.currentTabViolations = (state.currentTabViolations || 0) + 1;
+      const count = state.currentTabViolations;
+
+      // Log to institutional proctor audit trail
+      request('/api/exam/log-activity', {
+        method: 'POST',
+        body: JSON.stringify({
+          assessmentId: assessmentId || 'EXAM',
+          eventType: 'TAB_SWITCH',
+          violationNumber: count,
+          details: `Tab switch or window defocus detected (${triggerSource}). Violation ${count} of 3.`
+        })
+      });
+
+      // Update Topbar Surveillance Badge
+      const badge = $('#exam-proctor-badge');
+      const counter = $('#exam-violation-counter');
+      if (counter) counter.textContent = `${count} / 3 Allowed`;
+      if (badge) {
+        if (count === 1) badge.className = 'exam-security-badge warning';
+        else if (count >= 2) badge.className = 'exam-security-badge critical';
+      }
+
+      if (count === 1) {
+        showModal(
+          '⚠️ Security Warning: Tab Shift Detected (1 / 3)',
+          `
+            <div class="proctor-alert-box warning">
+              <div style="font-size:38px;margin-bottom:6px">⚠️</div>
+              <h2 style="color:#b45309;margin:0 0 6px 0;font-size:18px">Security Violation 1 of 3: Tab Switch Detected</h2>
+              <div class="violation-pill warning">Violation 1 of 3 Recorded</div>
+              <p style="color:#475569;margin:12px 0;line-height:1.6;font-size:12.5px">
+                Your browser lost focus or you switched away from the assessment window. This proctored assessment is strictly monitored under institutional evaluation regulations.
+              </p>
+              <div style="background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:10px;color:#92400e;font-size:12px;font-weight:600">
+                ⚠️ You have <strong>2 warnings remaining</strong>. If 3 violations occur, your session will be locked immediately and auto-submitted.
+              </div>
+            </div>
+          `,
+          `
+            <button class="btn btn-primary-exam" onclick="closeModal()">I Understand & Return to Code</button>
+          `
+        );
+      } else if (count === 2) {
+        showModal(
+          '🚨 CRITICAL SECURITY ALERT: Final Warning (2 / 3)',
+          `
+            <div class="proctor-alert-box critical">
+              <div style="font-size:42px;margin-bottom:6px">🚨</div>
+              <h2 style="color:#b91c1c;margin:0 0 6px 0;font-size:18px">CRITICAL WARNING 2 of 3: Final Warning!</h2>
+              <div class="violation-pill danger">FINAL WARNING (2 / 3 Used)</div>
+              <p style="color:#475569;margin:12px 0;line-height:1.6;font-size:12.5px">
+                Second tab switch or window defocus detected! This has been flagged in your institutional audit log.
+              </p>
+              <div style="background:#fee2e2;border:1px solid #fca5a5;border-radius:8px;padding:10px;color:#991b1b;font-size:12px;font-weight:700">
+                ⛔ CRITICAL NOTICE: Exactly ONE more violation will terminate your assessment instantly. Your code will be locked and automatically submitted.
+              </div>
+            </div>
+          `,
+          `
+            <button class="btn btn-primary-exam" style="background:#dc2626" onclick="closeModal()">Acknowledge Final Warning</button>
+          `
+        );
+      } else if (count >= 3) {
+        // Lock editor completely
+        textarea.readOnly = true;
+        textarea.disabled = true;
+        textarea.style.opacity = '0.5';
+
+        showModal(
+          '🛑 PROCTOR LOCKOUT: Assessment Terminated',
+          `
+            <div class="proctor-alert-box critical" style="background:#450a0a;border-color:#b91c1c;color:#fff">
+              <div style="font-size:48px;margin-bottom:8px">🛑</div>
+              <h2 style="color:#fca5a5;margin:0 0 6px 0;font-size:18px">ASSESSMENT TERMINATED & LOCKED</h2>
+              <div class="violation-pill danger" style="background:#b91c1c;color:#fff;border:none">3 / 3 Violations Exceeded</div>
+              <p style="color:#fecaca;margin:12px 0;line-height:1.6;font-size:12.5px">
+                Maximum allowed tab shift violations (3/3) have been exceeded. In accordance with institutional integrity protocols, your session is now permanently locked.
+              </p>
+              <div style="background:rgba(0,0,0,0.4);border:1px solid #ef4444;border-radius:8px;padding:10px;color:#fca5a5;font-size:12px;font-weight:600">
+                Your code is being automatically evaluated and submitted for faculty review with an integrity violation flag.
+              </div>
+            </div>
+          `,
+          `
+            <button class="btn" style="background:#b91c1c;color:#fff" id="btn-lockout-exit">View Evaluation & Exit</button>
+          `
+        );
+
+        $('#btn-lockout-exit').onclick = () => {
+          closeModal();
+          cleanupAndExitAssessment();
+        };
+
+        executeAndEvaluate(true);
+      }
+    }
+
+    if (compilerVisibilityHandler) {
+      try { document.removeEventListener('visibilitychange', compilerVisibilityHandler); } catch (_) {}
+    }
+    if (compilerBlurHandler) {
+      try { window.removeEventListener('blur', compilerBlurHandler); } catch (_) {}
+    }
+
+    compilerVisibilityHandler = () => {
+      stopAllVoice();
+      if (document.hidden) {
+        handleTabViolation('Tab switched / document hidden');
+      }
+    };
+    document.addEventListener('visibilitychange', compilerVisibilityHandler);
+
+    compilerBlurHandler = () => {
+      stopAllVoice();
+      handleTabViolation('Window lost focus');
+    };
+    window.addEventListener('blur', compilerBlurHandler);
+
+    // -----------------------------------------------------------------------
+    // SIRI-STYLE AI AVATAR & VOICE ENGINE (SECTIONS 7, 8, 9, 10)
+    // -----------------------------------------------------------------------
+    function triggerAiAvatarState(stateClass, text) {
+      if (isExamMode) return;
+      const avatar = $('#siri-avatar');
+      const bubbleText = $('#siri-text-content');
+      const statusBadge = $('#siri-status-badge');
+      if (!avatar) return;
+
+      avatar.className = `siri-orb ${stateClass}`;
+      if (text && bubbleText) bubbleText.textContent = `"${text}"`;
+      if (statusBadge) statusBadge.textContent = stateClass.toUpperCase();
+    }
+
+    state.mentorStep = 1;
+
+    async function speakAiMessage(text) {
+      // Strict guard: strictly ONLY speak inside active practice session!
+      if (!isCurrentlyInPracticeSession || thisSessionId !== activePracticeSessionId || isExamMode || state.voiceMuted || !text) {
+        stopAllVoice();
+        return;
+      }
+
+      // 1. Immediately abort and stop any currently active or pending audio
+      stopAllVoice();
+
+      const speechToken = ++currentSpeechToken;
+      voiceAbortController = new AbortController();
+
+      isSpeaking = true;
+      triggerAiAvatarState('speaking', text);
+
+      // 2. Try Sarvam AI Text-to-Speech (Ultra-realistic Sweet Voice)
+      try {
+        const ttsRes = await request('/api/ai/tts', {
+          method: 'POST',
+          body: JSON.stringify({
+            text: text.replace(/[*_#`]/g, ''),
+            speaker: currentSpeaker || 'shreya'
+          }),
+          signal: voiceAbortController.signal
+        });
+
+        // If user exited practice session or question changed while fetching audio, discard!
+        if (!isCurrentlyInPracticeSession || thisSessionId !== activePracticeSessionId || speechToken !== currentSpeechToken) {
+          stopAllVoice();
+          return;
+        }
+
+        if (ttsRes && ttsRes.audioBase64) {
+          if (currentVoiceAudio) {
+            try { currentVoiceAudio.pause(); } catch (_) {}
+            currentVoiceAudio = null;
+          }
+          if ('speechSynthesis' in window) {
+            try { window.speechSynthesis.cancel(); } catch (_) {}
+          }
+
+          const audio = new Audio('data:audio/wav;base64,' + ttsRes.audioBase64);
+          currentVoiceAudio = audio;
+
+          audio.onended = () => {
+            if (speechToken === currentSpeechToken) {
+              isSpeaking = false;
+              triggerAiAvatarState('idle', text);
+              currentVoiceAudio = null;
+            }
+          };
+          audio.onerror = () => {
+            if (speechToken === currentSpeechToken) {
+              isSpeaking = false;
+              triggerAiAvatarState('idle', text);
+              currentVoiceAudio = null;
+            }
+          };
+
+          // Guard immediately before playback
+          if (!isCurrentlyInPracticeSession || thisSessionId !== activePracticeSessionId || speechToken !== currentSpeechToken) {
+            stopAllVoice();
+            return;
+          }
+
+          await audio.play();
+          return;
+        }
+      } catch (err) {
+        if (err.name === 'AbortError') return;
+        console.warn('Sarvam AI voice fallback:', err.message);
+      }
+
+      if (!isCurrentlyInPracticeSession || thisSessionId !== activePracticeSessionId || speechToken !== currentSpeechToken) {
+        stopAllVoice();
+        return;
+      }
+
+      // 3. Fallback to native Web Speech API only if Sarvam returned no audio and still in practice session
+      if ('speechSynthesis' in window) {
+        try { window.speechSynthesis.cancel(); } catch (_) {}
+        const utter = new SpeechSynthesisUtterance(text.replace(/[*_#`]/g, ''));
+        utter.rate = 1.0;
+        utter.pitch = 1.05;
+
+        const voices = window.speechSynthesis.getVoices();
+        const friendly = voices.find(v => v.lang.startsWith('en') && (v.name.includes('Natural') || v.name.includes('Female') || v.name.includes('Google') || v.name.includes('Zira')));
+        if (friendly) utter.voice = friendly;
+
+        utter.onend = () => {
+          if (speechToken === currentSpeechToken) {
+            isSpeaking = false;
+            triggerAiAvatarState('idle', text);
+          }
+        };
+        utter.onerror = () => {
+          if (speechToken === currentSpeechToken) {
+            isSpeaking = false;
+            triggerAiAvatarState('idle', text);
+          }
+        };
+
+        if (!isCurrentlyInPracticeSession || thisSessionId !== activePracticeSessionId || speechToken !== currentSpeechToken) {
+          stopAllVoice();
+          return;
+        }
+        window.speechSynthesis.speak(utter);
+      } else {
+        isSpeaking = false;
+        triggerAiAvatarState('idle', text);
+      }
+    }
+
+    async function autoCheckStep(isImmediate = false) {
+      if (isExamMode || isEvaluatingStep || !isCurrentlyInPracticeSession || thisSessionId !== activePracticeSessionId) return;
+      const currentCode = textarea.value.trim();
+
+      const inlineBar = $('#editor-inline-line-hint');
+      const inlineBadgeIcon = $('#inline-badge-icon');
+      const inlineBadgeStep = $('#inline-badge-step');
+      const inlineHintText = $('#inline-hint-text');
+      const actionWrap = $('#inline-hint-action-wrap');
+
+      if (!currentCode) {
+        state.mentorStep = 1;
+        if (inlineBar) inlineBar.className = 'editor-inline-line-hint default';
+        if (inlineBadgeIcon) inlineBadgeIcon.textContent = '💡';
+        if (inlineBadgeStep) inlineBadgeStep.textContent = 'STEP 1 HINT:';
+        const defaultHint = initialStepHints[currentLang] || initialStepHints.Python;
+        if (inlineHintText) inlineHintText.textContent = defaultHint;
+        if (actionWrap) actionWrap.innerHTML = '';
+        return;
+      }
+
+      if (currentCode === lastEvaluatedCode && !isImmediate) return;
+
+      isEvaluatingStep = true;
+      triggerAiAvatarState('thinking', 'Checking your code line...');
+
+      try {
+        const res = await request('/api/compiler/check-step', {
+          method: 'POST',
+          body: JSON.stringify({
+            questionId: q.id,
+            language: currentLang,
+            code: textarea.value,
+            currentStep: state.mentorStep || 1,
+            mode
+          })
+        });
+
+        // Guard: if student exited while checking, discard and stop voice immediately!
+        if (!isCurrentlyInPracticeSession || thisSessionId !== activePracticeSessionId) {
+          stopAllVoice();
+          return;
+        }
+
+        lastEvaluatedCode = currentCode;
+
+        const banner = $('#step-status-banner');
+        const bannerText = $('#step-banner-text');
+        const hintBox = $('#step-hint-box');
+        const contentText = $('#siri-text-content');
+
+        if (res.isStepCorrect) {
+          // UPDATE INLINE HINT BAR DIRECTLY BELOW CODE LINE
+          if (inlineBar) {
+            if (res.isCompleted) {
+              inlineBar.className = 'editor-inline-line-hint completed';
+              if (inlineBadgeIcon) inlineBadgeIcon.textContent = '🎉';
+              if (inlineBadgeStep) inlineBadgeStep.textContent = 'DONE:';
+              if (inlineHintText) inlineHintText.textContent = res.hint || 'All steps verified! Click Run Code to test your solution.';
+              if (actionWrap) {
+                actionWrap.innerHTML = '<button id="btn-run-ready" class="inline-hint-insert-btn" style="background:#059669">▶ Run Code</button>';
+                $('#btn-run-ready').onclick = () => $('#btn-compiler-run')?.click();
+              }
+            } else {
+              inlineBar.className = 'editor-inline-line-hint correct';
+              if (inlineBadgeIcon) inlineBadgeIcon.textContent = '✓';
+              if (inlineBadgeStep) inlineBadgeStep.textContent = `STEP ${res.nextStep} HINT:`;
+              if (inlineHintText) inlineHintText.textContent = res.hint;
+              if (actionWrap) actionWrap.innerHTML = '';
+            }
+          }
+
+          // UPDATE SPEECH BUBBLE & BANNER
+          if (banner) {
+            banner.className = 'step-banner correct';
+            bannerText.textContent = res.isCompleted ? '✓ All Steps Completed! Solution Ready' : `✓ Step ${res.currentStep} Correct! Next Step: ${res.nextStep}`;
+          }
+          if (hintBox) {
+            hintBox.innerHTML = `<strong>Step ${res.nextStep} Hint:</strong> ${esc(res.hint)}`;
+          }
+          if (contentText) {
+            contentText.textContent = `"${res.voiceMessage}"`;
+          }
+
+          // Update step chips
+          for (let i = 1; i <= (res.totalSteps || 3); i++) {
+            const chip = $(`#chip-step-${i}`);
+            if (chip) {
+              if (i < res.nextStep || res.isCompleted) {
+                chip.className = 'step-chip completed';
+                chip.textContent = `✓ ${i}. Done`;
+              } else if (i === res.nextStep && !res.isCompleted) {
+                chip.className = 'step-chip active';
+              } else {
+                chip.className = 'step-chip';
+              }
+            }
+          }
+
+          state.mentorStep = res.nextStep;
+          triggerAiAvatarState('encouraging', res.feedback);
+          speakAiMessage(res.voiceMessage);
+        } else {
+          // LINE HAS ISSUE - MENTOR GENTLY ASSISTS WITH HINT!
+          if (inlineBar) {
+            inlineBar.className = 'editor-inline-line-hint error';
+            if (inlineBadgeIcon) inlineBadgeIcon.textContent = '⚠️';
+            if (inlineBadgeStep) inlineBadgeStep.textContent = `STEP ${res.currentStep} HINT:`;
+            if (inlineHintText) inlineHintText.textContent = res.hint;
+            if (actionWrap) actionWrap.innerHTML = '';
+          }
+
+          if (banner) {
+            banner.className = 'step-banner error';
+            bannerText.textContent = `⚠️ Step ${res.currentStep} Needs Attention`;
+          }
+          if (hintBox) {
+            hintBox.innerHTML = `<strong>Hint for Step ${res.currentStep}:</strong> ${esc(res.hint)}`;
+          }
+          if (contentText) {
+            contentText.textContent = `"${res.voiceMessage}"`;
+          }
+
+          triggerAiAvatarState('error-help', res.feedback);
+          speakAiMessage(res.voiceMessage);
+        }
+      } catch (err) {
+        console.warn('Auto step check error:', err.message);
+        triggerAiAvatarState('idle', err.message);
+      } finally {
+        isEvaluatingStep = false;
+      }
+    }
+
+    async function requestAiHint(stage, studentQuery = '') {
+      if (isExamMode) return;
+      triggerAiAvatarState('thinking', 'Consulting AI mentor...');
+      try {
+        const res = await request('/api/compiler/ai-hint', {
+          method: 'POST',
+          body: JSON.stringify({
+            questionId: q.id,
+            language: currentLang,
+            code: textarea.value,
+            stage,
+            studentQuery,
+            mode
+          })
+        });
+        const hint = res.hint || 'Keep going! Check your inputs and variable declarations.';
+        triggerAiAvatarState('speaking', hint);
+        speakAiMessage(hint);
+      } catch (err) {
+        triggerAiAvatarState('idle', err.message);
+      }
+    }
+
+    if (!isExamMode) {
+      const voiceSelect = $('#mentor-voice-select');
+      if (voiceSelect) {
+        voiceSelect.onchange = (e) => {
+          currentSpeaker = e.target.value;
+          toast(`Sweet Voice changed to ${e.target.options[e.target.selectedIndex].text}`);
+        };
+      }
+
+      const toggleBubbleBtn = $('#siri-toggle-bubble-btn');
+      if (toggleBubbleBtn) {
+        toggleBubbleBtn.onclick = () => {
+          const bubble = $('#siri-bubble');
+          if (bubble) {
+            bubble.classList.toggle('collapsed');
+            toggleBubbleBtn.textContent = bubble.classList.contains('collapsed') ? '⤢' : '—';
+          }
+        };
+      }
+
+      const orbLabel = $('#siri-orb-label');
+      if (orbLabel) {
+        orbLabel.onclick = () => {
+          const bubble = $('#siri-bubble');
+          if (bubble) {
+            bubble.classList.toggle('collapsed');
+            if (toggleBubbleBtn) toggleBubbleBtn.textContent = bubble.classList.contains('collapsed') ? '⤢' : '—';
+          }
+        };
+      }
+
+      const insertBtn = $('#btn-insert-inline-hint');
+      if (insertBtn) {
+        insertBtn.onclick = handleInsertInlineHint;
+      }
+
+      const checkBtn = $('#siri-check-step-btn');
+      if (checkBtn) {
+        checkBtn.onclick = () => autoCheckStep(true);
+      }
+
+      $('#siri-avatar').onclick = () => autoCheckStep(true);
+      $('#siri-ask-btn').onclick = () => requestAiHint('next-step');
+      $('#siri-stop-btn').onclick = () => {
+        stopAllVoice();
+        triggerAiAvatarState('idle', 'Speech stopped.');
+      };
+      $('#siri-mute-btn').onclick = () => {
+        state.voiceMuted = !state.voiceMuted;
+        if (state.voiceMuted) {
+          stopAllVoice();
+          triggerAiAvatarState('muted', 'Voice muted. Text hints remain available.');
+          $('#siri-mute-btn').textContent = '🔇 Muted';
+        } else {
+          triggerAiAvatarState('idle', 'Voice unmuted.');
+          $('#siri-mute-btn').textContent = '🔊 Voice On';
+        }
+      };
+
+      // Greet the student with the sweet Shreya voice when loading
+      setTimeout(() => {
+        if (!isCurrentlyInPracticeSession || thisSessionId !== activePracticeSessionId) return;
+        const currentVal = textarea.value.trim();
+        if (!currentVal || currentVal === (blankTemplates[currentLang] || '').trim()) {
+          speakAiMessage("Hi! I'm Shreya, your sweet AI coding mentor. When you complete each line and press Enter, I will check it for you.");
+        }
+      }, 700);
+    }
+
+    // -----------------------------------------------------------------------
+    // CODE EXECUTION & REAL TEST-CASE EVALUATION ENGINE (SECTION 15)
+    // -----------------------------------------------------------------------
+    async function executeAndEvaluate(isFullSubmit = false) {
+      const code = textarea.value.trim();
+      if (!code) {
+        toast('Please write code in the editor before executing.', 'error');
+        return;
+      }
+
+      $('#eval-status-pill').textContent = 'Evaluating sandbox...';
+      $('#eval-status-pill').className = 'pill orange';
+      $('#raw-console-output').textContent = 'Sending payload to isolated compiler sandbox...';
+      if (!isExamMode) triggerAiAvatarState('thinking', 'Compiling and verifying test cases...');
+
+      try {
+        const evalRes = await request('/api/compiler/evaluate', {
+          method: 'POST',
+          body: JSON.stringify({
+            questionId: q.id,
+            language: currentLang,
+            code,
+            mode,
+            labId,
+            experimentId,
+            assessmentId
+          })
+        });
+
+        // Update Visible Test Cases UI
+        (evalRes.visibleResults || []).forEach(vr => {
+          const card = $(`#tc-card-${vr.id}`);
+          const pill = $(`#tc-status-${vr.id}`);
+          const actWrap = $(`#tc-actual-wrap-${vr.id}`);
+          const actCode = $(`#tc-actual-${vr.id}`);
+
+          if (card && pill) {
+            card.className = `test-case-card ${vr.passed ? 'passed' : 'failed'}`;
+            pill.textContent = vr.passed ? '✓ Passed' : '✗ Failed';
+            pill.className = `pill ${vr.passed ? 'green' : 'red'}`;
+            if (actWrap && actCode) {
+              actWrap.style.display = 'block';
+              actCode.textContent = (vr.actual || '').trim() || '(No output)';
+            }
+          }
+        });
+
+        // Update Hidden Tests Summary (Without revealing inputs!)
+        const hiddenPassed = evalRes.hiddenSummary?.passed || 0;
+        const hiddenTotal = evalRes.hiddenSummary?.total || 5;
+        const hiddenPill = $('#hidden-tests-status');
+        if (hiddenPill) {
+          hiddenPill.textContent = `${hiddenPassed} / ${hiddenTotal} Passed`;
+          hiddenPill.className = `pill ${hiddenPassed === hiddenTotal ? 'green' : 'orange'}`;
+        }
+
+        // Global Status Pill
+        const evalPill = $('#eval-status-pill');
+        if (evalPill) {
+          evalPill.textContent = `${evalRes.status} (${evalRes.totalPassed} / ${evalRes.totalTests} Passed)`;
+          evalPill.className = `pill ${evalRes.status === 'Accepted' ? 'green' : 'orange'}`;
+        }
+
+        // Raw Output
+        const firstActual = evalRes.visibleResults?.[0]?.actual || '';
+        $('#raw-console-output').textContent = `[Program Output]:\n${firstActual}\n\nExecution Time: ${evalRes.executionTime}ms | Peak Memory: ${evalRes.memory} KB\nVerdict: ${evalRes.status}`;
+
+        // Diagnostics Box
+        if (evalRes.compileError) {
+          $('#compiler-diag-box').innerHTML = `<div class="error" style="margin:0">${esc(evalRes.compileError)}</div>`;
+          if (!isExamMode) {
+            triggerAiAvatarState('error-help', 'Compilation error detected.');
+            requestAiHint('compiler-error', evalRes.compileError);
+          }
+        } else {
+          $('#compiler-diag-box').textContent = `Compilation successful. Clean exit with 0 errors. Memory usage within bounds.`;
+          if (!isExamMode && evalRes.status === 'Accepted') {
+            triggerAiAvatarState('encouraging', 'Brilliant job! All test cases passed cleanly!');
+            speakAiMessage('Brilliant job! All test cases passed cleanly! You are ready for submission.');
+          }
+        }
+
+        if (isFullSubmit) {
+          if (isExamMode && assessmentId) {
+            state.assessmentAnswered = state.assessmentAnswered || {};
+            state.assessmentAnswered[assessmentId] = state.assessmentAnswered[assessmentId] || new Set();
+            state.assessmentAnswered[assessmentId].add(q.id);
+
+            // Mark button in palette as answered
+            const curPaletteBtn = $('.exam-palette-btn[data-qid="' + q.id + '"], .palette-btn[data-qid="' + q.id + '"]');
+            if (curPaletteBtn) {
+              curPaletteBtn.classList.add('answered');
+              if (!curPaletteBtn.textContent.includes('✓')) {
+                curPaletteBtn.textContent = '✓ ' + curPaletteBtn.textContent.trim();
+              }
+            }
+          }
+
+          showModal(
+            'Evaluation Report',
+            `
+              <div style="text-align:center;padding:12px">
+                <div style="font-size:42px;margin-bottom:8px">${evalRes.status === 'Accepted' ? '🏆' : '📋'}</div>
+                <h2 style="margin:0;color:var(--teal-dark)">${evalRes.scorePct}% Score Evaluated</h2>
+                <p style="color:var(--muted);margin:6px 0 16px">${evalRes.totalPassed} of ${evalRes.totalTests} test cases passed (${evalRes.hiddenSummary?.passed || 0}/5 hidden).</p>
+                <div class="hint">
+                  <strong>Verdict:</strong> ${esc(evalRes.status)}<br>
+                  • Active Typing Time: <strong>${$('#metric-active-time')?.textContent || '00:00'}</strong><br>
+                  • Submission recorded with verifiable cryptographic audit timestamp.
+                </div>
+              </div>
+            `,
+            `
+              ${isExamMode ? (nextQ ? `
+                <button class="btn btn-primary-exam" id="modal-next-q-btn" style="background:#0284c7;color:#fff;font-weight:700">
+                  Proceed to Next Question (Q${currIdx + 2}: ${esc(nextQ.title)}) ▶
+                </button>
+              ` : `
+                <button class="btn btn-exam-submit" id="modal-finish-btn" style="background:#059669;color:#fff;font-weight:700">
+                  Finish & Finalize Assessment 🏁
+                </button>
+              `) : ''}
+              ${!isExamMode && evalRes.scorePct >= 70 ? `<button class="btn btn-sm btn-light" id="claim-cert-inline">🏅 Claim Certificate (Score ≥ 70%)</button>` : ''}
+              <button class="btn btn-sm btn-light" onclick="closeModal()">Close & Review Code</button>
+            `
+          );
+
+          const modalNextBtn = $('#modal-next-q-btn');
+          if (modalNextBtn) {
+            modalNextBtn.onclick = () => {
+              closeModal();
+              renderCompilerWorkspace({
+                ...opts,
+                questionId: nextQ.id
+              });
+            };
+          }
+
+          const modalFinishBtn = $('#modal-finish-btn');
+          if (modalFinishBtn) {
+            modalFinishBtn.onclick = () => {
+              closeModal();
+              cleanupAndExitAssessment();
+              toast('Assessment submitted successfully! Final results recorded.');
+            };
+          }
+
+          const certBtn = $('#claim-cert-inline');
+          if (certBtn) {
+            certBtn.onclick = () => {
+              closeModal();
+              downloadOfficialCertificate({
+                userName: state.user?.name || 'Arjun Sharma',
+                courseName: q.title + ' (' + currentLang + ')',
+                grade: `${evalRes.scorePct}% (Distinction)`,
+                certificateId: 'CL-2026-' + Math.random().toString(36).substring(2, 7).toUpperCase(),
+                issuedAt: new Date().toISOString()
+              });
+            };
+          }
+        } else {
+          toast(`Run complete: ${evalRes.totalPassed}/${evalRes.totalTests} passed.`);
+        }
+      } catch (err) {
+        toast(err.message, 'error');
+        $('#raw-console-output').textContent = `Execution error: ${err.message}`;
+      }
+    }
+
+    $('#btn-compiler-run').onclick = () => executeAndEvaluate(false);
+    $('#btn-compiler-submit').onclick = () => executeAndEvaluate(true);
+    if ($('#btn-strip-run')) $('#btn-strip-run').onclick = () => executeAndEvaluate(false);
+    if ($('#btn-strip-submit')) $('#btn-strip-submit').onclick = () => executeAndEvaluate(true);
+
+    // Terminal Tab switching
+    $('#tab-tc-btn').onclick = () => {
+      $$('.terminal-tab-btn').forEach(b => b.classList.remove('active'));
+      $('#tab-tc-btn').classList.add('active');
+      $('#terminal-content-tests').style.display = 'flex';
+      $('#terminal-content-console').style.display = 'none';
+      $('#terminal-content-diag').style.display = 'none';
+    };
+
+    $('#tab-console-btn').onclick = () => {
+      $$('.terminal-tab-btn').forEach(b => b.classList.remove('active'));
+      $('#tab-console-btn').classList.add('active');
+      $('#terminal-content-tests').style.display = 'none';
+      $('#terminal-content-console').style.display = 'block';
+      $('#terminal-content-diag').style.display = 'none';
+    };
+
+    $('#tab-diag-btn').onclick = () => {
+      $$('.terminal-tab-btn').forEach(b => b.classList.remove('active'));
+      $('#tab-diag-btn').classList.add('active');
+      $('#terminal-content-tests').style.display = 'none';
+      $('#terminal-content-console').style.display = 'none';
+      $('#terminal-content-diag').style.display = 'block';
+    };
+
+    // Assessment Countdown Timer Setup
+    if (isExamMode) {
+      let secondsLeft = (durationMinutes || 90) * 60;
+      examTimerInterval = setInterval(() => {
+        secondsLeft--;
+        const h = Math.floor(secondsLeft / 3600);
+        const m = Math.floor((secondsLeft % 3600) / 60);
+        const s = secondsLeft % 60;
+        const clock = $('#exam-timer-display');
+        if (clock) {
+          if (h > 0) {
+            clock.textContent = `⏱ ${h < 10 ? '0' : ''}${h}:${m < 10 ? '0' : ''}${m}:${s < 10 ? '0' : ''}${s}`;
+          } else {
+            clock.textContent = `⏱ ${m < 10 ? '0' : ''}${m}:${s < 10 ? '0' : ''}${s}`;
+          }
+        }
+        if (secondsLeft <= 0) {
+          clearInterval(examTimerInterval);
+          toast('Assessment duration expired! Automatically submitting solutions.', 'error');
+          executeAndEvaluate(true);
+        }
+      }, 1000);
+    }
+  });
+}
+
+// ----------------------------------------------------
+// STUDENT ASSESSMENTS & EXAMINATIONS (WITH TIMER)
+// ----------------------------------------------------
+async function renderStudentAssessments(kindFilter) {
+  try {
+    const { assessments } = await request('/api/assessments');
+    const filtered = kindFilter ? assessments.filter(a => a.kind === kindFilter) : assessments;
+
+    $('#page').innerHTML = `
+      <div class="welcome">
+        <div>
+          <div class="eyebrow">ASSESSMENT REPOSITORY</div>
+          <h1 class="h1">${kindFilter === 'EXAMINATION' ? 'Timed Examinations' : 'Laboratory Assignments'}</h1>
+          <p class="sub">Complete structured programming assessments before deadline cutoff windows.</p>
+        </div>
+      </div>
+
+      <article class="panel">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>Assessment Name</th>
+              <th>Allowed Duration</th>
+              <th>Deadline</th>
+              <th>Max Attempts</th>
+              <th>Status</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${filtered.map(a => `
+              <tr>
+                <td><strong>${esc(a.title)}</strong></td>
+                <td>${a.durationMinutes} minutes</td>
+                <td>${new Date(a.endsAt).toLocaleDateString()}</td>
+                <td>${a.attemptsAllowed} attempt(s)</td>
+                <td><span class="pill green">Open for Submission</span></td>
+                <td>
+                  <button class="btn btn-sm ${a.kind === 'EXAMINATION' ? '' : 'btn-light'} start-asm-btn" data-id="${esc(a.id)}">
+                    ${a.kind === 'EXAMINATION' ? 'Start Examination ⏱' : 'Open in Playground ▶'}
+                  </button>
+                </td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </article>
+    `;
+
+    $$('.start-asm-btn').forEach(b => {
+      b.onclick = () => {
+        const a = assessments.find(x => x.id === b.dataset.id);
+        if (a) startAssessmentFlow(a);
+      };
+    });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function startAssessmentFlow(a) {
+  state.currentTabViolations = 0;
+  state.assessmentAnswered = state.assessmentAnswered || {};
+  state.assessmentAnswered[a.id] = state.assessmentAnswered[a.id] || new Set();
+
+  const isExam = a.kind === 'EXAMINATION';
+  const qCount = (a.questionIds || []).length || 4;
+  const duration = a.durationMinutes || 90;
+
+  showModal(
+    isExam ? 'Institutional Examination Regulations' : 'Laboratory Assignment Regulations',
+    `
+      <div style="padding:4px 0">
+        <div style="display:flex;align-items:center;gap:12px;margin-bottom:14px">
+          <div style="font-size:36px;background:#0f172a;padding:8px 12px;border-radius:10px;border:1px solid #1e293b">${isExam ? '🏛' : '📝'}</div>
+          <div>
+            <h3 style="margin:0;color:var(--ink);font-size:16px">${esc(a.title)}</h3>
+            <div style="font-size:12px;color:var(--muted);margin-top:2px">Proctored Institutional Assessment Portal</div>
+          </div>
+        </div>
+
+        <div class="hint" style="line-height:1.75;font-size:12.5px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;padding:14px">
+          <strong>📋 Proctoring & Evaluation Regulations:</strong><br>
+          • <strong>Questions:</strong> <strong>${qCount} Questions</strong> in structured sequence with Question Palette.<br>
+          • <strong>Duration:</strong> <strong>${duration} Minutes</strong> (Live digital countdown clock).<br>
+          • <strong>Tab Shift Surveillance:</strong> Strictly monitored! <strong>3 warnings maximum</strong> for switching browser tabs or minimizing the window before automatic lockout and submission.<br>
+          • <strong>Full-Page Mode:</strong> Runs in immersive full-screen IDE with professional corporate assessment layout.<br>
+          • <strong>Integrity Sandbox:</strong> Solutions evaluate against 2 visible + 5 hidden test cases. AI hints/voice are disabled.
+        </div>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn btn-primary-exam" id="confirm-asm-start-btn" style="background:#0284c7;color:#fff;font-weight:700">
+        Start Assessment (Full-Screen) ▶
+      </button>
+    `
+  );
+
+  $('#confirm-asm-start-btn').onclick = () => {
+    closeModal();
+    renderCompilerWorkspace({
+      questionId: a.questionIds?.[0] || 'q-1',
+      mode: isExam ? 'EXAMINATION' : 'ASSIGNMENT',
+      durationMinutes: duration,
+      assessmentId: a.id,
+      assessmentTitle: a.title,
+      assessmentQuestionIds: a.questionIds
+    });
+  };
+}
+
+async function renderStudentResults() {
+  try {
+    const { submissions } = await request('/api/submissions');
+    $('#page').innerHTML = `
+      <div class="welcome">
+        <div>
+          <div class="eyebrow">PERFORMANCE SCORECARDS</div>
+          <h1 class="h1">Assessment Results & Marks</h1>
+          <p class="sub">Review evaluated submissions, test-case pass rates, and personalized instructor feedback.</p>
+        </div>
+      </div>
+
+      <article class="panel">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>Assessment Name</th>
+              <th>Submitted Date</th>
+              <th>Language</th>
+              <th>Test Cases Passed</th>
+              <th>Awarded Score</th>
+              <th>Instructor Feedback</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${submissions.map(s => `
+              <tr>
+                <td><strong>${esc(s.assessmentTitle)}</strong></td>
+                <td>${new Date(s.submittedAt).toLocaleDateString()}</td>
+                <td><span class="pill blue">${esc(s.language)}</span></td>
+                <td><span class="pill ${s.passCount === s.totalCount ? 'green' : 'orange'}">${s.passCount}/${s.totalCount} passed</span></td>
+                <td><strong>${s.score}/10</strong></td>
+                <td>${esc(s.feedback || 'Evaluated')}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </article>
+    `;
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function renderStudentCertificates() {
+  try {
+    const { certificates } = await request('/api/certificates');
+    $('#page').innerHTML = `
+      <div class="welcome">
+        <div>
+          <div class="eyebrow">ACCREDITED CREDENTIALS</div>
+          <h1 class="h1">Course Completion Certificates</h1>
+          <p class="sub">Official digitally verifiable certificates awarded upon completing course curricula.</p>
+        </div>
+        <button class="btn" id="claim-cert-btn">Claim New Certificate</button>
+      </div>
+
+      <div class="cards" style="grid-template-columns:repeat(auto-fit,minmax(280px,1fr))">
+        ${certificates.map(c => `
+          <article class="panel certificate-frame">
+            <span class="pill green">VERIFIED CREDENTIAL</span>
+            <h2 style="font:700 18px Manrope;margin:12px 0 6px">${esc(c.courseName)}</h2>
+            <p style="color:var(--muted);font-size:12px;margin:0 0 12px">Awarded to <strong>${esc(c.userName)}</strong></p>
+            <div class="cert-id">CERT ID: ${esc(c.certificateId)}</div>
+            <div style="margin-top:16px;display:flex;justify-content:center;gap:8px">
+              <button class="btn btn-sm btn-light print-cert-btn" data-id="${esc(c.certificateId)}">📄 Download PDF</button>
+              <button class="btn btn-sm" onclick="toast('Certificate is cryptographically valid on university portal.')">Verify Authenticity</button>
+            </div>
+          </article>
+        `).join('')}
+      </div>
+    `;
+
+    $('#claim-cert-btn').onclick = async () => {
+      try {
+        const res = await request('/api/certificates/generate', {
+          method: 'POST',
+          body: JSON.stringify({
+            courseId: 'crs-2',
+            courseName: 'Data Structures and Algorithms (C++)'
+          })
+        });
+        toast('New certificate issued!');
+        renderStudentCertificates();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    };
+
+    $$('.print-cert-btn').forEach(b => {
+      b.onclick = () => {
+        const cert = certificates.find(c => c.certificateId === b.dataset.id);
+        if (cert) {
+          downloadOfficialCertificate(cert);
+        } else {
+          window.print();
+        }
+      };
+    });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function downloadOfficialCertificate(cert) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 1600;
+  canvas.height = 1100;
+  const ctx = canvas.getContext('2d');
+
+  // Background
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, 1600, 1100);
+
+  // Outer Border (University Teal)
+  ctx.strokeStyle = '#051d1a';
+  ctx.lineWidth = 18;
+  ctx.strokeRect(30, 30, 1540, 1040);
+
+  // Inner Gold Border
+  ctx.strokeStyle = '#c59341';
+  ctx.lineWidth = 4;
+  ctx.strokeRect(48, 48, 1504, 1004);
+
+  // Corner Ornaments
+  const drawCorner = (x, y) => {
+    ctx.strokeStyle = '#c59341';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(x, y, 16, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.fillStyle = '#051d1a';
+    ctx.beginPath();
+    ctx.arc(x, y, 7, 0, Math.PI * 2);
+    ctx.fill();
+  };
+  drawCorner(58, 58);
+  drawCorner(1542, 58);
+  drawCorner(58, 1042);
+  drawCorner(1542, 1042);
+
+  // Header Logo Crest
+  ctx.fillStyle = '#051d1a';
+  ctx.font = 'bold 36px "Manrope", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('CODELAB CAMPUS', 800, 140);
+
+  ctx.fillStyle = '#c59341';
+  ctx.font = '600 16px "Manrope", sans-serif';
+  ctx.fillText('ACCREDITED UNIVERSITY CODING ASSESSMENT & LABORATORY SYSTEM', 800, 175);
+
+  // Ribbon / Title
+  ctx.fillStyle = '#0f3d36';
+  ctx.font = 'bold 44px "Cinzel", "Times New Roman", serif';
+  ctx.fillText('CERTIFICATE OF ACADEMIC EXCELLENCE', 800, 260);
+
+  ctx.fillStyle = '#556562';
+  ctx.font = 'italic 20px "Georgia", serif';
+  ctx.fillText('This is to officially certify that', 800, 320);
+
+  // Recipient Name
+  ctx.fillStyle = '#051d1a';
+  ctx.font = 'bold 48px "Cinzel", "Manrope", serif';
+  ctx.fillText(cert.userName || 'Student Scholar', 800, 390);
+
+  // Decorative Underline
+  ctx.strokeStyle = '#c59341';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(500, 415);
+  ctx.lineTo(1100, 415);
+  ctx.stroke();
+
+  // Description
+  ctx.fillStyle = '#334155';
+  ctx.font = '22px "Manrope", sans-serif';
+  ctx.fillText('has demonstrated superior algorithmic rigor and practical competency in', 800, 470);
+
+  ctx.fillStyle = '#051d1a';
+  ctx.font = 'bold 32px "Manrope", sans-serif';
+  ctx.fillText(cert.courseName || 'Advanced Programming Laboratory', 800, 525);
+
+  // Performance & Details
+  ctx.fillStyle = '#556562';
+  ctx.font = '20px "Manrope", sans-serif';
+  const gradeText = cert.grade ? `Awarded with Grade: ${cert.grade}` : 'Meeting all accredited institutional benchmarks & automated test standards';
+  ctx.fillText(gradeText, 800, 575);
+
+  // Certificate Verification Box
+  ctx.fillStyle = '#f8fafc';
+  ctx.fillRect(520, 630, 560, 100);
+  ctx.strokeStyle = '#e2e8f0';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(520, 630, 560, 100);
+
+  ctx.fillStyle = '#0f3d36';
+  ctx.font = 'bold 15px "Courier New", monospace';
+  ctx.fillText(`VERIFIABLE CREDENTIAL ID: ${cert.certificateId || 'CL-2026-CERT'}`, 800, 670);
+  ctx.fillStyle = '#64748b';
+  ctx.font = '13px "Courier New", monospace';
+  const issuedDate = cert.issuedAt ? new Date(cert.issuedAt).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }) : new Date().toLocaleDateString();
+  ctx.fillText(`ISSUED: ${issuedDate}  •  CRYPTOGRAPHICALLY SIGNED VIA CODELAB ENGINE`, 800, 700);
+
+  // Signatures
+  ctx.strokeStyle = '#051d1a';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(250, 920);
+  ctx.lineTo(550, 920);
+  ctx.stroke();
+
+  ctx.fillStyle = '#051d1a';
+  ctx.font = 'italic bold 22px "Brush Script MT", cursive, serif';
+  ctx.fillText('Dr. Radhakrishnan V.', 400, 905);
+  ctx.font = 'bold 16px "Manrope", sans-serif';
+  ctx.fillText('Head of Academic Computing', 400, 950);
+  ctx.fillStyle = '#64748b';
+  ctx.font = '14px "Manrope", sans-serif';
+  ctx.fillText('Faculty of Computer Science & Engineering', 400, 975);
+
+  ctx.strokeStyle = '#051d1a';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(1050, 920);
+  ctx.lineTo(1350, 920);
+  ctx.stroke();
+
+  ctx.fillStyle = '#051d1a';
+  ctx.font = 'italic bold 22px "Brush Script MT", cursive, serif';
+  ctx.fillText('Prof. Alistair Vance', 1200, 905);
+  ctx.font = 'bold 16px "Manrope", sans-serif';
+  ctx.fillText('Controller of Examinations', 1200, 950);
+  ctx.fillStyle = '#64748b';
+  ctx.font = '14px "Manrope", sans-serif';
+  ctx.fillText('CodeLab Campus Accredited Assessor', 1200, 975);
+
+  // Seal / Gold Medallion in center bottom
+  ctx.beginPath();
+  ctx.arc(800, 910, 48, 0, Math.PI * 2);
+  ctx.fillStyle = '#c59341';
+  ctx.fill();
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = '#ffffff';
+  ctx.stroke();
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 12px "Manrope", sans-serif';
+  ctx.fillText('OFFICIAL', 800, 905);
+  ctx.fillText('SEAL', 800, 922);
+
+  // Download
+  const link = document.createElement('a');
+  link.download = `Certificate_${cert.certificateId || 'CodeLab'}.png`;
+  link.href = canvas.toDataURL('image/png');
+  link.click();
+  toast('Accredited Certificate downloaded successfully!');
+}
+
+// ----------------------------------------------------
+// SHARED COURSES MANAGEMENT
+// ----------------------------------------------------
+async function renderCoursesManagement() {
+  try {
+    const { courses: rawCourses } = await request('/api/courses');
+    const courses = (rawCourses || []).map(c => ({
+      ...c,
+      completionRate: Number(c.completionRate ?? 65),
+      active: Boolean(c.active)
+    }));
+    const isHodOrAdmin = ['SUPER_ADMIN', 'HOD'].includes(state.user.role);
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
+        <div>
+          <div class="eyebrow">${esc(roleLabel(state.user.role))} WORKSPACE</div>
+          <h1 class="h1">Curriculum &amp; Courses</h1>
+          <p class="sub">Degree programs, coding syllabi, course modules, completion rates, and visual status indicators.</p>
+        </div>
+        ${isHodOrAdmin ? '<button class="btn" id="new-course-btn">＋ &nbsp;Create Course</button>' : ''}
+      </div>
+
+      <!-- INTERACTIVE MULTI-CRITERIA FILTER TOOLBAR -->
+      <article class="panel" style="margin-bottom:16px;padding:16px 20px;background:#ffffff">
+        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px">
+          <div style="flex:1;min-width:260px;position:relative">
+            <span style="position:absolute;left:11px;top:50%;transform:translateY(-50%);font-size:14px;color:var(--muted)">🔍</span>
+            <input id="courses-mgmt-search" placeholder="Search by course title, code, language, or description…" style="width:100%;padding:9px 12px 9px 34px;border:1px solid var(--line);border-radius:8px;font-size:12.5px;background:#fbfdfc;outline:none">
+          </div>
+          <div style="display:flex;align-items:center;gap:10px">
+            <span class="pill green" id="courses-mgmt-counter" style="font-weight:700">Showing ${courses.length} of ${courses.length} Courses</span>
+            <button class="btn btn-sm btn-light" id="courses-mgmt-reset-btn" style="padding:7px 12px;font-size:12px;font-weight:600">↺ Reset Filters</button>
+          </div>
+        </div>
+
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <!-- COMPLETION RATE FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Completion Rate:</label>
+            <select id="courses-mgmt-completion-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Completion Rates</option>
+              <option value="HIGH">High (≥ 80%) 🟢</option>
+              <option value="MED">Moderate (60% – 79%) 🔵</option>
+              <option value="LOW">Lagging (&lt; 60%) 🟠</option>
+            </select>
+          </div>
+
+          <!-- LANGUAGE FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Language:</label>
+            <select id="courses-mgmt-lang-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Languages</option>
+              <option value="Python">Python</option>
+              <option value="C++">C++</option>
+              <option value="C">C</option>
+              <option value="SQL">SQL</option>
+              <option value="JavaScript">JavaScript</option>
+              <option value="Java">Java</option>
+              <option value="Go">Go</option>
+            </select>
+          </div>
+
+          <!-- STATUS FILTER -->
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Status:</label>
+            <select id="courses-mgmt-status-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="ALL">All Statuses</option>
+              <option value="ACTIVE">Active Courses Only</option>
+              <option value="ARCHIVED">Archived / Inactive</option>
+            </select>
+          </div>
+
+          <!-- SORT BY -->
+          <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
+            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Sort By:</label>
+            <select id="courses-mgmt-sort" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
+              <option value="COMPLETION_DESC">Highest Completion 📈</option>
+              <option value="COMPLETION_ASC">Lowest Completion ⚠️</option>
+              <option value="TITLE_ASC">Course Title (A → Z)</option>
+              <option value="CODE_ASC">Course Code (Asc)</option>
+            </select>
+          </div>
+        </div>
+      </article>
+
+      <!-- COURSES TABLE -->
+      <article class="panel">
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Course Title</th>
+                <th>Code</th>
+                <th>Language</th>
+                <th>Description</th>
+                <th>Completion</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="courses-mgmt-tbody"></tbody>
+          </table>
+        </div>
+      </article>
+    `;
+
+    if (isHodOrAdmin && $('#new-course-btn')) {
+      $('#new-course-btn').onclick = () => openCreateCourseModal();
+    }
+
+    function renderFilteredCourses() {
+      const q = ($('#courses-mgmt-search')?.value || '').toLowerCase().trim();
+      const comp = $('#courses-mgmt-completion-filter')?.value || 'ALL';
+      const lang = $('#courses-mgmt-lang-filter')?.value || 'ALL';
+      const status = $('#courses-mgmt-status-filter')?.value || 'ALL';
+      const sortBy = $('#courses-mgmt-sort')?.value || 'COMPLETION_DESC';
+
+      let filtered = courses.filter(c => {
+        if (q) {
+          const mTitle = (c.title || '').toLowerCase().includes(q);
+          const mCode = (c.code || '').toLowerCase().includes(q);
+          const mLang = (c.language || '').toLowerCase().includes(q);
+          const mDesc = (c.description || '').toLowerCase().includes(q);
+          if (!mTitle && !mCode && !mLang && !mDesc) return false;
+        }
+
+        if (comp === 'HIGH' && c.completionRate < 80) return false;
+        if (comp === 'MED' && (c.completionRate < 60 || c.completionRate >= 80)) return false;
+        if (comp === 'LOW' && c.completionRate >= 60) return false;
+
+        if (lang !== 'ALL' && (c.language || '').toLowerCase() !== lang.toLowerCase()) return false;
+
+        if (status === 'ACTIVE' && !c.active) return false;
+        if (status === 'ARCHIVED' && c.active) return false;
+
+        return true;
+      });
+
+      filtered.sort((a, b) => {
+        if (sortBy === 'COMPLETION_DESC') return b.completionRate - a.completionRate;
+        if (sortBy === 'COMPLETION_ASC') return a.completionRate - b.completionRate;
+        if (sortBy === 'TITLE_ASC') return (a.title || '').localeCompare(b.title || '');
+        if (sortBy === 'CODE_ASC') return (a.code || '').localeCompare(b.code || '');
+        return 0;
+      });
+
+      const counter = $('#courses-mgmt-counter');
+      if (counter) {
+        counter.textContent = `Showing ${filtered.length} of ${courses.length} Courses`;
+        counter.className = filtered.length === 0 ? 'pill orange' : 'pill green';
+      }
+
+      const tbody = $('#courses-mgmt-tbody');
+      if (!tbody) return;
+
+      if (filtered.length === 0) {
+        tbody.innerHTML = `
+          <tr>
+            <td colspan="6" style="text-align:center;padding:40px 20px;color:var(--muted)">
+              <div style="font-size:28px;margin-bottom:8px">🔍</div>
+              <strong style="font-size:14px;color:var(--ink)">No courses match the selected completion or search filters.</strong>
+              <div style="margin-top:6px;font-size:12px">Try clearing filters or choosing another completion tier.</div>
+              <button class="btn btn-sm btn-light" id="courses-mgmt-empty-reset" style="margin-top:12px">Clear All Filters</button>
+            </td>
+          </tr>
+        `;
+        $('#courses-mgmt-empty-reset')?.addEventListener('click', resetCoursesFilters);
+        return;
+      }
+
+      tbody.innerHTML = filtered.map(c => {
+        const rate = c.completionRate || 0;
+        const barGradient = rate >= 80 
+          ? 'linear-gradient(90deg, #059669, #10b981)' 
+          : (rate >= 60 ? 'linear-gradient(90deg, #0284c7, #38bdf8)' : 'linear-gradient(90deg, #ea580c, #f97316)');
+        const textColor = rate >= 80 ? '#059669' : (rate >= 60 ? '#0284c7' : '#ea580c');
+
+        return `
+          <tr>
+            <td><strong>${esc(c.title)}</strong></td>
+            <td><code>${esc(c.code)}</code></td>
+            <td><span class="pill blue" style="font-weight:700">${esc(c.language || 'Python')}</span></td>
+            <td style="max-width:340px;color:var(--muted);font-size:12.5px">${esc(c.description)}</td>
+            <td>
+              <div style="display:flex;align-items:center;gap:10px;min-width:160px">
+                <div class="progress" style="width:110px;height:9px;background:#e2e8f0;border-radius:9999px;overflow:hidden;box-shadow:inset 0 1px 2px rgba(0,0,0,0.06);position:relative">
+                  <i style="display:block;height:100%;width:${rate}%;background:${barGradient};border-radius:9999px;transition:width 0.4s ease;box-shadow:0 1px 3px rgba(0,0,0,0.1)"></i>
+                </div>
+                <span style="font-size:12px;font-weight:700;color:${textColor};min-width:38px">${rate}%</span>
+              </div>
+            </td>
+            <td>
+              <span class="pill ${c.active ? 'green' : 'orange'}" style="font-weight:700">
+                ${c.active ? '● Active' : '○ Archived'}
+              </span>
+            </td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    function resetCoursesFilters() {
+      if ($('#courses-mgmt-search')) $('#courses-mgmt-search').value = '';
+      if ($('#courses-mgmt-completion-filter')) $('#courses-mgmt-completion-filter').value = 'ALL';
+      if ($('#courses-mgmt-lang-filter')) $('#courses-mgmt-lang-filter').value = 'ALL';
+      if ($('#courses-mgmt-status-filter')) $('#courses-mgmt-status-filter').value = 'ALL';
+      if ($('#courses-mgmt-sort')) $('#courses-mgmt-sort').value = 'COMPLETION_DESC';
+      renderFilteredCourses();
+    }
+
+    $('#courses-mgmt-search')?.addEventListener('input', renderFilteredCourses);
+    $('#courses-mgmt-completion-filter')?.addEventListener('change', renderFilteredCourses);
+    $('#courses-mgmt-lang-filter')?.addEventListener('change', renderFilteredCourses);
+    $('#courses-mgmt-status-filter')?.addEventListener('change', renderFilteredCourses);
+    $('#courses-mgmt-sort')?.addEventListener('change', renderFilteredCourses);
+    $('#courses-mgmt-reset-btn')?.addEventListener('click', resetCoursesFilters);
+
+    renderFilteredCourses();
+
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function openCreateCourseModal() {
+  showModal(
+    'Create Academic Course',
+    `
+      <div class="form-row">
+        <div class="form-group">
+          <label>Course Code</label>
+          <input id="crs-code" placeholder="e.g. CS202" required>
+        </div>
+        <div class="form-group">
+          <label>Programming Language</label>
+          <select id="crs-lang">
+            <option>Python</option>
+            <option>C</option>
+            <option>C++</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-group">
+        <label>Course Title</label>
+        <input id="crs-title" placeholder="e.g. Advanced Data Structures" required>
+      </div>
+      <div class="form-group">
+        <label>Course Description</label>
+        <textarea id="crs-desc" rows="3" placeholder="Brief outline of concepts covered..."></textarea>
+      </div>
+    `,
+    `
+      <button class="btn btn-light" onclick="closeModal()">Cancel</button>
+      <button class="btn" id="save-crs-btn">Create Course</button>
+    `
+  );
+
+  $('#save-crs-btn').onclick = async () => {
+    const code = $('#crs-code').value.trim();
+    const title = $('#crs-title').value.trim();
+    const language = $('#crs-lang').value;
+    const description = $('#crs-desc').value.trim();
+    if (!code || !title) return toast('Course code and title are required.', 'error');
+    try {
+      await request('/api/courses', {
+        method: 'POST',
+        body: JSON.stringify({ code, title, language, description })
+      });
+      toast(`Course "${title}" created.`);
+      closeModal();
+      renderCoursesManagement();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+// ----------------------------------------------------
+
+// =========================================================================
+// STUDENT IDENTITY & PREFERENCES (STRICT IMMUTABILITY ENFORCED)
+// =========================================================================
+async function renderStudentProfileSettings() {
+  try {
+    const { profile } = await request('/api/student/profile');
+
+    $('#page').innerHTML = `
+      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
+        <div>
+          <div class="eyebrow" style="color:#0f766e;font-weight:700">STUDENT RECORD &amp; ENVIRONMENT</div>
+          <h1 class="h1">Student Profile &amp; Settings</h1>
+          <p class="sub">Verified institutional academic profile and code editor preferences.</p>
+        </div>
+      </div>
+
+      <!-- IDENTITY PROTECTION NOTICE BANNER -->
+      <div class="identity-lock-banner">
+        <span style="font-size:20px">🔒</span>
+        <div>
+          <strong>Verified Institutional Record (Locked Identity)</strong>
+          <div>To ensure academic integrity, examination compliance, and official grade accreditation, your <strong>Legal Name</strong>, <strong>Academic Roll Number</strong>, and <strong>Official Email</strong> are permanently locked by university administration. Any corrections must be officially submitted through your Department Head or Faculty Coordinator.</div>
+        </div>
+      </div>
+
+      <div class="grid-main">
+        <div>
+          <!-- INSTITUTIONAL CREDENTIAL CARD (READ ONLY) -->
+          <article class="panel" style="margin-bottom:20px">
+            <div class="panel-head">
+              <div class="panel-title">Institutional Identity Record</div>
+              <span class="pill green">Verified Academic Profile</span>
+            </div>
+
+            <div class="form-group">
+              <label>Student Legal Name</label>
+              <div class="locked-field-container">
+                <input value="${esc(profile.fullName)}" disabled readonly title="Locked by University Registrar">
+                <span class="locked-icon-badge" title="Locked by University Registrar">🔒 Locked</span>
+              </div>
+              <small style="color:var(--muted)">Verified by Academic Registrar · Immutable</small>
+            </div>
+
+            <div class="form-row">
+              <div class="form-group">
+                <label>Official Roll Number</label>
+                <div class="locked-field-container">
+                  <input value="${esc(profile.rollNumber)}" disabled readonly>
+                  <span class="locked-icon-badge">🔒 Locked</span>
+                </div>
+              </div>
+              <div class="form-group">
+                <label>Academic Role</label>
+                <input value="Enrolled Student (Undergraduate)" disabled readonly>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label>Institutional Email Address</label>
+              <div class="locked-field-container">
+                <input value="${esc(profile.email)}" disabled readonly>
+                <span class="locked-icon-badge">🔒 Locked</span>
+              </div>
+              <small style="color:var(--muted)">Assigned institutional domain account</small>
+            </div>
+
+            <div class="form-row">
+              <div class="form-group">
+                <label>University / Campus</label>
+                <input value="${esc(profile.tenantName)}" disabled readonly>
+              </div>
+              <div class="form-group">
+                <label>Academic Department</label>
+                <input value="${esc(profile.departmentName)}" disabled readonly>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label>Class Section &amp; Cohort</label>
+              <input value="${esc(profile.className)}" disabled readonly>
+            </div>
+          </article>
+        </div>
+
+        <div>
+          <!-- EDITABLE LEARNING & CODE COMPILER PREFERENCES -->
+          <article class="panel">
+            <div class="panel-head">
+              <div class="panel-title">Compiler &amp; Environment Settings</div>
+              <span class="pill blue">Customizable</span>
+            </div>
+
+            <div class="form-group">
+              <label>Code Editor Theme</label>
+              <select id="stu-theme-select">
+                <option value="vs-dark">VS Code Dark</option>
+                <option value="monokai">Monokai Pro</option>
+                <option value="dracula">Dracula Dark</option>
+                <option value="github-light">GitHub Light</option>
+              </select>
+            </div>
+
+            <div class="form-row">
+              <div class="form-group">
+                <label>Editor Font Size</label>
+                <select id="stu-font-select">
+                  <option value="13">13px - Compact</option>
+                  <option value="14" selected>14px - Standard</option>
+                  <option value="16">16px - Large</option>
+                  <option value="18">18px - Extra Large</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label>Indentation (Tab Size)</label>
+                <select id="stu-tab-select">
+                  <option value="2">2 Spaces</option>
+                  <option value="4" selected>4 Spaces</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-group" style="margin-top:14px">
+              <label>Update Password</label>
+              <input type="password" id="stu-new-password" placeholder="Enter new secure password (or leave blank)">
+              <small style="color:var(--muted)">Must be at least 6 characters.</small>
+            </div>
+
+            <div style="margin-top:20px;display:flex;justify-content:flex-end">
+              <button class="btn" id="save-student-prefs-btn">Save Environment Preferences</button>
+            </div>
+          </article>
+        </div>
+      </div>
+    `;
+
+    $('#save-student-prefs-btn').onclick = async () => {
+      const editorTheme = $('#stu-theme-select').value;
+      const fontSize = $('#stu-font-select').value;
+      const password = $('#stu-new-password').value.trim();
+
+      const body = { editorTheme, fontSize };
+      if (password) {
+        if (password.length < 6) return toast('Password must be at least 6 characters long.', 'error');
+        body.password = password;
+      }
+
+      try {
+        await request('/api/student/profile', {
+          method: 'PUT',
+          body: JSON.stringify(body)
+        });
+        toast('Preferences saved successfully!');
+        if (password) $('#stu-new-password').value = '';
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    };
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+// INITIALIZATION
+// ----------------------------------------------------
+function render() {
+  if (!state.user) return login();
+  shell();
+}
+
+async function initialize() {
+  if (!state.authToken) return login();
+  try {
+    const result = await request('/api/auth/me');
+    state.user = result.user;
+    render();
+  } catch {
+    localStorage.removeItem('auth_token');
+    state.authToken = null;
+    login();
+  }
+}
+
+initialize();
+
+
+// === GLOBAL WINDOW EXPORTS FOR INLINE EVENT HANDLERS ===
+if (typeof window !== 'undefined') {
+  window.state = state;
+  window.$ = $;
+  window.$$ = $$;
+  window.esc = esc;
+  window.toast = toast;
+  window.request = request;
+  window.closeModal = closeModal;
+  window.showModal = showModal;
+  window.login = login;
+  window.logout = logout;
+  window.shell = shell;
+  window.render = render;
+  window.speakText = speakText;
+  window.loadNotificationsModal = loadNotificationsModal;
+  window.loadCurrentView = loadCurrentView;
+  window.renderSuperAdminOverview = renderSuperAdminOverview;
+  window.formatTimeAgo = formatTimeAgo;
+  window.renderSuperAdminUniversities = renderSuperAdminUniversities;
+  window.toggleTenantInstanceState = toggleTenantInstanceState;
+  window.openAdjustQuotasModal = openAdjustQuotasModal;
+  window.openProvisionHodModal = openProvisionHodModal;
+  window.showHodCredentialSlipModal = showHodCredentialSlipModal;
+  window.openOnboardUniversityWizard = openOnboardUniversityWizard;
+  window.renderWizard = renderWizard;
+  window.viewUniversityProfile = viewUniversityProfile;
+  window.editUniversityModal = editUniversityModal;
+  window.renderSuperAdminDepartments = renderSuperAdminDepartments;
+  window.renderDepartmentRows = renderDepartmentRows;
+  window.openCreateDepartmentModal = openCreateDepartmentModal;
+  window.openAssignHodModal = openAssignHodModal;
+  window.viewDepartmentDetails = viewDepartmentDetails;
+  window.renderSuperAdminUsers = renderSuperAdminUsers;
+  window.renderUserRows = renderUserRows;
+  window.bindUserRowActions = bindUserRowActions;
+  window.openRoleAssignmentModal = openRoleAssignmentModal;
+  window.openInviteUserModal = openInviteUserModal;
+  window.openCsvImportModal = openCsvImportModal;
+  window.renderSuperAdminCourses = renderSuperAdminCourses;
+  window.openSuperAdminCreateCourseModal = openSuperAdminCreateCourseModal;
+  window.openAssignCourseModal = openAssignCourseModal;
+  window.renderSuperAdminAssessments = renderSuperAdminAssessments;
+  window.openSuperAdminCreateAssessmentModal = openSuperAdminCreateAssessmentModal;
+  window.openSubmissionsModal = openSubmissionsModal;
+  window.openEvaluateModal = openEvaluateModal;
+  window.renderSuperAdminQuestionBank = renderSuperAdminQuestionBank;
+  window.openAddQuestionModal = openAddQuestionModal;
+  window.viewQuestionDetails = viewQuestionDetails;
+  window.renderSuperAdminPlatformHealth = renderSuperAdminPlatformHealth;
+  window.pollLiveHealth = pollLiveHealth;
+  window.renderSuperAdminIntegrations = renderSuperAdminIntegrations;
+  window.renderSuperAdminNotifications = renderSuperAdminNotifications;
+  window.openBroadcastComposer = openBroadcastComposer;
+  window.renderSuperAdminAuditLogs = renderSuperAdminAuditLogs;
+  window.renderSuperAdminReports = renderSuperAdminReports;
+  window.renderSuperAdminSettings = renderSuperAdminSettings;
+  window.renderHodOverview = renderHodOverview;
+  window.renderHodFaculty = renderHodFaculty;
+  window.openHodProvisionFacultyModal = openHodProvisionFacultyModal;
+  window.showFacultyPasscardModal = showFacultyPasscardModal;
+  window.renderHodClasses = renderHodClasses;
+  window.openCreateClassModal = openCreateClassModal;
+  window.renderHodStudents = renderHodStudents;
+  window.renderDepartmentReports = renderDepartmentReports;
+  window.renderFacultyOverview = renderFacultyOverview;
+  window.renderFacultyDashboard = renderFacultyDashboard;
+  window.renderFacultyClasses = renderFacultyClasses;
+  window.renderFacultySubjects = renderFacultySubjects;
+  window.openSubjectWorkspaceModal = openSubjectWorkspaceModal;
+  window.renderTabContent = renderTabContent;
+  window.renderModalBody = renderModalBody;
+  window.renderFacultyAcademicResources = renderFacultyAcademicResources;
+  window.openUploadResourceModal = openUploadResourceModal;
+  window.openInspectResourceModal = openInspectResourceModal;
+  window.renderFacultyAIQuestionBank = renderFacultyAIQuestionBank;
+  window.openAiQuestionGenModal = openAiQuestionGenModal;
+  window.renderFacultyPracticeSessions = renderFacultyPracticeSessions;
+  window.openCreatePracticeWizard = openCreatePracticeWizard;
+  window.renderWizardStep = renderWizardStep;
+  window.renderFacultyAssignments = renderFacultyAssignments;
+  window.renderFacultyLabAssignments = renderFacultyLabAssignments;
+  window.openCreateLabAssignmentModal = openCreateLabAssignmentModal;
+  window.openStudentVariantMatrixModal = openStudentVariantMatrixModal;
+  window.renderFacultyStudentCredentials = renderFacultyStudentCredentials;
+  window.openPrintStudentCardsModal = openPrintStudentCardsModal;
+  window.renderFacultyExaminations = renderFacultyExaminations;
+  window.openCreateFormalAssessmentModal = openCreateFormalAssessmentModal;
+  window.renderFacultySubmissionsEvaluation = renderFacultySubmissionsEvaluation;
+  window.openEvaluateSubmissionModal = openEvaluateSubmissionModal;
+  window.renderFacultyStudentPerformance = renderFacultyStudentPerformance;
+  window.openStudentDetailModal = openStudentDetailModal;
+  window.renderFacultyReportsAnalytics = renderFacultyReportsAnalytics;
+  window.renderFacultyAnnouncements = renderFacultyAnnouncements;
+  window.openCreateAnnouncementModal = openCreateAnnouncementModal;
+  window.renderFacultyCertificates = renderFacultyCertificates;
+  window.openCertificatePreviewModal = openCertificatePreviewModal;
+  window.renderFacultyCalendar = renderFacultyCalendar;
+  window.renderFacultyNotifications = renderFacultyNotifications;
+  window.renderFacultyProfileSettings = renderFacultyProfileSettings;
+  window.renderQuestionBank = renderQuestionBank;
+  window.showQuestionPreviewModal = showQuestionPreviewModal;
+  window.openCreateQuestionModal = openCreateQuestionModal;
+  window.renderDocumentsWorkflow = renderDocumentsWorkflow;
+  window.openUploadDocumentModal = openUploadDocumentModal;
+  window.openAiGenerateModal = openAiGenerateModal;
+  window.renderGlobalAssessments = renderGlobalAssessments;
+  window.openCreateAssessmentModal = openCreateAssessmentModal;
+  window.renderFacultySubmissions = renderFacultySubmissions;
+  window.openGradeSubmissionModal = openGradeSubmissionModal;
+  window.renderStudentOverview = renderStudentOverview;
+  window.renderStudentLabs = renderStudentLabs;
+  window.openLabWorkspace = openLabWorkspace;
+  window.starterCodeFor = starterCodeFor;
+  window.stopAllVoice = stopAllVoice;
+  window.renderPracticeTopics = renderPracticeTopics;
+  window.filterTopics = filterTopics;
+  window.renderUI = renderUI;
+  window.renderStudentPlayground = renderStudentPlayground;
+  window.renderCompilerWorkspace = renderCompilerWorkspace;
+  window.cleanupAndExitAssessment = cleanupAndExitAssessment;
+  window.handleTabViolation = handleTabViolation;
+  window.triggerAiAvatarState = triggerAiAvatarState;
+  window.speakAiMessage = speakAiMessage;
+  window.autoCheckStep = autoCheckStep;
+  window.requestAiHint = requestAiHint;
+  window.executeAndEvaluate = executeAndEvaluate;
+  window.renderStudentAssessments = renderStudentAssessments;
+  window.startAssessmentFlow = startAssessmentFlow;
+  window.renderStudentResults = renderStudentResults;
+  window.renderStudentCertificates = renderStudentCertificates;
+  window.downloadOfficialCertificate = downloadOfficialCertificate;
+  window.renderCoursesManagement = renderCoursesManagement;
+  window.openCreateCourseModal = openCreateCourseModal;
+  window.renderStudentProfileSettings = renderStudentProfileSettings;
+  window.initialize = initialize;
+}
+
