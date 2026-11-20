@@ -11555,55 +11555,49 @@ function renderCompilerWorkspace(opts = {}) {
           </div>
         ` : `
           <div class="compiler-header">
-            <div style="display:flex;align-items:center;gap:12px">
-              <button class="ide-exit-btn" id="ide-exit-btn">← Back to Topics</button>
-              <div style="font-weight:800;font-size:14px;color:#38bdf8;display:flex;align-items:center;gap:6px">
-                <span>❖</span> CodeLab IDE
-              </div>
-              <div style="display:flex;align-items:center;gap:6px">
-                <select class="ide-select" id="ide-topic-filter" style="max-width:180px;background:#0d2623;color:#86efac;border-color:#166534">
-                  <option value="ALL" ${!activeTopic || activeTopic === 'ALL' ? 'selected' : ''}>All Topics (${questions.length})</option>
-                  ${uniqueTopics.map(t => `<option value="${esc(t)}" ${t === activeTopic ? 'selected' : ''}>${esc(t)}</option>`).join('')}
-                </select>
-                <button class="ide-nav-btn" id="ide-prev-q" ${currIdx <= 0 ? 'disabled' : ''} title="Previous Question">◀ Prev</button>
-                <select class="ide-select" id="ide-problem-select" style="max-width:240px">
+            <!-- Left Group: Navigation & Problem Scope -->
+            <div class="ide-header-left">
+              <button class="ide-exit-btn" id="ide-exit-btn" title="Exit to Practice Topics">← Back to Topics</button>
+              <div class="ide-brand-pill"><span>❖</span> CodeLab</div>
+              
+              <div class="ide-q-nav-group">
+                <button class="ide-nav-btn" id="ide-prev-q" ${currIdx <= 0 ? 'disabled' : ''} title="Previous Question">◀</button>
+                <select class="ide-select ide-q-select" id="ide-problem-select" title="Switch Question">
                   ${filteredQuestions.map((item, idx) => `
                     <option value="${item.id}" ${item.id === q.id ? 'selected' : ''}>
                       [${idx + 1}/${filteredQuestions.length}] ${esc(item.title)}
                     </option>
                   `).join('')}
                 </select>
-                <button class="ide-nav-btn" id="ide-next-q" ${currIdx >= filteredQuestions.length - 1 ? 'disabled' : ''} title="Next Question">Next ▶</button>
+                <button class="ide-nav-btn" id="ide-next-q" ${currIdx >= filteredQuestions.length - 1 ? 'disabled' : ''} title="Next Question">▶</button>
               </div>
-              <span class="pill green">PRACTICE</span>
-              <span class="badge ${q.difficulty.toLowerCase()}">${esc(q.difficulty)}</span>
-              ${q.topic ? `<span class="badge" style="background:#1e293b;color:#94a3b8;font-size:11px">${esc(q.topic)}</span>` : ''}
+
+              <span class="pill green ide-badge-pill">PRACTICE</span>
+              <span class="badge ${q.difficulty.toLowerCase()} ide-badge-pill">${esc(q.difficulty)}</span>
             </div>
 
-            <div style="display:flex;align-items:center;gap:10px">
-              <div id="ai-status-indicator" style="background:#132e29;color:#5eead4;border:1px solid #1f5147;padding:4px 10px;border-radius:14px;font-size:11px;font-weight:700;display:flex;align-items:center;gap:6px">
-                <span class="pulse-dot"></span> Groq AI Active
-              </div>
-
-              <!-- Language Selector -->
-              <select class="ide-select" id="compiler-lang-select">
+            <!-- Center Group: Language & Continuous Monitoring Toggle -->
+            <div class="ide-header-center">
+              <select class="ide-select ide-lang-select" id="compiler-lang-select" title="Programming Language">
                 <option value="Python" ${currentLang === 'Python' ? 'selected' : ''}>Python 3.12</option>
                 <option value="C" ${currentLang === 'C' ? 'selected' : ''}>C (GCC 13)</option>
                 <option value="C++" ${currentLang === 'C++' ? 'selected' : ''}>C++ (G++ 13)</option>
                 <option value="Java" ${currentLang === 'Java' ? 'selected' : ''}>Java (OpenJDK 17)</option>
               </select>
 
-              <!-- Review & Help Voice Assistant (Audio Speech) -->
-              <button class="btn btn-sm" id="btn-review-help" style="background:linear-gradient(135deg, #0f766e, #0d9488);color:#fff;font-weight:700;display:flex;align-items:center;gap:6px" title="AI Voice Mentor reviews previous lines and speaks next-step guidance aloud">
+              <label class="ide-toggle-pill" title="Live syntax and bracket error monitor">
+                <input type="checkbox" id="continuous-monitoring-toggle" checked>
+                <span class="ide-toggle-text">Continuous Monitoring</span>
+              </label>
+            </div>
+
+            <!-- Right Group: Review & Help, Run, Submit, Fullscreen -->
+            <div class="ide-header-right">
+              <button class="btn btn-sm btn-review-help" id="btn-review-help" title="Ask AI Mentor to review your code and speak guidance aloud">
                 🎙️ Review &amp; Help
               </button>
-              <!-- Continuous AI Monitoring Switch -->
-              <div style="display:flex;align-items:center;gap:6px;background:#1e293b;padding:3px 10px;border-radius:20px;border:1px solid #334155" title="Analyzes code line by line and highlights errors or next steps">
-                <span style="font-size:11px;font-weight:700;color:#94a3b8">Continuous Monitoring:</span>
-                <input type="checkbox" id="continuous-monitoring-toggle" checked style="accent-color:#0d9488;cursor:pointer">
-              </div>
-              <button class="btn btn-sm" id="btn-compiler-run" style="background:#0284c7;color:#fff">▶ Run</button>
-              <button class="btn btn-sm" id="btn-compiler-submit" style="background:#059669;color:#fff">⚡ Submit</button>
+              <button class="btn btn-sm btn-compiler-run" id="btn-compiler-run" title="Test Code (Ctrl+Enter)">▶ Run</button>
+              <button class="btn btn-sm btn-compiler-submit" id="btn-compiler-submit" title="Submit Solution">⚡ Submit</button>
               <button class="ide-nav-btn" id="ide-fullscreen-btn" title="Toggle Fullscreen">⛶</button>
             </div>
           </div>
@@ -11815,67 +11809,51 @@ function renderCompilerWorkspace(opts = {}) {
           </div>
         </div>
 
-        <!-- SWEET AI CODING MENTOR (PINNED DOWN AT BOTTOM-RIGHT) -->
+        <!-- ON-DEMAND AI CODING MENTOR (APPEARS ON 'REVIEW & HELP', THEN DISAPPEARS) -->
         ${!isExamMode ? `
-          <div class="siri-avatar-wrapper" id="siri-avatar-wrapper">
-            <!-- Expandable Step Guidance Bubble -->
-            <div class="siri-speech-bubble" id="siri-bubble">
-              <div style="display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #334155;padding-bottom:8px">
-                <div style="display:flex;align-items:center;gap:6px">
-                  <strong style="color:#38bdf8;font-size:12.5px">✦ Sweet AI Mentor</strong>
-                  <span id="siri-status-badge" class="pill green" style="font-size:9.5px;padding:2px 6px">READY</span>
+          <div id="ai-help-toast" class="ai-help-toast" style="display:none">
+            <div class="ai-help-toast-card">
+              <div class="ai-help-toast-header">
+                <div class="ai-help-title">
+                  <div class="ai-speaking-orb" id="ai-help-orb">
+                    <div class="orb-bars"><span></span><span></span><span></span></div>
+                  </div>
+                  <div>
+                    <div class="ai-help-heading">✦ Sweet AI Mentor</div>
+                    <div class="ai-help-sub" id="ai-help-sub">Voice Guidance Assistant</div>
+                  </div>
                 </div>
-                <div style="display:flex;align-items:center;gap:6px">
-                  <select id="mentor-voice-select" class="ide-select" style="padding:2px 8px;font-size:11px;background:#1e293b;border-color:#334155;color:#e2e8f0" title="Choose Sweet Voice">
+                <div style="display:flex;align-items:center;gap:8px">
+                  <select id="mentor-voice-select" class="ide-voice-select-sm" title="Choose Sweet Voice">
                     <option value="shreya" selected>Sweet (Shreya)</option>
                     <option value="suhani">Gentle (Suhani)</option>
                     <option value="kavya">Friendly (Kavya)</option>
                     <option value="ishita">Polite (Ishita)</option>
                   </select>
-                  <button id="siri-toggle-bubble-btn" style="background:transparent;border:0;color:#94a3b8;cursor:pointer;font-size:14px;padding:0 4px" title="Minimize / Collapse">—</button>
+                  <button id="ai-help-close-btn" class="ai-help-close-btn" title="Close / Dismiss">✕</button>
                 </div>
               </div>
 
-              <!-- Step Progress Track -->
-              <div class="step-progress-track">
-                <span class="step-chip active" id="chip-step-1">1. Inputs</span>
-                <span class="step-chip" id="chip-step-2">2. Logic</span>
-                <span class="step-chip" id="chip-step-3">3. Output</span>
+              <div class="ai-help-toast-body">
+                <div id="ai-help-status-banner" class="ai-help-banner default">
+                  <span id="ai-help-banner-icon">💡</span>
+                  <strong id="ai-help-banner-text">Next Step Guidance</strong>
+                </div>
+
+                <div id="ai-help-speech-text" class="ai-help-speech">
+                  Click &quot;Review &amp; Help&quot; to review your code.
+                </div>
+
+                <div id="ai-help-hint-box" class="ai-help-hint-box" style="display:none">
+                  <strong>Hint:</strong> <span id="ai-help-hint-content"></span>
+                </div>
               </div>
 
-              <!-- Step Alert Banner -->
-              <div id="step-status-banner" class="step-banner default">
-                <span id="step-banner-icon">✦</span>
-                <strong id="step-banner-text">Step 1 of 3: Read Inputs</strong>
-              </div>
-
-              <div id="siri-text-content" style="color:#e2e8f0;line-height:1.5;font-size:12.5px">
-                "Hi! I'm Shreya, your sweet AI coding mentor! Let's solve this step by step. Step 1: Read the two space-separated numbers from standard input. Write that line, then click Check My Step!"
-              </div>
-
-              <div id="step-hint-box" class="step-hint-box">
-                <strong>Hint for Step 1:</strong> In ${currentLang}, read the inputs from standard input.
-              </div>
-
-              <div class="mentor-action-bar">
-                <button id="siri-check-step-btn" class="mentor-btn primary">🔍 Check My Step</button>
-                <button id="siri-ask-btn" class="mentor-btn secondary">✨ Next Hint</button>
-                <button id="siri-stop-btn" class="mentor-btn secondary">⏹ Stop</button>
-                <button id="siri-mute-btn" class="mentor-btn secondary">🔊 Voice On</button>
-              </div>
-            </div>
-
-            <!-- Bottom Floating Orb & Expand Label -->
-            <div class="siri-orb-container">
-              <div class="siri-orb-label" id="siri-orb-label" title="Click to show/hide AI mentor">
-                <span>✦ AI Mentor (Sweet Shreya)</span>
-              </div>
-              <div class="siri-orb idle" id="siri-avatar" title="Click to ask AI Mentor for hints">
-                <div class="siri-waveform">
-                  <div class="siri-bar"></div>
-                  <div class="siri-bar"></div>
-                  <div class="siri-bar"></div>
-                  <div class="siri-bar"></div>
+              <div class="ai-help-toast-footer">
+                <span class="ai-auto-dismiss-note">Closes automatically when speaking ends</span>
+                <div style="display:flex;gap:6px">
+                  <button id="ai-help-stop-btn" class="btn btn-xs" style="background:#1e293b;color:#cbd5e1;border:1px solid #334155">⏹ Stop Voice</button>
+                  <button id="ai-help-dismiss-btn" class="btn btn-xs" style="background:#0d9488;color:#fff;font-weight:600">Got it! ✓</button>
                 </div>
               </div>
             </div>
@@ -11894,73 +11872,146 @@ function renderCompilerWorkspace(opts = {}) {
     const inlineHintText = $('#inline-hint-text');
     const inlineBadgeIcon = $('#inline-badge-icon');
     const inlineBadgeStep = $('#inline-badge-step');
-    
-    function speakAloud(text) {
-      if (!window.speechSynthesis || state.voiceMuted || isExamMode) return;
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.rate = 1.0;
-      utterance.pitch = 1.0;
-      utterance.lang = "en-US";
-      if (reviewHelpBtn) {
-        reviewHelpBtn.innerHTML = "🔊 Speaking...";
-        reviewHelpBtn.style.background = "#047857";
+
+    let helpDismissTimer = null;
+
+    function showAiHelpModal({ speechText, nextStepHint, status, isError }) {
+      const modal = $('#ai-help-toast');
+      if (!modal) return;
+      clearTimeout(helpDismissTimer);
+      modal.classList.remove('fade-out');
+      modal.style.display = 'block';
+
+      const speechEl = $('#ai-help-speech-text');
+      const hintBox = $('#ai-help-hint-box');
+      const hintContent = $('#ai-help-hint-content');
+      const subEl = $('#ai-help-sub');
+      const orbEl = $('#ai-help-orb');
+      const banner = $('#ai-help-status-banner');
+      const bannerIcon = $('#ai-help-banner-icon');
+      const bannerText = $('#ai-help-banner-text');
+
+      if (speechEl) speechEl.textContent = speechText || 'Reviewing your code...';
+      if (hintBox && hintContent) {
+        if (nextStepHint) {
+          hintContent.textContent = nextStepHint;
+          hintBox.style.display = 'block';
+        } else {
+          hintBox.style.display = 'none';
+        }
       }
-      utterance.onend = () => {
-        if (reviewHelpBtn) {
-          reviewHelpBtn.innerHTML = "🎙️ Review &amp; Help";
-          reviewHelpBtn.style.background = "linear-gradient(135deg, #0f766e, #0d9488)";
+
+      if (banner) {
+        if (isError) {
+          banner.className = 'ai-help-banner error';
+          if (bannerIcon) bannerIcon.textContent = '⚠️';
+          if (bannerText) bannerText.textContent = 'Review Needed';
+        } else {
+          banner.className = 'ai-help-banner success';
+          if (bannerIcon) bannerIcon.textContent = '✓';
+          if (bannerText) bannerText.textContent = 'Guidance Ready';
         }
-      };
-      utterance.onerror = () => {
-        if (reviewHelpBtn) {
-          reviewHelpBtn.innerHTML = "🎙️ Review &amp; Help";
-          reviewHelpBtn.style.background = "linear-gradient(135deg, #0f766e, #0d9488)";
-        }
-      };
-      window.speechSynthesis.speak(utterance);
+      }
+
+      if (subEl) subEl.textContent = 'Speaking guidance aloud...';
+      if (orbEl) orbEl.classList.add('speaking');
     }
-    
+
+    function dismissAiHelpModal() {
+      clearTimeout(helpDismissTimer);
+      stopAllVoice();
+      const modal = $('#ai-help-toast');
+      if (!modal || modal.style.display === 'none') return;
+      modal.classList.add('fade-out');
+      setTimeout(() => {
+        if (modal) {
+          modal.style.display = 'none';
+          modal.classList.remove('fade-out');
+        }
+      }, 300);
+      if (reviewHelpBtn) {
+        reviewHelpBtn.innerHTML = '🎙️ Review &amp; Help';
+        reviewHelpBtn.style.background = 'linear-gradient(135deg, #0f766e, #0d9488)';
+      }
+    }
+
+    function onAiSpeechEnd() {
+      const orbEl = $('#ai-help-orb');
+      if (orbEl) orbEl.classList.remove('speaking');
+      const subEl = $('#ai-help-sub');
+      if (subEl) subEl.textContent = 'Guidance complete';
+      if (reviewHelpBtn) {
+        reviewHelpBtn.innerHTML = '🎙️ Review &amp; Help';
+        reviewHelpBtn.style.background = 'linear-gradient(135deg, #0f766e, #0d9488)';
+      }
+      clearTimeout(helpDismissTimer);
+      helpDismissTimer = setTimeout(() => {
+        dismissAiHelpModal();
+      }, 3500);
+    }
+
     if (reviewHelpBtn && !isExamMode) {
       reviewHelpBtn.onclick = async () => {
-        const currentCode = textarea ? textarea.value : "";
+        const currentCode = textarea ? textarea.value : '';
         reviewHelpBtn.disabled = true;
-        reviewHelpBtn.innerHTML = "⏳ AI Reviewing...";
+        reviewHelpBtn.innerHTML = '⏳ AI Reviewing...';
         try {
-          const resp = await request("/api/compiler/review-help", {
-            method: "POST",
+          const resp = await request('/api/compiler/review-help', {
+            method: 'POST',
             body: JSON.stringify({
               questionId: q.id,
               language: currentLang,
               code: currentCode,
-              mode: "PRACTICE",
+              mode: 'PRACTICE',
               experimentId
             })
           });
           if (inlineHintBox && inlineHintText) {
             inlineHintText.textContent = resp.nextStepHint || resp.speechText;
-            if (resp.status === "ERROR") {
-              inlineHintBox.className = "editor-inline-line-hint error";
-              if (inlineBadgeIcon) inlineBadgeIcon.textContent = "⚠️";
-              if (inlineBadgeStep) inlineBadgeStep.textContent = "LINE REVIEW:";
+            if (resp.status === 'ERROR') {
+              inlineHintBox.className = 'editor-inline-line-hint error';
+              if (inlineBadgeIcon) inlineBadgeIcon.textContent = '⚠️';
+              if (inlineBadgeStep) inlineBadgeStep.textContent = 'LINE REVIEW:';
             } else {
-              inlineHintBox.className = "editor-inline-line-hint success";
-              if (inlineBadgeIcon) inlineBadgeIcon.textContent = "💡";
-              if (inlineBadgeStep) inlineBadgeStep.textContent = "NEXT STEP:";
+              inlineHintBox.className = 'editor-inline-line-hint success';
+              if (inlineBadgeIcon) inlineBadgeIcon.textContent = '💡';
+              if (inlineBadgeStep) inlineBadgeStep.textContent = 'NEXT STEP:';
             }
           }
-          if (resp.speechText) speakAloud(resp.speechText);
+
+          // Show on-demand AI Help Toast
+          showAiHelpModal({
+            speechText: resp.speechText,
+            nextStepHint: resp.nextStepHint,
+            status: resp.status,
+            isError: resp.status === 'ERROR'
+          });
+
+          if (resp.speechText) {
+            speakAiMessage(resp.speechText);
+          } else {
+            onAiSpeechEnd();
+          }
         } catch (err) {
-          toast(err.message, "error");
+          toast(err.message, 'error');
+          dismissAiHelpModal();
         } finally {
           reviewHelpBtn.disabled = false;
-          if (!window.speechSynthesis || !window.speechSynthesis.speaking) {
-            reviewHelpBtn.innerHTML = "🎙️ Review &amp; Help";
-          }
         }
       };
     }
-    
+
+    // Modal close & action buttons
+    const helpCloseBtn = $('#ai-help-close-btn');
+    if (helpCloseBtn) helpCloseBtn.onclick = dismissAiHelpModal;
+    const helpDismissBtn = $('#ai-help-dismiss-btn');
+    if (helpDismissBtn) helpDismissBtn.onclick = dismissAiHelpModal;
+    const helpStopBtn = $('#ai-help-stop-btn');
+    if (helpStopBtn) helpStopBtn.onclick = () => {
+      stopAllVoice();
+      dismissAiHelpModal();
+    };
+
     let lintDebounce = null;
     function runContinuousLineLint() {
       if (isExamMode || !continuousToggle || !continuousToggle.checked || !textarea) return;
@@ -12403,14 +12454,21 @@ function renderCompilerWorkspace(opts = {}) {
     // -----------------------------------------------------------------------
     function triggerAiAvatarState(stateClass, text) {
       if (isExamMode) return;
-      const avatar = $('#siri-avatar');
-      const bubbleText = $('#siri-text-content');
-      const statusBadge = $('#siri-status-badge');
-      if (!avatar) return;
-
-      avatar.className = `siri-orb ${stateClass}`;
-      if (text && bubbleText) bubbleText.textContent = `"${text}"`;
-      if (statusBadge) statusBadge.textContent = stateClass.toUpperCase();
+      const orb = $('#ai-help-orb');
+      const speechText = $('#ai-help-speech-text');
+      const sub = $('#ai-help-sub');
+      if (orb) {
+        if (stateClass === 'speaking') orb.classList.add('speaking');
+        else orb.classList.remove('speaking');
+      }
+      if (text && speechText && $('#ai-help-toast')?.style.display !== 'none') {
+        speechText.textContent = text;
+      }
+      if (sub) {
+        if (stateClass === 'speaking') sub.textContent = 'Speaking guidance aloud...';
+        else if (stateClass === 'thinking') sub.textContent = 'Reviewing your code...';
+        else sub.textContent = 'AI Guidance';
+      }
     }
 
     state.mentorStep = 1;
@@ -12722,37 +12780,32 @@ function renderCompilerWorkspace(opts = {}) {
         insertBtn.onclick = handleInsertInlineHint;
       }
 
-      const checkBtn = $('#siri-check-step-btn');
-      if (checkBtn) {
+if (checkBtn) {
         checkBtn.onclick = () => autoCheckStep(true);
       }
-
-      $('#siri-avatar').onclick = () => autoCheckStep(true);
-      $('#siri-ask-btn').onclick = () => requestAiHint('next-step');
-      $('#siri-stop-btn').onclick = () => {
+      const siriAvatar = $('#siri-avatar');
+      if (siriAvatar) siriAvatar.onclick = () => autoCheckStep(true);
+      const siriAsk = $('#siri-ask-btn');
+      if (siriAsk) siriAsk.onclick = () => requestAiHint('next-step');
+      const siriStop = $('#siri-stop-btn');
+      if (siriStop) siriStop.onclick = () => {
         stopAllVoice();
         triggerAiAvatarState('idle', 'Speech stopped.');
       };
-      $('#siri-mute-btn').onclick = () => {
+      const siriMute = $('#siri-mute-btn');
+      if (siriMute) siriMute.onclick = () => {
         state.voiceMuted = !state.voiceMuted;
         if (state.voiceMuted) {
           stopAllVoice();
           triggerAiAvatarState('muted', 'Voice muted. Text hints remain available.');
-          $('#siri-mute-btn').textContent = '🔇 Muted';
+          siriMute.textContent = '🔇 Muted';
         } else {
           triggerAiAvatarState('idle', 'Voice unmuted.');
-          $('#siri-mute-btn').textContent = '🔊 Voice On';
+          siriMute.textContent = '🔊 Voice On';
         }
       };
 
-      // Greet the student with the sweet Shreya voice when loading
-      setTimeout(() => {
-        if (!isCurrentlyInPracticeSession || thisSessionId !== activePracticeSessionId) return;
-        const currentVal = textarea.value.trim();
-        if (!currentVal || currentVal === (blankTemplates[currentLang] || '').trim()) {
-          speakAiMessage("Hi! I'm Shreya, your sweet AI coding mentor. When you complete each line and press Enter, I will check it for you.");
-        }
-      }, 700);
+      // Auto-greet removed per user request: AI Voice appears only when user asks for help via Review & Help
     }
 
     // -----------------------------------------------------------------------
