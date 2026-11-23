@@ -51,6 +51,107 @@ var $ = (s) => document.querySelector(s);
 var $$ = (s) => document.querySelectorAll(s);
 var esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 var roleLabel = (r) => ({ SUPER_ADMIN: "Super Admin", HOD: "Department Head (HoD)", FACULTY: "Faculty", STUDENT: "Student" })[r] || r;
+var isApplyingSNo = false;
+function applyTableSerialNumbers(root = document) {
+  if (isApplyingSNo) return;
+  isApplyingSNo = true;
+  try {
+    const container = root && root.querySelectorAll ? root : document;
+    const tables = container.querySelectorAll("table.table, .table-wrap table, table");
+    tables.forEach((table) => {
+      if (table.classList.contains("no-sno") || table.closest(".compiler-body") || table.closest("#practice-compiler-wrap")) return;
+      const thead = table.querySelector("thead");
+      const tbody = table.querySelector("tbody");
+      if (!thead || !tbody) return;
+      const headerRow = thead.querySelector("tr");
+      if (!headerRow) return;
+      let firstTh = headerRow.querySelector("th");
+      if (!firstTh) return;
+      const thText = firstTh.textContent.trim().toLowerCase();
+      const hasSNoHeader = thText === "s.no." || thText === "s.no" || thText === "#" || firstTh.dataset.sno === "true";
+      if (!hasSNoHeader) {
+        const th = document.createElement("th");
+        th.textContent = "S.No.";
+        th.style.width = "55px";
+        th.style.minWidth = "55px";
+        th.style.textAlign = "center";
+        th.style.verticalAlign = "middle";
+        th.setAttribute("data-sno", "true");
+        th.classList.add("th-sno");
+        headerRow.insertBefore(th, firstTh);
+        firstTh = th;
+      }
+      const rows = Array.from(tbody.querySelectorAll("tr"));
+      let sNo = 1;
+      const page = parseInt(table.dataset.page || "1", 10);
+      const pageSize = parseInt(table.dataset.pageSize || "0", 10);
+      const baseOffset = pageSize > 0 ? (page - 1) * pageSize : 0;
+      rows.forEach((tr, i) => {
+        const cells = tr.querySelectorAll("td");
+        if (!cells.length) return;
+        const firstCell = cells[0];
+        const colspan = parseInt(firstCell.getAttribute("colspan") || "1", 10);
+        if (colspan > 3) {
+          if (colspan === headerRow.cells.length - 1) {
+            firstCell.setAttribute("colspan", String(headerRow.cells.length));
+          }
+          return;
+        }
+        const hasSNoCell = firstCell.dataset.sno === "true" || firstCell.classList.contains("td-sno");
+        if (!hasSNoCell) {
+          const td = document.createElement("td");
+          td.style.width = "55px";
+          td.style.minWidth = "55px";
+          td.style.textAlign = "center";
+          td.style.verticalAlign = "middle";
+          td.style.fontWeight = "600";
+          td.style.color = "var(--muted)";
+          td.setAttribute("data-sno", "true");
+          td.classList.add("td-sno");
+          td.textContent = tr.style.display === "none" ? "" : String(baseOffset + sNo++);
+          tr.insertBefore(td, firstCell);
+        } else {
+          if (tr.style.display !== "none") {
+            const nextVal = String(baseOffset + sNo++);
+            if (firstCell.textContent !== nextVal) {
+              firstCell.textContent = nextVal;
+            }
+          }
+        }
+      });
+    });
+  } catch (_) {
+  } finally {
+    isApplyingSNo = false;
+  }
+}
+var tableObserverActive = false;
+function initTableObserver() {
+  if (tableObserverActive || typeof window === "undefined") return;
+  tableObserverActive = true;
+  try {
+    let snoDebounce = null;
+    const obs = new MutationObserver(() => {
+      if (snoDebounce) return;
+      snoDebounce = setTimeout(() => {
+        snoDebounce = null;
+        applyTableSerialNumbers();
+      }, 50);
+    });
+    const target = document.body || document.documentElement;
+    if (target) {
+      obs.observe(target, { childList: true, subtree: true });
+    }
+  } catch (_) {
+  }
+}
+if (typeof window !== "undefined") {
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initTableObserver);
+  } else {
+    initTableObserver();
+  }
+}
 async function request(path, opt = {}) {
   const headers = {
     "Content-Type": "application/json",
@@ -116,6 +217,7 @@ function showModal(title, bodyHtml, footHtml = "", isWide = false) {
       closeModal();
     }
   };
+  setTimeout(() => applyTableSerialNumbers(root), 20);
   root.onclick = (e) => {
     const btn = e.target.closest("button, a, .btn, .modal-close, [data-close-modal]");
     if (!btn) return;
@@ -130,6 +232,7 @@ function showModal(title, bodyHtml, footHtml = "", isWide = false) {
 }
 window.showModal = showModal;
 function logout() {
+  document.body.classList.remove("role-student");
   state.user = null;
   state.authToken = null;
   state.view = "Overview";
@@ -151,6 +254,7 @@ function speakText(text) {
   toast("\u{1F50A} Playing audio explanation...");
 }
 async function login(error = "", mode = "signin") {
+  document.body.classList.remove("role-student");
   let regOptions = { universities: [], departments: [], classes: [] };
   if (mode === "register") {
     try {
@@ -390,6 +494,8 @@ function shell() {
     compilerBlurHandler = null;
   }
   const u = state.user;
+  const isStudent = u && u.role === "STUDENT";
+  document.body.classList.toggle("role-student", isStudent);
   const nav = state.nav[u.role] || [];
   const initials = (u.name || "U").split(" ").map((x) => x[0]).slice(0, 2).join("").toUpperCase();
   const moduleIcons = {
@@ -484,7 +590,7 @@ function shell() {
     }
   ];
   $("#app").innerHTML = `
-    <div class="layout">
+    <div class="layout ${isStudent ? "role-student student-portal" : ""}">
       <aside class="sidebar ${state.sidebarCollapsed ? "collapsed" : ""}" id="sidebar">
         <button class="sidebar-toggle-btn" id="sidebar-toggle" title="${state.sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}">
           ${state.sidebarCollapsed ? "\u25B6" : "\u25C0"}
@@ -665,6 +771,8 @@ function shell() {
     };
   }
   loadCurrentView();
+  setTimeout(applyTableSerialNumbers, 50);
+  setTimeout(applyTableSerialNumbers, 300);
 }
 function loadCurrentView() {
   if (typeof stopAllVoice === "function") stopAllVoice();

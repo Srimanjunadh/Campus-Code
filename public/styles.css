@@ -1,6 +1,8 @@
-@import url('https://fonts.googleapis.com/css2?family=DM+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Manrope:wght@400;500;600;700;800&family=Playfair+Display:ital,wght@0,600;0,700;1,600&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=Source+Serif+4:opsz,wght@8..60,500;8..60,600;8..60,700&display=swap');
 
 :root {
+  --serif: "Source Serif 4", Georgia, "Times New Roman", serif;
+  --sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
   --ink: #102624;
   --ink-secondary: #3b524e;
   --muted: #6f8581;
@@ -79,14 +81,19 @@ body {
   margin: 0;
   background: var(--paper);
   color: var(--ink);
-  font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  font-family: var(--sans);
   font-size: 14px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
 }
 
-button, input, select, textarea {
-  font: inherit;
+button, input, select, textarea, table {
+  font-family: var(--sans);
+  font-size: inherit;
+}
+
+h1, h2, h3, .page-title, .section-title, .h1, .h2, .h3, .hero-title, .student-hero-title, .panel-title {
+  font-family: var(--serif) !important;
 }
 
 button {
@@ -105,11 +112,17 @@ button {
    ========================================================================== */
 .layout {
   min-height: 100vh;
+  height: 100vh;
+  max-height: 100vh;
   display: flex;
+  overflow: hidden;
+  position: relative;
 }
 
 .sidebar {
   width: 268px;
+  height: 100vh;
+  max-height: 100vh;
   background: linear-gradient(180deg, #051d1a 0%, #082924 100%);
   color: #d9e7e4;
   display: flex;
@@ -122,6 +135,7 @@ button {
   box-shadow: 4px 0 24px rgba(6, 35, 32, 0.25);
   transition: width 0.22s cubic-bezier(0.16, 1, 0.3, 1), padding 0.22s ease;
   user-select: none;
+  z-index: 60;
 }
 
 /* Sidebar Collapsed State */
@@ -415,11 +429,6 @@ button {
   align-items: center;
   gap: 10px;
 }
-  padding: 16px 6px 4px;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
 
 .avatar {
   height: 36px;
@@ -452,12 +461,18 @@ button {
 .main {
   flex: 1;
   min-width: 0;
+  height: 100vh;
+  max-height: 100vh;
   display: flex;
   flex-direction: column;
+  overflow-y: auto;
+  overflow-x: hidden;
+  position: relative;
 }
 
 .topbar {
   height: 72px;
+  flex-shrink: 0;
   background: var(--white);
   border-bottom: 1px solid var(--line);
   display: flex;
@@ -1367,6 +1382,30 @@ button {
   vertical-align: middle;
 }
 
+/* Serial Number (S.No.) column styling */
+.table th.th-sno,
+.table th[data-sno="true"],
+th.th-sno,
+th[data-sno="true"] {
+  width: 55px !important;
+  min-width: 55px !important;
+  text-align: center !important;
+  vertical-align: middle !important;
+}
+
+.table td.td-sno,
+.table td[data-sno="true"],
+td.td-sno,
+td[data-sno="true"] {
+  width: 55px !important;
+  min-width: 55px !important;
+  text-align: center !important;
+  vertical-align: middle !important;
+  font-weight: 600;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
 .table tr:last-child td {
   border-bottom: 0;
 }
@@ -1740,17 +1779,28 @@ button {
 }
 
 @media (max-width: 860px) {
+  .layout {
+    overflow: visible;
+    height: auto;
+    min-height: 100vh;
+  }
   .sidebar {
     position: fixed;
     top: 0;
     bottom: 0;
     left: 0;
+    height: 100vh;
     z-index: 90;
     transform: translateX(-100%);
     transition: transform 0.25s ease;
   }
   .sidebar.open {
     transform: translateX(0);
+  }
+  .main {
+    height: auto;
+    min-height: 100vh;
+    overflow-y: visible;
   }
   .mobile-menu {
     display: grid;
@@ -4222,3 +4272,820 @@ body.compiler-fullpage-mode .compiler-header {
   color: #64748b;
   font-style: italic;
 }
+
+/* ==========================================================================
+   STUDENT PORTAL THEME OVERRIDES (MINIMAL ENTERPRISE NAVY / WHITE / SOLID BLUE)
+   ========================================================================== */
+
+/* Scoped Design Tokens & Variables for Student Panel */
+body.role-student,
+.role-student {
+  --student-primary-navy: #0C1E3E;
+  --student-secondary-navy: #142B4D;
+  --student-primary-blue: #155EEF;
+  --student-hover-blue: #104BB8;
+  --student-main-bg: #F7F9FC;
+  --student-card-bg: #FFFFFF;
+  --student-main-text: #172B4D;
+  --student-secondary-text: #64748B;
+  --student-border: #E2E8F0;
+  --student-success: #16845B;
+  --student-warning: #B7791F;
+  --student-error: #C0392B;
+  --student-input-bg: #FFFFFF;
+  --student-divider: #E2E8F0;
+
+  /* Scoped semantic variable overrides */
+  --ink: #172B4D;
+  --ink-secondary: #334155;
+  --muted: #64748B;
+  --line: #E2E8F0;
+  --line-strong: #CBD5E1;
+  --paper: #F7F9FC;
+  --paper-soft: #FFFFFF;
+  --white: #FFFFFF;
+  --border: #E2E8F0;
+
+  --teal-dark: #0C1E3E;
+  --teal-deep: #0C1E3E;
+  --teal-primary: #155EEF;
+  --teal-hover: #104BB8;
+  --teal-accent: #155EEF;
+  --teal-light: #EFF4FF;
+  --teal-surface: #F8FAFC;
+
+  --gold: #155EEF;
+  --gold-dark: #104BB8;
+  --gold-surface: #EFF4FF;
+  --gold-border: #D1E0FF;
+
+  --sidebar-bg: #0C1E3E;
+  --sidebar-bottom: #091730;
+  --sidebar-text: #CBD5E1;
+
+  --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.05);
+  --shadow-card: 0 1px 3px rgba(15, 23, 42, 0.06);
+  --shadow-hover: 0 4px 12px rgba(15, 23, 42, 0.08);
+
+  background-color: #F7F9FC !important;
+  color: #172B4D !important;
+}
+
+/* 1. Layout & Main Background */
+body.role-student .layout,
+.role-student.layout,
+.role-student .main,
+.role-student .page {
+  background-color: #F7F9FC !important;
+  color: #172B4D !important;
+}
+
+/* 2. Sidebar - Deep Navy Blue (#0C1E3E) & Secondary Navy (#142B4D) */
+.role-student .sidebar {
+  background: #0C1E3E !important;
+  border-right: 1px solid #142B4D !important;
+  color: #CBD5E1 !important;
+  box-shadow: none !important;
+}
+
+.role-student .brand {
+  color: #FFFFFF !important;
+}
+
+.role-student .brand-mark {
+  background: #155EEF !important;
+  color: #FFFFFF !important;
+  box-shadow: none !important;
+}
+
+.role-student .brand-text strong {
+  color: #FFFFFF !important;
+}
+
+.role-student .brand-text span {
+  color: #94A3B8 !important;
+}
+
+.role-student .sidebar-toggle-btn {
+  background: #142B4D !important;
+  border: 1px solid #1E3A66 !important;
+  color: #CBD5E1 !important;
+}
+
+.role-student .sidebar-toggle-btn:hover {
+  background: #1E3A66 !important;
+  color: #FFFFFF !important;
+}
+
+.role-student .org {
+  background: #142B4D !important;
+  border: 1px solid #1E3A66 !important;
+}
+
+.role-student .org small,
+.role-student .section-label {
+  color: #94A3B8 !important;
+}
+
+.role-student .org strong {
+  color: #FFFFFF !important;
+}
+
+.role-student .nav-group-header {
+  color: #94A3B8 !important;
+}
+
+.role-student .nav button {
+  background: transparent !important;
+  color: #CBD5E1 !important;
+}
+
+.role-student .nav button .ico {
+  color: #94A3B8 !important;
+}
+
+.role-student .nav button:hover {
+  background: #142B4D !important;
+  color: #FFFFFF !important;
+  transform: none;
+}
+
+.role-student .nav button:hover .ico {
+  color: #FFFFFF !important;
+}
+
+.role-student .nav button.active {
+  background: #155EEF !important;
+  color: #FFFFFF !important;
+  box-shadow: none !important;
+  transform: none;
+}
+
+.role-student .nav button.active .ico {
+  color: #FFFFFF !important;
+}
+
+.role-student .nav button.active .nav-badge {
+  background: #FFFFFF !important;
+  color: #155EEF !important;
+}
+
+.role-student .sidebar-bottom {
+  border-top: 1px solid #142B4D !important;
+}
+
+.role-student .support {
+  background: #142B4D !important;
+  border: 1px solid #1E3A66 !important;
+  color: #94A3B8 !important;
+}
+
+.role-student .support strong {
+  color: #FFFFFF !important;
+}
+
+.role-student .user-mini {
+  border-top: 1px solid #142B4D !important;
+}
+
+.role-student .user-mini strong {
+  color: #FFFFFF !important;
+}
+
+.role-student .user-mini small {
+  color: #94A3B8 !important;
+}
+
+.role-student .avatar {
+  background: #142B4D !important;
+  border: 2px solid #155EEF !important;
+  color: #FFFFFF !important;
+}
+
+/* 3. Top Navigation - Pure White (#FFFFFF) & Light Grey Divider (#E2E8F0) */
+.role-student .topbar {
+  background: #FFFFFF !important;
+  border-bottom: 1px solid #E2E8F0 !important;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04) !important;
+}
+
+.role-student .search-bar {
+  background: #F8FAFC !important;
+  border: 1px solid #E2E8F0 !important;
+  color: #172B4D !important;
+}
+
+.role-student .search-bar:focus-within {
+  border-color: #155EEF !important;
+  box-shadow: 0 0 0 3px rgba(21, 94, 239, 0.1) !important;
+}
+
+.role-student .search-bar input {
+  color: #172B4D !important;
+}
+
+.role-student .search-bar .kbd {
+  background: #E2E8F0 !important;
+  color: #64748B !important;
+  border: 1px solid #CBD5E1 !important;
+}
+
+.role-student .icon-btn {
+  background: #FFFFFF !important;
+  border: 1px solid #E2E8F0 !important;
+  color: #64748B !important;
+}
+
+.role-student .icon-btn:hover {
+  background: #F1F5F9 !important;
+  color: #172B4D !important;
+}
+
+.role-student .notif-badge {
+  background: #155EEF !important;
+}
+
+.role-student .user-profile-pill {
+  background: #F8FAFC !important;
+  border: 1px solid #E2E8F0 !important;
+}
+
+.role-student .user-profile-pill strong {
+  color: #172B4D !important;
+}
+
+.role-student .user-profile-pill small {
+  color: #64748B !important;
+}
+
+/* 4. Headings & Typography */
+.role-student h1,
+.role-student h2,
+.role-student h3,
+.role-student h4,
+.role-student h5,
+.role-student h6,
+.role-student .h1,
+.role-student .h2,
+.role-student .h3,
+.role-student .h4,
+.role-student .section-title,
+.role-student .card-title,
+.role-student .panel-title {
+  color: #0C1E3E !important;
+  font-family: var(--serif) !important;
+}
+
+.role-student p,
+.role-student td,
+.role-student th,
+.role-student label {
+  color: #172B4D;
+}
+
+.role-student .sub,
+.role-student .muted,
+.role-student small,
+.role-student .text-muted,
+.role-student .eyebrow {
+  color: #64748B !important;
+}
+
+.role-student a,
+.role-student .text-link {
+  color: #155EEF !important;
+}
+
+.role-student a:hover,
+.role-student .text-link:hover {
+  color: #104BB8 !important;
+}
+
+/* 5. Cards & Panels - White with Light Grey Borders */
+.role-student .card,
+.role-student .panel,
+.role-student .stat,
+.role-student .lab-card,
+.role-student .practice-topic-card,
+.role-student .table-wrap,
+.role-student .box,
+.role-student .modal-card,
+.role-student .settings-card {
+  background: #FFFFFF !important;
+  border: 1px solid #E2E8F0 !important;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05) !important;
+}
+
+.role-student .panel-head {
+  border-bottom: 1px solid #E2E8F0 !important;
+}
+
+.role-student .stat-head {
+  color: #64748B !important;
+}
+
+.role-student .stat-number {
+  color: #0C1E3E !important;
+}
+
+.role-student .stat-icon {
+  background: #EFF4FF !important;
+  color: #155EEF !important;
+}
+
+.role-student .stat-icon.gold {
+  background: #EFF4FF !important;
+  color: #155EEF !important;
+}
+
+.role-student .stat-sparkline path {
+  stroke: #155EEF !important;
+}
+
+/* 6. Buttons - Solid Professional Blue (#155EEF, Hover #104BB8) */
+.role-student .btn,
+.role-student .btn-primary,
+.role-student .btn-accent,
+.role-student .start-topic-btn {
+  background: #155EEF !important;
+  color: #FFFFFF !important;
+  border: none !important;
+  box-shadow: none !important;
+}
+
+.role-student .btn:hover,
+.role-student .btn-primary:hover,
+.role-student .btn-accent:hover,
+.role-student .start-topic-btn:hover {
+  background: #104BB8 !important;
+  color: #FFFFFF !important;
+}
+
+.role-student .btn-light,
+.role-student .btn-secondary,
+.role-student .toggle-questions-btn {
+  background: #FFFFFF !important;
+  color: #172B4D !important;
+  border: 1px solid #E2E8F0 !important;
+  box-shadow: none !important;
+}
+
+.role-student .btn-light:hover,
+.role-student .btn-secondary:hover,
+.role-student .toggle-questions-btn:hover {
+  background: #F8FAFC !important;
+  border-color: #CBD5E1 !important;
+  color: #172B4D !important;
+}
+
+.role-student .btn-gold {
+  background: #155EEF !important;
+  color: #FFFFFF !important;
+  box-shadow: none !important;
+}
+
+.role-student .btn-gold:hover {
+  background: #104BB8 !important;
+}
+
+.role-student .btn-danger {
+  background: #C0392B !important;
+  color: #FFFFFF !important;
+  border: none !important;
+}
+
+.role-student .btn-danger:hover {
+  background: #A93226 !important;
+}
+
+.role-student .btn-solve-mini {
+  border: 1px solid #155EEF !important;
+  color: #155EEF !important;
+  background: transparent !important;
+}
+
+.role-student .btn-solve-mini:hover,
+.role-student .accordion-problem-row:hover .btn-solve-mini {
+  background: #155EEF !important;
+  color: #FFFFFF !important;
+}
+
+/* 7. Student Hero Banner - Solid Deep Navy (#0C1E3E) */
+.role-student .student-hero-banner {
+  background: #0C1E3E !important;
+  border: 1px solid #142B4D !important;
+  box-shadow: none !important;
+  color: #FFFFFF !important;
+}
+
+.role-student .student-hero-banner::after {
+  display: none !important;
+}
+
+.role-student .student-hero-title {
+  color: #FFFFFF !important;
+}
+
+.role-student .student-hero-sub {
+  color: #94A3B8 !important;
+}
+
+.role-student .student-hero-badge {
+  background: #142B4D !important;
+  border: 1px solid #1E3A66 !important;
+  color: #CBD5E1 !important;
+  backdrop-filter: none !important;
+}
+
+.role-student .student-academic-card {
+  background: #142B4D !important;
+  border: 1px solid #1E3A66 !important;
+}
+
+.role-student .student-academic-card .cgpa-label {
+  color: #94A3B8 !important;
+}
+
+.role-student .student-academic-card .cgpa-val {
+  color: #FFFFFF !important;
+}
+
+.role-student .student-academic-card .standing-label {
+  color: #94A3B8 !important;
+}
+
+.role-student .student-hero-actions .btn-accent {
+  background: #155EEF !important;
+  color: #FFFFFF !important;
+  border: none !important;
+}
+
+.role-student .student-hero-actions .btn-accent:hover {
+  background: #104BB8 !important;
+}
+
+.role-student .student-hero-actions .btn-light {
+  background: #142B4D !important;
+  border: 1px solid #1E3A66 !important;
+  color: #FFFFFF !important;
+}
+
+.role-student .student-hero-actions .btn-light:hover {
+  background: #1E3A66 !important;
+}
+
+/* 8. Practice Topics & Hero Banner */
+.role-student .practice-hero-banner {
+  background: #0C1E3E !important;
+  border: 1px solid #142B4D !important;
+  box-shadow: none !important;
+  color: #FFFFFF !important;
+}
+
+.role-student .practice-hero-title {
+  color: #FFFFFF !important;
+}
+
+.role-student .practice-hero-desc {
+  color: #94A3B8 !important;
+}
+
+.role-student .practice-hero-tag {
+  background: #142B4D !important;
+  border: 1px solid #1E3A66 !important;
+  color: #93C5FD !important;
+}
+
+.role-student .hero-stat-pill {
+  background: #142B4D !important;
+  border: 1px solid #1E3A66 !important;
+  color: #CBD5E1 !important;
+}
+
+.role-student .topic-icon-badge {
+  background: #0C1E3E !important;
+  color: #FFFFFF !important;
+  box-shadow: none !important;
+}
+
+.role-student .topic-card-title {
+  color: #0C1E3E !important;
+}
+
+.role-student .topic-meta-sub {
+  color: #64748B !important;
+}
+
+.role-student .topic-card-desc {
+  color: #64748B !important;
+}
+
+.role-student .topic-concept-chip {
+  background: #F1F5F9 !important;
+  border: 1px solid #E2E8F0 !important;
+  color: #475569 !important;
+}
+
+.role-student .filter-pill {
+  background: #FFFFFF !important;
+  border: 1px solid #E2E8F0 !important;
+  color: #64748B !important;
+}
+
+.role-student .filter-pill:hover {
+  background: #F8FAFC !important;
+  border-color: #CBD5E1 !important;
+}
+
+.role-student .filter-pill.active {
+  background: #155EEF !important;
+  border-color: #155EEF !important;
+  color: #FFFFFF !important;
+}
+
+.role-student .accordion-problem-row {
+  background: #FFFFFF !important;
+  border: 1px solid #E2E8F0 !important;
+}
+
+.role-student .accordion-problem-row:hover {
+  background: #F8FAFC !important;
+  border-color: #CBD5E1 !important;
+}
+
+.role-student .problem-num-badge {
+  background: #EFF4FF !important;
+  color: #155EEF !important;
+}
+
+.role-student .problem-row-title {
+  color: #172B4D !important;
+}
+
+/* 9. Progress Bars - Solid Blue (#155EEF) */
+.role-student .progress,
+.role-student .quota-bar-track {
+  background: #E2E8F0 !important;
+}
+
+.role-student .progress i,
+.role-student .progress-bar-fill,
+.role-student .progress.high i,
+.role-student .progress.med i,
+.role-student .progress-high,
+.role-student .progress-med {
+  background: #155EEF !important;
+  box-shadow: none !important;
+}
+
+/* 10. Status Indicators, Pills & Badges */
+.role-student .pill.green,
+.role-student .badge-success,
+.role-student .trend-pill,
+.role-student .quota-bar-fill.normal,
+.role-student .exam-security-badge,
+.role-student .status-tag.active,
+.role-student .status-tag.completed,
+.role-student .status-tag.passed {
+  background: #F0FDF4 !important;
+  color: #16845B !important;
+  border: 1px solid #DCFCE7 !important;
+}
+
+.role-student .pill.amber,
+.role-student .pill.orange,
+.role-student .badge-warning,
+.role-student .quota-bar-fill.warning,
+.role-student .exam-security-badge.warning,
+.role-student .status-tag.pending,
+.role-student .status-tag.in-progress {
+  background: #FEF3C7 !important;
+  color: #B7791F !important;
+  border: 1px solid #FDE68A !important;
+}
+
+.role-student .pill.red,
+.role-student .badge-danger,
+.role-student .quota-bar-fill.danger,
+.role-student .exam-security-badge.critical,
+.role-student .status-tag.failed,
+.role-student .status-tag.critical {
+  background: #FEF2F2 !important;
+  color: #C0392B !important;
+  border: 1px solid #FECACA !important;
+}
+
+.role-student .pill,
+.role-student .pill.blue,
+.role-student .lab-code-pill,
+.role-student .badge-info {
+  background: #EFF4FF !important;
+  color: #155EEF !important;
+  border: 1px solid #D1E0FF !important;
+}
+
+/* 11. Form Inputs - White / Light Grey */
+.role-student input,
+.role-student select,
+.role-student textarea {
+  background: #FFFFFF !important;
+  border: 1px solid #E2E8F0 !important;
+  color: #172B4D !important;
+}
+
+.role-student input:focus,
+.role-student select:focus,
+.role-student textarea:focus {
+  border-color: #155EEF !important;
+  box-shadow: 0 0 0 3px rgba(21, 94, 239, 0.1) !important;
+}
+
+/* 12. Tables & Dividers */
+.role-student table {
+  border-collapse: collapse !important;
+}
+
+.role-student th {
+  background: #F8FAFC !important;
+  color: #64748B !important;
+  border-bottom: 1px solid #E2E8F0 !important;
+}
+
+.role-student td {
+  border-bottom: 1px solid #E2E8F0 !important;
+  color: #172B4D !important;
+}
+
+.role-student tr:hover td {
+  background: #F8FAFC !important;
+}
+
+.role-student hr,
+.role-student .divider {
+  border: none !important;
+  border-top: 1px solid #E2E8F0 !important;
+}
+
+.role-student .task {
+  border-bottom: 1px solid #E2E8F0 !important;
+}
+
+.role-student .task-icon {
+  background: #EFF4FF !important;
+  color: #155EEF !important;
+}
+
+/* 13. Tabs */
+.role-student .lab-tab-btn {
+  background: #FFFFFF !important;
+  border: 1px solid #E2E8F0 !important;
+  color: #64748B !important;
+}
+
+.role-student .lab-tab-btn:hover {
+  background: #F8FAFC !important;
+  border-color: #CBD5E1 !important;
+}
+
+.role-student .lab-tab-btn.active {
+  background: #155EEF !important;
+  border-color: #155EEF !important;
+  color: #FFFFFF !important;
+}
+
+/* 14. Fullpage Compiler & Exam Header (Student Scope) */
+body.role-student.compiler-fullpage-mode .compiler-header,
+body.role-student .enterprise-assessment-header {
+  background: #0C1E3E !important;
+  border-bottom: 1px solid #142B4D !important;
+}
+
+body.role-student .ide-brand-pill,
+body.role-student .exam-crest {
+  color: #155EEF !important;
+}
+
+body.role-student .ide-exit-btn {
+  background: #142B4D !important;
+  border: 1px solid #1E3A66 !important;
+  color: #CBD5E1 !important;
+}
+
+body.role-student .ide-exit-btn:hover {
+  background: #1E3A66 !important;
+  color: #FFFFFF !important;
+}
+
+body.role-student .ide-q-nav-group,
+body.role-student .ide-lang-select,
+body.role-student .ide-toggle-pill,
+body.role-student .exam-palette-row {
+  background: #142B4D !important;
+  border: 1px solid #1E3A66 !important;
+}
+
+body.role-student .ide-q-select,
+body.role-student .ide-toggle-text {
+  color: #CBD5E1 !important;
+}
+
+body.role-student .btn-review-help,
+body.role-student .btn-compiler-run,
+body.role-student .btn-primary-exam {
+  background: #155EEF !important;
+  border-color: #155EEF !important;
+  color: #FFFFFF !important;
+  box-shadow: none !important;
+}
+
+body.role-student .btn-review-help:hover,
+body.role-student .btn-compiler-run:hover,
+body.role-student .btn-primary-exam:hover {
+  background: #104BB8 !important;
+}
+
+body.role-student .btn-compiler-submit,
+body.role-student .btn-exam-submit {
+  background: #16845B !important;
+  color: #FFFFFF !important;
+}
+
+body.role-student .btn-compiler-submit:hover,
+body.role-student .btn-exam-submit:hover {
+  background: #13734F !important;
+}
+
+body.role-student .exam-palette-btn.active,
+body.role-student .palette-btn.active {
+  background: #155EEF !important;
+  border-color: #155EEF !important;
+  box-shadow: none !important;
+}
+
+body.role-student .exam-palette-btn.answered,
+body.role-student .palette-btn.answered {
+  background: #16845B !important;
+  border-color: #16845B !important;
+}
+
+/* 15. AI Help Toast & Dialogs (Student Scope) */
+body.role-student .ai-help-toast-card {
+  background: #0C1E3E !important;
+  border: 1px solid #142B4D !important;
+  color: #F8FAFC !important;
+}
+
+body.role-student .ai-help-heading {
+  color: #93C5FD !important;
+}
+
+body.role-student .ai-help-sub {
+  color: #94A3B8 !important;
+}
+
+body.role-student .ai-speaking-orb {
+  background: radial-gradient(circle at 30% 30%, #155EEF, #0C1E3E) !important;
+  box-shadow: 0 0 10px rgba(21, 94, 239, 0.4) !important;
+}
+
+body.role-student .ai-help-banner.default {
+  background: #142B4D !important;
+  color: #93C5FD !important;
+  border-left: 3px solid #155EEF !important;
+}
+
+body.role-student .ai-help-banner.success {
+  background: #07271F !important;
+  color: #6EE7B7 !important;
+  border-left: 3px solid #16845B !important;
+}
+
+body.role-student .ai-help-banner.error {
+  background: #2C1311 !important;
+  color: #FCA5A5 !important;
+  border-left: 3px solid #C0392B !important;
+}
+
+body.role-student .ai-help-speech {
+  background: #142B4D !important;
+  border: 1px solid #1E3A66 !important;
+  color: #F8FAFC !important;
+}
+
+/* 16. Modals (Student Scope) */
+body.role-student .modal-card {
+  background: #FFFFFF !important;
+  border: 1px solid #E2E8F0 !important;
+  box-shadow: 0 10px 25px rgba(15, 23, 42, 0.1) !important;
+}
+
+body.role-student .modal-card h3,
+body.role-student .modal-card h4 {
+  color: #0C1E3E !important;
+}
+
+body.role-student .modal-card p,
+body.role-student .modal-card div {
+  color: #172B4D;
+}
+
