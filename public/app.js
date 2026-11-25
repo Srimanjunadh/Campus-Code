@@ -10651,12 +10651,12 @@ async function renderStudentOverview() {
 
       <!-- UNIVERSITY LABORATORIES SHOWCASE (SECTION 2.3) -->
       <section style="margin-bottom:28px">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px">
           <div>
-            <h2 style="font:800 20px 'Manrope',sans-serif;margin:0 0 4px;color:var(--ink)">Assigned University Laboratories</h2>
+            <h2 style="font-family:var(--serif);font-weight:700;font-size:20px;margin:0 0 4px;color:var(--ink)">Assigned University Laboratories</h2>
             <p style="margin:0;font-size:13px;color:var(--muted)">Official laboratory subjects assigned to your class and section by faculty incharge.</p>
           </div>
-          <button class="text-link" id="view-all-labs-link" style="font-weight:700">View All Labs (${labs.length}) →</button>
+          <button class="view-all-btn" id="view-all-labs-link">View All Labs (${labs.length}) →</button>
         </div>
 
         <div class="lab-grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">
@@ -10692,48 +10692,51 @@ async function renderStudentOverview() {
       <!-- TWO-COLUMN WORKSPACE: ASSESSMENTS & ACTIVITY ANALYTICS -->
       <div class="grid-main">
         <div>
-          <!-- ACTIVE ASSESSMENTS & EXAMS -->
+          <!-- ACTIVE ASSESSMENTS & PRACTICE -->
           <article class="panel">
             <div class="panel-head">
-              <div class="panel-title">Active Assessments & Practical Exams</div>
-              <button class="text-link" id="goto-all-asms">View All (${assessments.length}) →</button>
+              <div class="panel-title">Active Assessments & Practice</div>
+              <button class="view-all-btn" id="goto-all-asms">View All (${assessments.length}) →</button>
             </div>
             ${assessments.length > 0 ? assessments.slice(0, 3).map(a => `
-              <div class="task" style="padding:14px 0">
-                <div class="task-icon" style="background:#eaf4f2;color:var(--teal-primary)">${a.kind === 'EXAMINATION' ? '⏱' : '📝'}</div>
-                <div style="flex:1">
+              <div class="task">
+                <div class="task-icon">${a.kind === 'EXAMINATION' ? '⏱' : '📝'}</div>
+                <div class="task-main">
                   <div style="display:flex;align-items:center;gap:8px">
                     <strong style="color:var(--ink)">${esc(a.title)}</strong>
-                    <span class="pill ${a.kind === 'EXAMINATION' ? 'orange' : 'blue'}">${esc(a.kind)}</span>
+                    <span class="pill ${a.kind === 'EXAMINATION' ? 'orange' : 'blue'}" style="font-size:10.5px">${esc(a.kind)}</span>
                   </div>
-                  <small style="color:var(--muted)">Duration: <strong>${a.durationMinutes || 60} mins</strong> · Closes: ${new Date(a.endsAt).toLocaleDateString()}</small>
+                  <div class="task-meta">Duration: <strong>${a.durationMinutes || 60} mins</strong> · Closes: ${new Date(a.endsAt).toLocaleDateString()}</div>
                 </div>
-                <button class="btn btn-sm start-direct-exam-btn" data-id="${esc(a.id)}" style="font-size:12px">
+                <button class="btn btn-sm start-direct-exam-btn" data-id="${esc(a.id)}" style="font-size:12px;white-space:nowrap;padding:6px 14px">
                   ${a.kind === 'EXAMINATION' ? 'Start Exam' : 'Start Assignment'}
                 </button>
               </div>
             `).join('') : `
-              <div class="empty">No pending assessments. All current modules submitted.</div>
+              <div class="empty" style="padding:20px;text-align:center;color:var(--muted)">No pending assessments. All current modules submitted.</div>
             `}
           </article>
 
-          <!-- RECENT CODE SUBMISSIONS -->
-          <article class="panel" style="margin-top:20px">
+          <!-- RECENT CODE SUBMISSIONS & EVALUATION -->
+          <article class="panel">
             <div class="panel-head">
               <div class="panel-title">Recent Submissions & Automated Evaluation</div>
-              <span class="pill green">Verifiable Audit</span>
+              <div style="display:flex;align-items:center;gap:10px">
+                <span class="pill green" style="font-size:11px;font-weight:600">Verifiable Audit</span>
+                <button class="view-all-btn" id="goto-all-subs">View All (${submissions.length}) →</button>
+              </div>
             </div>
             ${submissions.slice(0, 3).map(s => `
-              <div class="task" style="padding:12px 0">
-                <div class="task-icon" style="background:#f1f5f9;color:#0284c7">💻</div>
-                <div style="flex:1">
+              <div class="task">
+                <div class="task-icon">💻</div>
+                <div class="task-main">
                   <div style="display:flex;align-items:center;gap:8px">
                     <strong style="color:var(--ink)">${esc(s.assessmentTitle || 'Programming Experiment')}</strong>
-                    <span class="pill blue">${esc(s.language || 'Python')}</span>
+                    <span class="pill blue" style="font-size:10.5px">${esc(s.language || 'Python')}</span>
                   </div>
-                  <small style="color:var(--muted)">Pass Rate: <strong>${s.passCount || 7}/${s.totalCount || 7} Tests Passed</strong> · Score: ${s.score || 10}/10</small>
+                  <div class="task-meta">Pass Rate: <strong>${s.passCount || 7}/${s.totalCount || 7} Tests Passed</strong> · Score: <strong>${s.score || 10}/10</strong></div>
                 </div>
-                <span class="pill green">EVALUATED</span>
+                <span class="pill green" style="font-size:11px;font-weight:700">EVALUATED</span>
               </div>
             `).join('')}
           </article>
@@ -10744,35 +10747,59 @@ async function renderStudentOverview() {
           <article class="panel">
             <div class="panel-head">
               <div class="panel-title">Weekly Coding Activity</div>
-              <span class="pill green">This Week</span>
+              <span class="pill green" style="font-size:11px;font-weight:600">This Week</span>
             </div>
-            <div class="chart" style="height:160px">
-              ${[55, 82, 64, 95, 78, 92, 60].map((h, i) => `
-                <div class="bar-group">
-                  <i class="bar" style="height:${h * 0.72}%;background:#93c5fd"></i>
-                  <i class="bar dark" style="height:${h}%;background:var(--teal-primary)"></i>
-                  <span class="bar-label">${['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][i]}</span>
+            <div class="chart">
+              ${[
+                { day: 'Mon', ide: 55, tests: 40 },
+                { day: 'Tue', ide: 82, tests: 60 },
+                { day: 'Wed', ide: 64, tests: 48 },
+                { day: 'Thu', ide: 95, tests: 70 },
+                { day: 'Fri', ide: 78, tests: 58 },
+                { day: 'Sat', ide: 92, tests: 68 },
+                { day: 'Sun', ide: 60, tests: 44 }
+              ].map(d => `
+                <div class="bar-group" title="${d.day}: ${Math.round(d.ide / 10)} hrs IDE, ${d.tests} test runs">
+                  <i class="bar" style="height:${Math.round(d.tests * 0.85)}%;background:#93c5fd"></i>
+                  <i class="bar dark" style="height:${Math.round(d.ide * 0.85)}%;background:#155EEF"></i>
+                  <span class="bar-label">${d.day}</span>
                 </div>
               `).join('')}
             </div>
-            <div class="chart-legend" style="margin-top:14px">
-              <span><i class="legend-dot" style="background:var(--teal-primary)"></i> Active IDE Coding (hrs)</span>
+            <div class="chart-legend">
+              <span><i class="legend-dot" style="background:#155EEF"></i> Active IDE Coding (hrs)</span>
               <span><i class="legend-dot" style="background:#93c5fd"></i> Automated Test Runs</span>
             </div>
           </article>
 
           <!-- ACCREDITED CREDENTIALS CARD -->
-          <article class="panel" style="margin-top:20px">
+          <article class="panel">
             <div class="panel-head">
               <div class="panel-title">Accredited Credentials</div>
-              <button class="text-link" id="goto-student-certs">View All →</button>
+              <button class="view-all-btn" id="goto-student-certs">View All →</button>
             </div>
-            <div style="padding:14px;background:#f8fafc;border-radius:12px;border:1px solid #e2e8f0;display:flex;justify-content:space-between;align-items:center">
-              <div>
-                <strong style="font-size:13px;color:var(--ink)">Programming Fundamentals (Python)</strong>
-                <div style="font-size:11px;color:var(--muted);margin-top:2px">ID: CERT-CC-2026-PY042 · Grade: Distinction (94%)</div>
+            <div style="display:flex;flex-direction:column;gap:10px">
+              <div style="padding:12px 14px;background:#f8fafc;border-radius:10px;border:1px solid #e2e8f0;display:flex;justify-content:space-between;align-items:center">
+                <div style="min-width:0;flex:1;margin-right:12px">
+                  <div style="display:flex;align-items:center;gap:6px">
+                    <strong style="font-size:13px;color:var(--ink)">Programming Fundamentals (Python)</strong>
+                    <span class="pill green" style="font-size:10px;padding:2px 6px">Verified</span>
+                  </div>
+                  <div style="font-size:11.5px;color:var(--muted);margin-top:2px">ID: CERT-CC-2026-PY042 · Grade: Distinction (94%)</div>
+                </div>
+                <button class="btn btn-sm btn-light" id="quick-download-cert" style="white-space:nowrap;font-size:11.5px;padding:5px 10px">📄 Download</button>
               </div>
-              <button class="btn btn-sm btn-light" id="quick-download-cert">📄 Download</button>
+
+              <div style="padding:12px 14px;background:#f8fafc;border-radius:10px;border:1px solid #e2e8f0;display:flex;justify-content:space-between;align-items:center">
+                <div style="min-width:0;flex:1;margin-right:12px">
+                  <div style="display:flex;align-items:center;gap:6px">
+                    <strong style="font-size:13px;color:var(--ink)">Data Structures & Algorithms</strong>
+                    <span class="pill blue" style="font-size:10px;padding:2px 6px">In Progress</span>
+                  </div>
+                  <div style="font-size:11.5px;color:var(--muted);margin-top:2px">Module Completion: 88% · Projected Grade: A+</div>
+                </div>
+                <button class="view-all-btn" id="quick-track-cert" style="white-space:nowrap;font-size:11.5px;padding:5px 10px">Track →</button>
+              </div>
             </div>
           </article>
         </div>
@@ -10785,7 +10812,9 @@ async function renderStudentOverview() {
     $('#hero-goto-asms').onclick = () => { state.view = 'Assignments'; shell(); };
     $('#view-all-labs-link').onclick = () => { state.view = 'University Lab'; shell(); };
     $('#goto-all-asms').onclick = () => { state.view = 'Assignments'; shell(); };
+    if ($('#goto-all-subs')) $('#goto-all-subs').onclick = () => { state.view = 'Results'; shell(); };
     $('#goto-student-certs').onclick = () => { state.view = 'Certificates'; shell(); };
+    if ($('#quick-track-cert')) $('#quick-track-cert').onclick = () => { state.view = 'Certificates'; shell(); };
 
     $$('.open-lab-ide-btn').forEach(b => {
       b.onclick = () => renderCompilerWorkspace({ mode: 'PRACTICE', labId: b.dataset.lab });

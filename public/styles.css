@@ -4578,6 +4578,8 @@ body.role-student .layout,
 
 .role-student .panel-head {
   border-bottom: 1px solid #E2E8F0 !important;
+  padding-bottom: 14px !important;
+  margin-bottom: 18px !important;
 }
 
 .role-student .stat-head {
@@ -5087,5 +5089,231 @@ body.role-student .modal-card h4 {
 body.role-student .modal-card p,
 body.role-student .modal-card div {
   color: #172B4D;
+}
+
+/* ==========================================================================
+   17. TWO-COLUMN WORKSPACE GRID & SECTION ALIGNMENT (ZERO GAP / BALANCED)
+   ========================================================================== */
+.grid-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  gap: 20px;
+  align-items: stretch;
+  margin-bottom: 28px;
+}
+
+.grid-main > div {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.grid-main .panel {
+  margin-bottom: 0 !important;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.role-student .panel {
+  background: #FFFFFF !important;
+  border: 1px solid #E2E8F0 !important;
+  border-radius: 14px !important;
+  padding: 20px !important;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04) !important;
+}
+
+@media (max-width: 1024px) {
+  .grid-main {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ==========================================================================
+   18. WEEKLY CODING ACTIVITY BAR CHART
+   ========================================================================== */
+.chart {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  height: 185px;
+  padding: 16px 14px 28px 14px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  gap: 8px;
+  position: relative;
+  box-sizing: border-box;
+}
+
+.bar-group {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 5px;
+  flex: 1;
+  height: 100%;
+  position: relative;
+  padding-bottom: 4px;
+}
+
+.bar {
+  display: block;
+  width: 12px;
+  min-width: 8px;
+  border-radius: 4px 4px 0 0;
+  background: #93c5fd;
+  transition: all 0.25s ease;
+  position: relative;
+}
+
+.bar.dark,
+.role-student .bar.dark {
+  background: #155EEF !important;
+}
+
+.bar-group:hover .bar {
+  filter: brightness(1.1);
+  transform: scaleY(1.03);
+  transform-origin: bottom;
+}
+
+.bar-label {
+  position: absolute;
+  bottom: -22px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #64748b;
+  font-family: var(--sans);
+  white-space: nowrap;
+}
+
+.chart-legend {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 24px;
+  margin-top: 16px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #64748b;
+  font-family: var(--sans);
+}
+
+.legend-dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  margin-right: 6px;
+  vertical-align: middle;
+}
+
+/* ==========================================================================
+   19. MATCHED ENTERPRISE "VIEW ALL" BUTTONS & ACTIONS
+   ========================================================================== */
+.view-all-btn,
+.panel-view-all,
+button.text-link,
+.role-student button.text-link,
+.role-student .view-all-btn {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 6px !important;
+  background: #FFFFFF !important;
+  border: 1px solid #E2E8F0 !important;
+  border-radius: 8px !important;
+  padding: 6px 14px !important;
+  font-family: var(--sans) !important;
+  font-size: 12px !important;
+  font-weight: 600 !important;
+  color: #155EEF !important;
+  cursor: pointer !important;
+  transition: all 0.18s cubic-bezier(0.16, 1, 0.3, 1) !important;
+  white-space: nowrap !important;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.05) !important;
+  text-decoration: none !important;
+  outline: none !important;
+  line-height: 1.3 !important;
+}
+
+.view-all-btn:hover,
+.panel-view-all:hover,
+button.text-link:hover,
+.role-student button.text-link:hover,
+.role-student .view-all-btn:hover {
+  background: #F0F5FF !important;
+  border-color: #B2CCFF !important;
+  color: #104BB8 !important;
+  transform: translateY(-1px) !important;
+  box-shadow: 0 3px 6px rgba(21, 94, 239, 0.1) !important;
+}
+
+.view-all-btn:active,
+button.text-link:active,
+.role-student button.text-link:active {
+  transform: translateY(0) !important;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.05) !important;
+}
+
+/* ==========================================================================
+   20. HORIZONTALLY ALIGNED TASK ROWS (NO STACKING / NO DEAD SPACE)
+   ========================================================================== */
+.task,
+.role-student .task {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 14px !important;
+  padding: 12px 0 !important;
+  border-bottom: 1px solid #E2E8F0 !important;
+}
+
+.task:last-child,
+.role-student .task:last-child {
+  border-bottom: none !important;
+  padding-bottom: 0 !important;
+}
+
+.task-icon,
+.role-student .task-icon {
+  width: 38px !important;
+  height: 38px !important;
+  min-width: 38px !important;
+  border-radius: 10px !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  font-size: 16px !important;
+  flex-shrink: 0 !important;
+  background: #EFF4FF !important;
+  color: #155EEF !important;
+}
+
+.task-main {
+  flex: 1 !important;
+  min-width: 0 !important;
+}
+
+.task-main strong {
+  display: block !important;
+  color: #172B4D !important;
+  font-size: 13.5px !important;
+  font-weight: 600 !important;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+}
+
+.task-meta {
+  display: flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  font-size: 12px !important;
+  color: #64748B !important;
+  margin-top: 3px !important;
 }
 
