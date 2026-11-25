@@ -13240,7 +13240,7 @@ async function renderStudentAssessments(kindFilter) {
                 <td><span class="pill green">Open for Submission</span></td>
                 <td>
                   <button class="btn btn-sm ${a.kind === 'EXAMINATION' ? '' : 'btn-light'} start-asm-btn" data-id="${esc(a.id)}">
-                    ${a.kind === 'EXAMINATION' ? 'Start Examination ⏱' : 'Open in Playground ▶'}
+                    ${a.kind === 'EXAMINATION' ? 'Start Examination ⏱' : 'Open'}
                   </button>
                 </td>
               </tr>
