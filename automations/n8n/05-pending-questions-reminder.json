@@ -1,0 +1,163 @@
+{
+  "name": "Campus Code - Pending question approvals reminder",
+  "nodes": [
+    {
+      "id": "cc-1",
+      "name": "Weekdays at 9 AM",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * 1-5"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cc-2",
+      "name": "Sign in to Campus Code",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CAMPUS_BASE_URL }}/api/auth/login",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ email: $env.CAMPUS_AUTOMATION_EMAIL, password: $env.CAMPUS_AUTOMATION_PASSWORD }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "cc-3",
+      "name": "Get questions",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "url": "={{ $env.CAMPUS_BASE_URL }}/api/questions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Sign in to Campus Code').item.json.token }}"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "cc-4",
+      "name": "Count questions waiting for approval",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const qs = $input.first().json.questions || [];\nconst pending = qs.filter(q => q.status === 'PENDING_APPROVAL' || ['DRAFT', 'PENDING', 'PENDING_APPROVAL'].includes(q.approvalStatus));\nif (!pending.length) return [];\nconst byTopic = {};\nfor (const q of pending) { const k = q.topic || 'General'; byTopic[k] = (byTopic[k] || 0) + 1; }\nconst lines = Object.entries(byTopic).map(([t, n]) => `- ${t}: ${n}`).join('\\n');\nreturn [{ json: { count: pending.length, lines } }];"
+      }
+    },
+    {
+      "id": "cc-5",
+      "name": "Remind faculty",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "fromEmail": "={{ $env.ALERT_FROM_EMAIL }}",
+        "toEmail": "={{ $env.ALERT_EMAIL }}",
+        "subject": "={{ $json.count }} Campus Code questions are waiting for approval",
+        "emailFormat": "text",
+        "text": "=These AI-drafted questions need a faculty review before students can see them:\n\n{{ $json.lines }}\n\nReview them under Faculty > Question bank: {{ $env.CAMPUS_BASE_URL }}",
+        "options": {}
+      },
+      "credentials": {
+        "smtp": {
+          "id": "",
+          "name": "Campus Code SMTP"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Weekdays at 9 AM": {
+      "main": [
+        [
+          {
+            "node": "Sign in to Campus Code",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign in to Campus Code": {
+      "main": [
+        [
+          {
+            "node": "Get questions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get questions": {
+      "main": [
+        [
+          {
+            "node": "Count questions waiting for approval",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Count questions waiting for approval": {
+      "main": [
+        [
+          {
+            "node": "Remind faculty",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Kolkata",
+    "errorWorkflow": ""
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": [
+    {
+      "name": "campus-code"
+    }
+  ]
+}

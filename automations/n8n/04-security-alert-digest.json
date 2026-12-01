@@ -1,0 +1,161 @@
+{
+  "name": "Campus Code - Security alert digest",
+  "nodes": [
+    {
+      "id": "cc-1",
+      "name": "Every hour",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cc-2",
+      "name": "Sign in to Campus Code",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CAMPUS_BASE_URL }}/api/auth/login",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ email: $env.CAMPUS_AUTOMATION_EMAIL, password: $env.CAMPUS_AUTOMATION_PASSWORD }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "cc-3",
+      "name": "Get audit logs",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "url": "={{ $env.CAMPUS_BASE_URL }}/api/audit-logs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Sign in to Campus Code').item.json.token }}"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "cc-4",
+      "name": "Keep last hour's security events",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const since = Date.now() - 60 * 60 * 1000;\nconst logs = $input.first().json.logs || [];\nconst events = logs.filter(l => {\n  const t = Date.parse(l.timestamp);\n  const risky = l.eventType || ['BLOCKED', 'FAILURE'].includes(l.status) || l.entityType === 'SECURITY';\n  return t >= since && risky;\n});\nif (!events.length) return [];\nconst lines = events.slice(0, 25).map(e => `- ${e.timestamp.slice(11, 16)} ${e.eventType || e.action}: ${e.studentName || e.actor || 'unknown'} ${e.details ? '(' + String(e.details).slice(0, 80) + ')' : ''}`);\nreturn [{ json: { count: events.length, summary: lines.join('\\n') } }];"
+      }
+    },
+    {
+      "id": "cc-5",
+      "name": "Send digest to admins",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "=<b>Campus Code security events (last hour): {{ $json.count }}</b>\n{{ $json.summary }}",
+        "additionalFields": {
+          "parse_mode": "HTML"
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": "Campus Code Telegram bot"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every hour": {
+      "main": [
+        [
+          {
+            "node": "Sign in to Campus Code",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign in to Campus Code": {
+      "main": [
+        [
+          {
+            "node": "Get audit logs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get audit logs": {
+      "main": [
+        [
+          {
+            "node": "Keep last hour's security events",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Keep last hour's security events": {
+      "main": [
+        [
+          {
+            "node": "Send digest to admins",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Kolkata",
+    "errorWorkflow": ""
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": [
+    {
+      "name": "campus-code"
+    }
+  ]
+}
