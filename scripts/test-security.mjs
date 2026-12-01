@@ -32,7 +32,7 @@ const login = (base, email, password) => call(base, '/api/auth/login', { method:
 
 after(() => servers.forEach(p => p.kill()));
 
-const SECURE = { NODE_ENV: 'development', JWT_SECRET: 'test-secret-for-security-suite-0123456789', ALLOW_DEMO_LOGIN: 'false', ALLOW_LOCAL_CODE_EXECUTION: 'false' };
+const SECURE = { DATABASE_URL: '', NODE_ENV: 'development', JWT_SECRET: 'test-secret-for-security-suite-0123456789', ALLOW_DEMO_LOGIN: 'false', ALLOW_LOCAL_CODE_EXECUTION: 'false' };
 const DEMO = { ...SECURE, ALLOW_DEMO_LOGIN: 'true' };
 
 test('shared demo passwords are rejected by default', async () => {

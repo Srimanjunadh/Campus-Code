@@ -9,6 +9,7 @@ import { randomBytes } from 'node:crypto';
 import pg from 'pg';
 import { SignJWT, jwtVerify } from 'jose';
 import bcrypt from 'bcryptjs';
+import { createStateStore } from './lib/state-store.mjs';
 
 const { Pool } = pg;
 const connectionString = process.env.DATABASE_URL;
@@ -6517,7 +6518,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         fullName: s.fullName || s.name,
         rollNumber: s.rollNumber || 'N/A',
         email: s.email,
-        password: s.password || null,
+        password: s.password || 'Set by student (use Reset to issue a new one)',
         className: cls ? cls.name : (s.className || 'CS Section A'),
         department: 'Computer Science & Engineering',
         active: Boolean(s.active),
@@ -7141,7 +7142,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         className: cls ? cls.name : (s.className || 'CS Section A'),
         section: sec,
         email: s.email,
-        password: s.password || null,
+        password: s.password || 'Set by student (use Reset to issue a new one)',
         practiceCompletionPct: s.progressPct ?? (60 + (idx * 8) % 35),
         labsCompleted: s.labsCompleted ?? Math.round(((s.progressPct || 65) / 100) * 16),
         totalLabs: s.totalLabs || 16,
@@ -7494,7 +7495,9 @@ const server = http.createServer(async (req, res) => {
         }
       }
       req.params = routeParams || {};
-      return await routeHandler(req, res, { params: routeParams || {}, query: parsedUrl.searchParams });
+      const result = await routeHandler(req, res, { params: routeParams || {}, query: parsedUrl.searchParams });
+      if (req.method !== 'GET') stateStore.scheduleSave();
+      return result;
     }
 
     // Static Asset Serving
@@ -7522,8 +7525,15 @@ const server = http.createServer(async (req, res) => {
 const PORT = Number(process.env.PORT) || 3101;
 const HOST = process.env.HOST || '0.0.0.0';
 
+const stateStore = createStateStore(pool, dbStore);
+const persisted = await stateStore.init();
+setInterval(() => stateStore.scheduleSave(), 60_000).unref();
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, async () => { await stateStore.flush(); process.exit(0); });
+}
+
 server.listen(PORT, HOST, () => {
   console.log(`🚀 CodeLab Campus Server running on http://${HOST}:${PORT}`);
   console.log(`✨ Environment: ${process.env.NODE_ENV || 'development'}`);
-  console.log(`🔐 Database: ${pool ? 'Connected to PostgreSQL' : 'Standalone In-Memory Relational Engine'}`);
+  console.log(`🔐 Database: ${persisted ? 'PostgreSQL (data is saved)' : 'NOT connected - data is in memory only and is lost on restart'}`);
 });

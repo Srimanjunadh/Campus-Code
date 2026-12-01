@@ -9,6 +9,7 @@
     "db:migrate": "node scripts/apply-schema.mjs",
     "db:seed": "node scripts/seed.mjs",
     "test:security": "node --test --test-concurrency=1 scripts/test-security.mjs",
+    "test:state": "node --test scripts/test-state-store.mjs",
     "build": "esbuild ./public/app.js --bundle --platform=browser --format=esm --target=es2022 --outfile=./public/app.bundle.js"
   },
   "dependencies": {
