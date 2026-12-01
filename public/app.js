@@ -409,7 +409,7 @@ async function login(error = '', mode = 'signin') {
 
             <div class="field">
               <label for="reg-pwd">Choose Password</label>
-              <input id="reg-pwd" name="password" type="password" placeholder="At least 4 characters" required minlength="4">
+              <input id="reg-pwd" name="password" type="password" placeholder="At least 8 characters" required minlength="8">
             </div>
 
             <button class="btn" type="submit" style="width:100%;padding:12px;margin-top:12px">Register Student Account &amp; Start Coding</button>
@@ -2397,7 +2397,7 @@ function bindUserRowActions() {
     btn.onclick = async () => {
       try {
         const res = await request('/api/users/reset-password', { method: 'POST', body: JSON.stringify({ userId: btn.dataset.id }) });
-        toast(res.message);
+        alert(res.message);
       } catch (err) {
         toast(err.message, 'error');
       }

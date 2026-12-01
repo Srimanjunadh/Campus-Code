@@ -5,6 +5,7 @@ import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import pg from 'pg';
 import { SignJWT, jwtVerify } from 'jose';
 import bcrypt from 'bcryptjs';
@@ -25,7 +26,35 @@ const mime = {
   '.jpg': 'image/jpeg'
 };
 
-const JWT_SECRET = new TextEncoder().encode(process.env.JWT_SECRET || 'codelab-campus-secure-jwt-secret-key-32-chars-min');
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+if (!process.env.JWT_SECRET && IS_PRODUCTION) {
+  console.error('JWT_SECRET must be set in production. Refusing to start.');
+  process.exit(1);
+}
+if (!process.env.JWT_SECRET) {
+  console.warn('JWT_SECRET is not set: using a random per-process secret (sessions end on restart).');
+}
+const JWT_SECRET = new TextEncoder().encode(process.env.JWT_SECRET || randomBytes(32).toString('hex'));
+
+// Shared demo passwords ('1122', 'CampusCode2026!') only work when explicitly enabled outside production.
+const DEMO_LOGIN_ENABLED = process.env.ALLOW_DEMO_LOGIN === 'true' && !IS_PRODUCTION;
+const isDemoPassword = (pw) => DEMO_LOGIN_ENABLED && (pw === '1122' || pw === 'CampusCode2026!');
+
+// Running student code directly on this host is unsafe; only allowed when explicitly enabled outside production.
+const LOCAL_EXEC_ENABLED = process.env.ALLOW_LOCAL_CODE_EXECUTION === 'true' && !IS_PRODUCTION;
+
+// Minimal fixed-window rate limiter (per key, in memory).
+const rateBuckets = new Map();
+function rateLimited(key, limit, windowMs) {
+  const now = Date.now();
+  const bucket = rateBuckets.get(key);
+  if (!bucket || now - bucket.start > windowMs) {
+    rateBuckets.set(key, { start: now, count: 1 });
+    return false;
+  }
+  bucket.count += 1;
+  return bucket.count > limit;
+}
 
 // Shared password hash for demo accounts ('1122')
 const DEMO_PASSWORD_HASH = '$2a$10$wT0l/eW6b2yQOaW/Zg2mQODVwYVv6O0hI8/XpP7/45rY3s4m2G5Q.';
@@ -1805,8 +1834,22 @@ async function requireSuperAdmin(req, res) {
   return user;
 }
 
-// Local secure code execution runner for Python
-function runLocalPython(code, stdin = '') {
+// Python runner used by grading and probes. Runs on this host only when
+// ALLOW_LOCAL_CODE_EXECUTION=true (development); otherwise it goes to the Judge0 sandbox.
+async function runLocalPython(code, stdin = '') {
+  if (LOCAL_EXEC_ENABLED) return runPythonOnHost(code, stdin);
+  const result = await runJudge0('python', code, stdin, Date.now());
+  const failed = result.statusId !== 3;
+  return {
+    stdout: (result.stdout || '').trim(),
+    stderr: (result.stderr || '').trim(),
+    exception: failed ? (result.compile_output || result.status || 'Execution failed') : '',
+    executionTime: result.executionTime
+  };
+}
+
+// UNSAFE: executes untrusted code directly on the server host with no isolation.
+function runPythonOnHost(code, stdin = '') {
   return new Promise(resolve => {
     const start = Date.now();
     const proc = spawn('python', ['-c', code], { timeout: 8000, maxBuffer: 1024 * 512 });
@@ -1846,10 +1889,10 @@ async function executeMultiLanguage(language, code, stdin = '') {
   const langLower = (language || 'python').toLowerCase();
   const start = Date.now();
 
-  // Fast Native Local Runner for Python
-  if (langLower.includes('python')) {
+  // Fast Native Local Runner for Python (development only, see LOCAL_EXEC_ENABLED)
+  if (LOCAL_EXEC_ENABLED && langLower.includes('python')) {
     try {
-      const localRes = await runLocalPython(code, stdin);
+      const localRes = await runPythonOnHost(code, stdin);
       return {
         stdout: localRes.stdout || '',
         stderr: localRes.stderr || '',
@@ -1864,6 +1907,10 @@ async function executeMultiLanguage(language, code, stdin = '') {
     }
   }
 
+  return runJudge0(langLower, code, stdin, start);
+}
+
+async function runJudge0(langLower, code, stdin, start) {
   // Judge0 Community Edition Language IDs
   const langMap = {
     'c': 50,       // C (GCC 9.2.0)
@@ -2423,8 +2470,11 @@ const routes = {
     const cleanEmail = email.toLowerCase().trim();
     const strPassword = String(password).trim();
 
-    if (strPassword.length < 4) {
-      return json(res, 400, { error: 'Password must be at least 4 characters long.' });
+    if (strPassword.length < 8) {
+      return json(res, 400, { error: 'Password must be at least 8 characters long.' });
+    }
+    if (rateLimited(`register:${req.socket.remoteAddress}`, 5, 60 * 60_000)) {
+      return json(res, 429, { error: 'Too many registrations from this network. Please try again later.' });
     }
 
     const targetTenantId = tenantId || 'ten-1';
@@ -2519,6 +2569,10 @@ const routes = {
     const cleanInput = String(email).toLowerCase().trim();
     const strPassword = String(password);
 
+    if (rateLimited(`login:${req.socket.remoteAddress}`, 10, 60_000) || rateLimited(`login-id:${cleanInput}`, 10, 15 * 60_000)) {
+      return json(res, 429, { error: 'Too many sign-in attempts. Please wait a few minutes and try again.' });
+    }
+
     // 1. Check in-memory users & demo accounts first (by email or rollNumber)
     const u = dbStore.users.find(x => 
       x.active && (
@@ -2527,9 +2581,8 @@ const routes = {
       )
     );
     if (u) {
-      const valid = 
-        strPassword === '1122' ||
-        strPassword === 'CampusCode2026!' ||
+      const valid =
+        isDemoPassword(strPassword) ||
         (u.password && strPassword === u.password) ||
         (u.passwordHash && await bcrypt.compare(strPassword, u.passwordHash).catch(() => false));
 
@@ -2594,9 +2647,7 @@ const routes = {
         const user = result.rows[0];
         if (user) {
           let valid = false;
-          if (strPassword === '1122') {
-            valid = true;
-          } else if (user.password_hash) {
+          if (user.password_hash) {
             valid = await bcrypt.compare(strPassword, user.password_hash);
           }
           if (valid) {
@@ -2634,7 +2685,7 @@ const routes = {
       details: 'Failed sign-in attempt with invalid credentials.',
       status: 'FAILURE'
     });
-    return json(res, 401, { error: 'Invalid email or password. (Demo password: 1122)' });
+    return json(res, 401, { error: 'Invalid email or password.' });
   },
 
   'GET /api/auth/me': async (req, res) => {
@@ -3892,6 +3943,11 @@ const routes = {
     const target = dbStore.users.find(u => u.id === userId);
     if (!target) return json(res, 404, { error: 'User not found.' });
 
+    // One-off random temporary password, shown once to the admin who reset it.
+    const temporaryPassword = randomBytes(9).toString('base64url');
+    target.password = temporaryPassword;
+    delete target.passwordHash;
+
     recordAuditLog({
       actorId: user.id,
       actorEmail: user.email,
@@ -3902,7 +3958,7 @@ const routes = {
       details: `Password reset instructions generated for ${target.email}.`
     });
 
-    return json(res, 200, { success: true, message: `Password reset dispatched for ${target.email}. Default password reset to 1122.` });
+    return json(res, 200, { success: true, temporaryPassword, message: `Password reset for ${target.email}. Temporary password: ${temporaryPassword} (shown once).` });
   },
 
   // =========================================================================
@@ -6454,14 +6510,14 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const maxStudents = targetTenant ? (targetTenant.maxStudents || 1000) : 1000;
     const allTenantStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && u.active);
 
-    const students = dbStore.users.filter(u => u.role === 'STUDENT').map(s => {
+    const students = dbStore.users.filter(u => u.role === 'STUDENT' && (user.role === 'SUPER_ADMIN' || u.tenantId === targetTenantId)).map(s => {
       const cls = dbStore.classes.find(c => c.id === s.classId);
       return {
         id: s.id,
         fullName: s.fullName || s.name,
         rollNumber: s.rollNumber || 'N/A',
         email: s.email,
-        password: s.password || 'CampusCode2026!',
+        password: s.password || null,
         className: cls ? cls.name : (s.className || 'CS Section A'),
         department: 'Computer Science & Engineering',
         active: Boolean(s.active),
@@ -7085,7 +7141,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         className: cls ? cls.name : (s.className || 'CS Section A'),
         section: sec,
         email: s.email,
-        password: s.password || 'CampusCode2026!',
+        password: s.password || null,
         practiceCompletionPct: s.progressPct ?? (60 + (idx * 8) % 35),
         labsCompleted: s.labsCompleted ?? Math.round(((s.progressPct || 65) / 100) * 16),
         totalLabs: s.totalLabs || 16,
@@ -7430,6 +7486,13 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (routeHandler) {
+      // Code execution and AI calls are expensive: cap them per session (or per IP when signed out).
+      if (req.method === 'POST' && /^\/api\/(execute|compiler\/|ai\/|submissions\/evaluate|assessments\/submit)/.test(pathname)) {
+        const caller = req.headers.authorization || req.socket.remoteAddress;
+        if (rateLimited(`costly:${caller}`, 30, 60_000)) {
+          return json(res, 429, { error: 'Too many requests. Please wait a minute and try again.' });
+        }
+      }
       req.params = routeParams || {};
       return await routeHandler(req, res, { params: routeParams || {}, query: parsedUrl.searchParams });
     }
@@ -7452,7 +7515,7 @@ const server = http.createServer(async (req, res) => {
     }
   } catch (err) {
     console.error('Server unhandled error:', err);
-    json(res, 500, { error: 'Internal server error: ' + err.message });
+    json(res, 500, { error: 'Internal server error.' });
   }
 });
 
