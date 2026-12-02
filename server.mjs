@@ -36,6 +36,12 @@ import {
   studentWeek, composeMessage, planRun, recordDelivery, needingAttention, maskContact,
   LINK_STATES, CHANNELS as GUARDIAN_CHANNELS, LANGUAGES as GUARDIAN_LANGUAGES
 } from './lib/guardians.mjs';
+import {
+  readCode as readVivaCode, questionsFor as vivaQuestionsFor, readAnswer as readVivaAnswer,
+  summarise as summariseViva, confirmOutcome as confirmVivaOutcome,
+  LANGUAGES as VIVA_LANGUAGES, OUTCOMES as VIVA_OUTCOMES, QUESTION_COUNT as VIVA_QUESTION_COUNT,
+  DISCLAIMER as VIVA_DISCLAIMER
+} from './lib/viva.mjs';
 import { generateKeyPair, exportJWK, importPKCS8, createRemoteJWKSet, calculateJwkThumbprint } from 'jose';
 import QRCode from 'qrcode';
 
@@ -1774,7 +1780,8 @@ const dbStore = {
   // Parents and guardians who have agreed to hear how their son or daughter is getting on.
   guardianLinks: [],
   // Every message sent to a guardian, word for word, so the student it is about can read it.
-  guardianMessages: []
+  guardianMessages: [],
+  vivas: []
 };
 
 // ===========================================================================
@@ -3115,6 +3122,206 @@ const routes = {
   },
 
   // Adding a guardian. Invited, not active: nothing is sent until they confirm.
+  // =========================================================================
+  // The spoken viva — a short conversation about code the student actually wrote
+  //
+  // lib/viva.mjs holds the rules, and the most important one is what this is not allowed to
+  // do. It asks questions, it records answers, and it reports what it noticed. It never
+  // decides anything. Every result is provisional until a named lecturer confirms it, and
+  // the reason is simple: a nervous student and a student who did not write the code sound
+  // identical in a transcript, and getting that wrong accuses someone of cheating.
+  //
+  // Speech happens in the browser, where the microphone is. The server sees text.
+  // =========================================================================
+
+  // Start a viva on one submission. Faculty start these; a student may also start one on
+  // their own work, because practising it before the real thing is the whole point.
+  'POST /api/viva/start': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const body = await readBody(req);
+    const submission = dbStore.submissions.find(x => x.id === body.submissionId);
+    if (!submission) return json(res, 404, { error: 'That submission could not be found.' });
+
+    const student = dbStore.users.find(u => u.id === submission.userId);
+    if (!mayActForStudent(user, student)) {
+      return json(res, 403, { error: 'You can only hold a viva on your own students\' work.' });
+    }
+
+    // Everything else in this file calls it sourceCode.
+    const sourceCode = submission.sourceCode || submission.code || '';
+    if (sourceCode.trim().length < 20) {
+      return json(res, 422, {
+        error: 'There is not enough code in this submission to hold a viva about it. ' +
+          'A viva has to be about something the student actually wrote.'
+      });
+    }
+
+    const question = dbStore.questions.find(q => q.id === submission.questionId) || null;
+    const language = VIVA_LANGUAGES[body.language] ? body.language : (student.vivaLanguage || 'en');
+    const plan = vivaQuestionsFor(
+      { code: sourceCode, language: submission.language },
+      question,
+      { language, seed: submission.id }
+    );
+
+    const viva = {
+      id: 'viva-' + randomBytes(6).toString('hex'),
+      submissionId: submission.id,
+      studentId: student.id,
+      tenantId: student.tenantId,
+      departmentId: student.departmentId,
+      questionId: submission.questionId,
+      language: plan.language,
+      speechLanguage: plan.speechLanguage,
+      startedBy: user.id,
+      startedAt: new Date().toISOString(),
+      // The questions are fixed at the start, so a student cannot be asked easier ones on a
+      // second attempt and nobody can claim they were asked harder ones.
+      questions: plan.questions,
+      answers: [],
+      about: plan.about,
+      summary: null,
+      confirmed: null
+    };
+
+    dbStore.vivas.push(viva);
+    return json(res, 201, { viva, disclaimer: VIVA_DISCLAIMER });
+  },
+
+  // One answer, as text. The browser does the listening; what arrives here is what it heard,
+  // and it is stored word for word so that a student can dispute a mis-hearing.
+  'POST /api/viva/:id/answer': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const viva = dbStore.vivas.find(v => v.id === params.id);
+    if (!viva) return json(res, 404, { error: 'That viva could not be found.' });
+
+    const student = dbStore.users.find(u => u.id === viva.studentId);
+    if (!mayActForStudent(user, student)) return json(res, 403, { error: 'Not your viva.' });
+
+    if (viva.summary) return json(res, 409, { error: 'This viva has already finished.' });
+
+    const body = await readBody(req);
+    const question = viva.questions.find(q => q.id === body.questionId);
+    if (!question) return json(res, 400, { error: 'That is not one of the questions in this viva.' });
+
+    const submission = dbStore.submissions.find(x => x.id === viva.submissionId);
+    const code = readVivaCode(submission?.sourceCode || submission?.code, submission?.language);
+    const read = readVivaAnswer(
+      { text: body.text, seconds: Number(body.seconds) || 0 },
+      question,
+      { code }
+    );
+
+    viva.answers = viva.answers.filter(a => a.questionId !== question.id);
+    viva.answers.push({ ...read, questionId: question.id, at: new Date().toISOString() });
+    return json(res, 200, { answered: viva.answers.length, of: viva.questions.length });
+  },
+
+  // Finish it. This produces a provisional reading, never a result.
+  'POST /api/viva/:id/finish': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const viva = dbStore.vivas.find(v => v.id === params.id);
+    if (!viva) return json(res, 404, { error: 'That viva could not be found.' });
+
+    const student = dbStore.users.find(u => u.id === viva.studentId);
+    if (!mayActForStudent(user, student)) return json(res, 403, { error: 'Not your viva.' });
+
+    viva.summary = summariseViva(viva.answers);
+    viva.finishedAt = new Date().toISOString();
+
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: 'VIVA_HELD', entityType: 'SUBMISSION', entityId: viva.submissionId,
+      details: `Viva with ${student.fullName} in ${viva.language}: ${viva.summary.outcome}, ` +
+        `awaiting a lecturer. ${viva.answers.filter(a => a.answered).length} of ${viva.questions.length} answered.`
+    });
+
+    return json(res, 200, { summary: viva.summary, disclaimer: VIVA_DISCLAIMER });
+  },
+
+  // A named lecturer confirming or overruling it. The only call here that makes anything final.
+  'POST /api/viva/:id/confirm': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 403, { error: 'Only a lecturer can confirm a viva.' });
+    }
+
+    const viva = dbStore.vivas.find(v => v.id === params.id);
+    if (!viva) return json(res, 404, { error: 'That viva could not be found.' });
+
+    const student = dbStore.users.find(u => u.id === viva.studentId);
+    if (!mayActForStudent(user, student)) return json(res, 403, { error: 'Not your student.' });
+
+    if (!viva.summary) return json(res, 409, { error: 'This viva has not finished yet.' });
+    // A student cannot confirm their own viva, whatever else they are.
+    if (user.id === viva.studentId) return json(res, 403, { error: 'Someone else has to confirm this.' });
+
+    const body = await readBody(req);
+    const result = confirmVivaOutcome(viva, {
+      lecturerId: user.id,
+      outcome: body.outcome,
+      note: body.note,
+      now: Date.now()
+    });
+    if (result.error) return json(res, 400, { error: result.error });
+
+    viva.confirmed = { ...result.confirmed, lecturerName: user.fullName };
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: 'VIVA_CONFIRMED', entityType: 'SUBMISSION', entityId: viva.submissionId,
+      details: `Confirmed ${student.fullName}'s viva as ${viva.confirmed.outcome}` +
+        (viva.confirmed.differsFromProvisional
+          ? ` (the viva suggested ${viva.summary.outcome}): ${viva.confirmed.note}`
+          : '.')
+    });
+
+    return json(res, 200, { confirmed: viva.confirmed });
+  },
+
+  'GET /api/viva/:id': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const viva = dbStore.vivas.find(v => v.id === params.id);
+    if (!viva) return json(res, 404, { error: 'That viva could not be found.' });
+
+    const student = dbStore.users.find(u => u.id === viva.studentId);
+    if (!mayActForStudent(user, student)) return json(res, 403, { error: 'Not your viva.' });
+
+    return json(res, 200, { viva, disclaimer: VIVA_DISCLAIMER });
+  },
+
+  // A student sees their own; a lecturer sees the ones they are responsible for.
+  'GET /api/viva': async (req, res, { query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const studentId = query?.get('studentId');
+    if (studentId) {
+      const student = dbStore.users.find(u => u.id === studentId);
+      if (!mayActForStudent(user, student)) return json(res, 403, { error: 'Not your student.' });
+      return json(res, 200, { vivas: dbStore.vivas.filter(v => v.studentId === studentId) });
+    }
+
+    const mine = dbStore.vivas.filter(v => {
+      const student = dbStore.users.find(u => u.id === v.studentId);
+      return mayActForStudent(user, student);
+    });
+    return json(res, 200, {
+      vivas: mine,
+      // What a lecturer is actually there to do: the ones waiting on them.
+      awaitingYou: mine.filter(v => v.summary && !v.confirmed).length,
+      disclaimer: VIVA_DISCLAIMER
+    });
+  },
+
   'POST /api/guardians': async (req, res) => {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });
@@ -3229,6 +3436,18 @@ const routes = {
     }
     if (wanted === LINK_STATES.ACTIVE && !link.confirmedAt) {
       return json(res, 400, { error: 'That guardian has not confirmed yet, so updates cannot be switched on.' });
+    }
+    // A student withdrawing consent is the last word. Without this, a member of staff could
+    // switch it straight back on, and the student's decision would mean nothing — which is
+    // exactly what the first version of this route did.
+    if (link.state === LINK_STATES.REVOKED && user.id !== link.studentId) {
+      return json(res, 403, {
+        error: 'This student withdrew consent. Only they can start these updates again.'
+      });
+    }
+    // The same for a guardian who asked not to be contacted: nobody overrides that.
+    if (link.state === LINK_STATES.DECLINED) {
+      return json(res, 403, { error: 'That guardian asked not to be contacted.' });
     }
 
     link.state = wanted;
@@ -6351,13 +6570,23 @@ const routes = {
   },
 
   // 15. Submissions & Evaluations
-  'GET /api/submissions': async (req, res) => {
+  'GET /api/submissions': async (req, res, { query }) => {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });
-    let list = dbStore.submissions;
-    if (user.role === 'STUDENT') {
-      list = list.filter(s => s.userId === user.id);
-    }
+
+    // This used to hand every non-student the whole table. No leak showed up in the seeded
+    // data because every seeded student happens to sit in the one department, but the moment
+    // a second college exists — which is the entire point of the LTI and single sign-on work
+    // — a lecturer at one would have been reading the other's students' code. Visibility is
+    // the same rule used everywhere else: your own, or the students you are responsible for.
+    let list = dbStore.submissions.filter(sub => {
+      if (sub.userId === user.id) return true;
+      return mayActForStudent(user, dbStore.users.find(u => u.id === sub.userId));
+    });
+
+    const studentId = query?.get('studentId');
+    if (studentId) list = list.filter(sub => sub.userId === studentId);
+
     return json(res, 200, { submissions: list });
   },
 
