@@ -3139,6 +3139,31 @@ const routes = {
   // Students are told, in their own language, whenever this is available.
   // =========================================================================
 
+  // The labs a member of staff is responsible for. There was no route for this: a lecturer
+  // could open a lab by id but could not find out which ones were theirs.
+  'GET /api/labs': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const departments = dbStore.departments || [];
+    const tenantOfLab = lab => lab.tenantId
+      ?? departments.find(d => d.id === lab.departmentId)?.tenantId
+      ?? null;
+
+    const labs = (dbStore.labs || []).filter(lab => {
+      if (user.role === 'SUPER_ADMIN') return true;
+      const tenant = tenantOfLab(lab);
+      if (tenant && user.tenant_id && tenant !== user.tenant_id) return false;
+      if (user.role === 'HOD') return lab.departmentId === user.department_id;
+      if (user.role === 'FACULTY') return lab.facultyId === user.id;
+      // A student sees the labs their class is enrolled in, which is what they already get
+      // from /api/student/labs; kept consistent here rather than returning everything.
+      return (lab.enrolledClasses || []).includes(user.classId);
+    });
+
+    return json(res, 200, { labs });
+  },
+
   'GET /api/labs/:id/live': async (req, res, { params }) => {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });

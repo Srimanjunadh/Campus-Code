@@ -402,8 +402,786 @@ function initOffline({ sender } = {}) {
   }
 }
 
+// public/screens.mjs
+var w = () => typeof window !== "undefined" ? window : {};
+var request = (...a) => w().request(...a);
+var esc = (v) => w().esc(v);
+var toast = (...a) => w().toast(...a);
+var page = (html) => {
+  w().$("#page").innerHTML = html;
+};
+var state = () => w().state;
+var fail = (title, err) => page(`
+  <div class="welcome"><div><h1 class="h1">${esc(title)}</h1></div></div>
+  <div class="panel"><p style="color:var(--muted);margin:0">
+    ${esc(err?.message || "Something went wrong loading this.")}
+  </p></div>
+`);
+var empty = (text) => `<div class="empty">${esc(text)}</div>`;
+var header = (eyebrow, title, sub, action = "") => `
+  <div class="welcome">
+    <div>
+      <div class="eyebrow">${esc(eyebrow)}</div>
+      <h1 class="h1">${esc(title)}</h1>
+      <p class="sub">${esc(sub)}</p>
+    </div>
+    ${action}
+  </div>
+`;
+var note = (text) => `
+  <div class="panel" style="background:#f4f8f8;border:1px solid #e1ebed">
+    <p style="margin:0;font-size:13px;line-height:1.6;color:var(--ink)">${text}</p>
+  </div>
+`;
+var when = (iso) => {
+  if (!iso) return "\u2014";
+  try {
+    return new Date(iso).toLocaleString();
+  } catch {
+    return "\u2014";
+  }
+};
+var CONTEST_PILL = { LIVE: "green", UPCOMING: "blue", FINISHED: "orange" };
+async function renderStudentContests() {
+  try {
+    const { contests = [] } = await request("/api/contests");
+    page(`
+      ${header(
+      "TIMED COMPETITION",
+      "Coding contests",
+      "Fixed problems, a fixed clock, and a leaderboard that settles when the clock does."
+    )}
+      ${contests.length ? `
+        <div class="cards" style="grid-template-columns:repeat(auto-fit,minmax(300px,1fr))">
+          ${contests.map((c) => `
+            <article class="panel">
+              <span class="pill ${CONTEST_PILL[c.state] || "blue"}">${esc(c.state || "UPCOMING")}</span>
+              <h2 style="font:700 18px Manrope;margin:12px 0 6px">${esc(c.title)}</h2>
+              <p style="color:var(--muted);font-size:12.5px;margin:0 0 12px;line-height:1.6">
+                ${esc(c.questionIds?.length || 0)} problems \xB7
+                starts ${esc(when(c.startsAt))}
+              </p>
+              <button class="btn btn-sm contest-open" data-id="${esc(c.id)}">
+                ${c.state === "LIVE" ? "Enter contest" : c.state === "FINISHED" ? "See the results" : "Details"}
+              </button>
+            </article>
+          `).join("")}
+        </div>
+      ` : empty("No contests have been set up for your department yet.")}
+    `);
+    w().$$(".contest-open").forEach((b) => {
+      b.onclick = () => renderContest(b.dataset.id);
+    });
+  } catch (err) {
+    fail("Coding contests", err);
+  }
+}
+async function renderContest(id) {
+  try {
+    const data = await request(`/api/contests/${encodeURIComponent(id)}`);
+    const contest = data.contest || data;
+    const board = data.leaderboard || [];
+    page(`
+      ${header(
+      "CONTEST",
+      contest.title || "Contest",
+      contest.state === "LIVE" ? "Live now." : contest.state === "FINISHED" ? "Finished." : "Not started yet.",
+      '<button class="btn btn-light" id="contest-back">\u2190 All contests</button>'
+    )}
+
+      ${contest.state === "UPCOMING" ? note(
+      `The problems open at <strong>${esc(when(contest.startsAt))}</strong>. Nothing is visible before then, for everyone equally.`
+    ) : ""}
+
+      <div class="panel">
+        <h2 style="font:700 16px Manrope;margin:0 0 12px">Leaderboard</h2>
+        ${board.length ? `
+          <table style="width:100%;border-collapse:collapse;font-size:13px">
+            <thead><tr style="text-align:left;color:var(--muted);font-size:11.5px;text-transform:uppercase">
+              <th style="padding:8px 6px">#</th><th style="padding:8px 6px">Student</th>
+              <th style="padding:8px 6px">Solved</th><th style="padding:8px 6px">Penalty</th>
+            </tr></thead>
+            <tbody>
+              ${board.map((r, i) => `
+                <tr style="border-top:1px solid #eef2f3${r.userId === state().user?.id ? ";background:#f4f8f8;font-weight:700" : ""}">
+                  <td style="padding:10px 6px">${i + 1}</td>
+                  <td style="padding:10px 6px">${esc(r.name || r.userId)}</td>
+                  <td style="padding:10px 6px">${esc(r.solved ?? 0)}</td>
+                  <td style="padding:10px 6px">${esc(r.penalty ?? 0)}</td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        ` : empty("Nobody has solved anything yet.")}
+      </div>
+    `);
+    w().$("#contest-back").onclick = renderStudentContests;
+  } catch (err) {
+    fail("Contest", err);
+  }
+}
+var TOPIC_PILL = { strong: "green", steady: "blue", shaky: "orange", untouched: "purple", rusty: "orange" };
+async function renderPracticePath() {
+  try {
+    const data = await request("/api/practice/path");
+    const steps = data.steps || [];
+    const topics = data.topics || [];
+    page(`
+      ${header(
+      "WHAT TO DO NEXT",
+      "Your practice path",
+      "Chosen from what you have got right and wrong, not from what is popular."
+    )}
+
+      ${data.summary ? note("<strong>" + esc(data.summary) + "</strong>" + (data.practisedToday ? " You have practised today." : "")) : ""}
+
+      ${steps.length ? `
+        <div class="panel">
+          ${steps.map((s, i) => `
+            <div style="display:flex;gap:14px;align-items:flex-start;padding:14px 0${i ? ";border-top:1px solid #eef2f3" : ""}">
+              <div style="flex:0 0 28px;height:28px;border-radius:50%;display:grid;place-items:center;
+                          font:700 12px Manrope;
+                          background:${i === 0 ? "var(--teal-primary,#0d7a6f)" : "#eef2f3"};
+                          color:${i === 0 ? "#fff" : "var(--ink)"}">${i + 1}</div>
+              <div style="flex:1;min-width:0">
+                <div style="font:700 14px Manrope">${esc(s.title)}</div>
+                <div style="color:var(--muted);font-size:12px;margin-top:2px">
+                  ${esc(s.difficulty || "")} \xB7 ${esc(s.topic || "")}${s.attemptedBefore ? " \xB7 you have tried this one before" : ""}
+                </div>
+                <!-- The reason is the whole point of an ordered path: without it this is just a list. -->
+                <div style="font-size:12.5px;margin-top:6px;line-height:1.5">${esc(s.because || "")}</div>
+              </div>
+              ${i === 0 ? '<button class="btn btn-sm path-start">Start this one</button>' : ""}
+            </div>
+          `).join("")}
+        </div>
+      ` : empty("There is not enough practice on your record yet to work out what would help. Try a few problems first.")}
+
+      ${topics.length ? `
+        <h2 style="font:700 16px Manrope;margin:22px 0 10px">Where you stand, topic by topic</h2>
+        <div class="panel">
+          ${topics.map((t, i) => `
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;
+                        padding:10px 0${i ? ";border-top:1px solid #eef2f3" : ""}">
+              <div style="flex:1;min-width:180px">
+                <div style="font:700 13.5px Manrope">${esc(t.topic)}</div>
+                <div style="color:var(--muted);font-size:12px;margin-top:2px">
+                  ${esc(t.solved)} of ${esc(t.attempted)} solved${t.daysSince != null && t.attempted ? ` \xB7 last tried ${esc(t.daysSince)} days ago` : ""}
+                  ${t.readyFor ? ` \xB7 ready for ${esc(t.readyFor)}` : ""}
+                </div>
+              </div>
+              <span class="pill ${TOPIC_PILL[t.state] || "blue"}">${esc(t.state)}</span>
+            </div>
+          `).join("")}
+        </div>
+      ` : ""}
+    `);
+    w().$$(".path-start").forEach((b) => {
+      b.onclick = () => {
+        state().view = "Practice Topics";
+        w().shell();
+      };
+    });
+  } catch (err) {
+    fail("Your practice path", err);
+  }
+}
+async function renderPlacement() {
+  try {
+    const data = await request("/api/placement/tracks");
+    const tracks = data.tracks || [];
+    page(`
+      ${header(
+      "PLACEMENT PREPARATION",
+      "Placement tracks",
+      "Each track is the kind of round a particular sort of company actually sets."
+    )}
+
+      ${data.meaning ? note(esc(data.meaning)) : ""}
+
+      ${tracks.length ? `
+        <div class="cards" style="grid-template-columns:repeat(auto-fit,minmax(300px,1fr))">
+          ${tracks.map((t) => {
+      const pct = Math.max(0, Math.min(100, Math.round(t.coveragePct ?? 0)));
+      return `
+              <article class="panel">
+                <span class="pill ${pct === 100 ? "green" : "blue"}">${esc(pct)}% covered</span>
+                <h2 style="font:700 17px Manrope;margin:12px 0 6px">${esc(t.name)}</h2>
+                <p style="color:var(--muted);font-size:12.5px;margin:0 0 14px;line-height:1.6">
+                  ${esc(t.blurb || "")}
+                </p>
+                <div style="height:6px;background:#eef2f3;border-radius:999px;overflow:hidden">
+                  <div style="height:100%;width:${pct}%;background:var(--teal-primary,#0d7a6f)"></div>
+                </div>
+                <div style="font-size:12px;color:var(--muted);margin-top:8px">
+                  ${esc(t.coveredAreas ?? 0)} of ${esc(t.totalAreas ?? 0)} areas covered
+                </div>
+                ${t.nextArea ? `
+                  <p style="font-size:12.5px;margin:12px 0 0;line-height:1.5">
+                    Next: <strong>${esc(t.nextArea.name)}</strong>
+                    <span style="color:var(--muted)">(${esc(t.nextArea.level)})</span>
+                  </p>
+                ` : `
+                  <p style="font-size:12.5px;margin:12px 0 0;color:var(--muted)">
+                    Nothing left to cover in this track.
+                  </p>
+                `}
+                <button class="btn btn-sm track-open" data-id="${esc(t.id)}" style="margin-top:12px">Practise this</button>
+              </article>
+            `;
+    }).join("")}
+        </div>
+      ` : empty("No placement tracks have been set up yet.")}
+    `);
+    w().$$(".track-open").forEach((b) => {
+      b.onclick = () => {
+        state().view = "Practice Topics";
+        w().shell();
+      };
+    });
+  } catch (err) {
+    fail("Placement tracks", err);
+  }
+}
+var VIVA_WORDS = {
+  "confident": ["green", "Spoke about their own code"],
+  "partial": ["blue", "Answered some of it"],
+  "unclear": ["orange", "Needs a conversation"],
+  "not-enough": ["purple", "Too short to show anything"]
+};
+async function renderStudentVivas() {
+  try {
+    const data = await request("/api/viva");
+    const vivas = data.vivas || [];
+    page(`
+      ${header(
+      "SPOKEN EXAMINATION",
+      "Your vivas",
+      "A short conversation about code you wrote. Every word of it is here."
+    )}
+
+      ${note(esc(data.disclaimer || "A viva is not a mark. Nothing is recorded against you until a lecturer confirms it."))}
+
+      ${vivas.length ? vivas.map((v) => {
+      const [colour, words] = VIVA_WORDS[v.summary?.outcome] || ["blue", "Not finished"];
+      return `
+          <div class="panel">
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
+              <div>
+                <div style="font:700 15px Manrope">${esc(when(v.startedAt))}</div>
+                <div style="color:var(--muted);font-size:12.5px;margin-top:2px">
+                  ${esc({ en: "English", te: "Telugu", hi: "Hindi" }[v.language] || v.language)} \xB7
+                  ${esc(v.answers?.length || 0)} of ${esc(v.questions?.length || 0)} answered
+                </div>
+              </div>
+              <span class="pill ${colour}">${esc(v.confirmed ? "Confirmed: " + v.confirmed.outcome : words)}</span>
+            </div>
+
+            ${v.confirmed ? `
+              <p style="font-size:13px;margin:12px 0 0;line-height:1.6">
+                Confirmed by <strong>${esc(v.confirmed.lecturerName || "a lecturer")}</strong>.
+                ${v.confirmed.differsFromProvisional ? `
+                  They came to a different conclusion from the viva itself, and gave this reason:
+                  <em>\u201C${esc(v.confirmed.note)}\u201D</em>
+                ` : ""}
+              </p>
+            ` : `
+              <p style="font-size:13px;margin:12px 0 0;line-height:1.6;color:var(--muted)">
+                ${esc(v.summary?.meaning || "This viva has not finished yet.")}
+                ${v.summary ? " A lecturer has not confirmed this." : ""}
+              </p>
+            `}
+
+            <details style="margin-top:12px">
+              <summary style="cursor:pointer;font-size:12.5px;font-weight:700;color:var(--teal-primary,#0d7a6f)">
+                What you were asked, and what was heard
+              </summary>
+              <div style="margin-top:10px">
+                ${(v.questions || []).map((q) => {
+        const a = (v.answers || []).find((x) => x.questionId === q.id);
+        return `
+                    <div style="padding:10px 0;border-top:1px solid #eef2f3">
+                      <div style="font-size:13px;font-weight:700">${q.order || ""}. ${esc(q.text)}</div>
+                      <div style="font-size:12.5px;color:var(--muted);margin-top:4px">
+                        ${a ? esc(a.text || "(nothing was heard)") : "(not answered)"}
+                      </div>
+                    </div>
+                  `;
+      }).join("")}
+                <p style="font-size:12px;color:var(--muted);margin:10px 0 0;line-height:1.5">
+                  If any of this is not what you said, tell your lecturer. The transcript is what
+                  the machine heard, not necessarily what you meant.
+                </p>
+              </div>
+            </details>
+          </div>
+        `;
+    }).join("") : empty("You have not had a viva yet.")}
+    `);
+  } catch (err) {
+    fail("Your vivas", err);
+  }
+}
+async function renderFacultyVivas() {
+  try {
+    const data = await request("/api/viva");
+    const vivas = data.vivas || [];
+    const waiting = vivas.filter((v) => v.summary && !v.confirmed);
+    const rest = vivas.filter((v) => !waiting.includes(v));
+    const card = (v) => {
+      const [colour, words] = VIVA_WORDS[v.summary?.outcome] || ["blue", "Not finished"];
+      return `
+        <div class="panel">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
+            <div>
+              <div style="font:700 15px Manrope">${esc(v.studentName || v.studentId)}</div>
+              <div style="color:var(--muted);font-size:12.5px;margin-top:2px">
+                ${esc(when(v.startedAt))} \xB7
+                ${esc({ en: "English", te: "Telugu", hi: "Hindi" }[v.language] || v.language)} \xB7
+                ${esc(v.answers?.filter((a) => a.answered).length || 0)} of ${esc(v.questions?.length || 0)} answered
+              </div>
+            </div>
+            <span class="pill ${colour}">${esc(v.confirmed ? "Confirmed: " + v.confirmed.outcome : words)}</span>
+          </div>
+
+          <p style="font-size:13px;margin:12px 0 0;line-height:1.6">
+            ${esc(v.summary?.meaning || "Not finished.")}
+          </p>
+
+          ${(v.summary?.signals || []).length ? `
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+              ${v.summary.signals.map((s) => `
+                <span class="pill blue" style="font-weight:600">${esc(s.name.replace(/-/g, " "))}: ${esc(s.value)}</span>
+              `).join("")}
+            </div>
+          ` : ""}
+
+          ${!v.confirmed && v.summary ? `
+            <div style="margin-top:14px;padding-top:14px;border-top:1px solid #eef2f3">
+              <div style="font-size:12.5px;font-weight:700;margin-bottom:8px">Your decision</div>
+              <select class="viva-outcome" data-id="${esc(v.id)}"
+                      style="padding:8px;border:1px solid #d9e3e5;border-radius:8px;font-size:13px;width:100%;max-width:280px">
+                ${Object.keys(VIVA_WORDS).map((o) => `
+                  <option value="${esc(o)}" ${o === v.summary.outcome ? "selected" : ""}>${esc(VIVA_WORDS[o][1])}</option>
+                `).join("")}
+              </select>
+              <textarea class="viva-note" data-id="${esc(v.id)}" rows="2"
+                        placeholder="If you disagree with the viva, say why. This is what the student is shown if they ask."
+                        style="width:100%;margin-top:8px;padding:8px;border:1px solid #d9e3e5;border-radius:8px;font-size:13px"></textarea>
+              <button class="btn btn-sm viva-confirm" data-id="${esc(v.id)}" style="margin-top:8px">Confirm</button>
+            </div>
+          ` : ""}
+        </div>
+      `;
+    };
+    page(`
+      ${header(
+      "SPOKEN EXAMINATION",
+      "Vivas",
+      "Nothing here is recorded against a student until you confirm it."
+    )}
+      ${note(esc(data.disclaimer || "") + " A nervous student and a student who did not write the code sound the same in a transcript, so the machine does not decide which it is.")}
+
+      <h2 style="font:700 16px Manrope;margin:18px 0 10px">
+        Waiting on you${waiting.length ? ` (${waiting.length})` : ""}
+      </h2>
+      ${waiting.length ? waiting.map(card).join("") : empty("Nothing is waiting for you.")}
+
+      ${rest.length ? `
+        <h2 style="font:700 16px Manrope;margin:22px 0 10px">Everything else</h2>
+        ${rest.map(card).join("")}
+      ` : ""}
+    `);
+    w().$$(".viva-confirm").forEach((b) => {
+      b.onclick = async () => {
+        const id = b.dataset.id;
+        const outcome = w().$(`.viva-outcome[data-id="${id}"]`)?.value;
+        const noteText = w().$(`.viva-note[data-id="${id}"]`)?.value || "";
+        b.disabled = true;
+        try {
+          await request(`/api/viva/${encodeURIComponent(id)}/confirm`, {
+            method: "POST",
+            body: JSON.stringify({ outcome, note: noteText })
+          });
+          toast("Confirmed.");
+          renderFacultyVivas();
+        } catch (err) {
+          b.disabled = false;
+          toast(err.message, "error");
+        }
+      };
+    });
+  } catch (err) {
+    fail("Vivas", err);
+  }
+}
+var LINK_PILL = { ACTIVE: "green", INVITED: "blue", PAUSED: "orange", DECLINED: "red", REVOKED: "red" };
+var LINK_WORDS = {
+  ACTIVE: "Receiving updates",
+  INVITED: "Waiting for them to agree",
+  PAUSED: "Paused",
+  DECLINED: "They asked not to be contacted",
+  REVOKED: "You stopped these"
+};
+async function renderStudentGuardians() {
+  try {
+    const [{ links = [] }, messages] = await Promise.all([
+      request("/api/guardians"),
+      request("/api/guardians/messages").catch(() => ({ messages: [] }))
+    ]);
+    page(`
+      ${header(
+      "YOUR FAMILY",
+      "Who hears about you",
+      "Nothing is sent to anyone until they agree to it, and you can stop it at any time."
+    )}
+
+      ${note("No message about you ever contains a rank, a percentile, or a comparison with anyone else in your class. Every word sent is below, in full.")}
+
+      ${links.length ? links.map((l) => `
+        <div class="panel">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
+            <div>
+              <div style="font:700 15px Manrope">${esc(l.guardianName)} <span style="font-weight:400;color:var(--muted)">(${esc(l.relationship)})</span></div>
+              <div style="color:var(--muted);font-size:12.5px;margin-top:2px">
+                ${esc(l.channel)} \xB7 ${esc(l.sendTo)} \xB7
+                ${esc({ en: "English", te: "Telugu", hi: "Hindi" }[l.language] || l.language)}
+              </div>
+            </div>
+            <span class="pill ${LINK_PILL[l.state?.toUpperCase?.()] || "blue"}">
+              ${esc(LINK_WORDS[l.state?.toUpperCase?.()] || l.state)}
+            </span>
+          </div>
+
+          <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
+            ${["active", "paused", "revoked"].filter((s) => s !== String(l.state).toLowerCase()).map((s) => `
+              <button class="btn btn-sm ${s === "revoked" ? "" : "btn-light"} guardian-state"
+                      data-id="${esc(l.id)}" data-state="${s}">
+                ${s === "active" ? "Start these again" : s === "paused" ? "Pause for now" : "Stop these"}
+              </button>
+            `).join("")}
+          </div>
+          ${String(l.state).toLowerCase() === "revoked" ? `
+            <p style="font-size:12px;color:var(--muted);margin:10px 0 0;line-height:1.5">
+              You stopped these. Nobody at the college can start them again \u2014 only you.
+            </p>
+          ` : ""}
+        </div>
+      `).join("") : empty("Nobody is set up to hear about you.")}
+
+      <h2 style="font:700 16px Manrope;margin:22px 0 10px">
+        Everything that has been sent${(messages.messages || []).length ? ` (${messages.messages.length})` : ""}
+      </h2>
+      ${(messages.messages || []).length ? (messages.messages || []).map((m) => `
+        <div class="panel">
+          <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:12.5px;color:var(--muted)">
+            <span>To ${esc(m.guardianName)} \xB7 ${esc(m.channel)} \xB7 ${esc(when(m.at))}</span>
+            <span class="pill ${m.delivered ? "green" : "orange"}">${m.delivered ? "Delivered" : "Not delivered"}</span>
+          </div>
+          <pre style="margin:10px 0 0;white-space:pre-wrap;font:400 13px/1.7 Manrope;color:var(--ink)">${esc(m.body)}</pre>
+          ${m.error ? `<p style="font-size:12px;color:#b45309;margin:8px 0 0">${esc(m.error)}</p>` : ""}
+        </div>
+      `).join("") : empty("Nothing has been sent about you.")}
+    `);
+    w().$$(".guardian-state").forEach((b) => {
+      b.onclick = async () => {
+        b.disabled = true;
+        try {
+          await request(`/api/guardians/${encodeURIComponent(b.dataset.id)}/state`, {
+            method: "POST",
+            body: JSON.stringify({ state: b.dataset.state })
+          });
+          toast("Changed.");
+          renderStudentGuardians();
+        } catch (err) {
+          b.disabled = false;
+          toast(err.message, "error");
+        }
+      };
+    });
+  } catch (err) {
+    fail("Who hears about you", err);
+  }
+}
+async function renderFacultyGuardians() {
+  try {
+    const [{ links = [] }, run] = await Promise.all([
+      request("/api/guardians"),
+      request("/api/guardians/run").catch(() => ({}))
+    ]);
+    page(`
+      ${header(
+      "FAMILY UPDATES",
+      "Parents and guardians",
+      "Nothing is sent to anybody until they themselves agree to it.",
+      '<button class="btn" id="guardian-add">Add a guardian</button>'
+    )}
+
+      ${note("When you add someone, they get a confirmation link to send on. Until they use it, no message goes out \u2014 a number you have been given is a claim about whose number it is, not permission from the person holding it.")}
+
+      ${run.channelsReady && Object.values(run.channelsReady).some((v) => v === false) ? `
+        <div class="panel" style="background:#fff8ec;border:1px solid #f3dfb8">
+          <p style="margin:0;font-size:13px;line-height:1.6">
+            Not every channel is set up on this server:
+            ${Object.entries(run.channelsReady).map(([k, v]) => `<strong>${esc(k)}</strong> ${v ? "ready" : "not configured"}`).join(", ")}.
+            A run will say what it could not send rather than reporting success.
+          </p>
+        </div>
+      ` : ""}
+
+      ${(run.outbox || []).length ? `
+        <h2 style="font:700 16px Manrope;margin:20px 0 10px">Due to go out (${run.outbox.length})</h2>
+        ${run.outbox.map((o) => `
+          <div class="panel">
+            <div style="font-size:12.5px;color:var(--muted)">
+              To ${esc(o.guardianName)} about ${esc(o.studentName || o.studentId)} \xB7 ${esc(o.channel)} \xB7 ${esc(o.language)}
+            </div>
+            <pre style="margin:10px 0 0;white-space:pre-wrap;font:400 13px/1.7 Manrope">${esc(o.body)}</pre>
+          </div>
+        `).join("")}
+        <button class="btn" id="guardian-run" style="margin-bottom:18px">Send these now</button>
+      ` : ""}
+
+      ${(run.held || []).length ? `
+        <h2 style="font:700 16px Manrope;margin:20px 0 10px">Held back (${run.held.length})</h2>
+        <div class="panel">
+          ${run.held.map((h) => `
+            <div style="padding:8px 0;border-top:1px solid #eef2f3;font-size:13px">
+              <strong>${esc(h.studentName || h.studentId)}</strong>
+              <span style="color:var(--muted)"> \u2014 ${esc(h.reason)}</span>
+            </div>
+          `).join("")}
+        </div>
+      ` : ""}
+
+      <h2 style="font:700 16px Manrope;margin:22px 0 10px">Everyone on the list (${links.length})</h2>
+      ${links.length ? `
+        <div class="panel">
+          ${links.map((l) => `
+            <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 0;border-top:1px solid #eef2f3">
+              <div style="font-size:13px">
+                <strong>${esc(l.guardianName)}</strong>
+                <span style="color:var(--muted)"> \u2014 ${esc(l.relationship)} of ${esc(l.studentName || l.studentId)} \xB7 ${esc(l.sendTo)}</span>
+              </div>
+              <span class="pill ${LINK_PILL[l.state?.toUpperCase?.()] || "blue"}">
+                ${esc(LINK_WORDS[l.state?.toUpperCase?.()] || l.state)}
+              </span>
+            </div>
+          `).join("")}
+        </div>
+      ` : empty("Nobody has been added yet.")}
+    `);
+    const add = w().$("#guardian-add");
+    if (add) add.onclick = () => openAddGuardian();
+    const runBtn = w().$("#guardian-run");
+    if (runBtn) runBtn.onclick = async () => {
+      runBtn.disabled = true;
+      try {
+        const out = await request("/api/guardians/run", { method: "POST" });
+        toast(out.sent ? `${out.sent} sent.` : `Nothing was sent. ${out.failures?.[0]?.error || ""}`);
+        renderFacultyGuardians();
+      } catch (err) {
+        runBtn.disabled = false;
+        toast(err.message, "error");
+      }
+    };
+  } catch (err) {
+    fail("Parents and guardians", err);
+  }
+}
+function openAddGuardian() {
+  w().showModal("Add a guardian", `
+    <div class="field"><label>Student roll number or id</label>
+      <input id="g-student" type="text" placeholder="usr-student-02 or CS2026-002"></div>
+    <div class="field"><label>Their name</label>
+      <input id="g-name" type="text" placeholder="Full name"></div>
+    <div class="field"><label>Relationship</label>
+      <input id="g-rel" type="text" placeholder="father, mother, guardian"></div>
+    <div class="field"><label>How to reach them</label>
+      <select id="g-channel">
+        <option value="whatsapp">WhatsApp</option>
+        <option value="sms">SMS</option>
+        <option value="email">Email</option>
+      </select></div>
+    <div class="field"><label>Number or address</label>
+      <input id="g-to" type="text" placeholder="+919000000000"></div>
+    <div class="field"><label>Language</label>
+      <select id="g-lang">
+        <option value="te">Telugu</option>
+        <option value="hi">Hindi</option>
+        <option value="en">English</option>
+      </select></div>
+    <p style="font-size:12px;color:var(--muted);line-height:1.5;margin:0 0 12px">
+      They will not receive anything until they confirm. You will get a link to send them.
+    </p>
+    <button class="btn" id="g-save" style="width:100%">Add, and get the confirmation link</button>
+  `);
+  w().$("#g-save").onclick = async () => {
+    const body = {
+      studentId: w().$("#g-student").value.trim(),
+      guardianName: w().$("#g-name").value.trim(),
+      relationship: w().$("#g-rel").value.trim(),
+      channel: w().$("#g-channel").value,
+      sendTo: w().$("#g-to").value.trim(),
+      language: w().$("#g-lang").value
+    };
+    try {
+      const out = await request("/api/guardians", { method: "POST", body: JSON.stringify(body) });
+      w().closeModal();
+      w().showModal("Send them this link", `
+        <p style="font-size:13px;line-height:1.6">
+          ${esc(body.guardianName)} has been added, but will receive nothing until they open this:
+        </p>
+        <pre style="white-space:pre-wrap;word-break:break-all;background:#f4f8f8;padding:12px;
+                    border-radius:8px;font:400 12px/1.6 monospace">${esc(out.confirmUrl)}</pre>
+        <p style="font-size:12px;color:var(--muted);line-height:1.5">
+          Send it however the college already contacts them. It works once.
+        </p>
+      `);
+      renderFacultyGuardians();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  };
+}
+var LAB_PILL = {
+  "stuck": "red",
+  "idle": "orange",
+  "not-started": "blue",
+  "working": "green",
+  "passing": "green",
+  "done": "purple"
+};
+var LAB_WORDS = {
+  "stuck": "Stuck",
+  "idle": "Gone quiet",
+  "not-started": "Not started",
+  "working": "Working",
+  "passing": "Passing",
+  "done": "Finished"
+};
+var labViewTimer = null;
+async function renderFacultyLiveLab(labId) {
+  if (labViewTimer) {
+    clearInterval(labViewTimer);
+    labViewTimer = null;
+  }
+  try {
+    if (!labId) {
+      const { labs = [] } = await request("/api/labs").catch(() => ({ labs: [] }));
+      const mine = labs.filter((l) => l.facultyId === state().user?.id);
+      const list = mine.length ? mine : labs;
+      if (list.length === 1) return renderFacultyLiveLab(list[0].id);
+      page(`
+        ${header(
+        "LIVE LAB",
+        "Which lab are you taking?",
+        "The live view is only open while a lab is in session."
+      )}
+        ${list.length ? `
+          <div class="cards" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr))">
+            ${list.map((l) => `
+              <article class="panel">
+                <h2 style="font:700 16px Manrope;margin:0 0 6px">${esc(l.name)}</h2>
+                <p style="color:var(--muted);font-size:12.5px;margin:0 0 12px">${esc(l.code || "")}</p>
+                <button class="btn btn-sm lab-open" data-id="${esc(l.id)}">Open the live view</button>
+              </article>
+            `).join("")}
+          </div>
+        ` : empty("No labs are assigned to you.")}
+      `);
+      w().$$(".lab-open").forEach((b) => {
+        b.onclick = () => renderFacultyLiveLab(b.dataset.id);
+      });
+      return;
+    }
+    const draw = async () => {
+      const room = await request(`/api/labs/${encodeURIComponent(labId)}/live`);
+      const c = room.counts || {};
+      page(`
+        ${header(
+        "LIVE LAB",
+        room.labName || "Live lab",
+        room.headline || "",
+        '<button class="btn btn-light" id="lab-back">\u2190 Other labs</button>'
+      )}
+
+        <div class="cards" style="grid-template-columns:repeat(auto-fit,minmax(130px,1fr));margin-bottom:8px">
+          ${["stuck", "idle", "not-started", "working", "passing", "done"].map((s) => `
+            <article class="panel" style="text-align:center;padding:14px">
+              <div style="font:700 26px Manrope;color:var(--ink)">${esc(c[s] ?? 0)}</div>
+              <div style="font-size:11.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em">
+                ${esc(LAB_WORDS[s])}
+              </div>
+            </article>
+          `).join("")}
+        </div>
+
+        <div class="panel">
+          ${(room.students || []).length ? (room.students || []).map((r, i) => `
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;
+                        padding:12px 0${i ? ";border-top:1px solid #eef2f3" : ""}">
+              <div style="flex:1;min-width:200px">
+                <div style="font:700 14px Manrope">${esc(r.name)}
+                  ${r.rollNumber ? `<span style="font-weight:400;color:var(--muted)"> \xB7 ${esc(r.rollNumber)}</span>` : ""}
+                </div>
+                <div style="color:var(--muted);font-size:12.5px;margin-top:2px">${esc(r.because)}</div>
+              </div>
+              ${r.bestTests ? `
+                <div style="font-size:12.5px;color:var(--muted);white-space:nowrap">
+                  ${esc(r.bestTests.passed)} of ${esc(r.bestTests.of)} tests
+                </div>
+              ` : ""}
+              <span class="pill ${LAB_PILL[r.state] || "blue"}">${esc(LAB_WORDS[r.state] || r.state)}</span>
+            </div>
+          `).join("") : empty("Nobody is enrolled in this lab.")}
+        </div>
+
+        ${note("<strong>What your students are told:</strong> " + esc(room.studentsAreToldThis || "") + "<br><br>This view covers work since " + esc(when(room.sessionFrom)) + ". Earlier work is not part of this session.")}
+      `);
+      const back = w().$("#lab-back");
+      if (back) back.onclick = () => {
+        if (labViewTimer) {
+          clearInterval(labViewTimer);
+          labViewTimer = null;
+        }
+        renderFacultyLiveLab();
+      };
+    };
+    await draw();
+    labViewTimer = setInterval(() => {
+      if (!w().$("#lab-back")) {
+        clearInterval(labViewTimer);
+        labViewTimer = null;
+        return;
+      }
+      draw().catch(() => {
+      });
+    }, 2e4);
+  } catch (err) {
+    fail("Live lab", err);
+  }
+}
+async function labObservationBanner(labId) {
+  try {
+    const out = await request(`/api/labs/${encodeURIComponent(labId)}/live/me`);
+    if (!out.beingWatched) return "";
+    return `
+      <div class="panel" style="background:#f4f8f8;border:1px solid #e1ebed;margin-bottom:14px">
+        <p style="margin:0;font-size:12.5px;line-height:1.6">
+          <strong>This lab is being watched.</strong> ${esc(out.notice)}
+          ${out.row ? `<br>Right now you are shown as <strong>${esc(LAB_WORDS[out.row.state] || out.row.state)}</strong>
+            \u2014 ${esc(out.row.because.replace(/^Has not/, "you have not"))}` : ""}
+        </p>
+      </div>
+    `;
+  } catch {
+    return "";
+  }
+}
+
 // public/app.js
-var state = {
+var state2 = {
   user: null,
   authToken: localStorage.getItem("auth_token"),
   view: "Overview",
@@ -428,7 +1206,18 @@ var state = {
       "Reports & Analytics",
       "Settings"
     ],
-    HOD: ["Overview", "Faculty", "Courses", "Classes", "Students", "Assessments", "Department reports"],
+    HOD: [
+      "Overview",
+      "Faculty",
+      "Courses",
+      "Classes",
+      "Students",
+      "Assessments",
+      "Live Lab",
+      "Vivas",
+      "Family Updates",
+      "Department reports"
+    ],
     FACULTY: [
       "Dashboard",
       "My Classes",
@@ -447,14 +1236,38 @@ var state = {
       "Notifications",
       "Profile & Settings"
     ],
-    STUDENT: ["Overview", "University Lab", "Practice Topics", "Assignments", "Examinations", "Results", "Certificates", "Profile & Settings"]
+    STUDENT: [
+      "Overview",
+      "University Lab",
+      "Practice Topics",
+      "Practice Path",
+      "Contests",
+      "Placement",
+      "Assignments",
+      "Examinations",
+      "Results",
+      "My Vivas",
+      "Certificates",
+      "Family Updates",
+      "Profile & Settings"
+    ]
   }
 };
-window.state = state;
+window.state = state2;
 var $ = (s) => document.querySelector(s);
 var $$ = (s) => document.querySelectorAll(s);
-var esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+var esc2 = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 var roleLabel = (r) => ({ SUPER_ADMIN: "Super Admin", HOD: "Department Head (HoD)", FACULTY: "Faculty", STUDENT: "Student" })[r] || r;
+function normaliseUser(user) {
+  if (!user) return user;
+  return { ...user, name: user.name || user.fullName || user.full_name || user.email || "Account" };
+}
+function generateTempPassword(length = 14) {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+  const bytes = new Uint32Array(length);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join("");
+}
 var isApplyingSNo = false;
 function applyTableSerialNumbers(root = document) {
   if (isApplyingSNo) return;
@@ -487,9 +1300,9 @@ function applyTableSerialNumbers(root = document) {
       }
       const rows = Array.from(tbody.querySelectorAll("tr"));
       let sNo = 1;
-      const page = parseInt(table.dataset.page || "1", 10);
+      const page2 = parseInt(table.dataset.page || "1", 10);
       const pageSize = parseInt(table.dataset.pageSize || "0", 10);
-      const baseOffset = pageSize > 0 ? (page - 1) * pageSize : 0;
+      const baseOffset = pageSize > 0 ? (page2 - 1) * pageSize : 0;
       rows.forEach((tr, i) => {
         const cells = tr.querySelectorAll("td");
         if (!cells.length) return;
@@ -556,10 +1369,10 @@ if (typeof window !== "undefined") {
     initTableObserver();
   }
 }
-async function request(path, opt = {}) {
+async function request2(path, opt = {}) {
   const headers = {
     "Content-Type": "application/json",
-    ...state.authToken ? { Authorization: `Bearer ${state.authToken}` } : {},
+    ...state2.authToken ? { Authorization: `Bearer ${state2.authToken}` } : {},
     ...opt.headers || {}
   };
   let r;
@@ -584,10 +1397,10 @@ async function request(path, opt = {}) {
   }
   return d;
 }
-function toast(msg, type = "info") {
+function toast2(msg, type = "info") {
   const el = document.createElement("div");
   el.className = "toast";
-  el.innerHTML = `<span>${type === "error" ? "\u26A0\uFE0F" : "\u2713"}</span> <span>${esc(msg)}</span>`;
+  el.innerHTML = `<span>${type === "error" ? "\u26A0\uFE0F" : "\u2713"}</span> <span>${esc2(msg)}</span>`;
   if (type === "error") el.style.background = "#8e1b1b";
   document.body.append(el);
   setTimeout(() => el.remove(), 3400);
@@ -614,7 +1427,7 @@ function showModal(title, bodyHtml, footHtml = "", isWide = false) {
     <div class="modal-backdrop" id="modal-bg">
       <div class="modal ${isWide ? "modal-wide" : ""}">
         <div class="modal-head">
-          <h3>${esc(title)}</h3>
+          <h3>${esc2(title)}</h3>
           <button class="modal-close" id="modal-x" type="button" aria-label="Close modal">\u2715</button>
         </div>
         <div class="modal-body">${bodyHtml}</div>
@@ -650,16 +1463,16 @@ function showModal(title, bodyHtml, footHtml = "", isWide = false) {
 window.showModal = showModal;
 function logout() {
   document.body.classList.remove("role-student");
-  state.user = null;
-  state.authToken = null;
-  state.view = "Overview";
-  if (state.examTimer) clearInterval(state.examTimer);
+  state2.user = null;
+  state2.authToken = null;
+  state2.view = "Overview";
+  if (state2.examTimer) clearInterval(state2.examTimer);
   localStorage.removeItem("auth_token");
   render2();
 }
 function speakText(text) {
   if (!("speechSynthesis" in window)) {
-    toast("Text-to-speech not supported in this browser.");
+    toast2("Text-to-speech not supported in this browser.");
     return;
   }
   window.speechSynthesis.cancel();
@@ -668,14 +1481,14 @@ function speakText(text) {
   utter.rate = 1;
   utter.pitch = 1;
   window.speechSynthesis.speak(utter);
-  toast("\u{1F50A} Playing audio explanation...");
+  toast2("\u{1F50A} Playing audio explanation...");
 }
 async function login(error = "", mode = "signin") {
   document.body.classList.remove("role-student");
   let regOptions = { universities: [], departments: [], classes: [] };
   if (mode === "register") {
     try {
-      regOptions = await request("/api/auth/registration-options");
+      regOptions = await request2("/api/auth/registration-options");
     } catch (_) {
       regOptions = {
         universities: [{ id: "ten-1", name: "CampusCode University", code: "CCU" }],
@@ -713,15 +1526,15 @@ async function login(error = "", mode = "signin") {
         ${mode === "signin" ? `
           <h2>Welcome back</h2>
           <p>Sign in to your university workspace.</p>
-          ${error ? `<div class="error">${esc(error)}</div>` : ""}
+          ${error ? `<div class="error">${esc2(error)}</div>` : ""}
           <form id="login">
             <div class="field">
               <label for="email">University Email or Roll Number</label>
-              <input id="email" name="email" type="text" autocomplete="username" placeholder="name@university.edu or Roll Number" required value="smn@gmail.com">
+              <input id="email" name="email" type="text" autocomplete="username" placeholder="name@university.edu or Roll Number" required>
             </div>
             <div class="field">
               <label for="password">Password / Passcard Code</label>
-              <input id="password" name="password" type="password" autocomplete="current-password" placeholder="Enter password or passcard code" required value="1122">
+              <input id="password" name="password" type="password" autocomplete="current-password" placeholder="Enter password or passcard code" required>
             </div>
             <button class="btn" type="submit" style="width:100%;padding:12px;margin-top:10px">Sign in securely</button>
           </form>
@@ -731,16 +1544,14 @@ async function login(error = "", mode = "signin") {
           </div>
 
           <div class="demo-note" style="background:#f4f8f8;padding:14px;border-radius:10px;margin-top:20px;border:1px solid #e1ebed;font-size:12px;line-height:1.6">
-            <strong style="color:var(--teal-dark)">Demo Portal Credentials:</strong><br>
-            \u2022 <strong>Super Admin:</strong> smn@gmail.com (pwd: 1122)<br>
-            \u2022 <strong>HoD:</strong> hod@gmail.com (pwd: 1122)<br>
-            \u2022 <strong>Faculty:</strong> faculty@gmail.com (pwd: 1122)<br>
-            \u2022 <strong>Student:</strong> student@gmail.com (pwd: 1122)
+            <strong style="color:var(--teal-dark)">Can't sign in?</strong><br>
+            Your college issues your account. Ask your department office or your lecturer \u2014
+            they can look up your email and reset your password.
           </div>
         ` : `
           <h2>Student Registration</h2>
           <p>Register for official university coding labs and assessments.</p>
-          ${error ? `<div class="error">${esc(error)}</div>` : ""}
+          ${error ? `<div class="error">${esc2(error)}</div>` : ""}
           <form id="student-register-form">
             <div class="field">
               <label for="reg-name">Full Legal Name</label>
@@ -757,14 +1568,14 @@ async function login(error = "", mode = "signin") {
               <div class="field">
                 <label for="reg-uni">University Campus</label>
                 <select id="reg-uni" name="tenantId" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:12px">
-                  ${(regOptions.universities || []).map((u) => `<option value="${esc(u.id)}">${esc(u.name)} (${esc(u.code)})</option>`).join("")}
+                  ${(regOptions.universities || []).map((u) => `<option value="${esc2(u.id)}">${esc2(u.name)} (${esc2(u.code)})</option>`).join("")}
                 </select>
               </div>
 
               <div class="field">
                 <label for="reg-dept">Department</label>
                 <select id="reg-dept" name="departmentId" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:12px">
-                  ${(regOptions.departments || []).map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join("")}
+                  ${(regOptions.departments || []).map((d) => `<option value="${esc2(d.id)}">${esc2(d.name)}</option>`).join("")}
                 </select>
               </div>
             </div>
@@ -817,12 +1628,12 @@ async function login(error = "", mode = "signin") {
       const email = String(f.get("email")).trim().toLowerCase();
       const password = String(f.get("password"));
       try {
-        const result = await request("/api/auth/login", {
+        const result = await request2("/api/auth/login", {
           method: "POST",
           body: JSON.stringify({ email, password })
         });
-        state.authToken = result.token;
-        state.user = result.user;
+        state2.authToken = result.token;
+        state2.user = normaliseUser(result.user);
         localStorage.setItem("auth_token", result.token);
         render2();
       } catch (err) {
@@ -846,14 +1657,14 @@ async function login(error = "", mode = "signin") {
         return login("Please fill in all required registration fields.", "register");
       }
       try {
-        const result = await request("/api/auth/register-student", {
+        const result = await request2("/api/auth/register-student", {
           method: "POST",
           body: JSON.stringify({ fullName, rollNumber, tenantId, departmentId, className, email, password })
         });
-        state.authToken = result.token;
-        state.user = result.user;
+        state2.authToken = result.token;
+        state2.user = normaliseUser(result.user);
         localStorage.setItem("auth_token", result.token);
-        toast("\u{1F389} Welcome to CodeLab Campus! Registration successful.");
+        toast2("\u{1F389} Welcome to CodeLab Campus! Registration successful.");
         render2();
       } catch (err) {
         login(err.message, "register");
@@ -863,14 +1674,14 @@ async function login(error = "", mode = "signin") {
 }
 async function loadNotificationsModal() {
   try {
-    const d = await request("/api/notifications");
+    const d = await request2("/api/notifications");
     const notifs = d.notifications || [];
     const html = notifs.length ? notifs.map((n) => `
       <div style="border-bottom:1px solid var(--line);padding:12px 0;display:flex;gap:12px">
         <div style="width:32px;height:32px;border-radius:50%;background:var(--teal-light);color:var(--teal-primary);display:grid;place-items:center;font-weight:700">\u{1F514}</div>
         <div style="flex:1">
-          <strong style="display:block;font-size:13px;color:var(--ink)">${esc(n.title)}</strong>
-          <small style="color:#556c68;display:block;margin:3px 0">${esc(n.body)}</small>
+          <strong style="display:block;font-size:13px;color:var(--ink)">${esc2(n.title)}</strong>
+          <small style="color:#556c68;display:block;margin:3px 0">${esc2(n.body)}</small>
           <small style="color:var(--muted)">${new Date(n.createdAt).toLocaleString()}</small>
         </div>
       </div>
@@ -882,13 +1693,13 @@ async function loadNotificationsModal() {
     const markBtn = $("#mark-read");
     if (markBtn) {
       markBtn.onclick = async () => {
-        await request("/api/notifications/read-all", { method: "POST" });
-        toast("All notifications marked as read.");
+        await request2("/api/notifications/read-all", { method: "POST" });
+        toast2("All notifications marked as read.");
         closeModal();
       };
     }
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function shell() {
@@ -910,10 +1721,10 @@ function shell() {
     }
     compilerBlurHandler = null;
   }
-  const u = state.user;
+  const u = state2.user;
   const isStudent = u && u.role === "STUDENT";
   document.body.classList.toggle("role-student", isStudent);
-  const nav = state.nav[u.role] || [];
+  const nav = state2.nav[u.role] || [];
   const initials = (u.name || "U").split(" ").map((x) => x[0]).slice(0, 2).join("").toUpperCase();
   const moduleIcons = {
     "Overview": "\u229E",
@@ -953,6 +1764,13 @@ function shell() {
     "Profile & Settings": "\u2699",
     "University Lab": "\u{1F52C}",
     "Practice Topics": "\u{1F4DA}",
+    "Practice Path": "\u{1F9ED}",
+    "Contests": "\u{1F3C1}",
+    "Placement": "\u{1F3AF}",
+    "My Vivas": "\u{1F399}",
+    "Vivas": "\u{1F399}",
+    "Family Updates": "\u{1F46A}",
+    "Live Lab": "\u{1F4E1}",
     "Practice Compiler": "\u{1F4BB}",
     "My learning": "\u{1F3AF}",
     "Practice library": "\u{1F4A1}",
@@ -982,6 +1800,7 @@ function shell() {
       group: "ASSESSMENTS",
       items: [
         { name: "Lab Assignments", icon: "\u{1F9EA}", badge: "LIVE", badgeClass: "live" },
+        { name: "Live Lab", icon: "\u{1F4E1}", badge: "LIVE", badgeClass: "live" },
         { name: "Practice Sessions", icon: "\u{1F4BB}", badge: "LIVE", badgeClass: "live" },
         { name: "Assignments", icon: "\u{1F4DD}" },
         { name: "Examinations", icon: "\u{1F3AF}" }
@@ -991,8 +1810,10 @@ function shell() {
       group: "EVALUATION & RECORDS",
       items: [
         { name: "Submissions & Evaluation", icon: "\u{1F4E5}", badge: "4 New", badgeClass: "pending" },
+        { name: "Vivas", icon: "\u{1F399}" },
         { name: "Student Performance", icon: "\u{1F4C8}" },
-        { name: "Reports & Analytics", icon: "\u{1F4CA}" }
+        { name: "Reports & Analytics", icon: "\u{1F4CA}" },
+        { name: "Family Updates", icon: "\u{1F46A}" }
       ]
     },
     {
@@ -1008,9 +1829,9 @@ function shell() {
   ];
   $("#app").innerHTML = `
     <div class="layout ${isStudent ? "role-student student-portal" : ""}">
-      <aside class="sidebar ${state.sidebarCollapsed ? "collapsed" : ""}" id="sidebar">
-        <button class="sidebar-toggle-btn" id="sidebar-toggle" title="${state.sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}">
-          ${state.sidebarCollapsed ? "\u25B6" : "\u25C0"}
+      <aside class="sidebar ${state2.sidebarCollapsed ? "collapsed" : ""}" id="sidebar">
+        <button class="sidebar-toggle-btn" id="sidebar-toggle" title="${state2.sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}">
+          ${state2.sidebarCollapsed ? "\u25B6" : "\u25C0"}
         </button>
         <div class="brand">
           <span class="brand-mark">\u2756</span>
@@ -1022,29 +1843,29 @@ function shell() {
 
         <div class="org">
           <small>${isSuperAdmin ? "PLATFORM ADMINISTRATION" : "UNIVERSITY TENANT"}</small>
-          <strong>${esc(u.tenantName || (isSuperAdmin ? "Platform Command Center" : "Campus Workspace"))}</strong>
+          <strong>${esc2(u.tenantName || (isSuperAdmin ? "Platform Command Center" : "Campus Workspace"))}</strong>
         </div>
 
-        ${u.role !== "FACULTY" ? `<span class="section-label">${esc(roleLabel(u.role))} portal</span>` : ""}
+        ${u.role !== "FACULTY" ? `<span class="section-label">${esc2(roleLabel(u.role))} portal</span>` : ""}
 
         <div class="sidebar-scrollable" id="sidebar-nav">
           ${u.role === "FACULTY" ? facultyNavSections.map((sec) => `
-            <div class="nav-group-header">${esc(sec.group)}</div>
+            <div class="nav-group-header">${esc2(sec.group)}</div>
             <div class="nav">
               ${sec.items.map((item) => `
-                <button class="${state.view === item.name ? "active" : ""}" data-view="${esc(item.name)}" title="${esc(item.name)}">
+                <button class="${state2.view === item.name ? "active" : ""}" data-view="${esc2(item.name)}" title="${esc2(item.name)}">
                   <span class="ico">${item.icon}</span>
-                  <span class="nav-label">${esc(item.name)}</span>
-                  ${item.badge ? `<span class="nav-badge ${item.badgeClass || ""}">${esc(item.badge)}</span>` : ""}
+                  <span class="nav-label">${esc2(item.name)}</span>
+                  ${item.badge ? `<span class="nav-badge ${item.badgeClass || ""}">${esc2(item.badge)}</span>` : ""}
                 </button>
               `).join("")}
             </div>
           `).join("") : `
             <div class="nav">
               ${nav.map((n) => `
-                <button class="${state.view === n ? "active" : ""}" data-view="${esc(n)}" title="${esc(n)}">
+                <button class="${state2.view === n ? "active" : ""}" data-view="${esc2(n)}" title="${esc2(n)}">
                   <span class="ico">${moduleIcons[n] || "\u2022"}</span>
-                  <span class="nav-label">${esc(n)}</span>
+                  <span class="nav-label">${esc2(n)}</span>
                 </button>
               `).join("")}
             </div>
@@ -1057,10 +1878,10 @@ function shell() {
             ${u.role === "FACULTY" ? "Semester 2 Active \u2022 2 Classes \u2022 126 Students" : "All 8 core services operational. Multi-university tenancy active."}
           </div>
           <div class="user-mini">
-            <div class="avatar">${esc(initials)}</div>
+            <div class="avatar">${esc2(initials)}</div>
             <div class="user-mini-details" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis">
-              <strong>${esc(u.name)}</strong>
-              <small>${esc(roleLabel(u.role))}</small>
+              <strong>${esc2(u.name)}</strong>
+              <small>${esc2(roleLabel(u.role))}</small>
             </div>
             <button class="icon-btn" id="logout" title="Sign out" aria-label="Sign out">\u238B</button>
           </div>
@@ -1089,10 +1910,10 @@ function shell() {
             </button>
             <button class="icon-btn" id="help-btn" title="Platform Documentation" aria-label="Help">?</button>
             <div class="user-profile-pill" id="profile-pill">
-              <div class="avatar">${esc(initials)}</div>
+              <div class="avatar">${esc2(initials)}</div>
               <div class="user-profile-info">
-                <strong>${esc(u.name)}</strong>
-                <small>${esc(roleLabel(u.role))}</small>
+                <strong>${esc2(u.name)}</strong>
+                <small>${esc2(roleLabel(u.role))}</small>
               </div>
               <span style="font-size:10px;color:var(--muted)">\u25BC</span>
             </div>
@@ -1100,7 +1921,7 @@ function shell() {
         </header>
 
         <section class="page" id="page">
-          <div class="loading">Loading ${esc(state.view)}\u2026</div>
+          <div class="loading">Loading ${esc2(state2.view)}\u2026</div>
         </section>
       </main>
     </div>
@@ -1110,7 +1931,7 @@ function shell() {
     sNav.onclick = (e) => {
       const b = e.target.closest("[data-view]");
       if (b) {
-        state.view = b.dataset.view;
+        state2.view = b.dataset.view;
         shell();
       }
     };
@@ -1119,9 +1940,9 @@ function shell() {
   if (sToggle) {
     sToggle.onclick = (e) => {
       e.stopPropagation();
-      state.sidebarCollapsed = !state.sidebarCollapsed;
+      state2.sidebarCollapsed = !state2.sidebarCollapsed;
       try {
-        localStorage.setItem("sidebar_collapsed", state.sidebarCollapsed ? "true" : "false");
+        localStorage.setItem("sidebar_collapsed", state2.sidebarCollapsed ? "true" : "false");
       } catch (err) {
       }
       shell();
@@ -1148,11 +1969,11 @@ function shell() {
   $("#profile-pill").onclick = () => {
     showModal("Administrator Profile", `
       <div style="display:flex;gap:16px;align-items:center;margin-bottom:16px">
-        <div class="avatar" style="width:54px;height:54px;font-size:20px">${esc(initials)}</div>
+        <div class="avatar" style="width:54px;height:54px;font-size:20px">${esc2(initials)}</div>
         <div>
-          <h3 style="margin:0;color:var(--teal-dark)">${esc(u.name)}</h3>
-          <span class="pill purple">${esc(roleLabel(u.role))}</span>
-          <div style="color:var(--muted);font-size:12px;margin-top:4px">${esc(u.email)}</div>
+          <h3 style="margin:0;color:var(--teal-dark)">${esc2(u.name)}</h3>
+          <span class="pill purple">${esc2(roleLabel(u.role))}</span>
+          <div style="color:var(--muted);font-size:12px;margin-top:4px">${esc2(u.email)}</div>
         </div>
       </div>
       <div style="background:#f8faf9;border:1px solid var(--line);border-radius:10px;padding:14px;font-size:12.5px;line-height:1.6">
@@ -1170,18 +1991,18 @@ function shell() {
     gSearch.onkeydown = (e) => {
       if (e.key === "Enter" && gSearch.value.trim()) {
         const q = gSearch.value.trim().toLowerCase();
-        toast(`Searching for "${q}" across platform...`);
+        toast2(`Searching for "${q}" across platform...`);
         if (q.includes("uni") || q.includes("campus") || q.includes("college")) {
-          state.view = "Universities";
+          state2.view = "Universities";
           shell();
         } else if (q.includes("user") || q.includes("student") || q.includes("faculty")) {
-          state.view = "Users";
+          state2.view = "Users";
           shell();
         } else if (q.includes("course") || q.includes("python") || q.includes("c++")) {
-          state.view = "Courses";
+          state2.view = "Courses";
           shell();
         } else if (q.includes("exam") || q.includes("test") || q.includes("assess")) {
-          state.view = "Assessments";
+          state2.view = "Assessments";
           shell();
         }
       }
@@ -1210,8 +2031,8 @@ function loadCurrentView() {
     }
     compilerBlurHandler = null;
   }
-  const role = state.user.role;
-  const view = state.view;
+  const role = state2.user.role;
+  const view = state2.view;
   if (role === "SUPER_ADMIN") {
     if (view === "Overview") return renderSuperAdminOverview();
     if (view === "Universities") return renderSuperAdminUniversities();
@@ -1235,6 +2056,9 @@ function loadCurrentView() {
     if (view === "Students") return renderHodStudents();
     if (view === "Assessments") return renderGlobalAssessments();
     if (view === "Department reports") return renderDepartmentReports();
+    if (view === "Live Lab") return renderFacultyLiveLab();
+    if (view === "Vivas") return renderFacultyVivas();
+    if (view === "Family Updates") return renderFacultyGuardians();
   }
   if (role === "FACULTY") {
     if (view === "Dashboard" || view === "Overview") return renderFacultyDashboard();
@@ -1244,6 +2068,9 @@ function loadCurrentView() {
     if (view === "Student Credentials & Onboarding" || view === "Student Credentials" || view === "Student Onboarding") return renderFacultyStudentCredentials();
     if (view === "AI Question Bank") return renderFacultyAIQuestionBank();
     if (view === "Lab Assignments") return renderFacultyLabAssignments();
+    if (view === "Live Lab") return renderFacultyLiveLab();
+    if (view === "Vivas") return renderFacultyVivas();
+    if (view === "Family Updates") return renderFacultyGuardians();
     if (view === "Practice Sessions") return renderFacultyPracticeSessions();
     if (view === "Assignments") return renderFacultyAssignments();
     if (view === "Examinations") return renderFacultyExaminations();
@@ -1260,23 +2087,28 @@ function loadCurrentView() {
     if (view === "Overview") return renderStudentOverview();
     if (view === "University Lab" || view === "My learning") return renderStudentLabs();
     if (view === "Practice Topics" || view === "Practice Compiler" || view === "Code playground" || view === "Practice library") return renderPracticeTopics();
+    if (view === "Practice Path") return renderPracticePath();
+    if (view === "Contests") return renderStudentContests();
+    if (view === "Placement") return renderPlacement();
+    if (view === "My Vivas") return renderStudentVivas();
+    if (view === "Family Updates") return renderStudentGuardians();
     if (view === "Assignments") return renderStudentAssessments("ASSIGNMENT");
     if (view === "Examinations") return renderStudentAssessments("EXAMINATION");
     if (view === "Results") return renderStudentResults();
     if (view === "Certificates") return renderStudentCertificates();
     if (view === "Profile & Settings" || view === "Settings") return renderStudentProfileSettings();
   }
-  $("#page").innerHTML = `<div class="empty">Module "${esc(view)}" initialized. Select an item from the sidebar to proceed.</div>`;
+  $("#page").innerHTML = `<div class="empty">Module "${esc2(view)}" initialized. Select an item from the sidebar to proceed.</div>`;
 }
 async function renderSuperAdminOverview() {
   try {
-    const data = await request("/api/superadmin/overview");
+    const data = await request2("/api/superadmin/overview");
     const { stats, trends, outcomes, performance, services, recentActivity } = data;
     $("#page").innerHTML = `
       <!-- HERO COMMAND CENTER CARD -->
       <section class="hero-card">
         <div class="hero-left">
-          <div class="hero-greeting">Welcome back, ${esc(state.user.name)} \u{1F44B}</div>
+          <div class="hero-greeting">Welcome back, ${esc2(state2.user.name)} \u{1F44B}</div>
           <h1 class="hero-title">AI Command Center</h1>
           <p class="hero-sub">
             Manage your entire university ecosystem with AI-powered insights, automation, and real-time intelligence.
@@ -1500,8 +2332,8 @@ async function renderSuperAdminOverview() {
               <div class="activity-item">
                 <div class="activity-icon-box">${a.action.includes("UNIVERSITY") ? "\u{1F3DB}" : a.action.includes("USER") ? "\u{1F465}" : "\u{1F3A5}"}</div>
                 <div class="activity-content">
-                  <strong>${esc(a.title)}</strong>
-                  <small>${esc(a.description)}</small>
+                  <strong>${esc2(a.title)}</strong>
+                  <small>${esc2(a.description)}</small>
                 </div>
                 <span class="activity-time">${formatTimeAgo(a.timestamp)}</span>
               </div>
@@ -1549,9 +2381,9 @@ async function renderSuperAdminOverview() {
               <div class="health-row">
                 <div class="health-service-meta">
                   <span class="health-check-ico">\u2713</span>
-                  <span>${esc(s.name)}</span>
+                  <span>${esc2(s.name)}</span>
                 </div>
-                <span class="health-pct">${esc(s.score)}</span>
+                <span class="health-pct">${esc2(s.score)}</span>
               </div>
             `).join("")}
           </div>
@@ -1559,7 +2391,7 @@ async function renderSuperAdminOverview() {
       </section>
     `;
     $("#hero-insights-btn").onclick = () => {
-      state.view = "Reports & Analytics";
+      state2.view = "Reports & Analytics";
       shell();
     };
     $("#hero-onboard-btn").onclick = () => openOnboardUniversityWizard();
@@ -1568,15 +2400,15 @@ async function renderSuperAdminOverview() {
     $("#qa-add-user").onclick = () => openInviteUserModal();
     $("#qa-upload-q").onclick = () => openAddQuestionModal();
     $("#view-all-audit-btn").onclick = () => {
-      state.view = "Audit Logs";
+      state2.view = "Audit Logs";
       shell();
     };
     $("#system-health-pill").onclick = () => {
-      state.view = "Platform Health";
+      state2.view = "Platform Health";
       shell();
     };
   } catch (err) {
-    $("#page").innerHTML = `<div class="error">${esc(err.message)}</div>`;
+    $("#page").innerHTML = `<div class="error">${esc2(err.message)}</div>`;
   }
 }
 function formatTimeAgo(iso) {
@@ -1590,8 +2422,8 @@ function formatTimeAgo(iso) {
 async function renderSuperAdminUniversities() {
   try {
     const [{ tenants }, revRes] = await Promise.all([
-      request("/api/tenants"),
-      request("/api/superadmin/revenue").catch(() => ({ summary: null }))
+      request2("/api/tenants"),
+      request2("/api/superadmin/revenue").catch(() => ({ summary: null }))
     ]);
     const summary = revRes?.summary || {
       mrr: 36e3,
@@ -1694,12 +2526,12 @@ async function renderSuperAdminUniversities() {
       return `
                   <tr data-status="${isRunning ? "RUNNING" : "STOPPED"}">
                     <td>
-                      <strong>${esc(t.name)}</strong>
-                      <div style="font-size:11px;color:var(--muted)">${esc(t.slug)}.edu \xB7 ${esc(t.officialEmail)}</div>
+                      <strong>${esc2(t.name)}</strong>
+                      <div style="font-size:11px;color:var(--muted)">${esc2(t.slug)}.edu \xB7 ${esc2(t.officialEmail)}</div>
                     </td>
                     <td>
-                      <code>${esc(t.code || t.slug.toUpperCase())}</code>
-                      <div style="font-size:11px;color:var(--teal-primary);font-weight:600">${esc(t.tier || "Enterprise Tier")}</div>
+                      <code>${esc2(t.code || t.slug.toUpperCase())}</code>
+                      <div style="font-size:11px;color:var(--teal-primary);font-weight:600">${esc2(t.tier || "Enterprise Tier")}</div>
                     </td>
                     <td>
                       <span class="pill ${isRunning ? "green" : "red"}" style="font-weight:700">
@@ -1734,16 +2566,16 @@ async function renderSuperAdminUniversities() {
                     </td>
                     <td>
                       <div style="display:flex;gap:6px;flex-wrap:wrap">
-                        <button class="btn btn-sm ${isRunning ? "btn-danger" : "btn"}" style="padding:4px 8px;font-size:11px" onclick="toggleTenantInstanceState('${esc(t.id)}', '${isRunning ? "STOP" : "START"}', '${esc(t.name)}')">
+                        <button class="btn btn-sm ${isRunning ? "btn-danger" : "btn"}" style="padding:4px 8px;font-size:11px" onclick="toggleTenantInstanceState('${esc2(t.id)}', '${isRunning ? "STOP" : "START"}', '${esc2(t.name)}')">
                           ${isRunning ? "\u25A0 Stop Instance" : "\u25B6 Start Instance"}
                         </button>
-                        <button class="btn btn-sm btn-light" style="padding:4px 8px;font-size:11px" onclick="openAdjustQuotasModal('${esc(t.id)}', '${esc(t.name)}', ${facMax}, ${stuMax})">
+                        <button class="btn btn-sm btn-light" style="padding:4px 8px;font-size:11px" onclick="openAdjustQuotasModal('${esc2(t.id)}', '${esc2(t.name)}', ${facMax}, ${stuMax})">
                           \u2696 Quotas
                         </button>
-                        <button class="btn btn-sm btn-light" style="padding:4px 8px;font-size:11px;background:#eef7f5;border-color:#b8ddd6;color:var(--teal-primary);font-weight:600" onclick="openProvisionHodModal('${esc(t.id)}', '${esc(t.name)}')">
+                        <button class="btn btn-sm btn-light" style="padding:4px 8px;font-size:11px;background:#eef7f5;border-color:#b8ddd6;color:var(--teal-primary);font-weight:600" onclick="openProvisionHodModal('${esc2(t.id)}', '${esc2(t.name)}')">
                           \uFF0B Provision HOD
                         </button>
-                        <button class="btn btn-sm btn-light" style="padding:4px 8px;font-size:11px" onclick="viewUniversityProfile('${esc(t.id)}')">
+                        <button class="btn btn-sm btn-light" style="padding:4px 8px;font-size:11px" onclick="viewUniversityProfile('${esc2(t.id)}')">
                           Details
                         </button>
                       </div>
@@ -1772,7 +2604,7 @@ async function renderSuperAdminUniversities() {
       });
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function toggleTenantInstanceState(tenantId, action, uniName) {
@@ -1781,14 +2613,14 @@ async function toggleTenantInstanceState(tenantId, action, uniName) {
 While stopped, all faculty, HOD, and student access for this university will be suspended.` : `Activate live instance for "${uniName}" and restore access for its faculty, HOD, and students?`;
   if (!confirm(confirmMsg)) return;
   try {
-    await request(`/api/tenants/${tenantId}/instance-control`, {
+    await request2(`/api/tenants/${tenantId}/instance-control`, {
       method: "POST",
       body: JSON.stringify({ action })
     });
-    toast(`University instance ${action === "STOP" ? "STOPPED" : "ACTIVATED"} successfully.`);
+    toast2(`University instance ${action === "STOP" ? "STOPPED" : "ACTIVATED"} successfully.`);
     renderSuperAdminUniversities();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openAdjustQuotasModal(tenantId, uniName, currentFaculty, currentStudents) {
@@ -1820,37 +2652,37 @@ function openAdjustQuotasModal(tenantId, uniName, currentFaculty, currentStudent
     const maxFaculty = parseInt($("#adj-fac-limit").value, 10);
     const maxStudents = parseInt($("#adj-stu-limit").value, 10);
     if (isNaN(maxFaculty) || maxFaculty < 1 || isNaN(maxStudents) || maxStudents < 1) {
-      return toast("Please enter valid positive numbers for both quotas.", "error");
+      return toast2("Please enter valid positive numbers for both quotas.", "error");
     }
     try {
-      await request(`/api/tenants/${tenantId}/limits`, {
+      await request2(`/api/tenants/${tenantId}/limits`, {
         method: "POST",
         body: JSON.stringify({ maxFaculty, maxStudents })
       });
-      toast(`Quotas updated for ${uniName}: Faculty (${maxFaculty}), Students (${maxStudents}).`);
+      toast2(`Quotas updated for ${uniName}: Faculty (${maxFaculty}), Students (${maxStudents}).`);
       closeModal();
       renderSuperAdminUniversities();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function openProvisionHodModal(tenantId, uniName) {
   try {
-    const { departments } = await request(`/api/departments?tenantId=${tenantId}`);
+    const { departments } = await request2(`/api/departments?tenantId=${tenantId}`);
     if (!departments || !departments.length) {
-      return toast("Please create at least one department in this university before provisioning an HOD.", "error");
+      return toast2("Please create at least one department in this university before provisioning an HOD.", "error");
     }
     showModal(
       `Provision Department Head (HoD): ${uniName}`,
       `
         <div style="font-size:12.5px;color:var(--muted);margin-bottom:14px">
-          Provision official HOD credentials for a department in <strong>${esc(uniName)}</strong>. Super Admin can provision multiple HODs across departments.
+          Provision official HOD credentials for a department in <strong>${esc2(uniName)}</strong>. Super Admin can provision multiple HODs across departments.
         </div>
         <div class="form-group">
           <label>Select Target Department</label>
           <select id="hod-prov-dept">
-            ${departments.map((d) => `<option value="${esc(d.id)}">${esc(d.name)} (${esc(d.code)}) - Current: ${esc(d.hodName || "Unassigned")}</option>`).join("")}
+            ${departments.map((d) => `<option value="${esc2(d.id)}">${esc2(d.name)} (${esc2(d.code)}) - Current: ${esc2(d.hodName || "Unassigned")}</option>`).join("")}
           </select>
         </div>
         <div class="form-row">
@@ -1890,21 +2722,21 @@ async function openProvisionHodModal(tenantId, uniName) {
       const employeeId = $("#hod-prov-empid").value.trim();
       const phone = $("#hod-prov-phone").value.trim();
       const password = $("#hod-prov-password").value.trim();
-      if (!fullName || !email) return toast("HOD full name and official email are required.", "error");
+      if (!fullName || !email) return toast2("HOD full name and official email are required.", "error");
       try {
-        const res = await request(`/api/tenants/${tenantId}/provision-hod`, {
+        const res = await request2(`/api/tenants/${tenantId}/provision-hod`, {
           method: "POST",
           body: JSON.stringify({ departmentId, fullName, email, employeeId, phone, password })
         });
-        toast(`HOD credentials generated for ${fullName}!`);
+        toast2(`HOD credentials generated for ${fullName}!`);
         showHodCredentialSlipModal(res.credentials);
         renderSuperAdminUniversities();
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function showHodCredentialSlipModal(cred) {
@@ -1914,30 +2746,30 @@ function showHodCredentialSlipModal(cred) {
       <div class="passcard-slip" id="hod-credential-print-area">
         <div class="passcard-header">
           <div class="passcard-title">
-            <span>\u{1F3DB}</span> ${esc(cred.university)} \xB7 Institutional Access Slip
+            <span>\u{1F3DB}</span> ${esc2(cred.university)} \xB7 Institutional Access Slip
           </div>
-          <span class="pill purple">ROLE: ${esc(cred.role)}</span>
+          <span class="pill purple">ROLE: ${esc2(cred.role)}</span>
         </div>
         <div class="passcard-grid">
           <div class="passcard-field">
             <label>Department</label>
-            <div><strong>${esc(cred.department)}</strong></div>
+            <div><strong>${esc2(cred.department)}</strong></div>
           </div>
           <div class="passcard-field">
             <label>HOD Officer</label>
-            <div><strong>${esc(cred.fullName)}</strong></div>
+            <div><strong>${esc2(cred.fullName)}</strong></div>
           </div>
           <div class="passcard-field">
             <label>Sign-in Username / Email</label>
-            <code>${esc(cred.email)}</code>
+            <code>${esc2(cred.email)}</code>
           </div>
           <div class="passcard-field">
             <label>Default Password</label>
-            <code>${esc(cred.password)}</code>
+            <code>${esc2(cred.password)}</code>
           </div>
           <div class="passcard-field" style="grid-column:1/-1">
             <label>Portal Sign-in Endpoint</label>
-            <div><a href="${esc(cred.loginUrl)}" target="_blank" style="color:var(--teal-primary);font-weight:700">${esc(cred.loginUrl)}</a></div>
+            <div><a href="${esc2(cred.loginUrl)}" target="_blank" style="color:var(--teal-primary);font-weight:700">${esc2(cred.loginUrl)}</a></div>
           </div>
         </div>
       </div>
@@ -1947,7 +2779,7 @@ function showHodCredentialSlipModal(cred) {
     `,
     `
       <button class="btn btn-light" onclick="closeModal()">Close</button>
-      <button class="btn" onclick="navigator.clipboard.writeText('Login URL: ${esc(cred.loginUrl)}\\nUsername: ${esc(cred.email)}\\nPassword: ${esc(cred.password)}');toast('Credentials copied to clipboard!');">\u{1F4CB} Copy Credentials</button>
+      <button class="btn" onclick="navigator.clipboard.writeText('Login URL: ${esc2(cred.loginUrl)}\\nUsername: ${esc2(cred.email)}\\nPassword: ${esc2(cred.password)}');toast('Credentials copied to clipboard!');">\u{1F4CB} Copy Credentials</button>
     `
   );
 }
@@ -1980,31 +2812,31 @@ function openOnboardUniversityWizard() {
 
         <div class="form-group">
           <label>University / Campus Full Name</label>
-          <input id="wz-name" value="${esc(formData.name)}" placeholder="e.g. Stanford University School of Engineering" required>
+          <input id="wz-name" value="${esc2(formData.name)}" placeholder="e.g. Stanford University School of Engineering" required>
         </div>
         <div class="form-row">
           <div class="form-group">
             <label>Institution Code</label>
-            <input id="wz-code" value="${esc(formData.code)}" placeholder="e.g. STAN-ENG" required>
+            <input id="wz-code" value="${esc2(formData.code)}" placeholder="e.g. STAN-ENG" required>
           </div>
           <div class="form-group">
             <label>Tenant Domain Slug</label>
-            <input id="wz-slug" value="${esc(formData.slug)}" placeholder="e.g. stanford-eng" required>
+            <input id="wz-slug" value="${esc2(formData.slug)}" placeholder="e.g. stanford-eng" required>
           </div>
         </div>
         <div class="form-row">
           <div class="form-group">
             <label>Official Institutional Email</label>
-            <input id="wz-email" type="email" value="${esc(formData.officialEmail)}" placeholder="contact@stanford.edu" required>
+            <input id="wz-email" type="email" value="${esc2(formData.officialEmail)}" placeholder="contact@stanford.edu" required>
           </div>
           <div class="form-group">
             <label>Contact Phone</label>
-            <input id="wz-phone" value="${esc(formData.phone)}" placeholder="+1 (555) 019-2834">
+            <input id="wz-phone" value="${esc2(formData.phone)}" placeholder="+1 (555) 019-2834">
           </div>
         </div>
         <div class="form-group">
           <label>Campus Physical Address</label>
-          <input id="wz-address" value="${esc(formData.address)}" placeholder="450 Serra Mall, Stanford, CA 94305">
+          <input id="wz-address" value="${esc2(formData.address)}" placeholder="450 Serra Mall, Stanford, CA 94305">
         </div>
       `;
     } else if (step === 2) {
@@ -2018,16 +2850,19 @@ function openOnboardUniversityWizard() {
 
         <div class="form-group">
           <label>Designated Campus Administrator Name</label>
-          <input id="wz-admin-name" value="${esc(formData.adminName)}" placeholder="e.g. Dr. Arthur Miller" required>
+          <input id="wz-admin-name" value="${esc2(formData.adminName)}" placeholder="e.g. Dr. Arthur Miller" required>
         </div>
         <div class="form-group">
           <label>Administrator Work Email</label>
-          <input id="wz-admin-email" type="email" value="${esc(formData.adminEmail)}" placeholder="admin@stanford.edu" required>
+          <input id="wz-admin-email" type="email" value="${esc2(formData.adminEmail)}" placeholder="admin@stanford.edu" required>
         </div>
         <div class="form-group">
           <label>Temporary Password</label>
-          <input id="wz-admin-pwd" type="password" value="${esc(formData.adminPassword || "1122")}" placeholder="\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022">
-          <small style="color:var(--muted)">Administrator will be prompted to setup secure MFA on first sign-in.</small>
+          <input id="wz-admin-pwd" type="text" value="${esc2(formData.adminPassword || generateTempPassword())}" spellcheck="false" style="font-family:monospace">
+          <small style="color:var(--muted)">
+            Generated for this administrator. Copy it now and give it to them directly &mdash; you
+            will not be able to read it again. They set their own on first sign-in.
+          </small>
         </div>
       `;
     } else if (step === 3) {
@@ -2068,10 +2903,10 @@ function openOnboardUniversityWizard() {
         </div>
 
         <div style="background:#f8faf9;border:1px solid var(--line);border-radius:12px;padding:16px;line-height:1.7;font-size:13px">
-          <div><strong>University:</strong> ${esc(formData.name)} (${esc(formData.code)})</div>
-          <div><strong>Slug:</strong> <code>${esc(formData.slug)}</code></div>
-          <div><strong>Official Email:</strong> ${esc(formData.officialEmail)}</div>
-          <div><strong>Tenant Admin:</strong> ${esc(formData.adminName)} (${esc(formData.adminEmail)})</div>
+          <div><strong>University:</strong> ${esc2(formData.name)} (${esc2(formData.code)})</div>
+          <div><strong>Slug:</strong> <code>${esc2(formData.slug)}</code></div>
+          <div><strong>Official Email:</strong> ${esc2(formData.officialEmail)}</div>
+          <div><strong>Tenant Admin:</strong> ${esc2(formData.adminName)} (${esc2(formData.adminEmail)})</div>
           <div><strong>Initial Departments:</strong> Computer Science, Data Science & AI</div>
           <div><strong>Seat Capacity:</strong> ${formData.studentCapacity} Seats</div>
         </div>
@@ -2097,12 +2932,15 @@ function openOnboardUniversityWizard() {
           formData.officialEmail = $("#wz-email").value.trim();
           formData.phone = $("#wz-phone").value.trim();
           formData.address = $("#wz-address").value.trim();
-          if (!formData.name || !formData.officialEmail) return toast("Name and Official Email are required.", "error");
+          if (!formData.name || !formData.officialEmail) return toast2("Name and Official Email are required.", "error");
         } else if (step === 2) {
           formData.adminName = $("#wz-admin-name").value.trim() || "Tenant Administrator";
           formData.adminEmail = $("#wz-admin-email").value.trim();
-          formData.adminPassword = $("#wz-admin-pwd").value.trim() || "1122";
-          if (!formData.adminEmail) return toast("Administrator Email is required.", "error");
+          formData.adminPassword = $("#wz-admin-pwd").value.trim();
+          if (formData.adminPassword.length < 10) {
+            return toast2("That temporary password is too short. Use the generated one.", "error");
+          }
+          if (!formData.adminEmail) return toast2("Administrator Email is required.", "error");
         } else if (step === 3) {
           formData.studentCapacity = Number($("#wz-capacity").value) || 1e3;
         }
@@ -2113,15 +2951,15 @@ function openOnboardUniversityWizard() {
     if ($("#wz-submit")) {
       $("#wz-submit").onclick = async () => {
         try {
-          await request("/api/tenants", {
+          await request2("/api/tenants", {
             method: "POST",
             body: JSON.stringify(formData)
           });
-          toast(`University "${formData.name}" onboarded successfully!`);
+          toast2(`University "${formData.name}" onboarded successfully!`);
           closeModal();
           renderSuperAdminUniversities();
         } catch (err) {
-          toast(err.message, "error");
+          toast2(err.message, "error");
         }
       };
     }
@@ -2130,15 +2968,15 @@ function openOnboardUniversityWizard() {
 }
 async function viewUniversityProfile(tenantId) {
   try {
-    const { university } = await request(`/api/tenants/${tenantId}`);
+    const { university } = await request2(`/api/tenants/${tenantId}`);
     const html = `
       <div style="display:flex;gap:18px;align-items:flex-start;padding-bottom:16px;border-bottom:1px solid var(--line)">
         <div class="stat-icon" style="width:56px;height:56px;font-size:26px">\u{1F3DB}</div>
         <div style="flex:1">
-          <h2 style="margin:0;font-family:'Manrope',sans-serif;color:var(--teal-dark)">${esc(university.name)}</h2>
+          <h2 style="margin:0;font-family:'Manrope',sans-serif;color:var(--teal-dark)">${esc2(university.name)}</h2>
           <div style="display:flex;gap:10px;margin-top:6px;align-items:center">
-            <code>${esc(university.code)}</code>
-            <span class="pill ${university.active ? "green" : "red"}">${esc(university.status || "ACTIVE")}</span>
+            <code>${esc2(university.code)}</code>
+            <span class="pill ${university.active ? "green" : "red"}">${esc2(university.status || "ACTIVE")}</span>
             <span style="font-size:12px;color:var(--muted)">Provisioned: ${new Date(university.createdAt).toLocaleDateString()}</span>
           </div>
         </div>
@@ -2147,13 +2985,13 @@ async function viewUniversityProfile(tenantId) {
       <div class="form-row" style="margin-top:16px">
         <div>
           <div style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Official Contact</div>
-          <div style="font-size:13.5px;color:var(--ink);margin-top:4px">\u2709\uFE0F ${esc(university.officialEmail)}</div>
-          <div style="font-size:13.5px;color:var(--ink);margin-top:2px">\u{1F4DE} ${esc(university.phone || "N/A")}</div>
-          <div style="font-size:13.5px;color:var(--ink);margin-top:2px">\u{1F310} ${esc(university.website || "N/A")}</div>
+          <div style="font-size:13.5px;color:var(--ink);margin-top:4px">\u2709\uFE0F ${esc2(university.officialEmail)}</div>
+          <div style="font-size:13.5px;color:var(--ink);margin-top:2px">\u{1F4DE} ${esc2(university.phone || "N/A")}</div>
+          <div style="font-size:13.5px;color:var(--ink);margin-top:2px">\u{1F310} ${esc2(university.website || "N/A")}</div>
         </div>
         <div>
           <div style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Physical Campus Address</div>
-          <div style="font-size:13.5px;color:var(--ink);margin-top:4px">\u{1F4CD} ${esc(university.address || "Campus Grounds")}</div>
+          <div style="font-size:13.5px;color:var(--ink);margin-top:4px">\u{1F4CD} ${esc2(university.address || "Campus Grounds")}</div>
         </div>
       </div>
 
@@ -2173,9 +3011,9 @@ async function viewUniversityProfile(tenantId) {
             <tbody>
               ${university.departments.map((d) => `
                 <tr>
-                  <td><strong>${esc(d.name)}</strong></td>
-                  <td><code>${esc(d.code)}</code></td>
-                  <td>${esc(d.hodName || "Unassigned")} <small style="color:var(--muted)">${d.hodEmail ? `(${d.hodEmail})` : ""}</small></td>
+                  <td><strong>${esc2(d.name)}</strong></td>
+                  <td><code>${esc2(d.code)}</code></td>
+                  <td>${esc2(d.hodName || "Unassigned")} <small style="color:var(--muted)">${d.hodEmail ? `(${d.hodEmail})` : ""}</small></td>
                   <td>${d.facultyCount || 0}</td>
                   <td>${d.studentCount || 0}</td>
                 </tr>
@@ -2187,42 +3025,42 @@ async function viewUniversityProfile(tenantId) {
     `;
     showModal(`University Profile: ${university.name}`, html, '<button class="btn btn-sm" onclick="closeModal()">Done</button>', true);
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function editUniversityModal(tenantId) {
   try {
-    const { university } = await request(`/api/tenants/${tenantId}`);
+    const { university } = await request2(`/api/tenants/${tenantId}`);
     showModal(
       `Edit University: ${university.name}`,
       `
         <div class="form-group">
           <label>University Name</label>
-          <input id="edit-uni-name" value="${esc(university.name)}" required>
+          <input id="edit-uni-name" value="${esc2(university.name)}" required>
         </div>
         <div class="form-row">
           <div class="form-group">
             <label>Institution Code</label>
-            <input id="edit-uni-code" value="${esc(university.code || "")}" required>
+            <input id="edit-uni-code" value="${esc2(university.code || "")}" required>
           </div>
           <div class="form-group">
             <label>Official Email</label>
-            <input id="edit-uni-email" type="email" value="${esc(university.officialEmail)}" required>
+            <input id="edit-uni-email" type="email" value="${esc2(university.officialEmail)}" required>
           </div>
         </div>
         <div class="form-row">
           <div class="form-group">
             <label>Contact Phone</label>
-            <input id="edit-uni-phone" value="${esc(university.phone || "")}">
+            <input id="edit-uni-phone" value="${esc2(university.phone || "")}">
           </div>
           <div class="form-group">
             <label>Website URL</label>
-            <input id="edit-uni-web" value="${esc(university.website || "")}">
+            <input id="edit-uni-web" value="${esc2(university.website || "")}">
           </div>
         </div>
         <div class="form-group">
           <label>Address</label>
-          <input id="edit-uni-addr" value="${esc(university.address || "")}">
+          <input id="edit-uni-addr" value="${esc2(university.address || "")}">
         </div>
       `,
       `
@@ -2238,26 +3076,26 @@ async function editUniversityModal(tenantId) {
       const website = $("#edit-uni-web").value.trim();
       const address = $("#edit-uni-addr").value.trim();
       try {
-        await request("/api/tenants/update", {
+        await request2("/api/tenants/update", {
           method: "POST",
           body: JSON.stringify({ id: tenantId, name, code, officialEmail, phone, website, address })
         });
-        toast("University profile updated.");
+        toast2("University profile updated.");
         closeModal();
         renderSuperAdminUniversities();
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderSuperAdminDepartments() {
   try {
     const [{ departments }, { tenants }] = await Promise.all([
-      request("/api/departments"),
-      request("/api/tenants")
+      request2("/api/departments"),
+      request2("/api/tenants")
     ]);
     $("#page").innerHTML = `
       <div class="page-head">
@@ -2278,7 +3116,7 @@ async function renderSuperAdminDepartments() {
           <div class="table-filters">
             <select id="dept-univ-filter">
               <option value="ALL">All Universities</option>
-              ${tenants.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
+              ${tenants.map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
             </select>
             <span class="pill blue">${departments.length} Departments</span>
           </div>
@@ -2302,11 +3140,11 @@ async function renderSuperAdminDepartments() {
             <tbody id="dept-table-body">
               ${departments.map((d) => `
                 <tr>
-                  <td><strong>${esc(d.name)}</strong></td>
-                  <td><code>${esc(d.code)}</code></td>
-                  <td>${esc(d.tenantName)}</td>
+                  <td><strong>${esc2(d.name)}</strong></td>
+                  <td><code>${esc2(d.code)}</code></td>
+                  <td>${esc2(d.tenantName)}</td>
                   <td>
-                    ${d.hodName && d.hodName !== "Unassigned" ? `<strong>${esc(d.hodName)}</strong>` : '<span class="pill orange">Unassigned</span>'}
+                    ${d.hodName && d.hodName !== "Unassigned" ? `<strong>${esc2(d.hodName)}</strong>` : '<span class="pill orange">Unassigned</span>'}
                   </td>
                   <td>${d.facultyCount || 0}</td>
                   <td>${d.studentCount || 0}</td>
@@ -2314,8 +3152,8 @@ async function renderSuperAdminDepartments() {
                   <td><span class="pill ${d.active ? "green" : "red"}">${d.active ? "Active" : "Inactive"}</span></td>
                   <td>
                     <div style="display:flex;gap:6px">
-                      <button class="btn btn-sm btn-light assign-hod-btn" data-id="${esc(d.id)}">Assign HoD</button>
-                      <button class="btn btn-sm btn-light dept-details-btn" data-id="${esc(d.id)}">Details</button>
+                      <button class="btn btn-sm btn-light assign-hod-btn" data-id="${esc2(d.id)}">Assign HoD</button>
+                      <button class="btn btn-sm btn-light dept-details-btn" data-id="${esc2(d.id)}">Details</button>
                     </div>
                   </td>
                 </tr>
@@ -2337,7 +3175,7 @@ async function renderSuperAdminDepartments() {
       if (val === "ALL") {
         renderSuperAdminDepartments();
       } else {
-        request(`/api/departments?tenantId=${val}`).then((res) => {
+        request2(`/api/departments?tenantId=${val}`).then((res) => {
           renderDepartmentRows(res.departments);
         });
       }
@@ -2349,7 +3187,7 @@ async function renderSuperAdminDepartments() {
       btn.onclick = () => viewDepartmentDetails(btn.dataset.id);
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function renderDepartmentRows(departments) {
@@ -2357,16 +3195,16 @@ function renderDepartmentRows(departments) {
   if (!tbody) return;
   tbody.innerHTML = departments.map((d) => `
     <tr>
-      <td><strong>${esc(d.name)}</strong></td>
-      <td><code>${esc(d.code)}</code></td>
-      <td>${esc(d.tenantName)}</td>
-      <td>${d.hodName ? `<strong>${esc(d.hodName)}</strong>` : '<span class="pill orange">Unassigned</span>'}</td>
+      <td><strong>${esc2(d.name)}</strong></td>
+      <td><code>${esc2(d.code)}</code></td>
+      <td>${esc2(d.tenantName)}</td>
+      <td>${d.hodName ? `<strong>${esc2(d.hodName)}</strong>` : '<span class="pill orange">Unassigned</span>'}</td>
       <td>${d.facultyCount || 0}</td>
       <td>${d.studentCount || 0}</td>
       <td>${d.coursesCount || 0}</td>
       <td><span class="pill ${d.active ? "green" : "red"}">${d.active ? "Active" : "Inactive"}</span></td>
       <td>
-        <button class="btn btn-sm btn-light assign-hod-btn" data-id="${esc(d.id)}">Assign HoD</button>
+        <button class="btn btn-sm btn-light assign-hod-btn" data-id="${esc2(d.id)}">Assign HoD</button>
       </td>
     </tr>
   `).join("");
@@ -2381,7 +3219,7 @@ function openCreateDepartmentModal(tenants) {
       <div class="form-group">
         <label>University Tenant</label>
         <select id="new-dept-tenant">
-          ${tenants.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
+          ${tenants.map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
         </select>
       </div>
       <div class="form-group">
@@ -2402,23 +3240,23 @@ function openCreateDepartmentModal(tenants) {
     const tenantId = $("#new-dept-tenant").value;
     const name = $("#new-dept-name").value.trim();
     const code = $("#new-dept-code").value.trim();
-    if (!name || !code) return toast("Name and code are required.", "error");
+    if (!name || !code) return toast2("Name and code are required.", "error");
     try {
-      await request("/api/departments", {
+      await request2("/api/departments", {
         method: "POST",
         body: JSON.stringify({ tenantId, name, code })
       });
-      toast(`Department "${name}" created successfully.`);
+      toast2(`Department "${name}" created successfully.`);
       closeModal();
       renderSuperAdminDepartments();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function openAssignHodModal(deptId) {
   try {
-    const { users } = await request("/api/users");
+    const { users } = await request2("/api/users");
     const faculty = users.filter((u) => ["FACULTY", "HOD"].includes(u.role));
     showModal(
       "Assign Department Head (HoD)",
@@ -2430,7 +3268,7 @@ async function openAssignHodModal(deptId) {
           <label>Assign from Existing Faculty</label>
           <select id="assign-hod-select">
             <option value="">-- Choose faculty member --</option>
-            ${faculty.map((f) => `<option value="${esc(f.id)}">${esc(f.fullName)} (${esc(f.email)})</option>`).join("")}
+            ${faculty.map((f) => `<option value="${esc2(f.id)}">${esc2(f.fullName)} (${esc2(f.email)})</option>`).join("")}
           </select>
         </div>
         <div style="text-align:center;color:var(--muted);margin:10px 0;font-weight:700">OR</div>
@@ -2453,34 +3291,34 @@ async function openAssignHodModal(deptId) {
       const newHodName = $("#new-hod-name").value.trim();
       const newHodEmail = $("#new-hod-email").value.trim();
       if (!userId && (!newHodName || !newHodEmail)) {
-        return toast("Please select an existing faculty or provide new HoD details.", "error");
+        return toast2("Please select an existing faculty or provide new HoD details.", "error");
       }
       try {
-        await request("/api/departments/assign-hod", {
+        await request2("/api/departments/assign-hod", {
           method: "POST",
           body: JSON.stringify({ departmentId: deptId, userId: userId || null, newHodName, newHodEmail })
         });
-        toast("Head of Department assigned successfully.");
+        toast2("Head of Department assigned successfully.");
         closeModal();
         renderSuperAdminDepartments();
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function viewDepartmentDetails(deptId) {
   try {
-    const { department } = await request(`/api/departments/${deptId}/details`);
+    const { department } = await request2(`/api/departments/${deptId}/details`);
     const html = `
       <div style="margin-bottom:18px">
-        <h3 style="margin:0 0 6px;color:var(--teal-dark)">${esc(department.name)} (${esc(department.code)})</h3>
-        <div style="color:var(--muted);font-size:13px">University: <strong>${esc(department.tenantName)}</strong></div>
+        <h3 style="margin:0 0 6px;color:var(--teal-dark)">${esc2(department.name)} (${esc2(department.code)})</h3>
+        <div style="color:var(--muted);font-size:13px">University: <strong>${esc2(department.tenantName)}</strong></div>
         <div style="margin-top:6px">
-          Head of Department: <strong>${esc(department.hod ? department.hod.name : "Unassigned")}</strong>
-          ${department.hod ? `<span style="color:var(--muted)">(${esc(department.hod.email)})</span>` : ""}
+          Head of Department: <strong>${esc2(department.hod ? department.hod.name : "Unassigned")}</strong>
+          ${department.hod ? `<span style="color:var(--muted)">(${esc2(department.hod.email)})</span>` : ""}
         </div>
       </div>
 
@@ -2499,10 +3337,10 @@ async function viewDepartmentDetails(deptId) {
             <tbody>
               ${department.faculty.map((f) => `
                 <tr>
-                  <td><strong>${esc(f.fullName)}</strong></td>
-                  <td>${esc(f.email)}</td>
-                  <td><span class="pill blue">${esc(f.role)}</span></td>
-                  <td><code>${esc(f.employeeId || "FAC-01")}</code></td>
+                  <td><strong>${esc2(f.fullName)}</strong></td>
+                  <td>${esc2(f.email)}</td>
+                  <td><span class="pill blue">${esc2(f.role)}</span></td>
+                  <td><code>${esc2(f.employeeId || "FAC-01")}</code></td>
                 </tr>
               `).join("")}
             </tbody>
@@ -2512,15 +3350,15 @@ async function viewDepartmentDetails(deptId) {
     `;
     showModal(`Department Details: ${department.name}`, html, '<button class="btn btn-sm" onclick="closeModal()">Close</button>', true);
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderSuperAdminUsers() {
   try {
     const [{ users }, { tenants }, { departments }] = await Promise.all([
-      request("/api/users"),
-      request("/api/tenants"),
-      request("/api/departments")
+      request2("/api/users"),
+      request2("/api/tenants"),
+      request2("/api/departments")
     ]);
     $("#page").innerHTML = `
       <div class="page-head">
@@ -2552,7 +3390,7 @@ async function renderSuperAdminUsers() {
           <div class="table-filters">
             <select id="user-tenant-filter">
               <option value="ALL">All Institutions</option>
-              ${tenants.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
+              ${tenants.map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
             </select>
             <span class="pill green" id="user-count-badge">${users.length} Total Users</span>
           </div>
@@ -2576,26 +3414,26 @@ async function renderSuperAdminUsers() {
               ${users.map((u) => `
                 <tr>
                   <td>
-                    <strong>${esc(u.fullName)}</strong>
-                    ${u.rollNumber ? `<div style="font-size:11px;color:var(--muted)">Roll: ${esc(u.rollNumber)}</div>` : ""}
+                    <strong>${esc2(u.fullName)}</strong>
+                    ${u.rollNumber ? `<div style="font-size:11px;color:var(--muted)">Roll: ${esc2(u.rollNumber)}</div>` : ""}
                   </td>
-                  <td>${esc(u.email)}</td>
+                  <td>${esc2(u.email)}</td>
                   <td>
                     <span class="pill ${u.role === "SUPER_ADMIN" ? "purple" : u.role === "HOD" ? "orange" : u.role === "FACULTY" ? "blue" : "green"}">
-                      ${esc(roleLabel(u.role))}
+                      ${esc2(roleLabel(u.role))}
                     </span>
                   </td>
-                  <td>${esc(u.tenantName || "Platform Core")}</td>
-                  <td>${esc(u.departmentName || "\u2014")}</td>
+                  <td>${esc2(u.tenantName || "Platform Core")}</td>
+                  <td>${esc2(u.departmentName || "\u2014")}</td>
                   <td>
                     <span class="pill ${u.active ? "green" : "red"}">${u.active ? "Active" : "Suspended"}</span>
                   </td>
                   <td>${new Date(u.createdAt || Date.now()).toLocaleDateString()}</td>
                   <td>
                     <div style="display:flex;gap:6px">
-                      <button class="btn btn-sm btn-light assign-user-role-btn" data-id="${esc(u.id)}" data-name="${esc(u.fullName)}" data-role="${esc(u.role)}">Role</button>
-                      <button class="btn btn-sm btn-light reset-user-pwd-btn" data-id="${esc(u.id)}">Reset</button>
-                      <button class="btn btn-sm btn-light toggle-user-btn" data-id="${esc(u.id)}">${u.active ? "Suspend" : "Activate"}</button>
+                      <button class="btn btn-sm btn-light assign-user-role-btn" data-id="${esc2(u.id)}" data-name="${esc2(u.fullName)}" data-role="${esc2(u.role)}">Role</button>
+                      <button class="btn btn-sm btn-light reset-user-pwd-btn" data-id="${esc2(u.id)}">Reset</button>
+                      <button class="btn btn-sm btn-light toggle-user-btn" data-id="${esc2(u.id)}">${u.active ? "Suspend" : "Activate"}</button>
                     </div>
                   </td>
                 </tr>
@@ -2618,7 +3456,7 @@ async function renderSuperAdminUsers() {
       if (val === "ALL") {
         renderSuperAdminUsers();
       } else {
-        request(`/api/users?tenantId=${val}`).then((res) => {
+        request2(`/api/users?tenantId=${val}`).then((res) => {
           renderUserRows(res.users);
         });
       }
@@ -2631,7 +3469,7 @@ async function renderSuperAdminUsers() {
         if (role === "ALL") {
           renderSuperAdminUsers();
         } else {
-          request(`/api/users?role=${role}`).then((res) => {
+          request2(`/api/users?role=${role}`).then((res) => {
             renderUserRows(res.users);
           });
         }
@@ -2639,7 +3477,7 @@ async function renderSuperAdminUsers() {
     });
     bindUserRowActions();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function renderUserRows(users) {
@@ -2648,24 +3486,24 @@ function renderUserRows(users) {
   tbody.innerHTML = users.map((u) => `
     <tr>
       <td>
-        <strong>${esc(u.fullName)}</strong>
-        ${u.rollNumber ? `<div style="font-size:11px;color:var(--muted)">Roll: ${esc(u.rollNumber)}</div>` : ""}
+        <strong>${esc2(u.fullName)}</strong>
+        ${u.rollNumber ? `<div style="font-size:11px;color:var(--muted)">Roll: ${esc2(u.rollNumber)}</div>` : ""}
       </td>
-      <td>${esc(u.email)}</td>
+      <td>${esc2(u.email)}</td>
       <td>
         <span class="pill ${u.role === "SUPER_ADMIN" ? "purple" : u.role === "HOD" ? "orange" : u.role === "FACULTY" ? "blue" : "green"}">
-          ${esc(roleLabel(u.role))}
+          ${esc2(roleLabel(u.role))}
         </span>
       </td>
-      <td>${esc(u.tenantName || "Platform Core")}</td>
-      <td>${esc(u.departmentName || "\u2014")}</td>
+      <td>${esc2(u.tenantName || "Platform Core")}</td>
+      <td>${esc2(u.departmentName || "\u2014")}</td>
       <td><span class="pill ${u.active ? "green" : "red"}">${u.active ? "Active" : "Suspended"}</span></td>
       <td>${new Date(u.createdAt || Date.now()).toLocaleDateString()}</td>
       <td>
         <div style="display:flex;gap:6px">
-          <button class="btn btn-sm btn-light assign-user-role-btn" data-id="${esc(u.id)}" data-name="${esc(u.fullName)}" data-role="${esc(u.role)}">Role</button>
-          <button class="btn btn-sm btn-light reset-user-pwd-btn" data-id="${esc(u.id)}">Reset</button>
-          <button class="btn btn-sm btn-light toggle-user-btn" data-id="${esc(u.id)}">${u.active ? "Suspend" : "Activate"}</button>
+          <button class="btn btn-sm btn-light assign-user-role-btn" data-id="${esc2(u.id)}" data-name="${esc2(u.fullName)}" data-role="${esc2(u.role)}">Role</button>
+          <button class="btn btn-sm btn-light reset-user-pwd-btn" data-id="${esc2(u.id)}">Reset</button>
+          <button class="btn btn-sm btn-light toggle-user-btn" data-id="${esc2(u.id)}">${u.active ? "Suspend" : "Activate"}</button>
         </div>
       </td>
     </tr>
@@ -2679,21 +3517,21 @@ function bindUserRowActions() {
   $$(".reset-user-pwd-btn").forEach((btn) => {
     btn.onclick = async () => {
       try {
-        const res = await request("/api/users/reset-password", { method: "POST", body: JSON.stringify({ userId: btn.dataset.id }) });
+        const res = await request2("/api/users/reset-password", { method: "POST", body: JSON.stringify({ userId: btn.dataset.id }) });
         alert(res.message);
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
   });
   $$(".toggle-user-btn").forEach((btn) => {
     btn.onclick = async () => {
       try {
-        await request("/api/users/toggle", { method: "PATCH", body: JSON.stringify({ id: btn.dataset.id }) });
-        toast("User status toggled.");
+        await request2("/api/users/toggle", { method: "PATCH", body: JSON.stringify({ id: btn.dataset.id }) });
+        toast2("User status toggled.");
         renderSuperAdminUsers();
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
   });
@@ -2707,7 +3545,7 @@ function openRoleAssignmentModal(userId, name, currentRole) {
       </p>
       <div class="form-group">
         <label>Selected User</label>
-        <input value="${esc(name)}" disabled style="background:#f4f6f5">
+        <input value="${esc2(name)}" disabled style="background:#f4f6f5">
       </div>
       <div class="form-group">
         <label>Assigned System Role</label>
@@ -2727,15 +3565,15 @@ function openRoleAssignmentModal(userId, name, currentRole) {
   $("#confirm-role-change").onclick = async () => {
     const newRole = $("#new-user-role-select").value;
     try {
-      await request("/api/users/update-role", {
+      await request2("/api/users/update-role", {
         method: "POST",
         body: JSON.stringify({ userId, newRole })
       });
-      toast(`Role updated to ${newRole} for ${name}.`);
+      toast2(`Role updated to ${newRole} for ${name}.`);
       closeModal();
       renderSuperAdminUsers();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -2764,7 +3602,7 @@ function openInviteUserModal(tenants, departments) {
         <div class="form-group">
           <label>University Tenant</label>
           <select id="inv-tenant">
-            ${(tenants || []).map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
+            ${(tenants || []).map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
           </select>
         </div>
       </div>
@@ -2772,7 +3610,7 @@ function openInviteUserModal(tenants, departments) {
         <div class="form-group">
           <label>Department</label>
           <select id="inv-dept">
-            ${(departments || []).map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join("")}
+            ${(departments || []).map((d) => `<option value="${esc2(d.id)}">${esc2(d.name)}</option>`).join("")}
           </select>
         </div>
         <div class="form-group">
@@ -2793,17 +3631,17 @@ function openInviteUserModal(tenants, departments) {
     const tenantId = $("#inv-tenant").value;
     const departmentId = $("#inv-dept").value;
     const rollNumber = $("#inv-id").value.trim();
-    if (!fullName || !email) return toast("Name and email are required.", "error");
+    if (!fullName || !email) return toast2("Name and email are required.", "error");
     try {
-      await request("/api/users", {
+      await request2("/api/users", {
         method: "POST",
         body: JSON.stringify({ fullName, email, role, tenantId, departmentId, rollNumber })
       });
-      toast(`Account created for ${fullName} with role ${role}.`);
+      toast2(`Account created for ${fullName} with role ${role}.`);
       closeModal();
       renderSuperAdminUsers();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -2824,7 +3662,7 @@ function openCsvImportModal(tenants) {
       <div class="form-group">
         <label>Assign to University</label>
         <select id="csv-target-tenant">
-          ${(tenants || []).map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
+          ${(tenants || []).map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
         </select>
       </div>
     `,
@@ -2846,17 +3684,17 @@ function openCsvImportModal(tenants) {
   $("#execute-csv-btn").onclick = async () => {
     const csvData = $("#csv-bulk-text").value.trim();
     const defaultTenantId = $("#csv-target-tenant").value;
-    if (!csvData) return toast("Please paste CSV records.", "error");
+    if (!csvData) return toast2("Please paste CSV records.", "error");
     try {
-      const res = await request("/api/users/import-csv", {
+      const res = await request2("/api/users/import-csv", {
         method: "POST",
         body: JSON.stringify({ csvData, defaultTenantId })
       });
-      toast(`Successfully imported ${res.imported} users. Errors: ${res.errors.length}`);
+      toast2(`Successfully imported ${res.imported} users. Errors: ${res.errors.length}`);
       closeModal();
       renderSuperAdminUsers();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -2910,16 +3748,16 @@ async function renderSuperAdminCourses() {
         const textColor = rate >= 80 ? "#059669" : rate >= 60 ? "#0284c7" : "#ea580c";
         return `
           <tr>
-            <td><code>${esc(c.code)}</code></td>
-            <td><strong>${esc(c.title)}</strong></td>
-            <td>${esc(c.category || "Core Curriculum")}</td>
+            <td><code>${esc2(c.code)}</code></td>
+            <td><strong>${esc2(c.title)}</strong></td>
+            <td>${esc2(c.category || "Core Curriculum")}</td>
             <td>
               <span class="pill ${c.language === "Python" ? "green" : c.language === "C++" ? "orange" : c.language === "Java" ? "purple" : "blue"}" style="font-weight:700">
-                ${esc(c.language)}
+                ${esc2(c.language)}
               </span>
             </td>
-            <td>${esc(c.tenantName || "CampusCode University")}</td>
-            <td>${esc(c.facultyName || "Prof. Anjali Singh")}</td>
+            <td>${esc2(c.tenantName || "CampusCode University")}</td>
+            <td>${esc2(c.facultyName || "Prof. Anjali Singh")}</td>
             <td>${c.enrolledStudents || 120}</td>
             <td>
               <div style="display:flex;align-items:center;gap:10px;min-width:140px">
@@ -2932,8 +3770,8 @@ async function renderSuperAdminCourses() {
             <td><span class="pill ${c.active ? "green" : "red"}" style="font-weight:700">${c.active ? "Active" : "Archived"}</span></td>
             <td>
               <div style="display:flex;gap:6px">
-                <button class="btn btn-sm btn-light assign-course-btn" data-id="${esc(c.id)}">Assign</button>
-                <button class="btn btn-sm btn-light archive-course-btn" data-id="${esc(c.id)}">
+                <button class="btn btn-sm btn-light assign-course-btn" data-id="${esc2(c.id)}">Assign</button>
+                <button class="btn btn-sm btn-light archive-course-btn" data-id="${esc2(c.id)}">
                   ${c.active ? "Archive" : "Activate"}
                 </button>
               </div>
@@ -2950,11 +3788,11 @@ async function renderSuperAdminCourses() {
       $$(".archive-course-btn").forEach((btn) => {
         btn.onclick = async () => {
           try {
-            await request("/api/courses/archive", { method: "PATCH", body: JSON.stringify({ id: btn.dataset.id }) });
-            toast("Course status updated.");
+            await request2("/api/courses/archive", { method: "PATCH", body: JSON.stringify({ id: btn.dataset.id }) });
+            toast2("Course status updated.");
             renderSuperAdminCourses();
           } catch (err) {
-            toast(err.message, "error");
+            toast2(err.message, "error");
           }
         };
       });
@@ -2967,9 +3805,9 @@ async function renderSuperAdminCourses() {
       renderSaCoursesTable();
     };
     const [{ courses: rawCourses }, { tenants }, { departments }] = await Promise.all([
-      request("/api/courses"),
-      request("/api/tenants"),
-      request("/api/departments")
+      request2("/api/courses"),
+      request2("/api/tenants"),
+      request2("/api/departments")
     ]);
     const courses = (rawCourses || []).map((c) => ({
       ...c,
@@ -3080,7 +3918,7 @@ async function renderSuperAdminCourses() {
     $("#sa-course-reset-btn")?.addEventListener("click", resetSaCoursesFilters);
     renderSaCoursesTable();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openSuperAdminCreateCourseModal(tenants, departments) {
@@ -3122,7 +3960,7 @@ function openSuperAdminCreateCourseModal(tenants, departments) {
         <div class="form-group">
           <label>Assign to University</label>
           <select id="new-c-tenant">
-            ${(tenants || []).map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
+            ${(tenants || []).map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
           </select>
         </div>
       </div>
@@ -3143,17 +3981,17 @@ function openSuperAdminCreateCourseModal(tenants, departments) {
     const category = $("#new-c-cat").value;
     const tenantId = $("#new-c-tenant").value;
     const description = $("#new-c-desc").value.trim();
-    if (!code || !title) return toast("Code and title are required.", "error");
+    if (!code || !title) return toast2("Code and title are required.", "error");
     try {
-      await request("/api/courses", {
+      await request2("/api/courses", {
         method: "POST",
         body: JSON.stringify({ code, language, title, category, tenantId, description })
       });
-      toast(`Course ${code}: ${title} created successfully.`);
+      toast2(`Course ${code}: ${title} created successfully.`);
       closeModal();
       renderSuperAdminCourses();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -3164,13 +4002,13 @@ function openAssignCourseModal(courseId, tenants, departments) {
       <div class="form-group">
         <label>Select Target University Campus</label>
         <select id="assign-c-tenant">
-          ${tenants.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
+          ${tenants.map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
         </select>
       </div>
       <div class="form-group">
         <label>Target Department</label>
         <select id="assign-c-dept">
-          ${departments.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join("")}
+          ${departments.map((d) => `<option value="${esc2(d.id)}">${esc2(d.name)}</option>`).join("")}
         </select>
       </div>
     `,
@@ -3183,24 +4021,24 @@ function openAssignCourseModal(courseId, tenants, departments) {
     const tenantId = $("#assign-c-tenant").value;
     const departmentId = $("#assign-c-dept").value;
     try {
-      await request("/api/courses/assign", {
+      await request2("/api/courses/assign", {
         method: "POST",
         body: JSON.stringify({ courseId, tenantId, departmentId })
       });
-      toast("Course assigned successfully.");
+      toast2("Course assigned successfully.");
       closeModal();
       renderSuperAdminCourses();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function renderSuperAdminAssessments() {
   try {
     const [{ assessments }, { courses }, { tenants }] = await Promise.all([
-      request("/api/assessments"),
-      request("/api/courses"),
-      request("/api/tenants")
+      request2("/api/assessments"),
+      request2("/api/courses"),
+      request2("/api/tenants")
     ]);
     $("#page").innerHTML = `
       <div class="page-head">
@@ -3228,7 +4066,7 @@ async function renderSuperAdminAssessments() {
           <div class="table-filters">
             <select id="asm-tenant-filter">
               <option value="ALL">All Campuses</option>
-              ${tenants.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
+              ${tenants.map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
             </select>
           </div>
         </div>
@@ -3251,20 +4089,20 @@ async function renderSuperAdminAssessments() {
             <tbody id="asm-table-body">
               ${assessments.map((a) => `
                 <tr>
-                  <td><strong>${esc(a.title)}</strong></td>
+                  <td><strong>${esc2(a.title)}</strong></td>
                   <td>
                     <span class="pill ${a.kind === "EXAMINATION" ? "purple" : a.kind === "ASSIGNMENT" ? "blue" : "green"}">
-                      ${esc(a.kind)}
+                      ${esc2(a.kind)}
                     </span>
                   </td>
-                  <td><code>${esc(a.courseCode)}</code></td>
-                  <td>${esc(a.tenantName)}</td>
+                  <td><code>${esc2(a.courseCode)}</code></td>
+                  <td>${esc2(a.tenantName)}</td>
                   <td>${a.durationMinutes}m</td>
                   <td>${a.attemptsAllowed}</td>
                   <td>${a.submissionsCount || 0}</td>
                   <td>${a.evaluatedCount || 0}</td>
                   <td>
-                    <button class="btn btn-sm btn-light view-asm-subs" data-id="${esc(a.id)}">Submissions</button>
+                    <button class="btn btn-sm btn-light view-asm-subs" data-id="${esc2(a.id)}">Submissions</button>
                   </td>
                 </tr>
               `).join("")}
@@ -3289,7 +4127,7 @@ async function renderSuperAdminAssessments() {
       btn.onclick = () => openSubmissionsModal(btn.dataset.id);
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openSuperAdminCreateAssessmentModal(courses, tenants) {
@@ -3312,7 +4150,7 @@ function openSuperAdminCreateAssessmentModal(courses, tenants) {
         <div class="form-group">
           <label>Course Curriculum</label>
           <select id="new-asm-course">
-            ${(courses || []).map((c) => `<option value="${esc(c.id)}">${esc(c.code)}: ${esc(c.title)}</option>`).join("")}
+            ${(courses || []).map((c) => `<option value="${esc2(c.id)}">${esc2(c.code)}: ${esc2(c.title)}</option>`).join("")}
           </select>
         </div>
       </div>
@@ -3320,7 +4158,7 @@ function openSuperAdminCreateAssessmentModal(courses, tenants) {
         <div class="form-group">
           <label>Target University Campus</label>
           <select id="new-asm-tenant">
-            ${(tenants || []).map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
+            ${(tenants || []).map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
           </select>
         </div>
         <div class="form-group">
@@ -3347,26 +4185,26 @@ function openSuperAdminCreateAssessmentModal(courses, tenants) {
     const tenantId = $("#new-asm-tenant").value;
     const durationMinutes = Number($("#new-asm-duration").value) || 90;
     const aiPolicy = { hints: $("#ai-allow-hints").checked, mentor: false };
-    if (!title) return toast("Title is required.", "error");
+    if (!title) return toast2("Title is required.", "error");
     try {
-      await request("/api/assessments", {
+      await request2("/api/assessments", {
         method: "POST",
         body: JSON.stringify({ title, kind, courseId, tenantId, durationMinutes, aiPolicy })
       });
-      toast(`Assessment "${title}" published successfully.`);
+      toast2(`Assessment "${title}" published successfully.`);
       closeModal();
       renderSuperAdminAssessments();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function openSubmissionsModal(assessmentId) {
   try {
-    const { assessment, submissions } = await request(`/api/assessments/${assessmentId}/submissions`);
+    const { assessment, submissions } = await request2(`/api/assessments/${assessmentId}/submissions`);
     const html = `
       <div style="margin-bottom:14px">
-        <h4 style="margin:0 0 4px;color:var(--teal-dark)">${esc(assessment.title)}</h4>
+        <h4 style="margin:0 0 4px;color:var(--teal-dark)">${esc2(assessment.title)}</h4>
         <div style="font-size:12px;color:var(--muted)">Total Submissions: ${submissions.length}</div>
       </div>
 
@@ -3386,14 +4224,14 @@ async function openSubmissionsModal(assessmentId) {
           <tbody>
             ${submissions.length ? submissions.map((s) => `
               <tr>
-                <td><strong>${esc(s.studentName)}</strong></td>
-                <td><span class="pill blue">${esc(s.language)}</span></td>
+                <td><strong>${esc2(s.studentName)}</strong></td>
+                <td><span class="pill blue">${esc2(s.language)}</span></td>
                 <td>${s.passCount} / ${s.totalCount} Passed</td>
                 <td><strong>${s.score || 0} pts</strong></td>
-                <td><span class="pill ${s.status === "EVALUATED" ? "green" : "orange"}">${esc(s.status)}</span></td>
+                <td><span class="pill ${s.status === "EVALUATED" ? "green" : "orange"}">${esc2(s.status)}</span></td>
                 <td>${new Date(s.submittedAt).toLocaleTimeString()}</td>
                 <td>
-                  <button class="btn btn-sm btn-light grade-sub-btn" data-id="${esc(s.id)}">Review</button>
+                  <button class="btn btn-sm btn-light grade-sub-btn" data-id="${esc2(s.id)}">Review</button>
                 </td>
               </tr>
             `).join("") : '<tr><td colspan="7" class="loading">No submissions recorded for this assessment yet.</td></tr>'}
@@ -3409,7 +4247,7 @@ async function openSubmissionsModal(assessmentId) {
       };
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openEvaluateModal(sub) {
@@ -3418,7 +4256,7 @@ function openEvaluateModal(sub) {
     `
       <div style="margin-bottom:12px">
         <strong>Source Code:</strong>
-        <pre style="background:#0f2220;color:#7fe7d6;padding:12px;border-radius:8px;font-size:12px;overflow-x:auto;max-height:180px">${esc(sub.sourceCode)}</pre>
+        <pre style="background:#0f2220;color:#7fe7d6;padding:12px;border-radius:8px;font-size:12px;overflow-x:auto;max-height:180px">${esc2(sub.sourceCode)}</pre>
       </div>
       <div class="form-row">
         <div class="form-group">
@@ -3428,7 +4266,7 @@ function openEvaluateModal(sub) {
       </div>
       <div class="form-group">
         <label>Instructor Feedback</label>
-        <textarea id="eval-feedback" rows="3" placeholder="Provide constructive technical feedback...">${esc(sub.feedback || "")}</textarea>
+        <textarea id="eval-feedback" rows="3" placeholder="Provide constructive technical feedback...">${esc2(sub.feedback || "")}</textarea>
       </div>
     `,
     `
@@ -3440,22 +4278,22 @@ function openEvaluateModal(sub) {
     const score = Number($("#eval-score").value);
     const feedback = $("#eval-feedback").value.trim();
     try {
-      await request("/api/submissions/evaluate", {
+      await request2("/api/submissions/evaluate", {
         method: "POST",
         body: JSON.stringify({ id: sub.id, score, feedback })
       });
-      toast("Submission evaluated successfully.");
+      toast2("Submission evaluated successfully.");
       closeModal();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function renderSuperAdminQuestionBank() {
   try {
     const [{ questions }, { courses }] = await Promise.all([
-      request("/api/questions"),
-      request("/api/courses")
+      request2("/api/questions"),
+      request2("/api/courses")
     ]);
     $("#page").innerHTML = `
       <div class="page-head">
@@ -3508,29 +4346,29 @@ async function renderSuperAdminQuestionBank() {
               ${questions.map((q) => `
                 <tr>
                   <td>
-                    <strong>${esc(q.title)}</strong>
-                    <div style="font-size:11px;color:var(--muted)">${esc(q.topic)}</div>
+                    <strong>${esc2(q.title)}</strong>
+                    <div style="font-size:11px;color:var(--muted)">${esc2(q.topic)}</div>
                   </td>
-                  <td><span class="pill blue">${esc(q.language)}</span></td>
+                  <td><span class="pill blue">${esc2(q.language)}</span></td>
                   <td>
                     <span class="badge ${q.difficulty ? q.difficulty.toLowerCase() : "easy"}">
-                      ${esc(q.difficulty)}
+                      ${esc2(q.difficulty)}
                     </span>
                   </td>
                   <td><strong>${q.marks} pts</strong></td>
-                  <td><code>${esc(q.courseCode || "CS101")}</code></td>
+                  <td><code>${esc2(q.courseCode || "CS101")}</code></td>
                   <td>
                     <span class="pill ${q.approvalStatus === "APPROVED" ? "green" : q.approvalStatus === "PENDING" ? "orange" : "red"}">
-                      ${esc(q.approvalStatus)}
+                      ${esc2(q.approvalStatus)}
                     </span>
                   </td>
                   <td>${q.testCases ? q.testCases.length : 1} cases</td>
                   <td>
                     <div style="display:flex;gap:6px">
                       ${q.approvalStatus !== "APPROVED" ? `
-                        <button class="btn btn-sm btn-gold approve-q-btn" data-id="${esc(q.id)}">Approve</button>
+                        <button class="btn btn-sm btn-gold approve-q-btn" data-id="${esc2(q.id)}">Approve</button>
                       ` : ""}
-                      <button class="btn btn-sm btn-light preview-q-btn" data-id="${esc(q.id)}">Preview</button>
+                      <button class="btn btn-sm btn-light preview-q-btn" data-id="${esc2(q.id)}">Preview</button>
                     </div>
                   </td>
                 </tr>
@@ -3557,14 +4395,14 @@ async function renderSuperAdminQuestionBank() {
     $$(".approve-q-btn").forEach((btn) => {
       btn.onclick = async () => {
         try {
-          await request("/api/questions/approve", {
+          await request2("/api/questions/approve", {
             method: "PATCH",
             body: JSON.stringify({ id: btn.dataset.id, approvalStatus: "APPROVED" })
           });
-          toast("Question approved for assessment catalogue.");
+          toast2("Question approved for assessment catalogue.");
           renderSuperAdminQuestionBank();
         } catch (err) {
-          toast(err.message, "error");
+          toast2(err.message, "error");
         }
       };
     });
@@ -3575,7 +4413,7 @@ async function renderSuperAdminQuestionBank() {
       };
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openAddQuestionModal(courses) {
@@ -3646,17 +4484,17 @@ function openAddQuestionModal(courses) {
     const statement = $("#new-q-statement").value.trim();
     const sampleInput = $("#new-q-sample-in").value;
     const sampleOutput = $("#new-q-sample-out").value;
-    if (!title || !statement) return toast("Title and statement are required.", "error");
+    if (!title || !statement) return toast2("Title and statement are required.", "error");
     try {
-      await request("/api/questions", {
+      await request2("/api/questions", {
         method: "POST",
         body: JSON.stringify({ title, language, difficulty, topic, marks, statement, sampleInput, sampleOutput })
       });
-      toast(`Question "${title}" added successfully.`);
+      toast2(`Question "${title}" added successfully.`);
       closeModal();
       renderSuperAdminQuestionBank();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -3665,23 +4503,23 @@ function viewQuestionDetails(q) {
     `Question Details: ${q.title}`,
     `
       <div style="display:flex;gap:10px;margin-bottom:14px">
-        <span class="badge ${q.difficulty ? q.difficulty.toLowerCase() : "easy"}">${esc(q.difficulty)}</span>
-        <span class="pill blue">${esc(q.language)}</span>
-        <span class="pill green">${esc(q.approvalStatus)}</span>
+        <span class="badge ${q.difficulty ? q.difficulty.toLowerCase() : "easy"}">${esc2(q.difficulty)}</span>
+        <span class="pill blue">${esc2(q.language)}</span>
+        <span class="pill green">${esc2(q.approvalStatus)}</span>
         <span style="font-weight:700">${q.marks} Marks</span>
       </div>
       <div style="background:#f8faf9;border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px">
         <h4 style="margin:0 0 8px;font-size:13px;text-transform:uppercase;color:var(--muted)">Problem Statement</h4>
-        <div style="line-height:1.6;font-size:13.5px;white-space:pre-wrap">${esc(q.statement)}</div>
+        <div style="line-height:1.6;font-size:13.5px;white-space:pre-wrap">${esc2(q.statement)}</div>
       </div>
       <div class="form-row">
         <div style="background:#f8faf9;border:1px solid var(--line);border-radius:10px;padding:12px">
           <strong>Sample Input:</strong>
-          <pre style="margin:4px 0 0;font-size:12px;background:#fff;padding:8px;border-radius:6px;border:1px solid var(--line)">${esc(q.sampleInput || "None")}</pre>
+          <pre style="margin:4px 0 0;font-size:12px;background:#fff;padding:8px;border-radius:6px;border:1px solid var(--line)">${esc2(q.sampleInput || "None")}</pre>
         </div>
         <div style="background:#f8faf9;border:1px solid var(--line);border-radius:10px;padding:12px">
           <strong>Expected Output:</strong>
-          <pre style="margin:4px 0 0;font-size:12px;background:#fff;padding:8px;border-radius:6px;border:1px solid var(--line)">${esc(q.sampleOutput || "None")}</pre>
+          <pre style="margin:4px 0 0;font-size:12px;background:#fff;padding:8px;border-radius:6px;border:1px solid var(--line)">${esc2(q.sampleOutput || "None")}</pre>
         </div>
       </div>
     `,
@@ -3708,7 +4546,7 @@ async function renderSuperAdminPlatformHealth() {
     $("#run-health-probe-btn").onclick = () => pollLiveHealth();
     await pollLiveHealth();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function pollLiveHealth() {
@@ -3716,7 +4554,7 @@ async function pollLiveHealth() {
   if (!zone) return;
   zone.innerHTML = '<div class="loading">Probing services...</div>';
   try {
-    const data = await request("/api/platform/health-live");
+    const data = await request2("/api/platform/health-live");
     const { overallStatus, services, durationMs } = data;
     zone.innerHTML = `
       <div style="background:var(--white);border:1px solid var(--line);border-radius:16px;padding:20px 24px;margin-bottom:24px;display:flex;justify-content:space-between;align-items:center;box-shadow:var(--shadow-card)">
@@ -3737,10 +4575,10 @@ async function pollLiveHealth() {
           <article class="panel" style="margin-bottom:0">
             <div class="panel-head">
               <div>
-                <span style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">${esc(s.category)}</span>
-                <h4 style="margin:3px 0 0;font-size:15px;color:var(--teal-dark)">${esc(s.name)}</h4>
+                <span style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">${esc2(s.category)}</span>
+                <h4 style="margin:3px 0 0;font-size:15px;color:var(--teal-dark)">${esc2(s.name)}</h4>
               </div>
-              <span class="pill ${s.operational ? "green" : "red"}">${esc(s.status)}</span>
+              <span class="pill ${s.operational ? "green" : "red"}">${esc2(s.status)}</span>
             </div>
             <div style="display:flex;justify-content:space-between;align-items:baseline;margin:12px 0 8px">
               <span style="font-size:12px;color:var(--muted)">Response Latency</span>
@@ -3751,19 +4589,19 @@ async function pollLiveHealth() {
               <span style="font-size:12px;font-weight:700;color:#059669">${s.uptimePct}%</span>
             </div>
             <div style="background:#f8faf9;border:1px solid var(--line);border-radius:8px;padding:10px;font-size:11.5px;color:#556c68">
-              ${esc(s.details)}
+              ${esc2(s.details)}
             </div>
           </article>
         `).join("")}
       </div>
     `;
   } catch (err) {
-    zone.innerHTML = `<div class="error">${esc(err.message)}</div>`;
+    zone.innerHTML = `<div class="error">${esc2(err.message)}</div>`;
   }
 }
 async function renderSuperAdminIntegrations() {
   try {
-    const config = await request("/api/integrations/config");
+    const config = await request2("/api/integrations/config");
     const { groq, compiler, limits } = config;
     $("#page").innerHTML = `
       <div class="page-head">
@@ -3780,11 +4618,11 @@ async function renderSuperAdminIntegrations() {
         <article class="panel">
           <div class="panel-head">
             <h3 class="panel-title">\u{1F916} &nbsp;Groq Cloud LLM Configuration</h3>
-            <span class="pill green">${esc(groq.status)}</span>
+            <span class="pill green">${esc2(groq.status)}</span>
           </div>
           <div class="form-group">
             <label>API Key (Encrypted at Rest)</label>
-            <input id="cfg-groq-key" value="${esc(groq.apiKeyMasked)}" placeholder="gsk_\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022">
+            <input id="cfg-groq-key" value="${esc2(groq.apiKeyMasked)}" placeholder="gsk_\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022">
           </div>
           <div class="form-row">
             <div class="form-group">
@@ -3819,7 +4657,7 @@ async function renderSuperAdminIntegrations() {
           </div>
           <div class="form-group">
             <label>OneCompiler API Key (For Cloud C/C++/Java)</label>
-            <input id="cfg-comp-key" value="${esc(compiler.apiKeyMasked)}" placeholder="Enter API key for cloud compilation">
+            <input id="cfg-comp-key" value="${esc2(compiler.apiKeyMasked)}" placeholder="Enter API key for cloud compilation">
           </div>
           <div class="form-row">
             <div class="form-group">
@@ -3897,35 +4735,35 @@ async function renderSuperAdminIntegrations() {
       const resEl = $("#groq-test-res");
       resEl.innerHTML = '<span style="color:var(--muted)">Pinging Groq AI...</span>';
       try {
-        const d = await request("/api/integrations/test-groq", { method: "POST" });
-        resEl.innerHTML = `<span class="pill green">\u2713 ${esc(d.response)} (${d.latencyMs} ms)</span>`;
+        const d = await request2("/api/integrations/test-groq", { method: "POST" });
+        resEl.innerHTML = `<span class="pill green">\u2713 ${esc2(d.response)} (${d.latencyMs} ms)</span>`;
       } catch (e) {
-        resEl.innerHTML = `<span class="pill red">\u2717 ${esc(e.message)}</span>`;
+        resEl.innerHTML = `<span class="pill red">\u2717 ${esc2(e.message)}</span>`;
       }
     };
     $("#test-comp-btn").onclick = async () => {
       const resEl = $("#comp-test-res");
       resEl.innerHTML = '<span style="color:var(--muted)">Executing Python test program...</span>';
       try {
-        const d = await request("/api/integrations/test-compiler", { method: "POST" });
-        resEl.innerHTML = `<span class="pill green">\u2713 Output: ${esc(d.stdout)} (${d.latencyMs} ms)</span>`;
+        const d = await request2("/api/integrations/test-compiler", { method: "POST" });
+        resEl.innerHTML = `<span class="pill green">\u2713 Output: ${esc2(d.stdout)} (${d.latencyMs} ms)</span>`;
       } catch (e) {
-        resEl.innerHTML = `<span class="pill red">\u2717 ${esc(e.message)}</span>`;
+        resEl.innerHTML = `<span class="pill red">\u2717 ${esc2(e.message)}</span>`;
       }
     };
     $("#test-db-btn").onclick = async () => {
       const resEl = $("#db-test-res");
       resEl.innerHTML = '<span style="color:var(--muted)">Testing DB query roundtrip...</span>';
       try {
-        const d = await request("/api/integrations/test-database", { method: "POST" });
-        resEl.innerHTML = `<span class="pill green">\u2713 ${esc(d.message)} (${d.latencyMs} ms)</span>`;
+        const d = await request2("/api/integrations/test-database", { method: "POST" });
+        resEl.innerHTML = `<span class="pill green">\u2713 ${esc2(d.message)} (${d.latencyMs} ms)</span>`;
       } catch (e) {
-        resEl.innerHTML = `<span class="pill red">\u2717 ${esc(e.message)}</span>`;
+        resEl.innerHTML = `<span class="pill red">\u2717 ${esc2(e.message)}</span>`;
       }
     };
     $("#save-integrations-btn").onclick = async () => {
       try {
-        await request("/api/integrations/save", {
+        await request2("/api/integrations/save", {
           method: "POST",
           body: JSON.stringify({
             groq: {
@@ -3946,20 +4784,20 @@ async function renderSuperAdminIntegrations() {
             }
           })
         });
-        toast("Integration parameters saved successfully.");
+        toast2("Integration parameters saved successfully.");
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderSuperAdminNotifications() {
   try {
     const [{ broadcasts }, { tenants }] = await Promise.all([
-      request("/api/admin/notifications"),
-      request("/api/tenants")
+      request2("/api/admin/notifications"),
+      request2("/api/tenants")
     ]);
     $("#page").innerHTML = `
       <div class="page-head">
@@ -3994,18 +4832,18 @@ async function renderSuperAdminNotifications() {
               ${broadcasts.map((b) => `
                 <tr>
                   <td>
-                    <strong>${esc(b.title)}</strong>
+                    <strong>${esc2(b.title)}</strong>
                     <div style="font-size:11.5px;color:var(--muted);max-width:320px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
-                      ${esc(b.body)}
+                      ${esc2(b.body)}
                     </div>
                   </td>
-                  <td>${esc(b.targetTenantName)}</td>
-                  <td><span class="pill blue">${esc(b.targetRole)}</span></td>
-                  <td><span class="pill ${b.type === "MAINTENANCE" ? "orange" : "green"}">${esc(b.type)}</span></td>
+                  <td>${esc2(b.targetTenantName)}</td>
+                  <td><span class="pill blue">${esc2(b.targetRole)}</span></td>
+                  <td><span class="pill ${b.type === "MAINTENANCE" ? "orange" : "green"}">${esc2(b.type)}</span></td>
                   <td>${b.recipientCount} accounts</td>
                   <td>${new Date(b.sentAt).toLocaleDateString()}</td>
                   <td>
-                    <button class="btn btn-sm btn-light del-broadcast-btn" data-id="${esc(b.id)}">Delete</button>
+                    <button class="btn btn-sm btn-light del-broadcast-btn" data-id="${esc2(b.id)}">Delete</button>
                   </td>
                 </tr>
               `).join("")}
@@ -4018,16 +4856,16 @@ async function renderSuperAdminNotifications() {
     $$(".del-broadcast-btn").forEach((btn) => {
       btn.onclick = async () => {
         try {
-          await request(`/api/admin/notifications/${btn.dataset.id}`, { method: "DELETE" });
-          toast("Announcement deleted.");
+          await request2(`/api/admin/notifications/${btn.dataset.id}`, { method: "DELETE" });
+          toast2("Announcement deleted.");
           renderSuperAdminNotifications();
         } catch (err) {
-          toast(err.message, "error");
+          toast2(err.message, "error");
         }
       };
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openBroadcastComposer(tenants) {
@@ -4043,7 +4881,7 @@ function openBroadcastComposer(tenants) {
           <label>Target Audience</label>
           <select id="bc-tenant">
             <option value="">All Universities (Platform-Wide)</option>
-            ${tenants.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
+            ${tenants.map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
           </select>
         </div>
         <div class="form-group">
@@ -4081,23 +4919,23 @@ function openBroadcastComposer(tenants) {
     const targetTenantId = $("#bc-tenant").value || null;
     const targetRole = $("#bc-role").value;
     const type = $("#bc-type").value;
-    if (!title || !body) return toast("Title and content are required.", "error");
+    if (!title || !body) return toast2("Title and content are required.", "error");
     try {
-      await request("/api/admin/notifications/broadcast", {
+      await request2("/api/admin/notifications/broadcast", {
         method: "POST",
         body: JSON.stringify({ title, body, targetTenantId, targetRole, type })
       });
-      toast("Broadcast announcement dispatched to users.");
+      toast2("Broadcast announcement dispatched to users.");
       closeModal();
       renderSuperAdminNotifications();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function renderSuperAdminAuditLogs() {
   try {
-    const { logs } = await request("/api/audit-logs");
+    const { logs } = await request2("/api/audit-logs");
     $("#page").innerHTML = `
       <div class="page-head">
         <div>
@@ -4143,20 +4981,20 @@ async function renderSuperAdminAuditLogs() {
                 <tr>
                   <td><code>${new Date(l.timestamp).toLocaleString()}</code></td>
                   <td>
-                    <strong>${esc(l.actor)}</strong>
+                    <strong>${esc2(l.actor)}</strong>
                   </td>
                   <td>
                     <span class="pill ${l.status === "BLOCKED" ? "red" : "purple"}">
-                      ${esc(l.action)}
+                      ${esc2(l.action)}
                     </span>
                   </td>
-                  <td>${esc(l.entity)}</td>
+                  <td>${esc2(l.entity)}</td>
                   <td>
                     <span class="pill ${l.status === "BLOCKED" ? "red" : "green"}">
-                      ${esc(l.status || "SUCCESS")}
+                      ${esc2(l.status || "SUCCESS")}
                     </span>
                   </td>
-                  <td>${esc(l.details)}</td>
+                  <td>${esc2(l.details)}</td>
                 </tr>
               `).join("")}
             </tbody>
@@ -4178,12 +5016,12 @@ async function renderSuperAdminAuditLogs() {
       });
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderSuperAdminReports() {
   try {
-    const data = await request("/api/reports/platform");
+    const data = await request2("/api/reports/platform");
     const { universityBreakdown, departmentPerformance, assessmentStats } = data;
     $("#page").innerHTML = `
       <div class="page-head">
@@ -4244,8 +5082,8 @@ async function renderSuperAdminReports() {
             <tbody>
               ${universityBreakdown.map((u) => `
                 <tr>
-                  <td><strong>${esc(u.name)}</strong></td>
-                  <td><code>${esc(u.code)}</code></td>
+                  <td><strong>${esc2(u.name)}</strong></td>
+                  <td><code>${esc2(u.code)}</code></td>
                   <td>${u.studentsCount.toLocaleString()}</td>
                   <td>${u.facultyCount}</td>
                   <td>${u.coursesCount}</td>
@@ -4281,9 +5119,9 @@ async function renderSuperAdminReports() {
             <tbody>
               ${departmentPerformance.map((d) => `
                 <tr>
-                  <td><strong>${esc(d.name)}</strong></td>
-                  <td><code>${esc(d.code)}</code></td>
-                  <td>${esc(d.university)}</td>
+                  <td><strong>${esc2(d.name)}</strong></td>
+                  <td><code>${esc2(d.code)}</code></td>
+                  <td>${esc2(d.university)}</td>
                   <td>${d.studentCount}</td>
                   <td>${d.facultyCount}</td>
                   <td>${d.totalSubmissions}</td>
@@ -4298,12 +5136,12 @@ async function renderSuperAdminReports() {
     `;
     $("#print-pdf-report-btn").onclick = () => window.print();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderSuperAdminSettings() {
   try {
-    const { settings } = await request("/api/settings/platform");
+    const { settings } = await request2("/api/settings/platform");
     const { platform, academicDefaults, security, branding } = settings;
     $("#page").innerHTML = `
       <div class="page-head">
@@ -4323,20 +5161,20 @@ async function renderSuperAdminSettings() {
           </div>
           <div class="form-group">
             <label>Platform Name</label>
-            <input id="set-plat-name" value="${esc(platform.name)}">
+            <input id="set-plat-name" value="${esc2(platform.name)}">
           </div>
           <div class="form-group">
             <label>Support Email Address</label>
-            <input id="set-plat-support" type="email" value="${esc(platform.supportEmail)}">
+            <input id="set-plat-support" type="email" value="${esc2(platform.supportEmail)}">
           </div>
           <div class="form-row">
             <div class="form-group">
               <label>Default Timezone</label>
-              <input id="set-plat-tz" value="${esc(platform.timezone)}">
+              <input id="set-plat-tz" value="${esc2(platform.timezone)}">
             </div>
             <div class="form-group">
               <label>Academic Year</label>
-              <input id="set-plat-year" value="${esc(platform.academicYear)}">
+              <input id="set-plat-year" value="${esc2(platform.academicYear)}">
             </div>
           </div>
         </article>
@@ -4395,16 +5233,16 @@ async function renderSuperAdminSettings() {
           </div>
           <div class="form-group">
             <label>Portal Title</label>
-            <input id="set-brand-title" value="${esc(branding.portalTitle)}">
+            <input id="set-brand-title" value="${esc2(branding.portalTitle)}">
           </div>
           <div class="form-row">
             <div class="form-group">
               <label>Primary Theme Color</label>
-              <input id="set-brand-primary" value="${esc(branding.primaryColor)}" type="color" style="height:40px;padding:2px">
+              <input id="set-brand-primary" value="${esc2(branding.primaryColor)}" type="color" style="height:40px;padding:2px">
             </div>
             <div class="form-group">
               <label>Gold Accent Color</label>
-              <input id="set-brand-accent" value="${esc(branding.accentColor)}" type="color" style="height:40px;padding:2px">
+              <input id="set-brand-accent" value="${esc2(branding.accentColor)}" type="color" style="height:40px;padding:2px">
             </div>
           </div>
         </article>
@@ -4412,7 +5250,7 @@ async function renderSuperAdminSettings() {
     `;
     $("#save-platform-settings-btn").onclick = async () => {
       try {
-        await request("/api/settings/platform", {
+        await request2("/api/settings/platform", {
           method: "POST",
           body: JSON.stringify({
             platform: {
@@ -4439,22 +5277,22 @@ async function renderSuperAdminSettings() {
             }
           })
         });
-        toast("Platform governance settings updated and saved.");
+        toast2("Platform governance settings updated and saved.");
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderHodOverview() {
   try {
     const [coursesRes, usersRes, classesRes, hodRes] = await Promise.all([
-      request("/api/courses"),
-      request("/api/users"),
-      request("/api/classes"),
-      request("/api/hod/overview").catch(() => ({ stats: {} }))
+      request2("/api/courses"),
+      request2("/api/users"),
+      request2("/api/classes"),
+      request2("/api/hod/overview").catch(() => ({ stats: {} }))
     ]);
     const students = usersRes.users.filter((u) => u.role === "STUDENT");
     const faculty = usersRes.users.filter((u) => u.role === "FACULTY");
@@ -4557,10 +5395,10 @@ async function renderHodOverview() {
             </div>
             ${coursesRes.courses.map((c) => `
               <div class="course">
-                <div class="course-icon teal">${esc(c.code.slice(0, 2))}</div>
+                <div class="course-icon teal">${esc2(c.code.slice(0, 2))}</div>
                 <div class="course-meta">
-                  <strong>${esc(c.title)} (${esc(c.code)})</strong>
-                  <small>${esc(c.description || "Core curriculum course")}</small>
+                  <strong>${esc2(c.title)} (${esc2(c.code)})</strong>
+                  <small>${esc2(c.description || "Core curriculum course")}</small>
                   <div class="progress"><i style="width:${c.completionRate || 65}%"></i></div>
                 </div>
                 <span class="percent">${c.completionRate || 65}%</span>
@@ -4576,8 +5414,8 @@ async function renderHodOverview() {
               <div class="task">
                 <div class="task-icon">\u25A6</div>
                 <div style="flex:1">
-                  <strong>${esc(cl.name)}</strong>
-                  <small>${esc(cl.semester)} \xB7 ${esc(cl.studentCount)} students enrolled</small>
+                  <strong>${esc2(cl.name)}</strong>
+                  <small>${esc2(cl.semester)} \xB7 ${esc2(cl.studentCount)} students enrolled</small>
                 </div>
               </div>
             `).join("")}
@@ -4596,21 +5434,21 @@ async function renderHodOverview() {
     `;
     $("#hod-refresh-btn").onclick = () => renderHodOverview();
     $("#hod-report-btn").onclick = () => {
-      state.view = "Department reports";
+      state2.view = "Department reports";
       shell();
     };
     $("#hod-view-courses").onclick = () => {
-      state.view = "Courses";
+      state2.view = "Courses";
       shell();
     };
     $("#hod-invite-faculty").onclick = () => openHodProvisionFacultyModal(stats);
     $("#hod-add-class").onclick = () => openCreateClassModal();
     $("#hod-view-scoreboard").onclick = () => {
-      state.view = "Students";
+      state2.view = "Students";
       shell();
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderHodFaculty() {
@@ -4646,13 +5484,13 @@ async function renderHodFaculty() {
       }
       tbody.innerHTML = filtered.map((f) => `
         <tr>
-          <td><strong>${esc(f.fullName)}</strong></td>
-          <td><code>${esc(f.email)}</code></td>
-          <td>${esc(f.employeeId || "EMP-FAC-" + f.id.slice(-4))}</td>
-          <td><span class="pill blue">${esc(f.assignedSectionsStr)}</span></td>
+          <td><strong>${esc2(f.fullName)}</strong></td>
+          <td><code>${esc2(f.email)}</code></td>
+          <td>${esc2(f.employeeId || "EMP-FAC-" + f.id.slice(-4))}</td>
+          <td><span class="pill blue">${esc2(f.assignedSectionsStr)}</span></td>
           <td><span class="pill green">Active</span></td>
           <td>
-            <button class="btn btn-sm btn-light inspect-fac-btn" data-name="${esc(f.fullName)}" data-email="${esc(f.email)}">Credentials</button>
+            <button class="btn btn-sm btn-light inspect-fac-btn" data-name="${esc2(f.fullName)}" data-email="${esc2(f.email)}">Credentials</button>
           </td>
         </tr>
       `).join("");
@@ -4669,8 +5507,8 @@ async function renderHodFaculty() {
       });
     };
     const [{ users }, hodRes] = await Promise.all([
-      request("/api/users"),
-      request("/api/hod/overview").catch(() => ({ stats: {} }))
+      request2("/api/users"),
+      request2("/api/hod/overview").catch(() => ({ stats: {} }))
     ]);
     const faculty = users.filter((u) => u.role === "FACULTY").map((f) => ({
       ...f,
@@ -4751,12 +5589,12 @@ async function renderHodFaculty() {
     });
     renderFacultyDirectory();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openHodProvisionFacultyModal(stats) {
   if (stats && stats.isFacultyQuotaFull) {
-    return toast(`University faculty quota reached (${stats.maxFaculty} seats). Contact Super Admin to increase limit.`, "error");
+    return toast2(`University faculty quota reached (${stats.maxFaculty} seats). Contact Super Admin to increase limit.`, "error");
   }
   showModal(
     "Provision Faculty Instructor Account",
@@ -4803,9 +5641,9 @@ function openHodProvisionFacultyModal(stats) {
     const email = $("#hod-fac-email").value.trim();
     const employeeId = $("#hod-fac-empid").value.trim();
     const password = $("#hod-fac-pwd").value.trim();
-    if (!fullName || !email) return toast("Name and email are required.", "error");
+    if (!fullName || !email) return toast2("Name and email are required.", "error");
     try {
-      const res = await request("/api/users", {
+      const res = await request2("/api/users", {
         method: "POST",
         body: JSON.stringify({
           fullName,
@@ -4815,7 +5653,7 @@ function openHodProvisionFacultyModal(stats) {
           password: password || "CampusCode2026!"
         })
       });
-      toast(`Faculty account created for ${fullName}!`);
+      toast2(`Faculty account created for ${fullName}!`);
       showFacultyPasscardModal({
         fullName,
         email,
@@ -4826,7 +5664,7 @@ function openHodProvisionFacultyModal(stats) {
       });
       renderHodFaculty();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -4839,28 +5677,28 @@ function showFacultyPasscardModal(cred) {
           <div class="passcard-title">
             <span>\u{1F393}</span> Department Faculty Access Slip
           </div>
-          <span class="pill green">ROLE: ${esc(cred.role)}</span>
+          <span class="pill green">ROLE: ${esc2(cred.role)}</span>
         </div>
         <div class="passcard-grid">
           <div class="passcard-field">
             <label>Instructor Name</label>
-            <div><strong>${esc(cred.fullName)}</strong></div>
+            <div><strong>${esc2(cred.fullName)}</strong></div>
           </div>
           <div class="passcard-field">
             <label>Department</label>
-            <div><strong>${esc(cred.department)}</strong></div>
+            <div><strong>${esc2(cred.department)}</strong></div>
           </div>
           <div class="passcard-field">
             <label>Sign-in Email</label>
-            <code>${esc(cred.email)}</code>
+            <code>${esc2(cred.email)}</code>
           </div>
           <div class="passcard-field">
             <label>Default Password</label>
-            <code>${esc(cred.password)}</code>
+            <code>${esc2(cred.password)}</code>
           </div>
           <div class="passcard-field" style="grid-column:1/-1">
             <label>Platform Sign-in Portal</label>
-            <div><a href="${esc(cred.loginUrl)}" target="_blank" style="color:var(--teal-primary);font-weight:700">${esc(cred.loginUrl)}</a></div>
+            <div><a href="${esc2(cred.loginUrl)}" target="_blank" style="color:var(--teal-primary);font-weight:700">${esc2(cred.loginUrl)}</a></div>
           </div>
         </div>
       </div>
@@ -4870,7 +5708,7 @@ function showFacultyPasscardModal(cred) {
     `,
     `
       <button class="btn btn-light" onclick="closeModal()">Close</button>
-      <button class="btn" onclick="navigator.clipboard.writeText('Login URL: ${esc(cred.loginUrl)}\\nUsername: ${esc(cred.email)}\\nPassword: ${esc(cred.password)}');toast('Credentials copied to clipboard!');">\u{1F4CB} Copy Credentials</button>
+      <button class="btn" onclick="navigator.clipboard.writeText('Login URL: ${esc2(cred.loginUrl)}\\nUsername: ${esc2(cred.email)}\\nPassword: ${esc2(cred.password)}');toast('Credentials copied to clipboard!');">\u{1F4CB} Copy Credentials</button>
     `
   );
 }
@@ -4919,9 +5757,9 @@ async function renderHodClasses() {
         const pct = Math.min(100, Math.round(c.studentCount / c.maxCapacity * 100));
         return `
           <tr>
-            <td><strong>${esc(c.name)}</strong></td>
-            <td>${esc(c.academicYear)}</td>
-            <td><span class="pill blue" style="font-weight:700">${esc(c.semester)}</span></td>
+            <td><strong>${esc2(c.name)}</strong></td>
+            <td>${esc2(c.academicYear)}</td>
+            <td><span class="pill blue" style="font-weight:700">${esc2(c.semester)}</span></td>
             <td>
               <div style="display:flex;align-items:center;gap:10px;min-width:160px">
                 <div class="progress" style="width:100px;height:8px;background:#e2e8f0;border-radius:9999px;overflow:hidden;box-shadow:inset 0 1px 2px rgba(0,0,0,0.06)">
@@ -4942,7 +5780,7 @@ async function renderHodClasses() {
       if ($("#hod-cls-sort")) $("#hod-cls-sort").value = "STUDENTS_DESC";
       renderClassesTable();
     };
-    const { classes: rawClasses } = await request("/api/classes");
+    const { classes: rawClasses } = await request2("/api/classes");
     const classes = (rawClasses || []).map((c) => ({
       ...c,
       studentCount: Number(c.studentCount || 0),
@@ -5047,7 +5885,7 @@ async function renderHodClasses() {
     $("#hod-cls-reset-btn")?.addEventListener("click", resetHodClsFilters);
     renderClassesTable();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openCreateClassModal() {
@@ -5078,17 +5916,17 @@ function openCreateClassModal() {
     const name = $("#cls-name").value.trim();
     const academicYear = $("#cls-year").value.trim();
     const semester = $("#cls-sem").value.trim();
-    if (!name) return toast("Class name is required.", "error");
+    if (!name) return toast2("Class name is required.", "error");
     try {
-      await request("/api/classes", {
+      await request2("/api/classes", {
         method: "POST",
         body: JSON.stringify({ name, academicYear, semester })
       });
-      toast(`Section "${name}" created.`);
+      toast2(`Section "${name}" created.`);
       closeModal();
-      if (state.view === "Classes") renderHodClasses();
+      if (state2.view === "Classes") renderHodClasses();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -5170,16 +6008,16 @@ async function renderHodStudents() {
             <td>
               <div style="display:flex;align-items:center;gap:10px">
                 <div style="width:32px;height:32px;border-radius:50%;background:#e0f2fe;color:#0369a1;display:grid;place-items:center;font-weight:800;font-size:12px">
-                  ${esc(s.fullName.slice(0, 2).toUpperCase())}
+                  ${esc2(s.fullName.slice(0, 2).toUpperCase())}
                 </div>
                 <div>
-                  <strong>${esc(s.fullName)}</strong>
+                  <strong>${esc2(s.fullName)}</strong>
                 </div>
               </div>
             </td>
-            <td><code>${esc(s.rollNumber || "CS2026-001")}</code></td>
-            <td><span class="pill blue" style="font-weight:700">${esc(s.section)}</span></td>
-            <td><small style="color:var(--muted)">${esc(s.email)}</small></td>
+            <td><code>${esc2(s.rollNumber || "CS2026-001")}</code></td>
+            <td><span class="pill blue" style="font-weight:700">${esc2(s.section)}</span></td>
+            <td><small style="color:var(--muted)">${esc2(s.email)}</small></td>
             <td>
               <div style="display:flex;align-items:center;gap:8px">
                 <div class="progress" style="width:75px;height:7px"><i style="width:${pct}%"></i></div>
@@ -5194,7 +6032,7 @@ async function renderHodStudents() {
             <td><strong style="color:var(--teal-primary);font-size:13px">${s.overallAvgScore}%</strong></td>
             <td>${badgeHtml}</td>
             <td>
-              <button class="btn btn-sm btn-light hod-view-stu-btn" data-id="${esc(s.id)}" style="padding:4px 8px;font-size:11px">Inspect</button>
+              <button class="btn btn-sm btn-light hod-view-stu-btn" data-id="${esc2(s.id)}" style="padding:4px 8px;font-size:11px">Inspect</button>
             </td>
           </tr>
         `;
@@ -5214,7 +6052,7 @@ async function renderHodStudents() {
       if ($("#hod-stu-sort")) $("#hod-stu-sort").value = "STREAK_DESC";
       renderFilteredTable();
     };
-    const { users } = await request("/api/users");
+    const { users } = await request2("/api/users");
     let allStudents = users.filter((u) => u.role === "STUDENT").map((s) => {
       const avg = s.overallAvgScore || (s.progressPct || 68);
       const sec = (s.className || "").includes("Section C") ? "Section C" : (s.className || "").includes("Section B") ? "Section B" : "Section A";
@@ -5348,12 +6186,12 @@ async function renderHodStudents() {
     $("#hod-stu-reset-btn")?.addEventListener("click", resetHodFilters);
     renderFilteredTable();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderDepartmentReports() {
   try {
-    const { report } = await request("/api/reports/department");
+    const { report } = await request2("/api/reports/department");
     $("#page").innerHTML = `
       <div class="welcome">
         <div>
@@ -5400,9 +6238,9 @@ async function renderDepartmentReports() {
             <tbody>
               ${report.classBreakdown.map((c) => `
                 <tr>
-                  <td><strong>${esc(c.className)}</strong></td>
+                  <td><strong>${esc2(c.className)}</strong></td>
                   <td>${c.students}</td>
-                  <td><span class="pill green">${esc(c.avgScore)}</span></td>
+                  <td><span class="pill green">${esc2(c.avgScore)}</span></td>
                   <td>${c.submissions}</td>
                 </tr>
               `).join("")}
@@ -5415,10 +6253,10 @@ async function renderDepartmentReports() {
           ${report.topicStrengths.map((t) => `
             <div class="course" style="border-top:1px solid var(--line);padding:10px 0">
               <div class="course-meta">
-                <strong>${esc(t.topic)}</strong>
-                <div class="progress"><i style="width:${esc(t.mastery)}"></i></div>
+                <strong>${esc2(t.topic)}</strong>
+                <div class="progress"><i style="width:${esc2(t.mastery)}"></i></div>
               </div>
-              <span class="percent">${esc(t.mastery)}</span>
+              <span class="percent">${esc2(t.mastery)}</span>
             </div>
           `).join("")}
         </article>
@@ -5432,10 +6270,10 @@ ${report.classBreakdown.map((c) => `"${c.className}",${c.students},"${c.avgScore
       a.href = URL.createObjectURL(blob);
       a.download = "department-report-2026.csv";
       a.click();
-      toast("Report exported to CSV.");
+      toast2("Report exported to CSV.");
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderFacultyOverview() {
@@ -5443,7 +6281,7 @@ async function renderFacultyOverview() {
 }
 async function renderFacultyDashboard() {
   try {
-    const data = await request("/api/faculty/dashboard");
+    const data = await request2("/api/faculty/dashboard");
     const s = data.summary || {};
     const schedule = data.todaysSchedule || [];
     const activities = data.upcomingActivities || [];
@@ -5454,7 +6292,7 @@ async function renderFacultyDashboard() {
         <div>
           <div class="eyebrow" style="color:var(--teal-accent);font-weight:700">ACADEMIC TEACHING SUITE</div>
           <h1 class="h1" style="margin:2px 0 6px">Faculty Dashboard</h1>
-          <p class="sub" style="margin:0;color:var(--muted)">Welcome back, ${esc(state.user.name)}. Academic Year 2025\u20132026 \u2022 Semester 2</p>
+          <p class="sub" style="margin:0;color:var(--muted)">Welcome back, ${esc2(state2.user.name)}. Academic Year 2025\u20132026 \u2022 Semester 2</p>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button class="btn btn-sm btn-light" id="dash-upload-syl">\u{1F4C4} Upload Syllabus</button>
@@ -5524,17 +6362,17 @@ async function renderFacultyDashboard() {
                 <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 14px;background:var(--paper-soft);border:1px solid var(--line);border-radius:10px">
                   <div style="display:flex;gap:14px;align-items:center">
                     <div style="background:${sc.status === "LIVE" ? "#e6f7f4" : "#f0f4f8"};border:1px solid ${sc.status === "LIVE" ? "#73d2c3" : "#cbd5e1"};padding:8px 12px;border-radius:8px;text-align:center;min-width:100px">
-                      <strong style="display:block;font-size:12px;color:var(--ink)">${esc(sc.time.split("-")[0])}</strong>
-                      <small style="font-size:10px;color:var(--muted)">${esc(sc.room)}</small>
+                      <strong style="display:block;font-size:12px;color:var(--ink)">${esc2(sc.time.split("-")[0])}</strong>
+                      <small style="font-size:10px;color:var(--muted)">${esc2(sc.room)}</small>
                     </div>
                     <div>
-                      <strong style="font-size:14px;display:block;color:var(--ink)">${esc(sc.subject)} (${esc(sc.code)})</strong>
-                      <small style="color:var(--muted)">${esc(sc.className)} \xB7 <strong>${esc(sc.section)}</strong> \xB7 ${sc.studentsCount} Students</small>
-                      <div style="font-size:11px;margin-top:2px;color:var(--teal-accent)">${esc(sc.sessionType)}</div>
+                      <strong style="font-size:14px;display:block;color:var(--ink)">${esc2(sc.subject)} (${esc2(sc.code)})</strong>
+                      <small style="color:var(--muted)">${esc2(sc.className)} \xB7 <strong>${esc2(sc.section)}</strong> \xB7 ${sc.studentsCount} Students</small>
+                      <div style="font-size:11px;margin-top:2px;color:var(--teal-accent)">${esc2(sc.sessionType)}</div>
                     </div>
                   </div>
                   <div>
-                    <span class="pill ${sc.status === "LIVE" ? "green" : "blue"}" style="font-weight:700">${esc(sc.status)}</span>
+                    <span class="pill ${sc.status === "LIVE" ? "green" : "blue"}" style="font-weight:700">${esc2(sc.status)}</span>
                   </div>
                 </div>
               `).join("")}
@@ -5552,10 +6390,10 @@ async function renderFacultyDashboard() {
                 <div style="padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--white)">
                   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
                     <div style="display:flex;gap:8px;align-items:center">
-                      <span class="pill ${act.type === "EXAMINATION" ? "orange" : act.type === "ASSIGNMENT" ? "blue" : "green"}">${esc(act.type)}</span>
-                      <strong style="color:var(--ink);font-size:13.5px">${esc(act.title)}</strong>
+                      <span class="pill ${act.type === "EXAMINATION" ? "orange" : act.type === "ASSIGNMENT" ? "blue" : "green"}">${esc2(act.type)}</span>
+                      <strong style="color:var(--ink);font-size:13.5px">${esc2(act.title)}</strong>
                     </div>
-                    <small style="font-weight:600;color:${act.status === "Due Soon" ? "#b91c1c" : "var(--muted)"}">${esc(act.deadline)}</small>
+                    <small style="font-weight:600;color:${act.status === "Due Soon" ? "#b91c1c" : "var(--muted)"}">${esc2(act.deadline)}</small>
                   </div>
                   <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--muted)">
                     <span>Submissions: <strong>${act.submissionsCount}</strong> / ${act.totalStudents} enrolled</span>
@@ -5603,7 +6441,7 @@ async function renderFacultyDashboard() {
               <tbody>
                 ${(perf.sectionComparison || []).map((sec) => `
                   <tr>
-                    <td><strong>${esc(sec.section)}</strong></td>
+                    <td><strong>${esc2(sec.section)}</strong></td>
                     <td>${sec.students}</td>
                     <td><strong>${sec.avgScore}%</strong></td>
                     <td>${sec.submissionRate}%</td>
@@ -5656,11 +6494,11 @@ async function renderFacultyDashboard() {
                   </div>
                   <div style="flex:1;min-width:0">
                     <div style="display:flex;justify-content:space-between">
-                      <strong style="font-size:12.5px;color:var(--ink)">${esc(r.studentName)}</strong>
-                      <small style="color:var(--muted);font-size:10px">${esc(r.timestamp)}</small>
+                      <strong style="font-size:12.5px;color:var(--ink)">${esc2(r.studentName)}</strong>
+                      <small style="color:var(--muted);font-size:10px">${esc2(r.timestamp)}</small>
                     </div>
-                    <div style="font-size:11.5px;color:var(--ink-secondary)">${esc(r.action)}</div>
-                    <small style="color:var(--muted)">${esc(r.section)} \xB7 Roll: ${esc(r.rollNumber)}</small>
+                    <div style="font-size:11.5px;color:var(--ink-secondary)">${esc2(r.action)}</div>
+                    <small style="color:var(--muted)">${esc2(r.section)} \xB7 Roll: ${esc2(r.rollNumber)}</small>
                   </div>
                 </div>
               `).join("")}
@@ -5670,65 +6508,65 @@ async function renderFacultyDashboard() {
       </div>
     `;
     $("#dash-upload-syl").onclick = () => {
-      state.view = "Academic Resources";
+      state2.view = "Academic Resources";
       shell();
     };
     $("#dash-gen-q").onclick = () => {
-      state.view = "AI Question Bank";
+      state2.view = "AI Question Bank";
       shell();
     };
     $("#dash-create-prac").onclick = () => {
-      state.view = "Practice Sessions";
+      state2.view = "Practice Sessions";
       shell();
     };
     $("#dash-create-asm").onclick = () => {
-      state.view = "Assignments";
+      state2.view = "Assignments";
       shell();
     };
     $("#qa-upload-syl").onclick = () => {
-      state.view = "Academic Resources";
+      state2.view = "Academic Resources";
       shell();
     };
     $("#qa-gen-q").onclick = () => {
-      state.view = "AI Question Bank";
+      state2.view = "AI Question Bank";
       shell();
     };
     $("#qa-create-practice").onclick = () => {
-      state.view = "Practice Sessions";
+      state2.view = "Practice Sessions";
       shell();
     };
     $("#qa-create-assignment").onclick = () => {
-      state.view = "Assignments";
+      state2.view = "Assignments";
       shell();
     };
     $("#qa-schedule-exam").onclick = () => {
-      state.view = "Examinations";
+      state2.view = "Examinations";
       shell();
     };
     $("#qa-view-reports").onclick = () => {
-      state.view = "Reports & Analytics";
+      state2.view = "Reports & Analytics";
       shell();
     };
     $("#goto-all-asms").onclick = () => {
-      state.view = "Practice Sessions";
+      state2.view = "Practice Sessions";
       shell();
     };
     $("#goto-all-subs").onclick = () => {
-      state.view = "Submissions & Evaluation";
+      state2.view = "Submissions & Evaluation";
       shell();
     };
     $("#goto-analytics").onclick = () => {
-      state.view = "Reports & Analytics";
+      state2.view = "Reports & Analytics";
       shell();
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderFacultyClasses() {
   try {
-    const { classes } = await request("/api/faculty/classes");
-    const studentsRes = await request("/api/faculty/students");
+    const { classes } = await request2("/api/faculty/classes");
+    const studentsRes = await request2("/api/faculty/students");
     const allStudents = (studentsRes.students || []).map((s) => {
       const avg = s.overallAvgScore || (s.progressPct || 70);
       const sec = (s.className || "").includes("Section C") ? "Section C" : (s.className || "").includes("Section B") ? "Section B" : "Section A";
@@ -5759,8 +6597,8 @@ async function renderFacultyClasses() {
           <article class="panel">
             <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
               <div>
-                <span class="pill blue" style="margin-bottom:4px">${esc(c.degree)} \xB7 ${esc(c.year)} \xB7 ${esc(c.semester)}</span>
-                <div class="panel-title" style="font-size:18px">${esc(c.name)}</div>
+                <span class="pill blue" style="margin-bottom:4px">${esc2(c.degree)} \xB7 ${esc2(c.year)} \xB7 ${esc2(c.semester)}</span>
+                <div class="panel-title" style="font-size:18px">${esc2(c.name)}</div>
                 <small style="color:var(--muted)">Assigned Subjects: ${c.assignedSubjects.join(", ")}</small>
               </div>
               <div style="text-align:right">
@@ -5778,11 +6616,11 @@ async function renderFacultyClasses() {
                 ${c.sections.map((sec) => `
                   <div style="background:var(--white);padding:14px;border-radius:10px;border:2px solid var(--line)" class="section-card">
                     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-                      <strong style="font-size:15px;color:var(--ink)">${esc(sec.name)}</strong>
+                      <strong style="font-size:15px;color:var(--ink)">${esc2(sec.name)}</strong>
                       <span class="pill green">${allStudents.filter((st) => st.section === sec.name || st.className.includes(sec.name)).length || sec.studentCount} Students</span>
                     </div>
                     <div style="font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px">
-                      <div>Lab Venue: <strong>${esc(sec.room)}</strong></div>
+                      <div>Lab Venue: <strong>${esc2(sec.room)}</strong></div>
                       <div>Average Score: <strong style="color:var(--teal-primary)">${sec.avgScore}%</strong></div>
                       <div>Pass Rate: <strong>${sec.passRate}</strong> \xB7 Submissions: <strong>${sec.submissionRate}</strong></div>
                     </div>
@@ -5796,18 +6634,18 @@ async function renderFacultyClasses() {
               <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
                 <div style="flex:1;min-width:240px;position:relative">
                   <span style="position:absolute;left:10px;top:50%;transform:translateY(-50%);font-size:13px;color:var(--muted)">\u{1F50D}</span>
-                  <input id="cohort-search-${esc(c.id)}" placeholder="Search roster by student name, roll number, or email\u2026" style="width:100%;padding:8px 12px 8px 32px;border:1px solid var(--line);border-radius:7px;font-size:12px;outline:none">
+                  <input id="cohort-search-${esc2(c.id)}" placeholder="Search roster by student name, roll number, or email\u2026" style="width:100%;padding:8px 12px 8px 32px;border:1px solid var(--line);border-radius:7px;font-size:12px;outline:none">
                 </div>
                 <div style="display:flex;align-items:center;gap:8px">
-                  <span class="pill green" id="cohort-counter-${esc(c.id)}" style="font-weight:700">Showing ${allStudents.length} of ${allStudents.length} Students</span>
-                  <button class="btn btn-sm btn-light" id="cohort-reset-${esc(c.id)}" style="padding:6px 10px;font-size:11.5px">\u21BA Reset</button>
+                  <span class="pill green" id="cohort-counter-${esc2(c.id)}" style="font-weight:700">Showing ${allStudents.length} of ${allStudents.length} Students</span>
+                  <button class="btn btn-sm btn-light" id="cohort-reset-${esc2(c.id)}" style="padding:6px 10px;font-size:11.5px">\u21BA Reset</button>
                 </div>
               </div>
 
               <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
                 <div style="display:flex;align-items:center;gap:6px">
                   <label style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
-                  <select id="cohort-sec-${esc(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
+                  <select id="cohort-sec-${esc2(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
                     <option value="ALL">All Sections</option>
                     <option value="Section A">CS Section A</option>
                     <option value="Section B">CS Section B</option>
@@ -5817,7 +6655,7 @@ async function renderFacultyClasses() {
 
                 <div style="display:flex;align-items:center;gap:6px">
                   <label style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Practiced Labs:</label>
-                  <select id="cohort-labs-${esc(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
+                  <select id="cohort-labs-${esc2(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
                     <option value="ALL">All Progress</option>
                     <option value="HIGH">Completed \u2265 12 Labs</option>
                     <option value="MED">6 - 11 Labs</option>
@@ -5827,7 +6665,7 @@ async function renderFacultyClasses() {
 
                 <div style="display:flex;align-items:center;gap:6px">
                   <label style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Streak:</label>
-                  <select id="cohort-streak-${esc(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
+                  <select id="cohort-streak-${esc2(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
                     <option value="ALL">All Streaks</option>
                     <option value="HIGH">\u{1F525} Active (\u2265 7d)</option>
                     <option value="MED">\u{1F525} Moderate (3 - 6d)</option>
@@ -5837,7 +6675,7 @@ async function renderFacultyClasses() {
 
                 <div style="display:flex;align-items:center;gap:6px">
                   <label style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Academic Support:</label>
-                  <select id="cohort-support-${esc(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
+                  <select id="cohort-support-${esc2(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
                     <option value="ALL">All Standings</option>
                     <option value="CRITICAL">\u{1F6A8} Critical Support (&lt; 50%)</option>
                     <option value="NEEDS_SUPPORT">\u26A0\uFE0F Needs Support (50-64%)</option>
@@ -5848,7 +6686,7 @@ async function renderFacultyClasses() {
 
                 <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
                   <label style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Sort:</label>
-                  <select id="cohort-sort-${esc(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
+                  <select id="cohort-sort-${esc2(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
                     <option value="SCORE_DESC">Highest Score \u{1F4C8}</option>
                     <option value="SCORE_ASC">Lowest Score \u26A0\uFE0F</option>
                     <option value="STREAK_DESC">Highest Streak \u{1F525}</option>
@@ -5874,7 +6712,7 @@ async function renderFacultyClasses() {
                     <th>Action</th>
                   </tr>
                 </thead>
-                <tbody id="student-tbody-${esc(c.id)}"></tbody>
+                <tbody id="student-tbody-${esc2(c.id)}"></tbody>
               </table>
             </div>
           </article>
@@ -5948,9 +6786,9 @@ async function renderFacultyClasses() {
           }
           return `
             <tr>
-              <td><code>${esc(st.rollNumber)}</code></td>
-              <td><strong>${esc(st.fullName)}</strong></td>
-              <td><span class="pill blue" style="font-weight:700">${esc(st.section)}</span></td>
+              <td><code>${esc2(st.rollNumber)}</code></td>
+              <td><strong>${esc2(st.fullName)}</strong></td>
+              <td><span class="pill blue" style="font-weight:700">${esc2(st.section)}</span></td>
               <td>
                 <div style="display:flex;align-items:center;gap:6px">
                   <div class="progress" style="width:65px;height:5px"><i style="width:${pct}%"></i></div>
@@ -5965,7 +6803,7 @@ async function renderFacultyClasses() {
               <td><strong style="color:var(--teal-primary)">${st.overallAvgScore}%</strong></td>
               <td>${badgeHtml}</td>
               <td>
-                <button class="btn btn-sm btn-light view-student-btn" data-id="${esc(st.id)}" style="padding:4px 10px;font-size:11px">Inspect</button>
+                <button class="btn btn-sm btn-light view-student-btn" data-id="${esc2(st.id)}" style="padding:4px 10px;font-size:11px">Inspect</button>
               </td>
             </tr>
           `;
@@ -5995,12 +6833,12 @@ async function renderFacultyClasses() {
       filterCohortTable();
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderFacultySubjects() {
   try {
-    const { subjects } = await request("/api/faculty/subjects");
+    const { subjects } = await request2("/api/faculty/subjects");
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -6016,16 +6854,16 @@ async function renderFacultySubjects() {
             <div>
               <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:12px">
                 <div>
-                  <span class="pill blue" style="font-weight:700">${esc(s.code)}</span>
-                  <span class="pill green" style="margin-left:6px">${esc(s.language)}</span>
-                  <h2 style="font-size:18px;margin:8px 0 4px;color:var(--ink)">${esc(s.name)}</h2>
-                  <small style="color:var(--muted)">${esc(s.department)} \xB7 ${s.credits} Credits \xB7 ${esc(s.semester)}</small>
+                  <span class="pill blue" style="font-weight:700">${esc2(s.code)}</span>
+                  <span class="pill green" style="margin-left:6px">${esc2(s.language)}</span>
+                  <h2 style="font-size:18px;margin:8px 0 4px;color:var(--ink)">${esc2(s.name)}</h2>
+                  <small style="color:var(--muted)">${esc2(s.department)} \xB7 ${s.credits} Credits \xB7 ${esc2(s.semester)}</small>
                 </div>
                 <div style="text-align:right">
-                  <span class="pill green" title="Syllabus Status">Syllabus: ${esc(s.syllabusStatus)}</span>
+                  <span class="pill green" title="Syllabus Status">Syllabus: ${esc2(s.syllabusStatus)}</span>
                 </div>
               </div>
-              <p style="font-size:12.5px;color:var(--ink-secondary);line-height:1.6;margin-bottom:16px">${esc(s.description)}</p>
+              <p style="font-size:12.5px;color:var(--ink-secondary);line-height:1.6;margin-bottom:16px">${esc2(s.description)}</p>
 
               <div style="background:var(--paper-soft);padding:14px;border-radius:10px;border:1px solid var(--line);margin-bottom:16px">
                 <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;text-align:center">
@@ -6046,8 +6884,8 @@ async function renderFacultySubjects() {
             </div>
 
             <div style="display:flex;gap:8px;border-top:1px solid var(--line);padding-top:14px">
-              <button class="btn btn-sm open-workspace-btn" data-id="${esc(s.id)}" style="flex:1">\u{1F680} Open Subject Workspace</button>
-              <button class="btn btn-sm btn-light open-syllabus-btn" data-id="${esc(s.id)}">Syllabus</button>
+              <button class="btn btn-sm open-workspace-btn" data-id="${esc2(s.id)}" style="flex:1">\u{1F680} Open Subject Workspace</button>
+              <button class="btn btn-sm btn-light open-syllabus-btn" data-id="${esc2(s.id)}">Syllabus</button>
             </div>
           </article>
         `).join("")}
@@ -6060,7 +6898,7 @@ async function renderFacultySubjects() {
       b.onclick = () => openSubjectWorkspaceModal(b.dataset.id, "Syllabus");
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
@@ -6070,8 +6908,8 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
         return `
           <div style="display:grid;grid-template-columns:2fr 1fr;gap:18px">
             <div>
-              <h3 style="margin:0 0 8px;color:var(--teal-dark)">${esc(sub.name)} (${esc(sub.code)})</h3>
-              <p style="font-size:13px;color:var(--ink-secondary);line-height:1.6">${esc(sub.description)}</p>
+              <h3 style="margin:0 0 8px;color:var(--teal-dark)">${esc2(sub.name)} (${esc2(sub.code)})</h3>
+              <p style="font-size:13px;color:var(--ink-secondary);line-height:1.6">${esc2(sub.description)}</p>
               <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:16px 0">
                 <div style="background:#f4f8f7;padding:12px;border-radius:8px;border:1px solid var(--line)">
                   <small style="color:var(--muted)">Syllabus Coverage</small>
@@ -6120,7 +6958,7 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
                 ${units.map((u) => `
                   <tr>
                     <td><strong>Unit ${u.unit}</strong></td>
-                    <td><strong>${esc(u.title)}</strong></td>
+                    <td><strong>${esc2(u.title)}</strong></td>
                     <td>${u.topicsCount} Topics</td>
                     <td>${u.completedTopics} / ${u.topicsCount}</td>
                     <td><span class="pill blue">${u.mappedQuestions} Questions</span></td>
@@ -6136,7 +6974,7 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
         return `
           <div>
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
-              <strong>${questions.length} Questions Mapped to ${esc(sub.code)}</strong>
+              <strong>${questions.length} Questions Mapped to ${esc2(sub.code)}</strong>
               <button class="btn btn-sm" onclick="closeModal();state.view='AI Question Bank';shell();">\uFF0B Generate AI Questions</button>
             </div>
             <table class="table">
@@ -6144,8 +6982,8 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
               <tbody>
                 ${questions.map((q) => `
                   <tr>
-                    <td><strong>${esc(q.title)}</strong></td>
-                    <td><span class="pill ${q.difficulty === "EASY" ? "green" : "orange"}">${esc(q.difficulty)}</span></td>
+                    <td><strong>${esc2(q.title)}</strong></td>
+                    <td><span class="pill ${q.difficulty === "EASY" ? "green" : "orange"}">${esc2(q.difficulty)}</span></td>
                     <td>${q.marks || 10} pts</td>
                     <td><button class="btn btn-sm btn-light" onclick="showQuestionPreviewModal(${JSON.stringify(q).replace(/"/g, "&quot;")})">Preview</button></td>
                   </tr>
@@ -6176,7 +7014,7 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
         </div>
       `;
     };
-    const data = await request(`/api/faculty/subjects/${subjectId}/workspace`);
+    const data = await request2(`/api/faculty/subjects/${subjectId}/workspace`);
     const sub = data.subject || {};
     const units = data.units || [];
     const questions = data.questions || [];
@@ -6196,12 +7034,12 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
       };
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderFacultyAcademicResources() {
   try {
-    const { documents } = await request("/api/faculty/resources");
+    const { documents } = await request2("/api/faculty/resources");
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -6233,21 +7071,21 @@ async function renderFacultyAcademicResources() {
             ${documents.map((d) => `
               <tr>
                 <td>
-                  <strong>${esc(d.title)}</strong>
-                  <small style="display:block;color:var(--muted)">Uploaded by ${esc(d.uploadedBy)} \xB7 ${new Date(d.uploadDate).toLocaleDateString()}</small>
+                  <strong>${esc2(d.title)}</strong>
+                  <small style="display:block;color:var(--muted)">Uploaded by ${esc2(d.uploadedBy)} \xB7 ${new Date(d.uploadDate).toLocaleDateString()}</small>
                 </td>
-                <td>${esc(d.subjectName)}</td>
-                <td><span class="pill blue">${esc(d.type)}</span></td>
-                <td><code>${esc(d.version)}</code></td>
-                <td>${esc(d.fileSize)}</td>
+                <td>${esc2(d.subjectName)}</td>
+                <td><span class="pill blue">${esc2(d.type)}</span></td>
+                <td><code>${esc2(d.version)}</code></td>
+                <td>${esc2(d.fileSize)}</td>
                 <td>
                   <span class="pill ${d.status === "APPROVED" ? "green" : d.status === "NEEDS_FACULTY_REVIEW" ? "orange" : "blue"}">
-                    ${esc(d.status)}
+                    ${esc2(d.status)}
                   </span>
                 </td>
                 <td>
-                  <button class="btn btn-sm btn-light inspect-doc-btn" data-id="${esc(d.id)}" style="padding:4px 10px;font-size:11px">Inspect</button>
-                  ${d.status === "NEEDS_FACULTY_REVIEW" ? `<button class="btn btn-sm approve-doc-btn" data-id="${esc(d.id)}" style="padding:4px 10px;font-size:11px;margin-left:4px">Approve</button>` : ""}
+                  <button class="btn btn-sm btn-light inspect-doc-btn" data-id="${esc2(d.id)}" style="padding:4px 10px;font-size:11px">Inspect</button>
+                  ${d.status === "NEEDS_FACULTY_REVIEW" ? `<button class="btn btn-sm approve-doc-btn" data-id="${esc2(d.id)}" style="padding:4px 10px;font-size:11px;margin-left:4px">Approve</button>` : ""}
                 </td>
               </tr>
             `).join("")}
@@ -6264,13 +7102,13 @@ async function renderFacultyAcademicResources() {
     });
     $$(".approve-doc-btn").forEach((b) => {
       b.onclick = async () => {
-        await request(`/api/faculty/resources/${b.dataset.id}/approve`, { method: "POST" });
-        toast("Extracted curriculum approved and synchronized with syllabus.");
+        await request2(`/api/faculty/resources/${b.dataset.id}/approve`, { method: "POST" });
+        toast2("Extracted curriculum approved and synchronized with syllabus.");
         renderFacultyAcademicResources();
       };
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openUploadResourceModal() {
@@ -6335,17 +7173,17 @@ function openUploadResourceModal() {
     const academicYear = $("#up-year").value.trim();
     const semester = $("#up-sem").value.trim();
     const description = $("#up-desc").value.trim();
-    if (!title) return toast("Document title is required.", "error");
+    if (!title) return toast2("Document title is required.", "error");
     try {
-      await request("/api/faculty/resources/upload", {
+      await request2("/api/faculty/resources/upload", {
         method: "POST",
         body: JSON.stringify({ title, type, subjectId, academicYear, semester, description, fileName: title, fileSize: "2.6 MB" })
       });
-      toast("Document uploaded! AI topic extraction completed.");
+      toast2("Document uploaded! AI topic extraction completed.");
       closeModal();
       renderFacultyAcademicResources();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -6354,8 +7192,8 @@ function openInspectResourceModal(doc) {
     `Inspect Resource: ${doc.title}`,
     `
       <div style="font-size:12.5px;display:flex;flex-direction:column;gap:12px">
-        <div><strong>Type:</strong> <span class="pill blue">${esc(doc.type)}</span> \xB7 <strong>Version:</strong> ${esc(doc.version)} \xB7 <strong>Status:</strong> <span class="pill green">${esc(doc.status)}</span></div>
-        <p style="color:var(--ink-secondary);line-height:1.6;margin:0">${esc(doc.description || "University approved reference document.")}</p>
+        <div><strong>Type:</strong> <span class="pill blue">${esc2(doc.type)}</span> \xB7 <strong>Version:</strong> ${esc2(doc.version)} \xB7 <strong>Status:</strong> <span class="pill green">${esc2(doc.status)}</span></div>
+        <p style="color:var(--ink-secondary);line-height:1.6;margin:0">${esc2(doc.description || "University approved reference document.")}</p>
         <div style="background:var(--paper-soft);padding:14px;border-radius:10px;border:1px solid var(--line)">
           <strong style="display:block;margin-bottom:8px">Extracted Curriculum Architecture:</strong>
           <ul style="margin:0;padding-left:18px;line-height:1.6">
@@ -6418,22 +7256,22 @@ async function renderFacultyAIQuestionBank() {
       }
       tbody.innerHTML = filtered.map((item) => `
         <tr>
-          <td><strong>${esc(item.title)}</strong></td>
-          <td>${esc(item.topic || "Algorithmic Problem Solving")}</td>
+          <td><strong>${esc2(item.title)}</strong></td>
+          <td>${esc2(item.topic || "Algorithmic Problem Solving")}</td>
           <td>
             <span class="pill ${item.difficulty === "EASY" ? "green" : item.difficulty === "MODERATE" ? "blue" : "orange"}" style="font-weight:700">
-              ${esc(item.difficulty)}
+              ${esc2(item.difficulty)}
             </span>
           </td>
-          <td><span class="pill purple" style="font-weight:700">${esc(item.type || "CODING")}</span></td>
+          <td><span class="pill purple" style="font-weight:700">${esc2(item.type || "CODING")}</span></td>
           <td><strong>${item.marks} pts</strong></td>
           <td><span style="font-size:11.5px;color:var(--muted)">2 Vis + 5 Hid</span></td>
-          <td><span class="pill green" style="font-weight:700">${esc(item.status || "APPROVED")}</span></td>
+          <td><span class="pill green" style="font-weight:700">${esc2(item.status || "APPROVED")}</span></td>
           <td>
             <div style="display:flex;gap:6px">
-              <button class="btn btn-sm btn-light inspect-q-btn" data-id="${esc(item.id)}">Inspect</button>
-              <button class="btn btn-sm btn-light variant-q-btn" data-id="${esc(item.id)}">Variant</button>
-              <button class="btn btn-sm btn-teal approve-q-btn" data-id="${esc(item.id)}">Approve</button>
+              <button class="btn btn-sm btn-light inspect-q-btn" data-id="${esc2(item.id)}">Inspect</button>
+              <button class="btn btn-sm btn-light variant-q-btn" data-id="${esc2(item.id)}">Variant</button>
+              <button class="btn btn-sm btn-teal approve-q-btn" data-id="${esc2(item.id)}">Approve</button>
             </div>
           </td>
         </tr>
@@ -6446,12 +7284,12 @@ async function renderFacultyAIQuestionBank() {
       });
       $$(".variant-q-btn").forEach((b) => {
         b.onclick = () => {
-          toast("Anti-cheating dynamic variant matrix generated.");
+          toast2("Anti-cheating dynamic variant matrix generated.");
         };
       });
       $$(".approve-q-btn").forEach((b) => {
         b.onclick = () => {
-          toast("Question curriculum approval verified.");
+          toast2("Question curriculum approval verified.");
         };
       });
     }, resetQFilters = function() {
@@ -6462,7 +7300,7 @@ async function renderFacultyAIQuestionBank() {
       if ($("#q-sort")) $("#q-sort").value = "TITLE_ASC";
       renderQuestionsTable();
     };
-    const { questions: rawQuestions } = await request("/api/questions");
+    const { questions: rawQuestions } = await request2("/api/questions");
     const questions = (rawQuestions || []).map((q) => ({
       ...q,
       marks: Number(q.marks || 10),
@@ -6575,7 +7413,7 @@ async function renderFacultyAIQuestionBank() {
     $("#q-reset-btn")?.addEventListener("click", resetQFilters);
     renderQuestionsTable();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openAiQuestionGenModal() {
@@ -6659,15 +7497,15 @@ function openAiQuestionGenModal() {
     try {
       $("#run-ai-gen-btn").innerText = "Generating with AI...";
       $("#run-ai-gen-btn").disabled = true;
-      const res = await request("/api/faculty/questions/generate", {
+      const res = await request2("/api/faculty/questions/generate", {
         method: "POST",
         body: JSON.stringify({ subjectId, sourceDocTitle, unit: 2, topic, type, difficulty, count })
       });
-      toast(`Successfully generated ${res.questions.length} questions from approved syllabus!`);
+      toast2(`Successfully generated ${res.questions.length} questions from approved syllabus!`);
       closeModal();
       renderFacultyAIQuestionBank();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -6710,10 +7548,10 @@ async function renderFacultyPracticeSessions() {
         return `
           <tr>
             <td>
-              <strong>${esc(p.title)}</strong>
+              <strong>${esc2(p.title)}</strong>
               <small style="display:block;color:var(--muted)">Created by Faculty \xB7 AI Mentor Active</small>
             </td>
-            <td><span class="pill blue" style="font-weight:700">${esc(p.targetSectionsStr)}</span></td>
+            <td><span class="pill blue" style="font-weight:700">${esc2(p.targetSectionsStr)}</span></td>
             <td><strong>${(p.questionIds || []).length} Problems</strong></td>
             <td>${p.durationMinutes} mins</td>
             <td>
@@ -6727,8 +7565,8 @@ async function renderFacultyPracticeSessions() {
             <td><span class="pill ${p.published ? "green" : "orange"}" style="font-weight:700">${p.published ? "Live" : "Draft"}</span></td>
             <td>
               <div style="display:flex;gap:6px">
-                <button class="btn btn-sm btn-light inspect-practice-btn" data-id="${esc(p.id)}">Inspect</button>
-                <button class="btn btn-sm btn-light dup-practice-btn" data-id="${esc(p.id)}">Duplicate</button>
+                <button class="btn btn-sm btn-light inspect-practice-btn" data-id="${esc2(p.id)}">Inspect</button>
+                <button class="btn btn-sm btn-light dup-practice-btn" data-id="${esc2(p.id)}">Duplicate</button>
               </div>
             </td>
           </tr>
@@ -6736,12 +7574,12 @@ async function renderFacultyPracticeSessions() {
       }).join("");
       $$(".inspect-practice-btn").forEach((b) => {
         b.onclick = () => {
-          toast("Opening practice session inspection workbench.");
+          toast2("Opening practice session inspection workbench.");
         };
       });
       $$(".dup-practice-btn").forEach((b) => {
         b.onclick = () => {
-          toast("Cloned practice session template for upcoming cohort.");
+          toast2("Cloned practice session template for upcoming cohort.");
         };
       });
     }, resetPracticeFilters = function() {
@@ -6751,7 +7589,7 @@ async function renderFacultyPracticeSessions() {
       if ($("#practice-sort")) $("#practice-sort").value = "SUBS_DESC";
       renderPracticeTable();
     };
-    const { assessments } = await request("/api/faculty/assessments");
+    const { assessments } = await request2("/api/faculty/assessments");
     const practiceSets = (assessments || []).filter((a) => a.kind === "PRACTICE").map((p) => ({
       ...p,
       submissionsCount: Number(p.submissionsCount || 42),
@@ -6847,7 +7685,7 @@ async function renderFacultyPracticeSessions() {
     $("#practice-reset-btn")?.addEventListener("click", resetPracticeFilters);
     renderPracticeTable();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openCreatePracticeWizard() {
@@ -6873,11 +7711,11 @@ function openCreatePracticeWizard() {
           </div>
           <div class="form-group">
             <label>Practice Session Title</label>
-            <input id="wiz-title" placeholder="e.g. Python Algorithmic Logic Practice" value="${esc(formData.title)}" required>
+            <input id="wiz-title" placeholder="e.g. Python Algorithmic Logic Practice" value="${esc2(formData.title)}" required>
           </div>
           <div class="form-group">
             <label>Description & Pedagogical Goal</label>
-            <textarea id="wiz-desc" rows="2" placeholder="Explain the key learning objectives for this practice session...">${esc(formData.description)}</textarea>
+            <textarea id="wiz-desc" rows="2" placeholder="Explain the key learning objectives for this practice session...">${esc2(formData.description)}</textarea>
           </div>
           <div class="form-row">
             <div class="form-group">
@@ -6995,7 +7833,7 @@ function openCreatePracticeWizard() {
             <span class="pill green">Ready to Publish</span>
           </div>
           <div style="background:var(--paper-soft);padding:14px;border-radius:10px;border:1px solid var(--line)">
-            <div><strong>Session:</strong> ${esc(formData.title || "Python Algorithmic Logic Practice")}</div>
+            <div><strong>Session:</strong> ${esc2(formData.title || "Python Algorithmic Logic Practice")}</div>
             <div><strong>Target Cohort:</strong> Section A & Section B (126 Students)</div>
             <div><strong>Problems:</strong> 3 Questions (35 Total Marks)</div>
             <div><strong>Duration:</strong> 60 minutes \xB7 Unlimited attempts</div>
@@ -7019,7 +7857,7 @@ function openCreatePracticeWizard() {
       $("#wiz-next-btn").onclick = () => {
         if (step === 1) {
           const t = $("#wiz-title").value.trim();
-          if (!t) return toast("Please enter a session title.", "error");
+          if (!t) return toast2("Please enter a session title.", "error");
           formData.title = t;
           formData.description = $("#wiz-desc").value.trim();
         }
@@ -7029,7 +7867,7 @@ function openCreatePracticeWizard() {
     } else {
       $("#wiz-pub-btn").onclick = async () => {
         try {
-          await request("/api/faculty/assessments", {
+          await request2("/api/faculty/assessments", {
             method: "POST",
             body: JSON.stringify({
               title: formData.title || "Python Algorithmic Logic Practice",
@@ -7042,11 +7880,11 @@ function openCreatePracticeWizard() {
               published: true
             })
           });
-          toast("Practice session successfully published! Targeted students notified.");
+          toast2("Practice session successfully published! Targeted students notified.");
           closeModal();
           renderFacultyPracticeSessions();
         } catch (err) {
-          toast(err.message, "error");
+          toast2(err.message, "error");
         }
       };
     }
@@ -7098,8 +7936,8 @@ async function renderFacultyAssignments() {
         const scoreColor = a.averageScore >= 80 ? "#059669" : a.averageScore >= 60 ? "#0284c7" : "#ea580c";
         return `
           <tr>
-            <td><strong>${esc(a.title)}</strong></td>
-            <td><span class="pill blue" style="font-weight:700">${esc(a.targetCohortStr)}</span></td>
+            <td><strong>${esc2(a.title)}</strong></td>
+            <td><span class="pill blue" style="font-weight:700">${esc2(a.targetCohortStr)}</span></td>
             <td>${new Date(a.endsAt).toLocaleDateString()}</td>
             <td>
               <div style="display:flex;align-items:center;gap:10px;min-width:140px">
@@ -7123,14 +7961,14 @@ async function renderFacultyAssignments() {
               </div>
             </td>
             <td>
-              <button class="btn btn-sm btn-light track-asm-btn" data-id="${esc(a.id)}">Track Progress</button>
+              <button class="btn btn-sm btn-light track-asm-btn" data-id="${esc2(a.id)}">Track Progress</button>
             </td>
           </tr>
         `;
       }).join("");
       $$(".track-asm-btn").forEach((b) => {
         b.onclick = () => {
-          state.view = "Submissions & Evaluation";
+          state2.view = "Submissions & Evaluation";
           shell();
         };
       });
@@ -7142,7 +7980,7 @@ async function renderFacultyAssignments() {
       if ($("#asm-sort")) $("#asm-sort").value = "SCORE_DESC";
       renderAssignmentsTable();
     };
-    const { assessments } = await request("/api/faculty/assessments");
+    const { assessments } = await request2("/api/faculty/assessments");
     const assignments = (assessments || []).filter((a) => a.kind === "ASSIGNMENT").map((a) => ({
       ...a,
       submissionsCount: Number(a.submissionsCount || 28),
@@ -7251,7 +8089,7 @@ async function renderFacultyAssignments() {
     $("#asm-reset-btn")?.addEventListener("click", resetAsmFilters);
     renderAssignmentsTable();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderFacultyLabAssignments() {
@@ -7298,11 +8136,11 @@ async function renderFacultyLabAssignments() {
           <tr>
             <td><span class="pill purple" style="font-weight:700">Exp #${a.experimentNumber || 1}</span></td>
             <td>
-              <strong>${esc(a.title)}</strong>
-              <div style="font-size:11px;color:var(--muted)">${esc(a.moduleName || "Approved Curriculum Module")}</div>
+              <strong>${esc2(a.title)}</strong>
+              <div style="font-size:11px;color:var(--muted)">${esc2(a.moduleName || "Approved Curriculum Module")}</div>
             </td>
-            <td><span class="pill blue" style="font-weight:700">${esc(a.courseCode)}</span></td>
-            <td>${esc(a.className || "CS Section A")}</td>
+            <td><span class="pill blue" style="font-weight:700">${esc2(a.courseCode)}</span></td>
+            <td>${esc2(a.className || "CS Section A")}</td>
             <td>${a.durationMinutes || 90} mins</td>
             <td>${new Date(a.endsAt).toLocaleDateString()}</td>
             <td><span class="pill green" style="font-weight:700">\u2713 Active (Unique Variables)</span></td>
@@ -7316,8 +8154,8 @@ async function renderFacultyLabAssignments() {
             </td>
             <td>
               <div style="display:flex;gap:6px">
-                <button class="btn btn-sm btn-light view-matrix-btn" data-id="${esc(a.id)}" title="Inspect per-student dynamic variable variants">Variant Matrix</button>
-                <button class="btn btn-sm btn-teal view-lab-subs-btn" data-id="${esc(a.id)}">Submissions</button>
+                <button class="btn btn-sm btn-light view-matrix-btn" data-id="${esc2(a.id)}" title="Inspect per-student dynamic variable variants">Variant Matrix</button>
+                <button class="btn btn-sm btn-teal view-lab-subs-btn" data-id="${esc2(a.id)}">Submissions</button>
               </div>
             </td>
           </tr>
@@ -7331,7 +8169,7 @@ async function renderFacultyLabAssignments() {
       });
       $$(".view-lab-subs-btn").forEach((b) => {
         b.onclick = () => {
-          state.view = "Submissions & Evaluation";
+          state2.view = "Submissions & Evaluation";
           shell();
         };
       });
@@ -7343,9 +8181,9 @@ async function renderFacultyLabAssignments() {
       renderLabAsmTable();
     };
     const [{ labAssignments: rawAsm }, { courses }, { classes }] = await Promise.all([
-      request("/api/faculty/lab-assignments"),
-      request("/api/courses"),
-      request("/api/classes")
+      request2("/api/faculty/lab-assignments"),
+      request2("/api/courses"),
+      request2("/api/classes")
     ]);
     const labAssignments = (rawAsm || []).map((a) => ({
       ...a,
@@ -7465,7 +8303,7 @@ async function renderFacultyLabAssignments() {
     `;
     if ($("#btn-manage-creds-quick")) {
       $("#btn-manage-creds-quick").onclick = () => {
-        state.view = "Student Credentials";
+        state2.view = "Student Credentials";
         shell();
       };
     }
@@ -7479,7 +8317,7 @@ async function renderFacultyLabAssignments() {
     $("#lab-asm-reset-btn")?.addEventListener("click", resetLabAsmFilters);
     renderLabAsmTable();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openCreateLabAssignmentModal(courses, classes) {
@@ -7503,13 +8341,13 @@ function openCreateLabAssignmentModal(courses, classes) {
           <div style="flex:1">
             <label style="font-size:11px;font-weight:700">Course / Subject *</label>
             <select id="lab-asm-course" class="select" style="width:100%">
-              ${courses.map((c) => `<option value="${esc(c.id)}">${esc(c.code)} - ${esc(c.title)}</option>`).join("")}
+              ${courses.map((c) => `<option value="${esc2(c.id)}">${esc2(c.code)} - ${esc2(c.title)}</option>`).join("")}
             </select>
           </div>
           <div style="flex:1">
             <label style="font-size:11px;font-weight:700">Target Cohort / Section *</label>
             <select id="lab-asm-class" class="select" style="width:100%">
-              ${classes.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("")}
+              ${classes.map((c) => `<option value="${esc2(c.id)}">${esc2(c.name)}</option>`).join("")}
             </select>
           </div>
         </div>
@@ -7588,12 +8426,12 @@ Explanation: The contiguous subarray [5, 1, 3] of length 3 yields the maximum su
     const moduleTitle = $("#lab-module-name").value.trim();
     const courseId = $("#lab-asm-course").value;
     if (!moduleText) {
-      toast("Please enter module text to scan.", "error");
+      toast2("Please enter module text to scan.", "error");
       return;
     }
     try {
-      toast("Scanning module and formulating verified test suites\u2026");
-      const res = await request("/api/faculty/modules/scan-questions", {
+      toast2("Scanning module and formulating verified test suites\u2026");
+      const res = await request2("/api/faculty/modules/scan-questions", {
         method: "POST",
         body: JSON.stringify({ moduleText, moduleTitle, courseId })
       });
@@ -7602,19 +8440,19 @@ Explanation: The contiguous subarray [5, 1, 3] of length 3 yields the maximum su
       $("#module-scanned-list").innerHTML = scannedQuestions.map((q, idx) => `
         <div style="background:#fff;border:1px solid #bae6fd;border-radius:6px;padding:10px;margin-bottom:8px">
           <div style="display:flex;justify-content:space-between;align-items:center">
-            <strong>${idx + 1}. ${esc(q.title)}</strong>
+            <strong>${idx + 1}. ${esc2(q.title)}</strong>
             <span class="pill green" style="font-size:10px">${(q.testCases || []).length} Test Cases</span>
           </div>
-          <div style="font-size:11.5px;color:#475569;margin-top:4px">${esc(q.statement.slice(0, 160))}\u2026</div>
+          <div style="font-size:11.5px;color:#475569;margin-top:4px">${esc2(q.statement.slice(0, 160))}\u2026</div>
           <div style="display:flex;gap:12px;margin-top:6px;font-size:11px;font-family:monospace;background:#f8fafc;padding:6px;border-radius:4px">
-            <div><strong style="color:#0369a1">Sample In:</strong> ${esc(q.sampleInput)}</div>
-            <div><strong style="color:#10b981">Expected Out:</strong> ${esc(q.sampleOutput)}</div>
+            <div><strong style="color:#0369a1">Sample In:</strong> ${esc2(q.sampleInput)}</div>
+            <div><strong style="color:#10b981">Expected Out:</strong> ${esc2(q.sampleOutput)}</div>
           </div>
         </div>
       `).join("");
-      toast(`Extracted ${scannedQuestions.length} complete questions with Expected I/O.`);
+      toast2(`Extracted ${scannedQuestions.length} complete questions with Expected I/O.`);
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
   $("#btn-save-lab-asm").onclick = async () => {
@@ -7628,11 +8466,11 @@ Explanation: The contiguous subarray [5, 1, 3] of length 3 yields the maximum su
     const attemptsAllowed = $("#lab-asm-attempts").value;
     const antiCheatingEnabled = $("#lab-asm-anticheat").checked;
     if (!title) {
-      toast("Please enter assignment title.", "error");
+      toast2("Please enter assignment title.", "error");
       return;
     }
     try {
-      await request("/api/faculty/lab-assignments", {
+      await request2("/api/faculty/lab-assignments", {
         method: "POST",
         body: JSON.stringify({
           title,
@@ -7647,18 +8485,18 @@ Explanation: The contiguous subarray [5, 1, 3] of length 3 yields the maximum su
           questions: scannedQuestions
         })
       });
-      toast(`Lab Assignment "${title}" published successfully!`);
+      toast2(`Lab Assignment "${title}" published successfully!`);
       closeModal();
       renderFacultyLabAssignments();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function openStudentVariantMatrixModal(assignmentId) {
   try {
-    toast("Generating student variant matrix\u2026");
-    const { assignmentTitle, questionTitle, matrix } = await request(`/api/faculty/lab-assignments/${assignmentId}/variant-matrix`);
+    toast2("Generating student variant matrix\u2026");
+    const { assignmentTitle, questionTitle, matrix } = await request2(`/api/faculty/lab-assignments/${assignmentId}/variant-matrix`);
     showModal(
       `Anti-Cheating Student Variant Matrix: ${assignmentTitle}`,
       `
@@ -7669,7 +8507,7 @@ async function openStudentVariantMatrixModal(assignmentId) {
               <span class="pill blue" style="font-size:10px">${matrix.length} Unique Student Variants</span>
             </div>
             <div style="font-size:11.5px;color:#94a3b8;margin-top:4px">
-              Base Question: <strong>${esc(questionTitle)}</strong>. Each candidate below has uniquely mutated variable identifiers, domain skins, and distinct test vectors.
+              Base Question: <strong>${esc2(questionTitle)}</strong>. Each candidate below has uniquely mutated variable identifiers, domain skins, and distinct test vectors.
             </div>
           </div>
 
@@ -7688,17 +8526,17 @@ async function openStudentVariantMatrixModal(assignmentId) {
             <tbody>
               ${matrix.map((m) => `
                 <tr>
-                  <td><strong style="color:#0284c7">${esc(m.rollNumber)}</strong></td>
-                  <td><strong>${esc(m.studentName)}</strong></td>
-                  <td><code style="color:#38bdf8;background:#0f172a;padding:2px 6px;border-radius:4px">${esc(m.variantCode)}</code></td>
-                  <td><span class="pill purple" style="font-size:10.5px">${esc(m.domainContext)}</span></td>
+                  <td><strong style="color:#0284c7">${esc2(m.rollNumber)}</strong></td>
+                  <td><strong>${esc2(m.studentName)}</strong></td>
+                  <td><code style="color:#38bdf8;background:#0f172a;padding:2px 6px;border-radius:4px">${esc2(m.variantCode)}</code></td>
+                  <td><span class="pill purple" style="font-size:10.5px">${esc2(m.domainContext)}</span></td>
                   <td>
                     <div style="font-family:monospace;font-size:11px;color:#475569">
                       ${Object.entries(m.variables).slice(0, 4).map(([k, v]) => `${k}\u2192<strong>${v}</strong>`).join(", ")}
                     </div>
                   </td>
-                  <td><code style="font-size:11px">${esc(m.sampleInput)}</code></td>
-                  <td><code style="font-size:11px;color:#10b981;font-weight:700">${esc(m.sampleOutput)}</code></td>
+                  <td><code style="font-size:11px">${esc2(m.sampleInput)}</code></td>
+                  <td><code style="font-size:11px;color:#10b981;font-weight:700">${esc2(m.sampleOutput)}</code></td>
                 </tr>
               `).join("")}
             </tbody>
@@ -7710,14 +8548,14 @@ async function openStudentVariantMatrixModal(assignmentId) {
       `
     );
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderFacultyStudentCredentials() {
   try {
     const [{ students }, { classes }] = await Promise.all([
-      request("/api/faculty/students/credentials"),
-      request("/api/classes")
+      request2("/api/faculty/students/credentials"),
+      request2("/api/classes")
     ]);
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
@@ -7783,14 +8621,14 @@ async function renderFacultyStudentCredentials() {
             <tbody>
               ${students.map((s) => `
                 <tr>
-                  <td><strong style="color:#0284c7">${esc(s.rollNumber)}</strong></td>
-                  <td><strong>${esc(s.fullName)}</strong></td>
-                  <td><code style="font-size:11.5px">${esc(s.email)}</code></td>
-                  <td><code style="background:#f1f5f9;padding:2px 6px;border-radius:4px;color:#0f172a;font-weight:700">${esc(s.password)}</code></td>
-                  <td><span class="pill blue">${esc(s.className)}</span></td>
+                  <td><strong style="color:#0284c7">${esc2(s.rollNumber)}</strong></td>
+                  <td><strong>${esc2(s.fullName)}</strong></td>
+                  <td><code style="font-size:11.5px">${esc2(s.email)}</code></td>
+                  <td><code style="background:#f1f5f9;padding:2px 6px;border-radius:4px;color:#0f172a;font-weight:700">${esc2(s.password)}</code></td>
+                  <td><span class="pill blue">${esc2(s.className)}</span></td>
                   <td><a href="http://127.0.0.1:3101" target="_blank" style="font-size:11px;color:#0284c7">127.0.0.1:3101</a></td>
                   <td>
-                    <button class="btn btn-sm btn-light copy-single-cred" data-roll="${esc(s.rollNumber)}" data-pass="${esc(s.password)}" style="padding:3px 8px;font-size:11px">Copy Login</button>
+                    <button class="btn btn-sm btn-light copy-single-cred" data-roll="${esc2(s.rollNumber)}" data-pass="${esc2(s.password)}" style="padding:3px 8px;font-size:11px">Copy Login</button>
                   </td>
                 </tr>
               `).join("")}
@@ -7810,7 +8648,7 @@ async function renderFacultyStudentCredentials() {
             <div style="flex:1">
               <label style="font-size:11px;font-weight:700">Target Cohort / Class</label>
               <select id="excel-target-class" class="select" style="width:100%">
-                ${classes.map((c) => `<option value="${esc(c.name)}">${esc(c.name)} (${esc(c.academicYear)})</option>`).join("")}
+                ${classes.map((c) => `<option value="${esc2(c.name)}">${esc2(c.name)} (${esc2(c.academicYear)})</option>`).join("")}
               </select>
             </div>
             <div style="flex:1;display:flex;align-items:flex-end">
@@ -7902,7 +8740,7 @@ async function renderFacultyStudentCredentials() {
             <div>
               <label style="font-size:11px;font-weight:700">Assigned Cohort / Class</label>
               <select id="single-class" class="select" style="width:100%">
-                ${classes.map((c) => `<option value="${esc(c.name)}">${esc(c.name)}</option>`).join("")}
+                ${classes.map((c) => `<option value="${esc2(c.name)}">${esc2(c.name)}</option>`).join("")}
               </select>
             </div>
             <div>
@@ -7936,7 +8774,7 @@ URL: http://127.0.0.1:3101
 Login ID / Roll: ${btn.dataset.roll}
 Password: ${btn.dataset.pass}`;
         navigator.clipboard.writeText(text).then(() => {
-          toast(`Credentials for ${btn.dataset.roll} copied to clipboard!`);
+          toast2(`Credentials for ${btn.dataset.roll} copied to clipboard!`);
         });
       };
     });
@@ -7950,7 +8788,7 @@ Password: ${btn.dataset.pass}`;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
-      toast("Student credentials exported to CSV successfully.");
+      toast2("Student credentials exported to CSV successfully.");
     };
     $("#btn-print-student-cards").onclick = () => openPrintStudentCardsModal(students);
     $("#btn-download-csv-template").onclick = () => {
@@ -7973,15 +8811,15 @@ Password: ${btn.dataset.pass}`;
         payloadText = await fileInput.files[0].text();
       }
       if (!payloadText) {
-        toast("Please paste roster lines or upload a CSV file.", "error");
+        toast2("Please paste roster lines or upload a CSV file.", "error");
         return;
       }
       try {
-        const res = await request("/api/faculty/students/import-excel", {
+        const res = await request2("/api/faculty/students/import-excel", {
           method: "POST",
           body: JSON.stringify({ csvText: payloadText, className })
         });
-        toast(`Successfully onboarded ${res.importedCount} students!`);
+        toast2(`Successfully onboarded ${res.importedCount} students!`);
         $("#excel-import-results").innerHTML = `
           <div style="background:#f0fdf4;border:1px solid #86efac;padding:12px;border-radius:8px">
             <strong>\u2705 Import Complete:</strong> ${res.importedCount} student accounts provisioned. Skipped ${res.skippedCount} existing entries.
@@ -7992,7 +8830,7 @@ Password: ${btn.dataset.pass}`;
         `;
         $("#btn-refresh-creds-list").onclick = () => renderFacultyStudentCredentials();
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
     let extractedOcrCandidates = [];
@@ -8011,18 +8849,18 @@ Password: ${btn.dataset.pass}`;
         });
       }
       if (!documentText && !base64Data) {
-        toast("Please upload an attendance image/document or paste OCR text.", "error");
+        toast2("Please upload an attendance image/document or paste OCR text.", "error");
         return;
       }
       try {
-        toast("Scanning document with OCR engine\u2026");
-        const res = await request("/api/faculty/students/ocr-import", {
+        toast2("Scanning document with OCR engine\u2026");
+        const res = await request2("/api/faculty/students/ocr-import", {
           method: "POST",
           body: JSON.stringify({ documentText, base64Data, ocrApiKey, ocrApiEndpoint })
         });
         extractedOcrCandidates = res.candidates || [];
         if (!extractedOcrCandidates.length) {
-          toast("No student records could be identified. Please check the document format.", "error");
+          toast2("No student records could be identified. Please check the document format.", "error");
           return;
         }
         $("#ocr-preview-wrap").style.display = "block";
@@ -8040,19 +8878,19 @@ Password: ${btn.dataset.pass}`;
             <tbody>
               ${extractedOcrCandidates.map((c, idx) => `
                 <tr>
-                  <td><input type="text" value="${esc(c.rollNumber)}" id="ocr-roll-${idx}" class="input" style="padding:4px 8px;font-size:12px;font-weight:700"></td>
-                  <td><input type="text" value="${esc(c.fullName)}" id="ocr-name-${idx}" class="input" style="padding:4px 8px;font-size:12px"></td>
-                  <td><input type="text" value="${esc(c.email)}" id="ocr-email-${idx}" class="input" style="padding:4px 8px;font-size:12px"></td>
-                  <td><code>${esc(c.generatedPassword)}</code></td>
-                  <td><span class="pill ${c.confidence === "HIGH" ? "green" : "blue"}">${esc(c.confidence)}</span></td>
+                  <td><input type="text" value="${esc2(c.rollNumber)}" id="ocr-roll-${idx}" class="input" style="padding:4px 8px;font-size:12px;font-weight:700"></td>
+                  <td><input type="text" value="${esc2(c.fullName)}" id="ocr-name-${idx}" class="input" style="padding:4px 8px;font-size:12px"></td>
+                  <td><input type="text" value="${esc2(c.email)}" id="ocr-email-${idx}" class="input" style="padding:4px 8px;font-size:12px"></td>
+                  <td><code>${esc2(c.generatedPassword)}</code></td>
+                  <td><span class="pill ${c.confidence === "HIGH" ? "green" : "blue"}">${esc2(c.confidence)}</span></td>
                 </tr>
               `).join("")}
             </tbody>
           </table>
         `;
-        toast(`Identified ${extractedOcrCandidates.length} students from document OCR.`);
+        toast2(`Identified ${extractedOcrCandidates.length} students from document OCR.`);
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
     $("#btn-confirm-ocr-register").onclick = async () => {
@@ -8064,14 +8902,14 @@ Password: ${btn.dataset.pass}`;
         className: "CS Section A"
       }));
       try {
-        const res = await request("/api/faculty/students/ocr-confirm", {
+        const res = await request2("/api/faculty/students/ocr-confirm", {
           method: "POST",
           body: JSON.stringify({ candidates: finalized })
         });
-        toast(`Successfully provisioned ${res.createdCount} student accounts from OCR!`);
+        toast2(`Successfully provisioned ${res.createdCount} student accounts from OCR!`);
         renderFacultyStudentCredentials();
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
     $("#btn-submit-single-student").onclick = async () => {
@@ -8081,18 +8919,18 @@ Password: ${btn.dataset.pass}`;
       const className = $("#single-class").value;
       const password = $("#single-pass").value.trim();
       if (!fullName || !rollNumber) {
-        toast("Please enter full name and roll number.", "error");
+        toast2("Please enter full name and roll number.", "error");
         return;
       }
       try {
-        await request("/api/faculty/students/register-single", {
+        await request2("/api/faculty/students/register-single", {
           method: "POST",
           body: JSON.stringify({ fullName, rollNumber, email, className, password })
         });
-        toast(`Registered student ${fullName} with credentials!`);
+        toast2(`Registered student ${fullName} with credentials!`);
         renderFacultyStudentCredentials();
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
     $("#creds-search").oninput = (e) => {
@@ -8102,7 +8940,7 @@ Password: ${btn.dataset.pass}`;
       });
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openPrintStudentCardsModal(students) {
@@ -8125,11 +8963,11 @@ function openPrintStudentCardsModal(students) {
                 <span style="font-size:10px;font-weight:800;color:#0284c7;letter-spacing:0.5px">CAMPUSCODE UNIVERSITY</span>
                 <span class="pill blue" style="font-size:9px;padding:1px 6px">LAB ACCESS</span>
               </div>
-              <div style="font-size:14px;font-weight:700;color:#0f172a;margin-bottom:2px">${esc(s.fullName)}</div>
-              <div style="font-size:11.5px;color:#64748b;margin-bottom:10px">${esc(s.className)} \xB7 CSE Dept</div>
+              <div style="font-size:14px;font-weight:700;color:#0f172a;margin-bottom:2px">${esc2(s.fullName)}</div>
+              <div style="font-size:11.5px;color:#64748b;margin-bottom:10px">${esc2(s.className)} \xB7 CSE Dept</div>
               <div style="background:#fff;border:1px solid #e2e8f0;border-radius:6px;padding:8px;font-size:12px;display:flex;flex-direction:column;gap:4px">
-                <div><span style="color:#64748b;font-size:11px">Login ID (Roll):</span> <strong style="color:#0284c7">${esc(s.rollNumber)}</strong></div>
-                <div><span style="color:#64748b;font-size:11px">Password:</span> <code style="font-weight:700;color:#0f172a">${esc(s.password)}</code></div>
+                <div><span style="color:#64748b;font-size:11px">Login ID (Roll):</span> <strong style="color:#0284c7">${esc2(s.rollNumber)}</strong></div>
+                <div><span style="color:#64748b;font-size:11px">Password:</span> <code style="font-weight:700;color:#0f172a">${esc2(s.password)}</code></div>
                 <div><span style="color:#64748b;font-size:11px">Portal:</span> <span style="font-size:11px;color:#0284c7">http://127.0.0.1:3101</span></div>
               </div>
               <div style="font-size:9.5px;color:#94a3b8;margin-top:8px;text-align:center">
@@ -8181,14 +9019,14 @@ async function renderFacultyExaminations() {
       }
       tbody.innerHTML = filtered.map((e) => `
         <tr>
-          <td><strong>${esc(e.title)}</strong></td>
-          <td>${esc(e.windowStr)}</td>
+          <td><strong>${esc2(e.title)}</strong></td>
+          <td>${esc2(e.windowStr)}</td>
           <td><strong>${e.durationMinutes} mins</strong></td>
-          <td><span class="pill blue">${esc(e.targetCohortStr)}</span></td>
-          <td><span class="pill ${e.negativeMarking === "None" ? "gray" : "orange"}">${esc(e.negativeMarking)}</span></td>
-          <td><span class="pill ${e.status === "Live" ? "green" : "orange"}">${esc(e.status)}</span></td>
+          <td><span class="pill blue">${esc2(e.targetCohortStr)}</span></td>
+          <td><span class="pill ${e.negativeMarking === "None" ? "gray" : "orange"}">${esc2(e.negativeMarking)}</span></td>
+          <td><span class="pill ${e.status === "Live" ? "green" : "orange"}">${esc2(e.status)}</span></td>
           <td>
-            <button class="btn btn-sm btn-light preview-exam-btn" data-id="${esc(e.id)}">Preview Environment</button>
+            <button class="btn btn-sm btn-light preview-exam-btn" data-id="${esc2(e.id)}">Preview Environment</button>
           </td>
         </tr>
       `).join("");
@@ -8199,9 +9037,9 @@ async function renderFacultyExaminations() {
             showModal(
               `Examination Environment: ${ex.title}`,
               `<div style="line-height:1.6">
-                <p><strong>Window:</strong> ${esc(ex.windowStr)}</p>
+                <p><strong>Window:</strong> ${esc2(ex.windowStr)}</p>
                 <p><strong>Duration:</strong> ${ex.durationMinutes} minutes</p>
-                <p><strong>Target Cohort:</strong> ${esc(ex.targetCohortStr)}</p>
+                <p><strong>Target Cohort:</strong> ${esc2(ex.targetCohortStr)}</p>
                 <p><strong>Browser Lockdown:</strong> Full-screen enforcement, clipboard paste disablement, and tab blur monitoring active.</p>
                 <div style="background:#fef2f2;border:1px solid #fecaca;padding:12px;border-radius:8px;margin-top:14px;color:#991b1b">
                   \u26A0\uFE0F <em>Notice: Once the candidate enters the exam environment, web developer tools and split screens are strictly quarantined.</em>
@@ -8213,7 +9051,7 @@ async function renderFacultyExaminations() {
         };
       });
     };
-    const { assessments } = await request("/api/faculty/assessments");
+    const { assessments } = await request2("/api/faculty/assessments");
     const exams = (assessments || []).filter((a) => a.kind === "EXAMINATION").map((e) => ({
       ...e,
       targetCohortStr: (e.targetSections || ["Section A & B"]).join(", "),
@@ -8280,7 +9118,7 @@ async function renderFacultyExaminations() {
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Cohort:</label>
             <select id="exam-cohort-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
               <option value="ALL">All Target Cohorts</option>
-              ${cohorts.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("")}
+              ${cohorts.map((c) => `<option value="${esc2(c)}">${esc2(c)}</option>`).join("")}
             </select>
           </div>
 
@@ -8362,7 +9200,7 @@ async function renderFacultyExaminations() {
     updateExamsTable();
     $("#schedule-exam-btn").onclick = () => openCreateFormalAssessmentModal("EXAMINATION");
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openCreateFormalAssessmentModal(kind = "ASSIGNMENT") {
@@ -8417,9 +9255,9 @@ function openCreateFormalAssessmentModal(kind = "ASSIGNMENT") {
     const courseId = $("#form-asm-sub").value;
     const durationMinutes = Number($("#form-asm-dur").value) || 90;
     const totalMarks = Number($("#form-asm-marks").value) || 50;
-    if (!title) return toast("Title is required.", "error");
+    if (!title) return toast2("Title is required.", "error");
     try {
-      await request("/api/faculty/assessments", {
+      await request2("/api/faculty/assessments", {
         method: "POST",
         body: JSON.stringify({
           title,
@@ -8430,12 +9268,12 @@ function openCreateFormalAssessmentModal(kind = "ASSIGNMENT") {
           published: true
         })
       });
-      toast(`${isExam ? "Examination" : "Assignment"} published! Target students notified.`);
+      toast2(`${isExam ? "Examination" : "Assignment"} published! Target students notified.`);
       closeModal();
       if (isExam) renderFacultyExaminations();
       else renderFacultyAssignments();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -8488,11 +9326,11 @@ async function renderFacultySubmissionsEvaluation() {
         const badgeColor = s.scorePct >= 80 ? "green" : s.scorePct >= 60 ? "orange" : "red";
         return `
           <tr>
-            <td><strong>${esc(s.studentName)}</strong></td>
-            <td><code>${esc(s.rollNumber)}</code></td>
-            <td><span class="pill blue">${esc(s.section)}</span></td>
-            <td>${esc(s.assessmentTitle)}</td>
-            <td><span class="pill blue">${esc(s.language)}</span></td>
+            <td><strong>${esc2(s.studentName)}</strong></td>
+            <td><code>${esc2(s.rollNumber)}</code></td>
+            <td><span class="pill blue">${esc2(s.section)}</span></td>
+            <td>${esc2(s.assessmentTitle)}</td>
+            <td><span class="pill blue">${esc2(s.language)}</span></td>
             <td>${new Date(s.submittedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</td>
             <td>
               <div style="display:flex;align-items:center;gap:8px">
@@ -8502,9 +9340,9 @@ async function renderFacultySubmissionsEvaluation() {
                 <span class="pill ${badgeColor}" style="font-weight:700;font-size:11px">${s.score}/${s.maxScore} (${s.scorePct}%)</span>
               </div>
             </td>
-            <td><span class="pill ${s.status === "EVALUATED" ? "green" : "orange"}">${esc(s.status)}</span></td>
+            <td><span class="pill ${s.status === "EVALUATED" ? "green" : "orange"}">${esc2(s.status)}</span></td>
             <td>
-              <button class="btn btn-sm btn-light eval-sub-btn" data-id="${esc(s.id)}" style="padding:4px 8px;font-size:11px">Review &amp; Grade</button>
+              <button class="btn btn-sm btn-light eval-sub-btn" data-id="${esc2(s.id)}" style="padding:4px 8px;font-size:11px">Review &amp; Grade</button>
             </td>
           </tr>
         `;
@@ -8516,7 +9354,7 @@ async function renderFacultySubmissionsEvaluation() {
         };
       });
     };
-    const { submissions } = await request("/api/faculty/submissions");
+    const { submissions } = await request2("/api/faculty/submissions");
     const subs = (submissions || []).map((s) => {
       const score = Number(s.score || 0);
       const maxScore = Number(s.maxScore || 10);
@@ -8564,7 +9402,7 @@ async function renderFacultySubmissionsEvaluation() {
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Assessment:</label>
             <select id="sub-asm-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff;max-width:200px">
               <option value="ALL">All Assessments</option>
-              ${assessments.map((a) => `<option value="${esc(a)}">${esc(a)}</option>`).join("")}
+              ${assessments.map((a) => `<option value="${esc2(a)}">${esc2(a)}</option>`).join("")}
             </select>
           </div>
 
@@ -8573,7 +9411,7 @@ async function renderFacultySubmissionsEvaluation() {
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
             <select id="sub-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
               <option value="ALL">All Sections</option>
-              ${sections.map((sec) => `<option value="${esc(sec)}">${esc(sec)}</option>`).join("")}
+              ${sections.map((sec) => `<option value="${esc2(sec)}">${esc2(sec)}</option>`).join("")}
             </select>
           </div>
 
@@ -8582,7 +9420,7 @@ async function renderFacultySubmissionsEvaluation() {
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Lang:</label>
             <select id="sub-lang-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
               <option value="ALL">All Languages</option>
-              ${languages.map((l) => `<option value="${esc(l)}">${esc(l)}</option>`).join("")}
+              ${languages.map((l) => `<option value="${esc2(l)}">${esc2(l)}</option>`).join("")}
             </select>
           </div>
 
@@ -8668,7 +9506,7 @@ async function renderFacultySubmissionsEvaluation() {
     }
     updateSubTable();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openEvaluateSubmissionModal(s) {
@@ -8677,12 +9515,12 @@ function openEvaluateSubmissionModal(s) {
     `
       <div style="font-size:12.5px;display:flex;flex-direction:column;gap:12px">
         <div style="display:flex;justify-content:space-between;padding:10px;background:var(--paper-soft);border-radius:8px">
-          <div><strong>Student:</strong> ${esc(s.studentName)} (${esc(s.rollNumber)})</div>
-          <div><strong>Assessment:</strong> ${esc(s.assessmentTitle)}</div>
+          <div><strong>Student:</strong> ${esc2(s.studentName)} (${esc2(s.rollNumber)})</div>
+          <div><strong>Assessment:</strong> ${esc2(s.assessmentTitle)}</div>
         </div>
         <div>
-          <label style="font-weight:700">Submitted Code (${esc(s.language)})</label>
-          <pre style="background:#0b1e22;color:#5eead4;padding:12px;border-radius:8px;max-height:180px;overflow-y:auto;font-family:monospace;font-size:12px">${esc(s.sourceCode || "# No code submitted")}</pre>
+          <label style="font-weight:700">Submitted Code (${esc2(s.language)})</label>
+          <pre style="background:#0b1e22;color:#5eead4;padding:12px;border-radius:8px;max-height:180px;overflow-y:auto;font-family:monospace;font-size:12px">${esc2(s.sourceCode || "# No code submitted")}</pre>
         </div>
         <div style="background:var(--paper-soft);padding:10px;border-radius:8px;border:1px solid var(--line)">
           <strong>Test Case Verification Breakdown:</strong>
@@ -8703,7 +9541,7 @@ function openEvaluateSubmissionModal(s) {
         </div>
         <div class="form-group">
           <label>Pedagogical Feedback to Student</label>
-          <textarea id="eval-feedback" rows="2">${esc(s.feedback || "Excellent algorithm and clean code style!")}</textarea>
+          <textarea id="eval-feedback" rows="2">${esc2(s.feedback || "Excellent algorithm and clean code style!")}</textarea>
         </div>
       </div>
     `,
@@ -8717,15 +9555,15 @@ function openEvaluateSubmissionModal(s) {
     const reason = $("#eval-reason").value.trim();
     const feedback = $("#eval-feedback").value.trim();
     try {
-      await request(`/api/faculty/submissions/${s.id}/evaluate`, {
+      await request2(`/api/faculty/submissions/${s.id}/evaluate`, {
         method: "POST",
         body: JSON.stringify({ score, reason, feedback })
       });
-      toast("Evaluation and feedback saved to student record.");
+      toast2("Evaluation and feedback saved to student record.");
       closeModal();
       renderFacultySubmissionsEvaluation();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -8804,16 +9642,16 @@ async function renderFacultyStudentPerformance() {
         }
         return `
           <tr>
-            <td><code>${esc(st.rollNumber)}</code></td>
+            <td><code>${esc2(st.rollNumber)}</code></td>
             <td>
               <div style="display:flex;align-items:center;gap:8px">
                 <div style="width:28px;height:28px;border-radius:50%;background:#e0f2fe;color:#0369a1;display:grid;place-items:center;font-weight:800;font-size:11px">
-                  ${esc(st.fullName.slice(0, 2).toUpperCase())}
+                  ${esc2(st.fullName.slice(0, 2).toUpperCase())}
                 </div>
-                <strong>${esc(st.fullName)}</strong>
+                <strong>${esc2(st.fullName)}</strong>
               </div>
             </td>
-            <td><span class="pill blue" style="font-weight:700">${esc(st.section)}</span></td>
+            <td><span class="pill blue" style="font-weight:700">${esc2(st.section)}</span></td>
             <td>
               <div style="display:flex;align-items:center;gap:8px">
                 <div class="progress" style="width:70px;height:6px"><i style="width:${pct}%"></i></div>
@@ -8830,7 +9668,7 @@ async function renderFacultyStudentPerformance() {
             <td><strong style="color:var(--teal-primary);font-size:13px">${st.overallAvgScore}%</strong></td>
             <td>${badgeHtml}</td>
             <td>
-              <button class="btn btn-sm btn-light inspect-st-btn" data-id="${esc(st.id)}" style="padding:4px 8px;font-size:11px">Profile</button>
+              <button class="btn btn-sm btn-light inspect-st-btn" data-id="${esc2(st.id)}" style="padding:4px 8px;font-size:11px">Profile</button>
             </td>
           </tr>
         `;
@@ -8850,7 +9688,7 @@ async function renderFacultyStudentPerformance() {
       if ($("#fac-perf-sort")) $("#fac-perf-sort").value = "SCORE_DESC";
       renderFacultyTable();
     };
-    const { students: rawStudents } = await request("/api/faculty/students");
+    const { students: rawStudents } = await request2("/api/faculty/students");
     const allStudents = (rawStudents || []).map((s) => {
       const avg = s.overallAvgScore || (s.progressPct || 70);
       const sec = (s.className || "").includes("Section C") ? "Section C" : (s.className || "").includes("Section B") ? "Section B" : "Section A";
@@ -8980,7 +9818,7 @@ async function renderFacultyStudentPerformance() {
     $("#fac-perf-reset-btn")?.addEventListener("click", resetFacFilters);
     renderFacultyTable();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openStudentDetailModal(st) {
@@ -8989,10 +9827,10 @@ function openStudentDetailModal(st) {
     `
       <div style="font-size:12.5px;display:flex;flex-direction:column;gap:12px">
         <div style="display:flex;gap:14px;align-items:center;padding:12px;background:var(--paper-soft);border-radius:8px">
-          <div class="avatar" style="width:48px;height:48px;font-size:18px">${esc(st.name.slice(0, 2))}</div>
+          <div class="avatar" style="width:48px;height:48px;font-size:18px">${esc2(st.name.slice(0, 2))}</div>
           <div>
-            <strong style="font-size:15px;color:var(--ink)">${esc(st.name)}</strong>
-            <small style="display:block;color:var(--muted)">${esc(st.className)} \xB7 ${esc(st.section)} \xB7 ${esc(st.email)}</small>
+            <strong style="font-size:15px;color:var(--ink)">${esc2(st.name)}</strong>
+            <small style="display:block;color:var(--muted)">${esc2(st.className)} \xB7 ${esc2(st.section)} \xB7 ${esc2(st.email)}</small>
             <div style="margin-top:4px"><span class="pill green">Overall: ${st.overallAvgScore}%</span> \xB7 <span class="pill blue">\u{1F525} ${st.streakDays} Day Streak</span></div>
           </div>
         </div>
@@ -9000,19 +9838,19 @@ function openStudentDetailModal(st) {
           <div style="background:var(--white);border:1px solid var(--line);padding:10px;border-radius:8px">
             <strong style="color:#059669;display:block;margin-bottom:4px">Topic Strengths:</strong>
             <ul style="margin:0;padding-left:16px;line-height:1.5">
-              ${(st.topicStrengths || ["Algorithmic Logic"]).map((t) => `<li>${esc(t)}</li>`).join("")}
+              ${(st.topicStrengths || ["Algorithmic Logic"]).map((t) => `<li>${esc2(t)}</li>`).join("")}
             </ul>
           </div>
           <div style="background:var(--white);border:1px solid var(--line);padding:10px;border-radius:8px">
             <strong style="color:#d97706;display:block;margin-bottom:4px">Topics Needing Practice:</strong>
             <ul style="margin:0;padding-left:16px;line-height:1.5">
-              ${(st.topicNeedsImprovement || ["None"]).map((t) => `<li>${esc(t)}</li>`).join("")}
+              ${(st.topicNeedsImprovement || ["None"]).map((t) => `<li>${esc2(t)}</li>`).join("")}
             </ul>
           </div>
         </div>
         <div class="form-group">
           <label>Faculty Academic Remarks (Confidential to Faculty):</label>
-          <textarea id="st-remarks" rows="2">${esc(st.remarks || "")}</textarea>
+          <textarea id="st-remarks" rows="2">${esc2(st.remarks || "")}</textarea>
         </div>
         <div class="form-group">
           <label>Recommend Targeted Practice Session:</label>
@@ -9033,20 +9871,20 @@ function openStudentDetailModal(st) {
     const remarks = $("#st-remarks").value.trim();
     const rec = $("#st-rec-practice").value;
     try {
-      await request(`/api/faculty/students/${st.id}/remarks`, {
+      await request2(`/api/faculty/students/${st.id}/remarks`, {
         method: "POST",
         body: JSON.stringify({ remarks, recommendPracticeSession: rec })
       });
-      toast("Confidential academic remark and practice recommendation saved.");
+      toast2("Confidential academic remark and practice recommendation saved.");
       closeModal();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function renderFacultyReportsAnalytics() {
   try {
-    const { analytics } = await request("/api/faculty/analytics");
+    const { analytics } = await request2("/api/faculty/analytics");
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -9068,7 +9906,7 @@ async function renderFacultyReportsAnalytics() {
             ${(analytics.sectionPerformance || []).map((sec) => `
               <div>
                 <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:4px">
-                  <strong>${esc(sec.section)}</strong>
+                  <strong>${esc2(sec.section)}</strong>
                   <span>Avg: <strong>${sec.avgScore}%</strong> \xB7 Pass: ${sec.passRate}%</span>
                 </div>
                 <div class="progress" style="height:8px"><i style="width:${sec.avgScore}%"></i></div>
@@ -9083,7 +9921,7 @@ async function renderFacultyReportsAnalytics() {
             ${(analytics.unitPerformance || []).map((u) => `
               <div style="display:flex;justify-content:space-between;align-items:center;padding:8px;background:var(--paper-soft);border-radius:6px">
                 <div>
-                  <strong style="font-size:12.5px">${esc(u.unit)}</strong>
+                  <strong style="font-size:12.5px">${esc2(u.unit)}</strong>
                   <small style="display:block;color:var(--muted)">${u.questionsSolved} submissions processed</small>
                 </div>
                 <div style="text-align:right">
@@ -9116,22 +9954,22 @@ ${analytics.sectionPerformance.map((s) => `"${s.section}",${s.count},"${s.avgSco
       a.href = URL.createObjectURL(blob);
       a.download = "faculty-analytics-report.csv";
       a.click();
-      toast("Analytics exported to CSV format.");
+      toast2("Analytics exported to CSV format.");
     };
     $("#exp-excel-btn").onclick = () => {
-      toast("Excel-compatible spreadsheet generated.");
+      toast2("Excel-compatible spreadsheet generated.");
       $("#exp-csv-btn").click();
     };
     $("#exp-pdf-btn").onclick = () => {
       window.print();
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderFacultyAnnouncements() {
   try {
-    const { announcements } = await request("/api/faculty/announcements");
+    const { announcements } = await request2("/api/faculty/announcements");
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -9147,14 +9985,14 @@ async function renderFacultyAnnouncements() {
           <article class="panel">
             <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:8px">
               <div style="display:flex;gap:8px;align-items:center">
-                <span class="pill ${a.priority === "URGENT" ? "orange" : "blue"}">${esc(a.priority)}</span>
-                <h3 style="font-size:15px;margin:0;color:var(--ink)">${esc(a.title)}</h3>
+                <span class="pill ${a.priority === "URGENT" ? "orange" : "blue"}">${esc2(a.priority)}</span>
+                <h3 style="font-size:15px;margin:0;color:var(--ink)">${esc2(a.title)}</h3>
               </div>
               <small style="color:var(--muted)">${new Date(a.publishedAt).toLocaleDateString()}</small>
             </div>
-            <p style="font-size:13px;color:var(--ink-secondary);line-height:1.6;margin:0 0 12px">${esc(a.message)}</p>
+            <p style="font-size:13px;color:var(--ink-secondary);line-height:1.6;margin:0 0 12px">${esc2(a.message)}</p>
             <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--muted);border-top:1px solid var(--line);padding-top:10px">
-              <span>Target Cohort: <strong style="color:var(--ink)">${a.targetSections.join(", ")}</strong> \xB7 Subject: ${esc(a.subjectName)}</span>
+              <span>Target Cohort: <strong style="color:var(--ink)">${a.targetSections.join(", ")}</strong> \xB7 Subject: ${esc2(a.subjectName)}</span>
               <span>\u{1F441}\uFE0F ${a.viewsCount} student views</span>
             </div>
           </article>
@@ -9163,7 +10001,7 @@ async function renderFacultyAnnouncements() {
     `;
     $("#new-ann-btn").onclick = () => openCreateAnnouncementModal();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openCreateAnnouncementModal() {
@@ -9215,17 +10053,17 @@ function openCreateAnnouncementModal() {
     const title = $("#ann-title").value.trim();
     const message = $("#ann-msg").value.trim();
     const priority = $("#ann-prio").value;
-    if (!title || !message) return toast("Title and message are required.", "error");
+    if (!title || !message) return toast2("Title and message are required.", "error");
     try {
-      await request("/api/faculty/announcements", {
+      await request2("/api/faculty/announcements", {
         method: "POST",
         body: JSON.stringify({ title, message, priority, targetSections: ["Section A", "Section B"] })
       });
-      toast("Announcement published and student notifications sent.");
+      toast2("Announcement published and student notifications sent.");
       closeModal();
       renderFacultyAnnouncements();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -9277,10 +10115,10 @@ async function renderFacultyCertificates() {
         const badgeColor = c.completionScorePct >= 70 ? "green" : "orange";
         return `
           <tr>
-            <td><strong>${esc(c.studentName)}</strong></td>
-            <td><code>${esc(c.rollNumber)}</code></td>
-            <td><span class="pill blue">${esc(c.section)}</span></td>
-            <td>${esc(c.courseName)}</td>
+            <td><strong>${esc2(c.studentName)}</strong></td>
+            <td><code>${esc2(c.rollNumber)}</code></td>
+            <td><span class="pill blue">${esc2(c.section)}</span></td>
+            <td>${esc2(c.courseName)}</td>
             <td>
               <div style="display:flex;align-items:center;gap:8px">
                 <div style="flex:1;height:8px;background:#e2e8f0;border-radius:4px;overflow:hidden;min-width:70px">
@@ -9292,9 +10130,9 @@ async function renderFacultyCertificates() {
             <td>
               <span class="pill ${c.eligible ? "green" : "orange"}">${c.eligible ? "Eligible" : "Ineligible (< 70%)"}</span>
             </td>
-            <td><small>${esc(c.certificateId || "\u2014")}</small></td>
+            <td><small>${esc2(c.certificateId || "\u2014")}</small></td>
             <td>
-              ${c.eligible ? `<button class="btn btn-sm preview-cert-btn" data-id="${esc(c.id)}" style="padding:4px 8px;font-size:11px">Inspect Certificate</button>` : `<span style="font-size:11px;color:var(--muted)">Ineligible</span>`}
+              ${c.eligible ? `<button class="btn btn-sm preview-cert-btn" data-id="${esc2(c.id)}" style="padding:4px 8px;font-size:11px">Inspect Certificate</button>` : `<span style="font-size:11px;color:var(--muted)">Ineligible</span>`}
             </td>
           </tr>
         `;
@@ -9306,7 +10144,7 @@ async function renderFacultyCertificates() {
         };
       });
     };
-    const { certificates } = await request("/api/faculty/certificates");
+    const { certificates } = await request2("/api/faculty/certificates");
     const certs = (certificates || []).map((c) => ({
       ...c,
       completionScorePct: Number(c.completionScorePct || 0),
@@ -9348,7 +10186,7 @@ async function renderFacultyCertificates() {
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
             <select id="cert-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
               <option value="ALL">All Sections</option>
-              ${sections.map((sec) => `<option value="${esc(sec)}">${esc(sec)}</option>`).join("")}
+              ${sections.map((sec) => `<option value="${esc2(sec)}">${esc2(sec)}</option>`).join("")}
             </select>
           </div>
 
@@ -9357,7 +10195,7 @@ async function renderFacultyCertificates() {
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Course:</label>
             <select id="cert-course-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff;max-width:220px">
               <option value="ALL">All Courses</option>
-              ${courses.map((crs) => `<option value="${esc(crs)}">${esc(crs)}</option>`).join("")}
+              ${courses.map((crs) => `<option value="${esc2(crs)}">${esc2(crs)}</option>`).join("")}
             </select>
           </div>
 
@@ -9440,7 +10278,7 @@ async function renderFacultyCertificates() {
     }
     updateCertTable();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openCertificatePreviewModal(cert) {
@@ -9451,12 +10289,12 @@ function openCertificatePreviewModal(cert) {
         <div style="font-size:24px;color:var(--teal-primary);margin-bottom:4px">\u2756 CODELAB CAMPUS</div>
         <div style="font-size:11px;font-weight:700;letter-spacing:2px;color:var(--muted);text-transform:uppercase">University Academic Credential</div>
         <p style="font-size:14px;margin:16px 0 6px">This certifies that</p>
-        <h2 style="font-size:24px;margin:0 0 10px;color:var(--ink)">${esc(cert.studentName)}</h2>
+        <h2 style="font-size:24px;margin:0 0 10px;color:var(--ink)">${esc2(cert.studentName)}</h2>
         <p style="font-size:12.5px;color:var(--ink-secondary);max-width:400px;margin:0 auto 16px">
-          has successfully satisfied all rigorous curriculum specifications for <strong>${esc(cert.courseName)}</strong> with a verified cumulative score of <strong>${cert.completionScorePct}%</strong>.
+          has successfully satisfied all rigorous curriculum specifications for <strong>${esc2(cert.courseName)}</strong> with a verified cumulative score of <strong>${cert.completionScorePct}%</strong>.
         </p>
         <div style="display:flex;justify-content:space-between;align-items:center;border-top:1px solid #cad8d4;padding-top:14px;font-size:11px;color:var(--muted)">
-          <div>Certificate ID: <strong>${esc(cert.certificateId)}</strong></div>
+          <div>Certificate ID: <strong>${esc2(cert.certificateId)}</strong></div>
           <div>Issued: ${cert.issuedAt ? new Date(cert.issuedAt).toLocaleDateString() : "Active"}</div>
           <div>Status: <span style="color:#059669;font-weight:700">VERIFIED AUTHENTIC</span></div>
         </div>
@@ -9470,7 +10308,7 @@ function openCertificatePreviewModal(cert) {
 }
 async function renderFacultyCalendar() {
   try {
-    const { events } = await request("/api/faculty/calendar");
+    const { events } = await request2("/api/faculty/calendar");
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -9498,12 +10336,12 @@ async function renderFacultyCalendar() {
                   ${ev.date}<br><small style="color:var(--muted)">${ev.startTime} - ${ev.endTime}</small>
                 </div>
                 <div>
-                  <strong style="font-size:14px;display:block;color:var(--ink)">${esc(ev.title)}</strong>
-                  <small style="color:var(--muted)">Cohort: <strong>${esc(ev.section)}</strong> \xB7 Type: ${esc(ev.type)}</small>
+                  <strong style="font-size:14px;display:block;color:var(--ink)">${esc2(ev.title)}</strong>
+                  <small style="color:var(--muted)">Cohort: <strong>${esc2(ev.section)}</strong> \xB7 Type: ${esc2(ev.type)}</small>
                 </div>
               </div>
               <div>
-                <span class="pill ${ev.type === "EXAMINATION" ? "orange" : ev.type === "ASSIGNMENT" ? "blue" : "green"}">${esc(ev.type)}</span>
+                <span class="pill ${ev.type === "EXAMINATION" ? "orange" : ev.type === "ASSIGNMENT" ? "blue" : "green"}">${esc2(ev.type)}</span>
               </div>
             </div>
           `).join("")}
@@ -9511,12 +10349,12 @@ async function renderFacultyCalendar() {
       </article>
     `;
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderFacultyNotifications() {
   try {
-    const { notifications } = await request("/api/faculty/notifications");
+    const { notifications } = await request2("/api/faculty/notifications");
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -9533,25 +10371,25 @@ async function renderFacultyNotifications() {
             <div style="width:36px;height:36px;border-radius:50%;background:#e4f3f0;color:var(--teal-primary);display:grid;place-items:center;font-size:16px">\u{1F514}</div>
             <div style="flex:1">
               <div style="display:flex;justify-content:space-between">
-                <strong style="font-size:13px;color:var(--ink)">${esc(n.title)}</strong>
+                <strong style="font-size:13px;color:var(--ink)">${esc2(n.title)}</strong>
                 <small style="color:var(--muted)">${new Date(n.createdAt).toLocaleDateString()}</small>
               </div>
-              <p style="margin:3px 0 0;font-size:12px;color:var(--ink-secondary)">${esc(n.body)}</p>
+              <p style="margin:3px 0 0;font-size:12px;color:var(--ink-secondary)">${esc2(n.body)}</p>
             </div>
           </div>
         `).join("")}
       </div>
     `;
     $("#mark-all-read-btn").onclick = () => {
-      toast("All faculty notifications marked as read.");
+      toast2("All faculty notifications marked as read.");
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderFacultyProfileSettings() {
   try {
-    const { profile, settings } = await request("/api/faculty/profile");
+    const { profile, settings } = await request2("/api/faculty/profile");
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -9566,17 +10404,17 @@ async function renderFacultyProfileSettings() {
         <article class="panel">
           <div class="panel-head"><div class="panel-title">Faculty Credentials</div></div>
           <div style="display:flex;gap:16px;align-items:center;margin-bottom:16px">
-            <div class="avatar" style="width:58px;height:58px;font-size:22px">${esc(profile.name.slice(0, 2))}</div>
+            <div class="avatar" style="width:58px;height:58px;font-size:22px">${esc2(profile.name.slice(0, 2))}</div>
             <div>
-              <h2 style="font-size:17px;margin:0;color:var(--ink)">${esc(profile.name)}</h2>
-              <span class="pill green">${esc(profile.designation)}</span>
-              <div style="font-size:12px;color:var(--muted);margin-top:4px">ID: <code>${esc(profile.facultyId)}</code> \xB7 ${esc(profile.department)}</div>
+              <h2 style="font-size:17px;margin:0;color:var(--ink)">${esc2(profile.name)}</h2>
+              <span class="pill green">${esc2(profile.designation)}</span>
+              <div style="font-size:12px;color:var(--muted);margin-top:4px">ID: <code>${esc2(profile.facultyId)}</code> \xB7 ${esc2(profile.department)}</div>
             </div>
           </div>
           <div style="font-size:12.5px;display:flex;flex-direction:column;gap:8px;border-top:1px solid var(--line);padding-top:14px">
-            <div><strong>Official Email:</strong> ${esc(profile.officialEmail)}</div>
-            <div><strong>Cabin Location:</strong> ${esc(profile.cabinLocation)}</div>
-            <div><strong>Contact:</strong> ${esc(profile.phone)}</div>
+            <div><strong>Official Email:</strong> ${esc2(profile.officialEmail)}</div>
+            <div><strong>Cabin Location:</strong> ${esc2(profile.cabinLocation)}</div>
+            <div><strong>Contact:</strong> ${esc2(profile.phone)}</div>
           </div>
           <!-- Read-only Security Notice -->
           <div style="margin-top:16px;background:var(--paper-soft);padding:12px;border-radius:8px;font-size:11.5px;color:var(--muted);border:1px solid var(--line)">
@@ -9590,13 +10428,13 @@ async function renderFacultyProfileSettings() {
           <div style="margin-bottom:16px">
             <strong style="font-size:13px;display:block;margin-bottom:6px">Assigned Subjects:</strong>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
-              ${profile.assignedSubjects.map((sub) => `<span class="pill blue">${esc(sub)}</span>`).join("")}
+              ${profile.assignedSubjects.map((sub) => `<span class="pill blue">${esc2(sub)}</span>`).join("")}
             </div>
           </div>
           <div style="margin-bottom:16px">
             <strong style="font-size:13px;display:block;margin-bottom:6px">Assigned Cohorts & Sections:</strong>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
-              ${profile.assignedSections.map((sec) => `<span class="pill green">${esc(sec)}</span>`).join("")}
+              ${profile.assignedSections.map((sec) => `<span class="pill green">${esc2(sec)}</span>`).join("")}
             </div>
           </div>
           <div style="border-top:1px solid var(--line);padding-top:14px;display:flex;flex-direction:column;gap:12px">
@@ -9619,7 +10457,7 @@ async function renderFacultyProfileSettings() {
       </div>
     `;
     $("#save-settings-btn").onclick = async () => {
-      await request("/api/faculty/profile/settings", {
+      await request2("/api/faculty/profile/settings", {
         method: "PUT",
         body: JSON.stringify({
           submissionAlerts: $("#set-sub-alerts").checked,
@@ -9627,10 +10465,10 @@ async function renderFacultyProfileSettings() {
           autoSaveDrafts: $("#set-autosave").checked
         })
       });
-      toast("Faculty preferences saved successfully.");
+      toast2("Faculty preferences saved successfully.");
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderQuestionBank() {
@@ -9672,18 +10510,18 @@ async function renderQuestionBank() {
       }
       tbody.innerHTML = filtered.map((item) => `
         <tr>
-          <td><strong>${esc(item.title)}</strong></td>
-          <td>${esc(item.topic)}</td>
-          <td><span class="badge ${item.difficulty.toLowerCase()}">${esc(item.difficulty)}</span></td>
-          <td><span class="pill purple">${esc(item.type)}</span></td>
+          <td><strong>${esc2(item.title)}</strong></td>
+          <td>${esc2(item.topic)}</td>
+          <td><span class="badge ${item.difficulty.toLowerCase()}">${esc2(item.difficulty)}</span></td>
+          <td><span class="pill purple">${esc2(item.type)}</span></td>
           <td><strong>${item.marks} pts</strong></td>
-          <td><small style="color:var(--muted)">${esc(item.testCasesSummary)}</small></td>
-          <td><span class="pill ${item.approvalStatus === "APPROVED" ? "green" : "orange"}">${esc(item.approvalStatus)}</span></td>
+          <td><small style="color:var(--muted)">${esc2(item.testCasesSummary)}</small></td>
+          <td><span class="pill ${item.approvalStatus === "APPROVED" ? "green" : "orange"}">${esc2(item.approvalStatus)}</span></td>
           <td>
             <div style="display:flex;gap:4px">
-              <button class="btn btn-sm btn-light preview-q" data-id="${esc(item.id)}" style="padding:4px 8px;font-size:11px">Inspect</button>
-              <button class="btn btn-sm btn-light variant-q" data-id="${esc(item.id)}" style="padding:4px 8px;font-size:11px">Variant</button>
-              ${item.approvalStatus !== "APPROVED" ? `<button class="btn btn-sm approve-q" data-id="${esc(item.id)}" style="padding:4px 8px;font-size:11px;background:var(--teal-primary)">Approve</button>` : ""}
+              <button class="btn btn-sm btn-light preview-q" data-id="${esc2(item.id)}" style="padding:4px 8px;font-size:11px">Inspect</button>
+              <button class="btn btn-sm btn-light variant-q" data-id="${esc2(item.id)}" style="padding:4px 8px;font-size:11px">Variant</button>
+              ${item.approvalStatus !== "APPROVED" ? `<button class="btn btn-sm approve-q" data-id="${esc2(item.id)}" style="padding:4px 8px;font-size:11px;background:var(--teal-primary)">Approve</button>` : ""}
             </div>
           </td>
         </tr>
@@ -9703,7 +10541,7 @@ async function renderQuestionBank() {
               `<div style="line-height:1.6">
                 <p>Generating parameterized problem variant with mutated variable names, randomized numeric constraints, and distinct test cases.</p>
                 <div style="background:#f0fdf4;border:1px solid #bbf7d0;padding:12px;border-radius:8px;margin-top:10px">
-                  <strong>Base Problem:</strong> ${esc(item.title)} (${esc(item.topic)})<br>
+                  <strong>Base Problem:</strong> ${esc2(item.title)} (${esc2(item.topic)})<br>
                   <strong>Mutated Variables:</strong> <code>nums \u2192 arr_seq</code>, <code>target \u2192 threshold_val</code><br>
                   <strong>Variant Seed:</strong> <code>VAR-${Date.now().toString(36).toUpperCase()}</code>
                 </div>
@@ -9715,16 +10553,16 @@ async function renderQuestionBank() {
       });
       $$(".approve-q").forEach((b) => {
         b.onclick = async () => {
-          await request("/api/questions/approve", {
+          await request2("/api/questions/approve", {
             method: "PATCH",
             body: JSON.stringify({ id: b.dataset.id, status: "APPROVED" })
           });
-          toast("Question approved and added to live bank.");
+          toast2("Question approved and added to live bank.");
           renderQuestionBank();
         };
       });
     };
-    const { questions: rawQuestions } = await request("/api/questions");
+    const { questions: rawQuestions } = await request2("/api/questions");
     const questions = (rawQuestions || []).map((q) => ({
       ...q,
       difficulty: q.difficulty || "EASY",
@@ -9765,7 +10603,7 @@ async function renderQuestionBank() {
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Topic:</label>
             <select id="q-topic-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff;max-width:200px">
               <option value="ALL">All Topics</option>
-              ${topics.map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join("")}
+              ${topics.map((t) => `<option value="${esc2(t)}">${esc2(t)}</option>`).join("")}
             </select>
           </div>
 
@@ -9846,7 +10684,7 @@ async function renderQuestionBank() {
     updateQuestionTable();
     $("#new-q-btn").onclick = () => openCreateQuestionModal();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function showQuestionPreviewModal(q) {
@@ -9854,17 +10692,17 @@ function showQuestionPreviewModal(q) {
     q.title,
     `
       <div style="font-size:12px;display:flex;flex-direction:column;gap:12px">
-        <div><span class="badge ${q.difficulty.toLowerCase()}">${esc(q.difficulty)}</span> \xB7 <span class="pill blue">${esc(q.language)}</span> \xB7 <strong>${q.marks} Marks</strong></div>
-        <div style="white-space:pre-wrap;line-height:1.6;color:var(--ink)">${esc(q.statement)}</div>
-        ${q.constraints ? `<div class="hint"><strong>Constraints:</strong><pre style="margin:0">${esc(q.constraints)}</pre></div>` : ""}
+        <div><span class="badge ${q.difficulty.toLowerCase()}">${esc2(q.difficulty)}</span> \xB7 <span class="pill blue">${esc2(q.language)}</span> \xB7 <strong>${q.marks} Marks</strong></div>
+        <div style="white-space:pre-wrap;line-height:1.6;color:var(--ink)">${esc2(q.statement)}</div>
+        ${q.constraints ? `<div class="hint"><strong>Constraints:</strong><pre style="margin:0">${esc2(q.constraints)}</pre></div>` : ""}
         <div class="form-row">
           <div>
             <label style="font-size:10px;font-weight:700">Sample Input</label>
-            <div class="example">${esc(q.sampleInput || "None")}</div>
+            <div class="example">${esc2(q.sampleInput || "None")}</div>
           </div>
           <div>
             <label style="font-size:10px;font-weight:700">Sample Output</label>
-            <div class="example">${esc(q.sampleOutput || "None")}</div>
+            <div class="example">${esc2(q.sampleOutput || "None")}</div>
           </div>
         </div>
       </div>
@@ -9938,23 +10776,23 @@ function openCreateQuestionModal() {
     const statement = $("#q-stmt").value.trim();
     const sampleInput = $("#q-in").value.trim();
     const sampleOutput = $("#q-out").value.trim();
-    if (!title || !statement) return toast("Title and statement are required.", "error");
+    if (!title || !statement) return toast2("Title and statement are required.", "error");
     try {
-      await request("/api/questions", {
+      await request2("/api/questions", {
         method: "POST",
         body: JSON.stringify({ title, topic, language, difficulty, marks, statement, sampleInput, sampleOutput })
       });
-      toast(`Question "${title}" drafted.`);
+      toast2(`Question "${title}" drafted.`);
       closeModal();
-      if (state.view === "Question bank") renderQuestionBank();
+      if (state2.view === "Question bank") renderQuestionBank();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function renderDocumentsWorkflow() {
   try {
-    const { documents } = await request("/api/documents");
+    const { documents } = await request2("/api/documents");
     $("#page").innerHTML = `
       <div class="welcome">
         <div>
@@ -9976,13 +10814,13 @@ async function renderDocumentsWorkflow() {
               <div class="course" style="border-top:1px solid var(--line);padding:14px 0">
                 <div class="course-icon teal">\u{1F4C4}</div>
                 <div class="course-meta">
-                  <strong>${esc(d.title)}</strong>
-                  <small>Uploaded by ${esc(d.uploadedBy)} \xB7 ${new Date(d.createdAt).toLocaleDateString()}</small>
+                  <strong>${esc2(d.title)}</strong>
+                  <small>Uploaded by ${esc2(d.uploadedBy)} \xB7 ${new Date(d.createdAt).toLocaleDateString()}</small>
                   <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
-                    ${(d.topicsExtracted || []).map((t) => `<span class="pill blue" style="font-size:9px">${esc(t)}</span>`).join("")}
+                    ${(d.topicsExtracted || []).map((t) => `<span class="pill blue" style="font-size:9px">${esc2(t)}</span>`).join("")}
                   </div>
                 </div>
-                <button class="btn btn-sm generate-ai-btn" data-id="${esc(d.id)}">\u{1F916} AI Draft Questions</button>
+                <button class="btn btn-sm generate-ai-btn" data-id="${esc2(d.id)}">\u{1F916} AI Draft Questions</button>
               </div>
             `).join("")}
           </article>
@@ -10006,7 +10844,7 @@ async function renderDocumentsWorkflow() {
       b.onclick = () => openAiGenerateModal(b.dataset.id, documents);
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openUploadDocumentModal() {
@@ -10030,17 +10868,17 @@ function openUploadDocumentModal() {
   $("#save-doc-btn").onclick = async () => {
     const title = $("#doc-title").value.trim();
     const textContent = $("#doc-text").value.trim();
-    if (!title) return toast("Document title is required.", "error");
+    if (!title) return toast2("Document title is required.", "error");
     try {
-      await request("/api/documents/upload", {
+      await request2("/api/documents/upload", {
         method: "POST",
         body: JSON.stringify({ title, textContent })
       });
-      toast("Document ingested and topics extracted.");
+      toast2("Document ingested and topics extracted.");
       closeModal();
-      if (state.view === "Documents") renderDocumentsWorkflow();
+      if (state2.view === "Documents") renderDocumentsWorkflow();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -10051,12 +10889,12 @@ function openAiGenerateModal(docId, docs) {
     "Draft Questions with Groq AI",
     `
       <p style="font-size:12px;color:var(--muted);margin:0 0 14px">
-        Groq will synthesize a new question and create hidden & visible test cases based on: <strong>${esc(doc.title)}</strong>
+        Groq will synthesize a new question and create hidden & visible test cases based on: <strong>${esc2(doc.title)}</strong>
       </p>
       <div class="form-group">
         <label>Target Topic</label>
         <select id="gen-topic">
-          ${topics.map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join("")}
+          ${topics.map((t) => `<option value="${esc2(t)}">${esc2(t)}</option>`).join("")}
         </select>
       </div>
       <div class="form-row">
@@ -10087,9 +10925,9 @@ function openAiGenerateModal(docId, docs) {
     const topic = $("#gen-topic").value;
     const language = $("#gen-lang").value;
     const difficulty = $("#gen-diff").value;
-    toast("Groq is synthesizing assessment question...");
+    toast2("Groq is synthesizing assessment question...");
     try {
-      const res = await request("/api/documents/generate-questions", {
+      const res = await request2("/api/documents/generate-questions", {
         method: "POST",
         body: JSON.stringify({ documentId: docId, topic, language, difficulty })
       });
@@ -10101,10 +10939,10 @@ function openAiGenerateModal(docId, docs) {
             <div style="background:#e8f4f3;padding:10px;border-radius:6px;color:#0d5952">
               \u2726 <strong>AI Generated Draft</strong>: Review statement and test cases before approving into live bank.
             </div>
-            <div><strong>Statement:</strong><p style="white-space:pre-wrap;line-height:1.5">${esc(res.question.statement)}</p></div>
+            <div><strong>Statement:</strong><p style="white-space:pre-wrap;line-height:1.5">${esc2(res.question.statement)}</p></div>
             <div class="form-row">
-              <div><small><strong>Sample Input:</strong></small><pre class="example">${esc(res.question.sampleInput)}</pre></div>
-              <div><small><strong>Sample Output:</strong></small><pre class="example">${esc(res.question.sampleOutput)}</pre></div>
+              <div><small><strong>Sample Input:</strong></small><pre class="example">${esc2(res.question.sampleInput)}</pre></div>
+              <div><small><strong>Sample Output:</strong></small><pre class="example">${esc2(res.question.sampleOutput)}</pre></div>
             </div>
           </div>
         `,
@@ -10114,26 +10952,26 @@ function openAiGenerateModal(docId, docs) {
         `
       );
       $("#approve-draft-btn").onclick = async () => {
-        await request("/api/questions/approve", {
+        await request2("/api/questions/approve", {
           method: "PATCH",
           body: JSON.stringify({ id: res.question.id, status: "APPROVED" })
         });
-        toast("Question approved!");
+        toast2("Question approved!");
         closeModal();
       };
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function renderGlobalAssessments() {
   try {
-    const { assessments } = await request("/api/assessments");
-    const isFaculty = state.user.role === "FACULTY";
+    const { assessments } = await request2("/api/assessments");
+    const isFaculty = state2.user.role === "FACULTY";
     $("#page").innerHTML = `
       <div class="welcome">
         <div>
-          <div class="eyebrow">${esc(roleLabel(state.user.role))} WORKSPACE</div>
+          <div class="eyebrow">${esc2(roleLabel(state2.user.role))} WORKSPACE</div>
           <h1 class="h1">Assessments & Examinations</h1>
           <p class="sub">Structured practice sessions, lab assignments, and proctored coding exams.</p>
         </div>
@@ -10160,8 +10998,8 @@ async function renderGlobalAssessments() {
           <tbody>
             ${assessments.map((a) => `
               <tr>
-                <td><strong>${esc(a.title)}</strong></td>
-                <td><span class="pill ${a.kind === "EXAMINATION" ? "purple" : a.kind === "ASSIGNMENT" ? "blue" : "green"}">${esc(a.kind)}</span></td>
+                <td><strong>${esc2(a.title)}</strong></td>
+                <td><span class="pill ${a.kind === "EXAMINATION" ? "purple" : a.kind === "ASSIGNMENT" ? "blue" : "green"}">${esc2(a.kind)}</span></td>
                 <td>${new Date(a.endsAt).toLocaleDateString()}</td>
                 <td>${a.durationMinutes} mins</td>
                 <td>${a.attemptsAllowed} max</td>
@@ -10177,7 +11015,7 @@ async function renderGlobalAssessments() {
       $("#new-asm-btn").onclick = () => openCreateAssessmentModal();
     }
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openCreateAssessmentModal() {
@@ -10219,23 +11057,23 @@ function openCreateAssessmentModal() {
     const title = $("#asm-title").value.trim();
     const kind = $("#asm-kind").value;
     const durationMinutes = Number($("#asm-dur").value) || 90;
-    if (!title) return toast("Title is required.", "error");
+    if (!title) return toast2("Title is required.", "error");
     try {
-      await request("/api/assessments", {
+      await request2("/api/assessments", {
         method: "POST",
         body: JSON.stringify({ title, kind, durationMinutes })
       });
-      toast(`Assessment "${title}" published.`);
+      toast2(`Assessment "${title}" published.`);
       closeModal();
-      if (["Assessments", "Assignments", "Examinations"].includes(state.view)) renderGlobalAssessments();
+      if (["Assessments", "Assignments", "Examinations"].includes(state2.view)) renderGlobalAssessments();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function renderFacultySubmissions() {
   try {
-    const { submissions } = await request("/api/submissions");
+    const { submissions } = await request2("/api/submissions");
     $("#page").innerHTML = `
       <div class="welcome">
         <div>
@@ -10262,14 +11100,14 @@ async function renderFacultySubmissions() {
           <tbody>
             ${submissions.map((s) => `
               <tr>
-                <td><strong>${esc(s.studentName)}</strong></td>
-                <td>${esc(s.assessmentTitle)}</td>
-                <td><span class="pill blue">${esc(s.language)}</span></td>
+                <td><strong>${esc2(s.studentName)}</strong></td>
+                <td>${esc2(s.assessmentTitle)}</td>
+                <td><span class="pill blue">${esc2(s.language)}</span></td>
                 <td>${new Date(s.submittedAt).toLocaleString()}</td>
                 <td><span class="pill ${s.passCount === s.totalCount ? "green" : "orange"}">${s.passCount}/${s.totalCount} passed</span></td>
                 <td><strong>${s.score}/10</strong></td>
-                <td><span class="pill green">${esc(s.status)}</span></td>
-                <td><button class="btn btn-sm btn-light grade-btn" data-id="${esc(s.id)}">Grade / Review</button></td>
+                <td><span class="pill green">${esc2(s.status)}</span></td>
+                <td><button class="btn btn-sm btn-light grade-btn" data-id="${esc2(s.id)}">Grade / Review</button></td>
               </tr>
             `).join("")}
           </tbody>
@@ -10280,7 +11118,7 @@ async function renderFacultySubmissions() {
       b.onclick = () => openGradeSubmissionModal(b.dataset.id, submissions);
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openGradeSubmissionModal(subId, subs) {
@@ -10289,9 +11127,9 @@ function openGradeSubmissionModal(subId, subs) {
     `Review Submission: ${s.studentName}`,
     `
       <div style="font-size:12px;display:flex;flex-direction:column;gap:12px">
-        <div><strong>Assessment:</strong> ${esc(s.assessmentTitle)} \xB7 <span class="pill blue">${esc(s.language)}</span></div>
+        <div><strong>Assessment:</strong> ${esc2(s.assessmentTitle)} \xB7 <span class="pill blue">${esc2(s.language)}</span></div>
         <div><strong>Submitted Source Code:</strong></div>
-        <pre class="example" style="max-height:180px;overflow-y:auto;background:#111d28;color:#2bb6a5">${esc(s.sourceCode)}</pre>
+        <pre class="example" style="max-height:180px;overflow-y:auto;background:#111d28;color:#2bb6a5">${esc2(s.sourceCode)}</pre>
         <div class="form-row">
           <div class="form-group">
             <label>Awarded Score (out of 10)</label>
@@ -10304,7 +11142,7 @@ function openGradeSubmissionModal(subId, subs) {
         </div>
         <div class="form-group">
           <label>Faculty Feedback to Student</label>
-          <textarea id="grade-feedback" rows="3">${esc(s.feedback || "Great solution!")}</textarea>
+          <textarea id="grade-feedback" rows="3">${esc2(s.feedback || "Great solution!")}</textarea>
         </div>
       </div>
     `,
@@ -10317,27 +11155,27 @@ function openGradeSubmissionModal(subId, subs) {
     const score = Number($("#grade-score").value);
     const feedback = $("#grade-feedback").value.trim();
     try {
-      await request("/api/submissions/evaluate", {
+      await request2("/api/submissions/evaluate", {
         method: "POST",
         body: JSON.stringify({ id: s.id, score, feedback })
       });
-      toast("Student evaluation and marks saved.");
+      toast2("Student evaluation and marks saved.");
       closeModal();
-      if (state.view === "Submissions" || state.view === "Overview") loadCurrentView();
+      if (state2.view === "Submissions" || state2.view === "Overview") loadCurrentView();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function renderStudentOverview() {
   try {
     const [coursesRes, asmsRes, subsRes, labsRes] = await Promise.all([
-      request("/api/courses"),
-      request("/api/assessments"),
-      request("/api/submissions"),
-      request("/api/student/labs").catch(() => ({ labs: [] }))
+      request2("/api/courses"),
+      request2("/api/assessments"),
+      request2("/api/submissions"),
+      request2("/api/student/labs").catch(() => ({ labs: [] }))
     ]);
-    const studentName = state.user?.name || "Arjun Sharma";
+    const studentName = state2.user?.name || "Arjun Sharma";
     const labs = labsRes.labs || [];
     const assessments = asmsRes.assessments || [];
     const submissions = subsRes.submissions || [];
@@ -10351,7 +11189,7 @@ async function renderStudentOverview() {
             <span class="student-hero-badge" style="color:#6ee7b7">\u2713 Section CSE-A</span>
             <span class="student-hero-badge" style="color:#93c5fd">\u2756 Department of Computer Science</span>
           </div>
-          <h1 class="student-hero-title">Welcome back, ${esc(studentName.split(" ")[0])} \u{1F44B}</h1>
+          <h1 class="student-hero-title">Welcome back, ${esc2(studentName.split(" ")[0])} \u{1F44B}</h1>
           <p class="student-hero-sub">
             Your university coding workspace is synchronized. Access active university laboratories, practice with Siri-style AI hints, and execute live proctored coding assessments in one full-page IDE.
           </p>
@@ -10454,13 +11292,13 @@ async function renderStudentOverview() {
             <div class="panel lab-card" style="padding:20px;display:flex;flex-direction:column;justify-content:space-between">
               <div>
                 <div class="lab-card-header" style="margin-bottom:10px">
-                  <span class="lab-code-pill">${esc(l.code)}</span>
-                  <span class="pill green">${esc(l.department || "CSE")} \xB7 Sem ${l.semester || 5}</span>
+                  <span class="lab-code-pill">${esc2(l.code)}</span>
+                  <span class="pill green">${esc2(l.department || "CSE")} \xB7 Sem ${l.semester || 5}</span>
                 </div>
-                <h3 style="font:700 16px 'Manrope',sans-serif;margin:0 0 6px;color:var(--ink)">${esc(l.name)}</h3>
-                <p style="font-size:12.5px;color:var(--muted);margin:0 0 14px;line-height:1.45">${esc(l.description || "Hands-on practical laboratory programming.")}</p>
+                <h3 style="font:700 16px 'Manrope',sans-serif;margin:0 0 6px;color:var(--ink)">${esc2(l.name)}</h3>
+                <p style="font-size:12.5px;color:var(--muted);margin:0 0 14px;line-height:1.45">${esc2(l.description || "Hands-on practical laboratory programming.")}</p>
                 <div class="lab-incharge" style="margin-bottom:14px">
-                  <span>\u{1F468}\u200D\u{1F3EB}</span> Faculty Incharge: <strong>${esc(l.facultyIncharge || "Prof. Faculty")}</strong>
+                  <span>\u{1F468}\u200D\u{1F3EB}</span> Faculty Incharge: <strong>${esc2(l.facultyIncharge || "Prof. Faculty")}</strong>
                 </div>
               </div>
               <div>
@@ -10470,8 +11308,8 @@ async function renderStudentOverview() {
                 </div>
                 <div class="progress" style="height:6px;margin-bottom:14px"><i style="width:${Math.round((l.completedExperiments || 5) / (l.totalExperiments || 6) * 100)}%"></i></div>
                 <div style="display:flex;gap:8px">
-                  <button class="btn btn-sm btn-light open-lab-ide-btn" data-lab="${esc(l.id)}" style="flex:1">Open in IDE</button>
-                  <button class="btn btn-sm open-lab-detail-btn" data-lab="${esc(l.id)}" style="flex:1">View Experiments</button>
+                  <button class="btn btn-sm btn-light open-lab-ide-btn" data-lab="${esc2(l.id)}" style="flex:1">Open in IDE</button>
+                  <button class="btn btn-sm open-lab-detail-btn" data-lab="${esc2(l.id)}" style="flex:1">View Experiments</button>
                 </div>
               </div>
             </div>
@@ -10493,12 +11331,12 @@ async function renderStudentOverview() {
                 <div class="task-icon">${a.kind === "EXAMINATION" ? "\u23F1" : "\u{1F4DD}"}</div>
                 <div class="task-main">
                   <div style="display:flex;align-items:center;gap:8px">
-                    <strong style="color:var(--ink)">${esc(a.title)}</strong>
-                    <span class="pill ${a.kind === "EXAMINATION" ? "orange" : "blue"}" style="font-size:10.5px">${esc(a.kind)}</span>
+                    <strong style="color:var(--ink)">${esc2(a.title)}</strong>
+                    <span class="pill ${a.kind === "EXAMINATION" ? "orange" : "blue"}" style="font-size:10.5px">${esc2(a.kind)}</span>
                   </div>
                   <div class="task-meta">Duration: <strong>${a.durationMinutes || 60} mins</strong> \xB7 Closes: ${new Date(a.endsAt).toLocaleDateString()}</div>
                 </div>
-                <button class="btn btn-sm start-direct-exam-btn" data-id="${esc(a.id)}" style="font-size:12px;white-space:nowrap;padding:6px 14px">
+                <button class="btn btn-sm start-direct-exam-btn" data-id="${esc2(a.id)}" style="font-size:12px;white-space:nowrap;padding:6px 14px">
                   ${a.kind === "EXAMINATION" ? "Start Exam" : "Start Assignment"}
                 </button>
               </div>
@@ -10521,8 +11359,8 @@ async function renderStudentOverview() {
                 <div class="task-icon">\u{1F4BB}</div>
                 <div class="task-main">
                   <div style="display:flex;align-items:center;gap:8px">
-                    <strong style="color:var(--ink)">${esc(s.assessmentTitle || "Programming Experiment")}</strong>
-                    <span class="pill blue" style="font-size:10.5px">${esc(s.language || "Python")}</span>
+                    <strong style="color:var(--ink)">${esc2(s.assessmentTitle || "Programming Experiment")}</strong>
+                    <span class="pill blue" style="font-size:10.5px">${esc2(s.language || "Python")}</span>
                   </div>
                   <div class="task-meta">Pass Rate: <strong>${s.passCount || 7}/${s.totalCount || 7} Tests Passed</strong> \xB7 Score: <strong>${s.score || 10}/10</strong></div>
                 </div>
@@ -10596,35 +11434,35 @@ async function renderStudentOverview() {
       </div>
     `;
     $("#hero-open-full-compiler").onclick = () => {
-      state.view = "Practice Topics";
+      state2.view = "Practice Topics";
       shell();
     };
     $("#hero-goto-labs").onclick = () => {
-      state.view = "University Lab";
+      state2.view = "University Lab";
       shell();
     };
     $("#hero-goto-asms").onclick = () => {
-      state.view = "Assignments";
+      state2.view = "Assignments";
       shell();
     };
     $("#view-all-labs-link").onclick = () => {
-      state.view = "University Lab";
+      state2.view = "University Lab";
       shell();
     };
     $("#goto-all-asms").onclick = () => {
-      state.view = "Assignments";
+      state2.view = "Assignments";
       shell();
     };
     if ($("#goto-all-subs")) $("#goto-all-subs").onclick = () => {
-      state.view = "Results";
+      state2.view = "Results";
       shell();
     };
     $("#goto-student-certs").onclick = () => {
-      state.view = "Certificates";
+      state2.view = "Certificates";
       shell();
     };
     if ($("#quick-track-cert")) $("#quick-track-cert").onclick = () => {
-      state.view = "Certificates";
+      state2.view = "Certificates";
       shell();
     };
     $$(".open-lab-ide-btn").forEach((b) => {
@@ -10643,7 +11481,7 @@ async function renderStudentOverview() {
     if (certBtn) {
       certBtn.onclick = () => {
         downloadOfficialCertificate({
-          userName: state.user?.name || "Arjun Sharma",
+          userName: state2.user?.name || "Arjun Sharma",
           courseName: "Programming Fundamentals (Python)",
           grade: "Distinction (94%)",
           certificateId: "CERT-CC-2026-PY042",
@@ -10652,13 +11490,22 @@ async function renderStudentOverview() {
       };
     }
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderStudentLabs() {
   try {
-    const data = await request("/api/student/labs");
+    const data = await request2("/api/student/labs");
     const labs = data.labs || [];
+    const tellThem = async () => {
+      for (const lab of labs) {
+        const banner = await labObservationBanner(lab.id);
+        if (banner && $("#lab-observation")) {
+          $("#lab-observation").innerHTML = banner;
+          return;
+        }
+      }
+    };
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:14px;margin-bottom:20px">
         <div>
@@ -10671,18 +11518,20 @@ async function renderStudentLabs() {
         </div>
       </div>
 
+      <div id="lab-observation"></div>
+
       <div class="lab-grid">
         ${labs.map((lab) => `
-          <div class="lab-card" data-lab-id="${esc(lab.id)}">
+          <div class="lab-card" data-lab-id="${esc2(lab.id)}">
             <div class="lab-meta">
-              <span class="pill green">${esc(lab.code)} \xB7 ${lab.credits} Credits</span>
-              <span>${esc(lab.semester)}</span>
+              <span class="pill green">${esc2(lab.code)} \xB7 ${lab.credits} Credits</span>
+              <span>${esc2(lab.semester)}</span>
             </div>
             <div>
-              <h3 class="lab-title">${esc(lab.name)}</h3>
+              <h3 class="lab-title">${esc2(lab.name)}</h3>
               <div class="lab-incharge" style="margin-top:6px">
                 <span>\u{1F468}\u200D\u{1F3EB} Incharge:</span>
-                <strong>${esc(lab.facultyName)}</strong>
+                <strong>${esc2(lab.facultyName)}</strong>
               </div>
             </div>
             <div style="background:var(--paper-soft);border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:12px;color:var(--ink-secondary)">
@@ -10693,36 +11542,37 @@ async function renderStudentLabs() {
               <div class="progress" style="height:6px"><i style="width:33%"></i></div>
             </div>
             <div style="display:flex;gap:8px;margin-top:auto">
-              <button class="btn btn-sm open-lab-btn" data-id="${esc(lab.id)}" style="flex:1;justify-content:center">Enter Laboratory Workspace \u2192</button>
+              <button class="btn btn-sm open-lab-btn" data-id="${esc2(lab.id)}" style="flex:1;justify-content:center">Enter Laboratory Workspace \u2192</button>
             </div>
           </div>
         `).join("")}
       </div>
     `;
+    tellThem();
     $("#open-standalone-practice").onclick = () => {
-      state.view = "Practice Topics";
+      state2.view = "Practice Topics";
       shell();
     };
     $$(".open-lab-btn").forEach((b) => {
       b.onclick = () => openLabWorkspace(b.dataset.id);
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function openLabWorkspace(labId) {
   try {
-    const data = await request(`/api/student/labs/${labId}`);
+    const data = await request2(`/api/student/labs/${labId}`);
     const lab = data.lab || {};
     const experiments = data.experiments || [];
     const submissions = data.submissions || [];
-    const isFacultyOrAdmin = ["FACULTY", "HOD", "SUPER_ADMIN"].includes(state.user?.role);
+    const isFacultyOrAdmin = ["FACULTY", "HOD", "SUPER_ADMIN"].includes(state2.user?.role);
     $("#page").innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:10px">
         <div>
           <button class="text-link" id="back-to-labs" style="margin-bottom:4px">\u2190 Back to All Laboratories</button>
-          <h1 class="h1" style="margin:0">${esc(lab.name)} (${esc(lab.code)})</h1>
-          <p class="sub" style="margin:2px 0 0;color:var(--muted)">Department of ${esc(lab.department)} \xB7 Incharge: ${esc(lab.facultyName)}</p>
+          <h1 class="h1" style="margin:0">${esc2(lab.name)} (${esc2(lab.code)})</h1>
+          <p class="sub" style="margin:2px 0 0;color:var(--muted)">Department of ${esc2(lab.department)} \xB7 Incharge: ${esc2(lab.facultyName)}</p>
         </div>
         <div style="display:flex;gap:8px">
           <button class="btn btn-sm btn-light" id="lab-quick-compiler">\u26A1 Launch Compiler</button>
@@ -10762,13 +11612,13 @@ async function openLabWorkspace(labId) {
                 </div>
                 <div style="flex:1;min-width:0">
                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                    <strong style="font-size:14px;color:var(--ink)">${esc(exp.title)}</strong>
-                    <span class="badge ${exp.difficulty.toLowerCase()}">${esc(exp.difficulty)}</span>
+                    <strong style="font-size:14px;color:var(--ink)">${esc2(exp.title)}</strong>
+                    <span class="badge ${exp.difficulty.toLowerCase()}">${esc2(exp.difficulty)}</span>
                     ${scheduleBadge}
                     ${!isUnlocked ? `<span class="pill orange" style="font-weight:700">\u{1F512} Locked (Complete Exp #0${exp.prevRequiredExpNumber} first)</span>` : ""}
                     ${exp.status === "SUBMITTED" ? `<span class="pill green" style="font-size:10px">Evaluated (${exp.marksAwarded}/${exp.marks} Marks)</span>` : ""}
                   </div>
-                  <p style="margin:4px 0 0;font-size:12px;color:var(--muted)">${esc(exp.aim)}</p>
+                  <p style="margin:4px 0 0;font-size:12px;color:var(--muted)">${esc2(exp.aim)}</p>
                   
                   <div style="display:flex;align-items:center;gap:12px;margin-top:6px;font-size:11.5px">
                     <span>Practice Session: ${exp.practiceCompleted ? '<strong style="color:#0f766e">\u2713 Completed</strong>' : '<span style="color:#d97706">Pending</span>'}</span>
@@ -10780,7 +11630,7 @@ async function openLabWorkspace(labId) {
                 <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
                   <!-- Practice Session Button -->
                   ${canAttemptPractice ? `
-                    <button class="btn btn-sm btn-light run-exp-practice" data-exp-id="${esc(exp.id)}" data-q-id="${esc(exp.questionId)}" title="Solve in interactive practice workspace with AI Mentor voice &amp; continuous monitoring">
+                    <button class="btn btn-sm btn-light run-exp-practice" data-exp-id="${esc2(exp.id)}" data-q-id="${esc2(exp.questionId)}" title="Solve in interactive practice workspace with AI Mentor voice &amp; continuous monitoring">
                       \u26A1 Practice Session
                     </button>
                   ` : `
@@ -10791,7 +11641,7 @@ async function openLabWorkspace(labId) {
 
                   <!-- Lab Exam Button (Requires Practice Completion or Faculty Override) -->
                   ${canAttemptExam ? `
-                    <button class="btn btn-sm run-exp-exam" data-exp-id="${esc(exp.id)}" data-q-id="${esc(exp.questionId)}" style="background:#092c27" title="Attempt as Formal Proctored Lab Examination">
+                    <button class="btn btn-sm run-exp-exam" data-exp-id="${esc2(exp.id)}" data-q-id="${esc2(exp.questionId)}" style="background:#092c27" title="Attempt as Formal Proctored Lab Examination">
                       \u23F1 Take Lab Exam
                     </button>
                   ` : `
@@ -10802,7 +11652,7 @@ async function openLabWorkspace(labId) {
 
                   <!-- Faculty Schedule & Unlock Management Button -->
                   ${isFacultyOrAdmin ? `
-                    <button class="btn btn-sm btn-light faculty-manage-exp-btn" data-exp-id="${esc(exp.id)}" data-exp-num="${exp.number}" data-open="${esc(exp.openAt || "")}" data-close="${esc(exp.closeAt || "")}" style="border:1px solid #0f766e;color:#0f766e">
+                    <button class="btn btn-sm btn-light faculty-manage-exp-btn" data-exp-id="${esc2(exp.id)}" data-exp-num="${exp.number}" data-open="${esc2(exp.openAt || "")}" data-close="${esc2(exp.closeAt || "")}" style="border:1px solid #0f766e;color:#0f766e">
                       \u2699\uFE0F Manage Window
                     </button>
                   ` : ""}
@@ -10816,12 +11666,12 @@ async function openLabWorkspace(labId) {
       <!-- Tab 2: Syllabus & Manual -->
       <div id="tab-syllabus" class="lab-tab-content" style="display:none">
         <article class="panel">
-          <div class="panel-head"><div class="panel-title">University Curriculum Syllabus \u2014 ${esc(lab.name)}</div></div>
+          <div class="panel-head"><div class="panel-title">University Curriculum Syllabus \u2014 ${esc2(lab.name)}</div></div>
           <div style="display:flex;flex-direction:column;gap:14px">
             ${(lab.syllabus || []).map((unit) => `
               <div style="padding:12px 14px;background:var(--paper-soft);border:1px solid var(--line);border-radius:8px">
-                <strong style="color:var(--ink);display:block;margin-bottom:4px">${esc(unit.split(":")[0])}</strong>
-                <span style="color:var(--ink-secondary);font-size:13px">${esc(unit.split(":")[1] || unit)}</span>
+                <strong style="color:var(--ink);display:block;margin-bottom:4px">${esc2(unit.split(":")[0])}</strong>
+                <span style="color:var(--ink-secondary);font-size:13px">${esc2(unit.split(":")[1] || unit)}</span>
               </div>
             `).join("")}
           </div>
@@ -10835,8 +11685,8 @@ async function openLabWorkspace(labId) {
           <div style="display:flex;gap:16px;align-items:center;margin-bottom:16px">
             <div class="avatar" style="width:64px;height:64px;font-size:24px">AS</div>
             <div>
-              <h3 style="margin:0">${esc(lab.facultyName)}</h3>
-              <p style="margin:2px 0 0;color:var(--muted)">${esc(lab.facultyEmail || "faculty@campuscode.edu")}</p>
+              <h3 style="margin:0">${esc2(lab.facultyName)}</h3>
+              <p style="margin:2px 0 0;color:var(--muted)">${esc2(lab.facultyEmail || "faculty@campuscode.edu")}</p>
               <span class="pill blue" style="margin-top:6px;display:inline-block">Head of Practical Instruction</span>
             </div>
           </div>
@@ -10878,7 +11728,7 @@ async function openLabWorkspace(labId) {
             <tbody>
               ${experiments.map((e) => `
                 <tr>
-                  <td><strong>Exp #0${e.number}: ${esc(e.title)}</strong></td>
+                  <td><strong>Exp #0${e.number}: ${esc2(e.title)}</strong></td>
                   <td><span class="pill blue">Python 3</span></td>
                   <td>5 / 5 Visible + Hidden</td>
                   <td><strong>${e.marksAwarded || (e.status === "SUBMITTED" ? 10 : 0)} / ${e.marks}</strong></td>
@@ -10953,34 +11803,34 @@ async function openLabWorkspace(labId) {
           const openAt = $("#faculty-exp-open")?.value;
           const closeAt = $("#faculty-exp-close")?.value;
           try {
-            await request(`/api/faculty/labs/${labId}/experiments/${expId}/schedule`, {
+            await request2(`/api/faculty/labs/${labId}/experiments/${expId}/schedule`, {
               method: "POST",
               body: JSON.stringify({ openAt, closeAt })
             });
-            toast(`Schedule updated for Experiment 0${expNum}.`);
+            toast2(`Schedule updated for Experiment 0${expNum}.`);
             closeModal();
             openLabWorkspace(labId);
           } catch (err) {
-            toast(err.message, "error");
+            toast2(err.message, "error");
           }
         };
         $("#btn-force-unlock-exam").onclick = async () => {
           try {
-            await request(`/api/faculty/labs/${labId}/experiments/${expId}/unlock-exam`, {
+            await request2(`/api/faculty/labs/${labId}/experiments/${expId}/unlock-exam`, {
               method: "POST",
               body: JSON.stringify({ forceAll: true })
             });
-            toast(`Lab exam authorized and unlocked for Experiment 0${expNum}.`);
+            toast2(`Lab exam authorized and unlocked for Experiment 0${expNum}.`);
             closeModal();
             openLabWorkspace(labId);
           } catch (err) {
-            toast(err.message, "error");
+            toast2(err.message, "error");
           }
         };
       };
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function starterCodeFor(lang) {
@@ -11088,7 +11938,7 @@ async function renderPracticeTopics() {
         <div class="practice-toolbar">
           <div class="practice-search-wrapper">
             <span class="search-icon">\u{1F50D}</span>
-            <input type="text" id="practice-search-input" class="practice-search-input" placeholder="Search by topic, concept (e.g. loops, arrays, stack), or problem..." value="${esc(searchQuery)}">
+            <input type="text" id="practice-search-input" class="practice-search-input" placeholder="Search by topic, concept (e.g. loops, arrays, stack), or problem..." value="${esc2(searchQuery)}">
             ${searchQuery ? `<button class="search-clear-btn" id="practice-search-clear">\u2715</button>` : ""}
           </div>
 
@@ -11115,48 +11965,48 @@ async function renderPracticeTopics() {
         const firstQ = t.questions?.[0];
         const diffBadge = t.difficulty === "EASY" ? "green" : t.difficulty === "MODERATE" ? "orange" : "red";
         return `
-                <div class="practice-topic-card" id="card-${esc(t.id || t.name)}">
+                <div class="practice-topic-card" id="card-${esc2(t.id || t.name)}">
                   <div>
                     <div class="topic-card-top">
                       <div class="topic-icon-badge">${t.icon || "\u26A1"}</div>
                       <div style="flex:1">
                         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-                          <h3 class="topic-card-title">${esc(t.name)}</h3>
-                          <span class="pill ${diffBadge}">${esc(t.difficulty || "EASY")}</span>
+                          <h3 class="topic-card-title">${esc2(t.name)}</h3>
+                          <span class="pill ${diffBadge}">${esc2(t.difficulty || "EASY")}</span>
                         </div>
                         <div class="topic-meta-sub">${qCount} ${qCount === 1 ? "Problem" : "Problems"} Available \xB7 Multi-Language</div>
                       </div>
                     </div>
 
-                    <p class="topic-card-desc">${esc(t.description || "Hands-on algorithm and programming exercises.")}</p>
+                    <p class="topic-card-desc">${esc2(t.description || "Hands-on algorithm and programming exercises.")}</p>
 
                     <div class="topic-tags-row">
-                      ${(t.tags || []).map((tg) => `<span class="topic-concept-chip">${esc(tg)}</span>`).join("")}
+                      ${(t.tags || []).map((tg) => `<span class="topic-concept-chip">${esc2(tg)}</span>`).join("")}
                     </div>
                   </div>
 
                   <div>
                     <div class="topic-card-footer">
-                      <button class="btn btn-primary start-topic-btn" data-topic="${esc(t.name)}" data-firstq="${esc(firstQ?.id || "q-1")}">
+                      <button class="btn btn-primary start-topic-btn" data-topic="${esc2(t.name)}" data-firstq="${esc2(firstQ?.id || "q-1")}">
                         Start Practice \u2192
                       </button>
-                      <button class="btn btn-light toggle-questions-btn" data-topic-id="${esc(t.id || t.name)}">
+                      <button class="btn btn-light toggle-questions-btn" data-topic-id="${esc2(t.id || t.name)}">
                         Problems (${qCount}) \u25BE
                       </button>
                     </div>
 
                     <!-- ACCORDION PROBLEMS LIST (COLLAPSIBLE) -->
-                    <div class="topic-problems-accordion" id="accordion-${esc(t.id || t.name)}" style="display:none">
+                    <div class="topic-problems-accordion" id="accordion-${esc2(t.id || t.name)}" style="display:none">
                       <div class="accordion-inner">
                         <div style="font-size:11.5px;font-weight:700;color:var(--ink-secondary);margin-bottom:8px;text-transform:uppercase;letter-spacing:0.5px">Problems in this topic:</div>
                         ${(t.questions || []).map((q, idx) => `
-                          <div class="accordion-problem-row" data-qid="${esc(q.id)}" data-topic="${esc(t.name)}">
+                          <div class="accordion-problem-row" data-qid="${esc2(q.id)}" data-topic="${esc2(t.name)}">
                             <div style="display:flex;align-items:center;gap:8px;flex:1">
                               <span class="problem-num-badge">${idx + 1}</span>
-                              <span class="problem-row-title">${esc(q.title)}</span>
+                              <span class="problem-row-title">${esc2(q.title)}</span>
                             </div>
                             <div style="display:flex;align-items:center;gap:8px">
-                              <span class="badge ${q.difficulty?.toLowerCase()}">${esc(q.difficulty || "Easy")}</span>
+                              <span class="badge ${q.difficulty?.toLowerCase()}">${esc2(q.difficulty || "Easy")}</span>
                               <button class="btn-solve-mini">Solve \u2192</button>
                             </div>
                           </div>
@@ -11171,7 +12021,7 @@ async function renderPracticeTopics() {
         `}
       `;
       $("#bc-student-overview")?.addEventListener("click", () => {
-        state.view = "Overview";
+        state2.view = "Overview";
         shell();
       });
       $("#btn-quick-practice")?.addEventListener("click", () => {
@@ -11239,8 +12089,8 @@ async function renderPracticeTopics() {
       </div>
     `;
     const [topicsRes, questionsRes] = await Promise.all([
-      request("/api/practice/topics").catch(() => null),
-      request("/api/questions").catch(() => ({ questions: [] }))
+      request2("/api/practice/topics").catch(() => null),
+      request2("/api/questions").catch(() => ({ questions: [] }))
     ]);
     let topics = topicsRes?.topics;
     const allQuestions = questionsRes.questions || [];
@@ -11271,7 +12121,7 @@ async function renderPracticeTopics() {
     let searchQuery = "";
     renderUI();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function renderStudentPlayground() {
@@ -11304,7 +12154,7 @@ function renderCompilerWorkspace(opts = {}) {
   activeTypingSeconds = 0;
   totalKeystrokes = 0;
   charsEntered = 0;
-  state.voiceMuted = false;
+  state2.voiceMuted = false;
   const blankTemplates = {
     "Python": "# Write your Python 3 code here\n",
     "C": "#include <stdio.h>\n\nint main() {\n    // Write your C code here\n    return 0;\n}",
@@ -11317,10 +12167,10 @@ function renderCompilerWorkspace(opts = {}) {
     "C++": "Declare two integer variables and read them from stdin using cin >> a >> b",
     "Java": "Read two integers from stdin using Scanner (e.g. sc.nextInt())"
   };
-  let currentLang = state.language || "Python";
-  const fetchPromises = [request("/api/questions")];
+  let currentLang = state2.language || "Python";
+  const fetchPromises = [request2("/api/questions")];
   if (assessmentId) {
-    fetchPromises.push(request("/api/assessments"));
+    fetchPromises.push(request2("/api/assessments"));
   }
   Promise.all(fetchPromises).then(([res, asmRes]) => {
     if (thisSessionId !== activePracticeSessionId) {
@@ -11367,12 +12217,12 @@ function renderCompilerWorkspace(opts = {}) {
     const prevQ = currIdx > 0 ? filteredQuestions[currIdx - 1] : null;
     const nextQ = currIdx < filteredQuestions.length - 1 ? filteredQuestions[currIdx + 1] : null;
     const visibleTests = (q.testCases || []).filter((tc) => !tc.hidden);
-    state.assessmentAnswered = state.assessmentAnswered || {};
-    if (assessmentId && !state.assessmentAnswered[assessmentId]) {
-      state.assessmentAnswered[assessmentId] = /* @__PURE__ */ new Set();
+    state2.assessmentAnswered = state2.assessmentAnswered || {};
+    if (assessmentId && !state2.assessmentAnswered[assessmentId]) {
+      state2.assessmentAnswered[assessmentId] = /* @__PURE__ */ new Set();
     }
-    const answeredSet = assessmentId && state.assessmentAnswered[assessmentId] ? state.assessmentAnswered[assessmentId] : /* @__PURE__ */ new Set();
-    const tabViolations = state.currentTabViolations || 0;
+    const answeredSet = assessmentId && state2.assessmentAnswered[assessmentId] ? state2.assessmentAnswered[assessmentId] : /* @__PURE__ */ new Set();
+    const tabViolations = state2.currentTabViolations || 0;
     $("#page").innerHTML = `
       <div class="compiler-container">
         <!-- IMMERSIVE FULL-PAGE TOPBAR: PROCTORED EXAMINATION WORKSPACE -->
@@ -11380,11 +12230,11 @@ function renderCompilerWorkspace(opts = {}) {
           <div class="enterprise-assessment-header">
             <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
               <div class="assessment-brand">
-                <span class="exam-title-badge" style="color:#ffffff;font-size:14px;font-weight:800;letter-spacing:0.3px">${esc(activeAssessment?.title || assessmentTitle || (mode === "ASSIGNMENT" ? "Laboratory Assignment" : "Proctored Examination"))}</span>
+                <span class="exam-title-badge" style="color:#ffffff;font-size:14px;font-weight:800;letter-spacing:0.3px">${esc2(activeAssessment?.title || assessmentTitle || (mode === "ASSIGNMENT" ? "Laboratory Assignment" : "Proctored Examination"))}</span>
               </div>
               <div class="exam-candidate-pill">
                 <span>\u{1F464}</span>
-                <span>${esc(state.user?.name || "Arjun Sharma")}</span>
+                <span>${esc2(state2.user?.name || "Arjun Sharma")}</span>
                 <span style="color:#475569">\u2022</span>
                 <span style="color:#94a3b8">Roll: 23BCSE104</span>
                 <span style="color:#475569">\u2022</span>
@@ -11401,7 +12251,7 @@ function renderCompilerWorkspace(opts = {}) {
       const isAnswered = answeredSet.has(item.id);
       const classes = ["exam-palette-btn", "palette-btn", isCurrent ? "active" : "", isAnswered ? "answered" : ""].filter(Boolean).join(" ");
       return `
-                    <button class="${classes}" data-qid="${item.id}" title="Question ${idx + 1}: ${esc(item.title)}">
+                    <button class="${classes}" data-qid="${item.id}" title="Question ${idx + 1}: ${esc2(item.title)}">
                       ${isAnswered ? "\u2713 " : ""}Q${idx + 1}
                     </button>
                   `;
@@ -11444,7 +12294,7 @@ function renderCompilerWorkspace(opts = {}) {
                 <select class="ide-select ide-q-select" id="ide-problem-select" title="Switch Question">
                   ${filteredQuestions.map((item, idx) => `
                     <option value="${item.id}" ${item.id === q.id ? "selected" : ""}>
-                      [${idx + 1}/${filteredQuestions.length}] ${esc(item.title)}
+                      [${idx + 1}/${filteredQuestions.length}] ${esc2(item.title)}
                     </option>
                   `).join("")}
                 </select>
@@ -11452,7 +12302,7 @@ function renderCompilerWorkspace(opts = {}) {
               </div>
 
               <span class="pill green ide-badge-pill">PRACTICE</span>
-              <span class="badge ${q.difficulty.toLowerCase()} ide-badge-pill">${esc(q.difficulty)}</span>
+              <span class="badge ${q.difficulty.toLowerCase()} ide-badge-pill">${esc2(q.difficulty)}</span>
             </div>
 
             <!-- Center Group: Language & Continuous Monitoring Toggle -->
@@ -11490,11 +12340,11 @@ function renderCompilerWorkspace(opts = {}) {
               <div class="anti-cheat-card" style="background:#0f172a;border:1px solid #0284c7;border-radius:8px;padding:12px;margin-bottom:14px;color:#f8fafc">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
                   <span style="font-weight:700;color:#38bdf8;font-size:11.5px;letter-spacing:0.5px">\u{1F6E1}\uFE0F ACADEMIC ANTI-CHEATING INTEGRITY ENGINE</span>
-                  <span class="pill blue" style="font-size:9.5px;padding:2px 8px">${esc(q.antiCheatWatermark.variantId)}</span>
+                  <span class="pill blue" style="font-size:9.5px;padding:2px 8px">${esc2(q.antiCheatWatermark.variantId)}</span>
                 </div>
                 <div style="font-size:11.5px;color:#94a3b8;margin-top:6px;line-height:1.4">
-                  Unique variant generated for <strong>${esc(q.antiCheatWatermark.studentName)}</strong> (${esc(q.antiCheatWatermark.rollNumber)}).<br>
-                  Domain: <strong style="color:#e2e8f0">${esc(q.antiCheatWatermark.domainContext)}</strong>
+                  Unique variant generated for <strong>${esc2(q.antiCheatWatermark.studentName)}</strong> (${esc2(q.antiCheatWatermark.rollNumber)}).<br>
+                  Domain: <strong style="color:#e2e8f0">${esc2(q.antiCheatWatermark.domainContext)}</strong>
                 </div>
                 <div style="font-size:11px;color:#cbd5e1;background:#1e293b;border-radius:6px;padding:6px 10px;margin-top:8px;font-family:monospace;line-height:1.5">
                   <strong>Assigned Variable Names:</strong><br>
@@ -11508,32 +12358,32 @@ function renderCompilerWorkspace(opts = {}) {
 
             <div class="spec-section">
               <span class="spec-title">Problem Description</span>
-              <p style="margin:0;color:var(--ink)">${esc(q.problemDescription || q.statement)}</p>
+              <p style="margin:0;color:var(--ink)">${esc2(q.problemDescription || q.statement)}</p>
             </div>
 
             <div class="spec-section">
               <span class="spec-title">Input Format</span>
-              <p style="margin:0;color:var(--ink-secondary)">${esc(q.inputFormat || "Read inputs from standard input (stdin).")}</p>
+              <p style="margin:0;color:var(--ink-secondary)">${esc2(q.inputFormat || "Read inputs from standard input (stdin).")}</p>
             </div>
 
             <div class="spec-section">
               <span class="spec-title">Output Format</span>
-              <p style="margin:0;color:var(--ink-secondary)">${esc(q.outputFormat || "Print results to standard output (stdout).")}</p>
+              <p style="margin:0;color:var(--ink-secondary)">${esc2(q.outputFormat || "Print results to standard output (stdout).")}</p>
             </div>
 
             <div class="spec-section">
               <span class="spec-title">Constraints</span>
-              <div class="example-box" style="font-family:monospace;background:#f8fafc">${esc(q.constraints || "Standard memory and time limits apply.")}</div>
+              <div class="example-box" style="font-family:monospace;background:#f8fafc">${esc2(q.constraints || "Standard memory and time limits apply.")}</div>
             </div>
 
             <div class="spec-section">
               <span class="spec-title">Example 1</span>
               <div class="example-box">
                 <div><strong>Input:</strong></div>
-                <pre>${esc(q.example1?.input || q.sampleInput || "10 20")}</pre>
+                <pre>${esc2(q.example1?.input || q.sampleInput || "10 20")}</pre>
                 <div style="margin-top:6px"><strong>Expected Output:</strong></div>
-                <pre>${esc(q.example1?.output || q.sampleOutput || "30")}</pre>
-                ${q.example1?.explanation ? `<div style="margin-top:6px;font-size:11px;color:#64748b"><em>Explanation: ${esc(q.example1.explanation)}</em></div>` : ""}
+                <pre>${esc2(q.example1?.output || q.sampleOutput || "30")}</pre>
+                ${q.example1?.explanation ? `<div style="margin-top:6px;font-size:11px;color:#64748b"><em>Explanation: ${esc2(q.example1.explanation)}</em></div>` : ""}
               </div>
             </div>
 
@@ -11541,10 +12391,10 @@ function renderCompilerWorkspace(opts = {}) {
               <span class="spec-title">Example 2</span>
               <div class="example-box">
                 <div><strong>Input:</strong></div>
-                <pre>${esc(q.example2?.input || "-5 15")}</pre>
+                <pre>${esc2(q.example2?.input || "-5 15")}</pre>
                 <div style="margin-top:6px"><strong>Expected Output:</strong></div>
-                <pre>${esc(q.example2?.output || "10")}</pre>
-                ${q.example2?.explanation ? `<div style="margin-top:6px;font-size:11px;color:#64748b"><em>Explanation: ${esc(q.example2.explanation)}</em></div>` : ""}
+                <pre>${esc2(q.example2?.output || "10")}</pre>
+                ${q.example2?.explanation ? `<div style="margin-top:6px;font-size:11px;color:#64748b"><em>Explanation: ${esc2(q.example2.explanation)}</em></div>` : ""}
               </div>
             </div>
 
@@ -11589,7 +12439,7 @@ function renderCompilerWorkspace(opts = {}) {
                     <span class="inline-hint-step" id="inline-badge-step">STEP 1 HINT:</span>
                   </div>
                   <div class="inline-hint-body">
-                    <span class="inline-hint-text" id="inline-hint-text">${esc(initialStepHints[currentLang] || initialStepHints.Python)}</span>
+                    <span class="inline-hint-text" id="inline-hint-text">${esc2(initialStepHints[currentLang] || initialStepHints.Python)}</span>
                   </div>
                 </div>
                 <div id="inline-hint-action-wrap"></div>
@@ -11599,7 +12449,7 @@ function renderCompilerWorkspace(opts = {}) {
               <div class="editor-action-strip">
                 <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
                   <span style="font-size:11px;color:#64748b;font-weight:800;letter-spacing:0.5px">Q${currIdx + 1} OF ${filteredQuestions.length}:</span>
-                  <span style="font-size:12.5px;color:#38bdf8;font-weight:700">${esc(q.title)}</span>
+                  <span style="font-size:12.5px;color:#38bdf8;font-weight:700">${esc2(q.title)}</span>
                   ${answeredSet.has(q.id) ? '<span class="pill green" style="font-size:10px;padding:2px 8px">\u2713 ANSWERED</span>' : '<span class="pill orange" style="font-size:10px;padding:2px 8px">UNANSWERED</span>'}
                 </div>
                 <div style="display:flex;align-items:center;gap:8px">
@@ -11651,8 +12501,8 @@ function renderCompilerWorkspace(opts = {}) {
                     <strong style="color:var(--ink)">Test Case ${idx + 1}</strong>
                     <span class="pill" id="tc-status-${tc.id}" style="background:#e2e8f0;color:#475569">Pending</span>
                   </div>
-                  <div style="font-size:11.5px;color:var(--muted)">Input: <code style="color:#0f172a">${esc(tc.input)}</code></div>
-                  <div style="font-size:11.5px;color:var(--muted)">Expected: <code style="color:#0f172a">${esc(tc.expected)}</code></div>
+                  <div style="font-size:11.5px;color:var(--muted)">Input: <code style="color:#0f172a">${esc2(tc.input)}</code></div>
+                  <div style="font-size:11.5px;color:var(--muted)">Expected: <code style="color:#0f172a">${esc2(tc.expected)}</code></div>
                   <div id="tc-actual-wrap-${tc.id}" style="display:none;font-size:11.5px;margin-top:4px">
                     Actual: <code id="tc-actual-${tc.id}"></code>
                   </div>
@@ -11846,7 +12696,7 @@ function renderCompilerWorkspace(opts = {}) {
         reviewHelpBtn.disabled = true;
         reviewHelpBtn.innerHTML = "\u23F3 AI Reviewing...";
         try {
-          const resp = await request("/api/compiler/review-help", {
+          const resp = await request2("/api/compiler/review-help", {
             method: "POST",
             body: JSON.stringify({
               questionId: q.id,
@@ -11880,7 +12730,7 @@ function renderCompilerWorkspace(opts = {}) {
             onAiSpeechEnd();
           }
         } catch (err) {
-          toast(err.message, "error");
+          toast2(err.message, "error");
           dismissAiHelpModal();
         } finally {
           reviewHelpBtn.disabled = false;
@@ -11970,7 +12820,7 @@ function renderCompilerWorkspace(opts = {}) {
       if (typingInterval) clearInterval(typingInterval);
       if (examTimerInterval) clearInterval(examTimerInterval);
       const targetView = opts.returnView || (opts.labId ? "University Lab" : mode === "EXAMINATION" ? "Examinations" : mode === "ASSIGNMENT" ? "Assignments" : "Practice Topics");
-      state.view = targetView;
+      state2.view = targetView;
       shell();
     }
     const exitBtn = $("#ide-exit-btn");
@@ -12067,8 +12917,8 @@ function renderCompilerWorkspace(opts = {}) {
     }
     $("#compiler-lang-select").onchange = (e) => {
       currentLang = e.target.value;
-      state.language = currentLang;
-      state.mentorStep = 1;
+      state2.language = currentLang;
+      state2.mentorStep = 1;
       lastEvaluatedCode = "";
       textarea.value = blankTemplates[currentLang] || "";
       updateLines();
@@ -12087,11 +12937,11 @@ function renderCompilerWorkspace(opts = {}) {
         const chip = $(`#chip-step-${i}`);
         if (chip) chip.className = i === 1 ? "step-chip active" : "step-chip";
       }
-      toast(`Switched to ${currentLang}. Editor reset.`);
+      toast2(`Switched to ${currentLang}. Editor reset.`);
       speakAiMessage(`Switched to ${currentLang}. Step 1: Read the two space-separated numbers.`);
     };
     $("#btn-editor-reset").onclick = () => {
-      state.mentorStep = 1;
+      state2.mentorStep = 1;
       lastEvaluatedCode = "";
       textarea.value = blankTemplates[currentLang] || "";
       updateLines();
@@ -12106,7 +12956,7 @@ function renderCompilerWorkspace(opts = {}) {
       if (inlineBadgeStep2) inlineBadgeStep2.textContent = "STEP 1 HINT:";
       if (inlineHintText2) inlineHintText2.textContent = hint;
       if (actionWrap) actionWrap.innerHTML = "";
-      toast("Editor reset.");
+      toast2("Editor reset.");
     };
     typingInterval = setInterval(() => {
       idleTimerSeconds++;
@@ -12140,9 +12990,9 @@ function renderCompilerWorkspace(opts = {}) {
       }
       if ((e.ctrlKey || e.metaKey) && (e.key === "v" || e.key === "V")) {
         e.preventDefault();
-        toast("Paste operation is restricted in CodeLab Campus. Please type your code.", "error");
+        toast2("Paste operation is restricted in CodeLab Campus. Please type your code.", "error");
         if (isExamMode) {
-          request("/api/exam/log-activity", {
+          request2("/api/exam/log-activity", {
             method: "POST",
             body: JSON.stringify({ assessmentId: assessmentId || "EXAM", eventType: "PASTE_ATTEMPT", details: "Student attempted Ctrl+V in exam editor." })
           });
@@ -12164,7 +13014,7 @@ function renderCompilerWorkspace(opts = {}) {
     };
     textarea.onpaste = (e) => {
       e.preventDefault();
-      toast("Paste operation is blocked.", "error");
+      toast2("Paste operation is blocked.", "error");
     };
     let lastViolationTime = 0;
     function handleTabViolation(triggerSource) {
@@ -12172,9 +13022,9 @@ function renderCompilerWorkspace(opts = {}) {
       const now = Date.now();
       if (now - lastViolationTime < 1800) return;
       lastViolationTime = now;
-      state.currentTabViolations = (state.currentTabViolations || 0) + 1;
-      const count = state.currentTabViolations;
-      request("/api/exam/log-activity", {
+      state2.currentTabViolations = (state2.currentTabViolations || 0) + 1;
+      const count = state2.currentTabViolations;
+      request2("/api/exam/log-activity", {
         method: "POST",
         body: JSON.stringify({
           assessmentId: assessmentId || "EXAM",
@@ -12302,9 +13152,9 @@ function renderCompilerWorkspace(opts = {}) {
         else sub.textContent = "AI Guidance";
       }
     }
-    state.mentorStep = 1;
+    state2.mentorStep = 1;
     async function speakAiMessage(text) {
-      if (!text || isExamMode || state.voiceMuted) {
+      if (!text || isExamMode || state2.voiceMuted) {
         stopAllVoice();
         onAiSpeechEnd();
         return;
@@ -12321,7 +13171,7 @@ function renderCompilerWorkspace(opts = {}) {
       isSpeaking = true;
       triggerAiAvatarState("speaking", text);
       try {
-        const ttsRes = await request("/api/ai/tts", {
+        const ttsRes = await request2("/api/ai/tts", {
           method: "POST",
           body: JSON.stringify({
             text: text.replace(/[*_#`]/g, ""),
@@ -12381,7 +13231,7 @@ function renderCompilerWorkspace(opts = {}) {
       speakNativeFallback(text, speechToken);
     }
     function speakNativeFallback(text, speechToken) {
-      if (!("speechSynthesis" in window) || isExamMode || state.voiceMuted) {
+      if (!("speechSynthesis" in window) || isExamMode || state2.voiceMuted) {
         isSpeaking = false;
         triggerAiAvatarState("idle", text);
         onAiSpeechEnd();
@@ -12426,7 +13276,7 @@ function renderCompilerWorkspace(opts = {}) {
       const inlineHintText2 = $("#inline-hint-text");
       const actionWrap = $("#inline-hint-action-wrap");
       if (!currentCode) {
-        state.mentorStep = 1;
+        state2.mentorStep = 1;
         if (inlineBar) inlineBar.className = "editor-inline-line-hint default";
         if (inlineBadgeIcon2) inlineBadgeIcon2.textContent = "\u{1F4A1}";
         if (inlineBadgeStep2) inlineBadgeStep2.textContent = "STEP 1 HINT:";
@@ -12439,13 +13289,13 @@ function renderCompilerWorkspace(opts = {}) {
       isEvaluatingStep = true;
       triggerAiAvatarState("thinking", "Checking your code line...");
       try {
-        const res2 = await request("/api/compiler/check-step", {
+        const res2 = await request2("/api/compiler/check-step", {
           method: "POST",
           body: JSON.stringify({
             questionId: q.id,
             language: currentLang,
             code: textarea.value,
-            currentStep: state.mentorStep || 1,
+            currentStep: state2.mentorStep || 1,
             mode
           })
         });
@@ -12482,7 +13332,7 @@ function renderCompilerWorkspace(opts = {}) {
             bannerText.textContent = res2.isCompleted ? "\u2713 All Steps Completed! Solution Ready" : `\u2713 Step ${res2.currentStep} Correct! Next Step: ${res2.nextStep}`;
           }
           if (hintBox) {
-            hintBox.innerHTML = `<strong>Step ${res2.nextStep} Hint:</strong> ${esc(res2.hint)}`;
+            hintBox.innerHTML = `<strong>Step ${res2.nextStep} Hint:</strong> ${esc2(res2.hint)}`;
           }
           if (contentText) {
             contentText.textContent = `"${res2.voiceMessage}"`;
@@ -12500,7 +13350,7 @@ function renderCompilerWorkspace(opts = {}) {
               }
             }
           }
-          state.mentorStep = res2.nextStep;
+          state2.mentorStep = res2.nextStep;
           triggerAiAvatarState("encouraging", res2.feedback);
           speakAiMessage(res2.voiceMessage);
         } else {
@@ -12516,7 +13366,7 @@ function renderCompilerWorkspace(opts = {}) {
             bannerText.textContent = `\u26A0\uFE0F Step ${res2.currentStep} Needs Attention`;
           }
           if (hintBox) {
-            hintBox.innerHTML = `<strong>Hint for Step ${res2.currentStep}:</strong> ${esc(res2.hint)}`;
+            hintBox.innerHTML = `<strong>Hint for Step ${res2.currentStep}:</strong> ${esc2(res2.hint)}`;
           }
           if (contentText) {
             contentText.textContent = `"${res2.voiceMessage}"`;
@@ -12535,7 +13385,7 @@ function renderCompilerWorkspace(opts = {}) {
       if (isExamMode) return;
       triggerAiAvatarState("thinking", "Consulting AI mentor...");
       try {
-        const res2 = await request("/api/compiler/ai-hint", {
+        const res2 = await request2("/api/compiler/ai-hint", {
           method: "POST",
           body: JSON.stringify({
             questionId: q.id,
@@ -12558,7 +13408,7 @@ function renderCompilerWorkspace(opts = {}) {
       if (voiceSelect) {
         voiceSelect.onchange = (e) => {
           currentSpeaker = e.target.value;
-          toast(`Sweet Voice changed to ${e.target.options[e.target.selectedIndex].text}`);
+          toast2(`Sweet Voice changed to ${e.target.options[e.target.selectedIndex].text}`);
         };
       }
       const toggleBubbleBtn = $("#siri-toggle-bubble-btn");
@@ -12596,8 +13446,8 @@ function renderCompilerWorkspace(opts = {}) {
       };
       const siriMute = $("#siri-mute-btn");
       if (siriMute) siriMute.onclick = () => {
-        state.voiceMuted = !state.voiceMuted;
-        if (state.voiceMuted) {
+        state2.voiceMuted = !state2.voiceMuted;
+        if (state2.voiceMuted) {
           stopAllVoice();
           triggerAiAvatarState("muted", "Voice muted. Text hints remain available.");
           siriMute.textContent = "\u{1F507} Muted";
@@ -12610,7 +13460,7 @@ function renderCompilerWorkspace(opts = {}) {
     async function executeAndEvaluate(isFullSubmit = false) {
       const code = textarea.value.trim();
       if (!code) {
-        toast("Please write code in the editor before executing.", "error");
+        toast2("Please write code in the editor before executing.", "error");
         return;
       }
       $("#eval-status-pill").textContent = "Evaluating sandbox...";
@@ -12618,7 +13468,7 @@ function renderCompilerWorkspace(opts = {}) {
       $("#raw-console-output").textContent = "Sending payload to isolated compiler sandbox...";
       if (!isExamMode) triggerAiAvatarState("thinking", "Compiling and verifying test cases...");
       try {
-        const evalRes = await request("/api/compiler/evaluate", {
+        const evalRes = await request2("/api/compiler/evaluate", {
           method: "POST",
           body: JSON.stringify({
             questionId: q.id,
@@ -12664,7 +13514,7 @@ ${firstActual}
 Execution Time: ${evalRes.executionTime}ms | Peak Memory: ${evalRes.memory} KB
 Verdict: ${evalRes.status}`;
         if (evalRes.compileError) {
-          $("#compiler-diag-box").innerHTML = `<div class="error" style="margin:0">${esc(evalRes.compileError)}</div>`;
+          $("#compiler-diag-box").innerHTML = `<div class="error" style="margin:0">${esc2(evalRes.compileError)}</div>`;
           if (!isExamMode) {
             triggerAiAvatarState("error-help", "Compilation error detected.");
             requestAiHint("compiler-error", evalRes.compileError);
@@ -12678,9 +13528,9 @@ Verdict: ${evalRes.status}`;
         }
         if (isFullSubmit) {
           if (isExamMode && assessmentId) {
-            state.assessmentAnswered = state.assessmentAnswered || {};
-            state.assessmentAnswered[assessmentId] = state.assessmentAnswered[assessmentId] || /* @__PURE__ */ new Set();
-            state.assessmentAnswered[assessmentId].add(q.id);
+            state2.assessmentAnswered = state2.assessmentAnswered || {};
+            state2.assessmentAnswered[assessmentId] = state2.assessmentAnswered[assessmentId] || /* @__PURE__ */ new Set();
+            state2.assessmentAnswered[assessmentId].add(q.id);
             const curPaletteBtn = $('.exam-palette-btn[data-qid="' + q.id + '"], .palette-btn[data-qid="' + q.id + '"]');
             if (curPaletteBtn) {
               curPaletteBtn.classList.add("answered");
@@ -12697,7 +13547,7 @@ Verdict: ${evalRes.status}`;
                 <h2 style="margin:0;color:var(--teal-dark)">${evalRes.scorePct}% Score Evaluated</h2>
                 <p style="color:var(--muted);margin:6px 0 16px">${evalRes.totalPassed} of ${evalRes.totalTests} test cases passed (${evalRes.hiddenSummary?.passed || 0}/5 hidden).</p>
                 <div class="hint">
-                  <strong>Verdict:</strong> ${esc(evalRes.status)}<br>
+                  <strong>Verdict:</strong> ${esc2(evalRes.status)}<br>
                   \u2022 Active Typing Time: <strong>${$("#metric-active-time")?.textContent || "00:00"}</strong><br>
                   \u2022 Submission recorded with verifiable cryptographic audit timestamp.
                 </div>
@@ -12706,7 +13556,7 @@ Verdict: ${evalRes.status}`;
             `
               ${isExamMode ? nextQ ? `
                 <button class="btn btn-primary-exam" id="modal-next-q-btn" style="background:#0284c7;color:#fff;font-weight:700">
-                  Proceed to Next Question (Q${currIdx + 2}: ${esc(nextQ.title)}) \u25B6
+                  Proceed to Next Question (Q${currIdx + 2}: ${esc2(nextQ.title)}) \u25B6
                 </button>
               ` : `
                 <button class="btn btn-exam-submit" id="modal-finish-btn" style="background:#059669;color:#fff;font-weight:700">
@@ -12732,7 +13582,7 @@ Verdict: ${evalRes.status}`;
             modalFinishBtn.onclick = () => {
               closeModal();
               cleanupAndExitAssessment();
-              toast("Assessment submitted successfully! Final results recorded.");
+              toast2("Assessment submitted successfully! Final results recorded.");
             };
           }
           const certBtn = $("#claim-cert-inline");
@@ -12740,7 +13590,7 @@ Verdict: ${evalRes.status}`;
             certBtn.onclick = () => {
               closeModal();
               downloadOfficialCertificate({
-                userName: state.user?.name || "Arjun Sharma",
+                userName: state2.user?.name || "Arjun Sharma",
                 courseName: q.title + " (" + currentLang + ")",
                 grade: `${evalRes.scorePct}% (Distinction)`,
                 certificateId: "CL-2026-" + Math.random().toString(36).substring(2, 7).toUpperCase(),
@@ -12749,7 +13599,7 @@ Verdict: ${evalRes.status}`;
             };
           }
         } else {
-          toast(`Run complete: ${evalRes.totalPassed}/${evalRes.totalTests} passed.`);
+          toast2(`Run complete: ${evalRes.totalPassed}/${evalRes.totalTests} passed.`);
         }
       } catch (err) {
         if (err.offline) {
@@ -12766,10 +13616,10 @@ Verdict: ${evalRes.status}`;
             pill.className = `pill ${kept.queued ? "orange" : "red"}`;
           }
           $("#raw-console-output").textContent = kept.message;
-          toast(kept.message, kept.queued ? "info" : "error");
+          toast2(kept.message, kept.queued ? "info" : "error");
           return;
         }
-        toast(err.message, "error");
+        toast2(err.message, "error");
         $("#raw-console-output").textContent = `Execution error: ${err.message}`;
       }
     }
@@ -12815,7 +13665,7 @@ Verdict: ${evalRes.status}`;
         }
         if (secondsLeft <= 0) {
           clearInterval(examTimerInterval);
-          toast("Assessment duration expired! Automatically submitting solutions.", "error");
+          toast2("Assessment duration expired! Automatically submitting solutions.", "error");
           executeAndEvaluate(true);
         }
       }, 1e3);
@@ -12824,7 +13674,7 @@ Verdict: ${evalRes.status}`;
 }
 async function renderStudentAssessments(kindFilter) {
   try {
-    const { assessments } = await request("/api/assessments");
+    const { assessments } = await request2("/api/assessments");
     const filtered = kindFilter ? assessments.filter((a) => a.kind === kindFilter) : assessments;
     $("#page").innerHTML = `
       <div class="welcome">
@@ -12850,13 +13700,13 @@ async function renderStudentAssessments(kindFilter) {
           <tbody>
             ${filtered.map((a) => `
               <tr>
-                <td><strong>${esc(a.title)}</strong></td>
+                <td><strong>${esc2(a.title)}</strong></td>
                 <td>${a.durationMinutes} minutes</td>
                 <td>${new Date(a.endsAt).toLocaleDateString()}</td>
                 <td>${a.attemptsAllowed} attempt(s)</td>
                 <td><span class="pill green">Open for Submission</span></td>
                 <td>
-                  <button class="btn btn-sm ${a.kind === "EXAMINATION" ? "" : "btn-light"} start-asm-btn" data-id="${esc(a.id)}">
+                  <button class="btn btn-sm ${a.kind === "EXAMINATION" ? "" : "btn-light"} start-asm-btn" data-id="${esc2(a.id)}">
                     ${a.kind === "EXAMINATION" ? "Start Examination \u23F1" : "Open"}
                   </button>
                 </td>
@@ -12873,13 +13723,13 @@ async function renderStudentAssessments(kindFilter) {
       };
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function startAssessmentFlow(a) {
-  state.currentTabViolations = 0;
-  state.assessmentAnswered = state.assessmentAnswered || {};
-  state.assessmentAnswered[a.id] = state.assessmentAnswered[a.id] || /* @__PURE__ */ new Set();
+  state2.currentTabViolations = 0;
+  state2.assessmentAnswered = state2.assessmentAnswered || {};
+  state2.assessmentAnswered[a.id] = state2.assessmentAnswered[a.id] || /* @__PURE__ */ new Set();
   const isExam = a.kind === "EXAMINATION";
   const qCount = (a.questionIds || []).length || 4;
   const duration = a.durationMinutes || 90;
@@ -12890,7 +13740,7 @@ function startAssessmentFlow(a) {
         <div style="display:flex;align-items:center;gap:12px;margin-bottom:14px">
           <div style="font-size:36px;background:#0f172a;padding:8px 12px;border-radius:10px;border:1px solid #1e293b">${isExam ? "\u{1F3DB}" : "\u{1F4DD}"}</div>
           <div>
-            <h3 style="margin:0;color:var(--ink);font-size:16px">${esc(a.title)}</h3>
+            <h3 style="margin:0;color:var(--ink);font-size:16px">${esc2(a.title)}</h3>
             <div style="font-size:12px;color:var(--muted);margin-top:2px">Proctored Institutional Assessment Portal</div>
           </div>
         </div>
@@ -12926,7 +13776,7 @@ function startAssessmentFlow(a) {
 }
 async function renderStudentResults() {
   try {
-    const { submissions } = await request("/api/submissions");
+    const { submissions } = await request2("/api/submissions");
     $("#page").innerHTML = `
       <div class="welcome">
         <div>
@@ -12951,12 +13801,12 @@ async function renderStudentResults() {
           <tbody>
             ${submissions.map((s) => `
               <tr>
-                <td><strong>${esc(s.assessmentTitle)}</strong></td>
+                <td><strong>${esc2(s.assessmentTitle)}</strong></td>
                 <td>${new Date(s.submittedAt).toLocaleDateString()}</td>
-                <td><span class="pill blue">${esc(s.language)}</span></td>
+                <td><span class="pill blue">${esc2(s.language)}</span></td>
                 <td><span class="pill ${s.passCount === s.totalCount ? "green" : "orange"}">${s.passCount}/${s.totalCount} passed</span></td>
                 <td><strong>${s.score}/10</strong></td>
-                <td>${esc(s.feedback || "Evaluated")}</td>
+                <td>${esc2(s.feedback || "Evaluated")}</td>
               </tr>
             `).join("")}
           </tbody>
@@ -12964,12 +13814,12 @@ async function renderStudentResults() {
       </article>
     `;
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderStudentCertificates() {
   try {
-    const { certificates } = await request("/api/certificates");
+    const { certificates } = await request2("/api/certificates");
     $("#page").innerHTML = `
       <div class="welcome">
         <div>
@@ -12984,11 +13834,11 @@ async function renderStudentCertificates() {
         ${certificates.map((c) => `
           <article class="panel certificate-frame">
             <span class="pill green">VERIFIED CREDENTIAL</span>
-            <h2 style="font:700 18px Manrope;margin:12px 0 6px">${esc(c.courseName)}</h2>
-            <p style="color:var(--muted);font-size:12px;margin:0 0 12px">Awarded to <strong>${esc(c.userName)}</strong></p>
-            <div class="cert-id">CERT ID: ${esc(c.certificateId)}</div>
+            <h2 style="font:700 18px Manrope;margin:12px 0 6px">${esc2(c.courseName)}</h2>
+            <p style="color:var(--muted);font-size:12px;margin:0 0 12px">Awarded to <strong>${esc2(c.userName)}</strong></p>
+            <div class="cert-id">CERT ID: ${esc2(c.certificateId)}</div>
             <div style="margin-top:16px;display:flex;justify-content:center;gap:8px">
-              <button class="btn btn-sm btn-light print-cert-btn" data-id="${esc(c.certificateId)}">\u{1F4C4} Download PDF</button>
+              <button class="btn btn-sm btn-light print-cert-btn" data-id="${esc2(c.certificateId)}">\u{1F4C4} Download PDF</button>
               <button class="btn btn-sm" onclick="toast('Certificate is cryptographically valid on university portal.')">Verify Authenticity</button>
             </div>
           </article>
@@ -12997,17 +13847,17 @@ async function renderStudentCertificates() {
     `;
     $("#claim-cert-btn").onclick = async () => {
       try {
-        const res = await request("/api/certificates/generate", {
+        const res = await request2("/api/certificates/generate", {
           method: "POST",
           body: JSON.stringify({
             courseId: "crs-2",
             courseName: "Data Structures and Algorithms (C++)"
           })
         });
-        toast("New certificate issued!");
+        toast2("New certificate issued!");
         renderStudentCertificates();
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
     $$(".print-cert-btn").forEach((b) => {
@@ -13021,7 +13871,7 @@ async function renderStudentCertificates() {
       };
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function downloadOfficialCertificate(cert) {
@@ -13139,7 +13989,7 @@ function downloadOfficialCertificate(cert) {
   link.download = `Certificate_${cert.certificateId || "CodeLab"}.png`;
   link.href = canvas.toDataURL("image/png");
   link.click();
-  toast("Accredited Certificate downloaded successfully!");
+  toast2("Accredited Certificate downloaded successfully!");
 }
 async function renderCoursesManagement() {
   try {
@@ -13199,10 +14049,10 @@ async function renderCoursesManagement() {
         const textColor = rate >= 80 ? "#059669" : rate >= 60 ? "#0284c7" : "#ea580c";
         return `
           <tr>
-            <td><strong>${esc(c.title)}</strong></td>
-            <td><code>${esc(c.code)}</code></td>
-            <td><span class="pill blue" style="font-weight:700">${esc(c.language || "Python")}</span></td>
-            <td style="max-width:340px;color:var(--muted);font-size:12.5px">${esc(c.description)}</td>
+            <td><strong>${esc2(c.title)}</strong></td>
+            <td><code>${esc2(c.code)}</code></td>
+            <td><span class="pill blue" style="font-weight:700">${esc2(c.language || "Python")}</span></td>
+            <td style="max-width:340px;color:var(--muted);font-size:12.5px">${esc2(c.description)}</td>
             <td>
               <div style="display:flex;align-items:center;gap:10px;min-width:160px">
                 <div class="progress" style="width:110px;height:9px;background:#e2e8f0;border-radius:9999px;overflow:hidden;box-shadow:inset 0 1px 2px rgba(0,0,0,0.06);position:relative">
@@ -13227,17 +14077,17 @@ async function renderCoursesManagement() {
       if ($("#courses-mgmt-sort")) $("#courses-mgmt-sort").value = "COMPLETION_DESC";
       renderFilteredCourses();
     };
-    const { courses: rawCourses } = await request("/api/courses");
+    const { courses: rawCourses } = await request2("/api/courses");
     const courses = (rawCourses || []).map((c) => ({
       ...c,
       completionRate: Number(c.completionRate ?? 65),
       active: Boolean(c.active)
     }));
-    const isHodOrAdmin = ["SUPER_ADMIN", "HOD"].includes(state.user.role);
+    const isHodOrAdmin = ["SUPER_ADMIN", "HOD"].includes(state2.user.role);
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
-          <div class="eyebrow">${esc(roleLabel(state.user.role))} WORKSPACE</div>
+          <div class="eyebrow">${esc2(roleLabel(state2.user.role))} WORKSPACE</div>
           <h1 class="h1">Curriculum &amp; Courses</h1>
           <p class="sub">Degree programs, coding syllabi, course modules, completion rates, and visual status indicators.</p>
         </div>
@@ -13337,7 +14187,7 @@ async function renderCoursesManagement() {
     $("#courses-mgmt-reset-btn")?.addEventListener("click", resetCoursesFilters);
     renderFilteredCourses();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openCreateCourseModal() {
@@ -13377,23 +14227,23 @@ function openCreateCourseModal() {
     const title = $("#crs-title").value.trim();
     const language = $("#crs-lang").value;
     const description = $("#crs-desc").value.trim();
-    if (!code || !title) return toast("Course code and title are required.", "error");
+    if (!code || !title) return toast2("Course code and title are required.", "error");
     try {
-      await request("/api/courses", {
+      await request2("/api/courses", {
         method: "POST",
         body: JSON.stringify({ code, title, language, description })
       });
-      toast(`Course "${title}" created.`);
+      toast2(`Course "${title}" created.`);
       closeModal();
       renderCoursesManagement();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function renderStudentProfileSettings() {
   try {
-    const { profile } = await request("/api/student/profile");
+    const { profile } = await request2("/api/student/profile");
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -13424,7 +14274,7 @@ async function renderStudentProfileSettings() {
             <div class="form-group">
               <label>Student Legal Name</label>
               <div class="locked-field-container">
-                <input value="${esc(profile.fullName)}" disabled readonly title="Locked by University Registrar">
+                <input value="${esc2(profile.fullName)}" disabled readonly title="Locked by University Registrar">
                 <span class="locked-icon-badge" title="Locked by University Registrar">\u{1F512} Locked</span>
               </div>
               <small style="color:var(--muted)">Verified by Academic Registrar \xB7 Immutable</small>
@@ -13434,7 +14284,7 @@ async function renderStudentProfileSettings() {
               <div class="form-group">
                 <label>Official Roll Number</label>
                 <div class="locked-field-container">
-                  <input value="${esc(profile.rollNumber)}" disabled readonly>
+                  <input value="${esc2(profile.rollNumber)}" disabled readonly>
                   <span class="locked-icon-badge">\u{1F512} Locked</span>
                 </div>
               </div>
@@ -13447,7 +14297,7 @@ async function renderStudentProfileSettings() {
             <div class="form-group">
               <label>Institutional Email Address</label>
               <div class="locked-field-container">
-                <input value="${esc(profile.email)}" disabled readonly>
+                <input value="${esc2(profile.email)}" disabled readonly>
                 <span class="locked-icon-badge">\u{1F512} Locked</span>
               </div>
               <small style="color:var(--muted)">Assigned institutional domain account</small>
@@ -13456,17 +14306,17 @@ async function renderStudentProfileSettings() {
             <div class="form-row">
               <div class="form-group">
                 <label>University / Campus</label>
-                <input value="${esc(profile.tenantName)}" disabled readonly>
+                <input value="${esc2(profile.tenantName)}" disabled readonly>
               </div>
               <div class="form-group">
                 <label>Academic Department</label>
-                <input value="${esc(profile.departmentName)}" disabled readonly>
+                <input value="${esc2(profile.departmentName)}" disabled readonly>
               </div>
             </div>
 
             <div class="form-group">
               <label>Class Section &amp; Cohort</label>
-              <input value="${esc(profile.className)}" disabled readonly>
+              <input value="${esc2(profile.className)}" disabled readonly>
             </div>
           </article>
         </div>
@@ -13527,37 +14377,37 @@ async function renderStudentProfileSettings() {
       const password = $("#stu-new-password").value.trim();
       const body = { editorTheme, fontSize };
       if (password) {
-        if (password.length < 6) return toast("Password must be at least 6 characters long.", "error");
+        if (password.length < 6) return toast2("Password must be at least 6 characters long.", "error");
         body.password = password;
       }
       try {
-        await request("/api/student/profile", {
+        await request2("/api/student/profile", {
           method: "PUT",
           body: JSON.stringify(body)
         });
-        toast("Preferences saved successfully!");
+        toast2("Preferences saved successfully!");
         if (password) $("#stu-new-password").value = "";
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function render2() {
-  if (!state.user) return login();
+  if (!state2.user) return login();
   shell();
 }
 async function initialize() {
-  if (!state.authToken) return login();
+  if (!state2.authToken) return login();
   try {
-    const result = await request("/api/auth/me");
-    state.user = result.user;
+    const result = await request2("/api/auth/me");
+    state2.user = normaliseUser(result.user);
     render2();
   } catch {
     localStorage.removeItem("auth_token");
-    state.authToken = null;
+    state2.authToken = null;
     login();
   }
 }
@@ -13565,7 +14415,7 @@ initialize();
 initOffline({
   sender: async (item) => {
     try {
-      const data = await request("/api/compiler/evaluate", {
+      const data = await request2("/api/compiler/evaluate", {
         method: "POST",
         body: JSON.stringify({
           questionId: item.questionId,
@@ -13582,12 +14432,12 @@ initOffline({
   }
 });
 if (typeof window !== "undefined") {
-  window.state = state;
+  window.state = state2;
   window.$ = $;
   window.$$ = $$;
-  window.esc = esc;
-  window.toast = toast;
-  window.request = request;
+  window.esc = esc2;
+  window.toast = toast2;
+  window.request = request2;
   window.closeModal = closeModal;
   window.showModal = showModal;
   window.login = login;

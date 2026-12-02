@@ -2,6 +2,12 @@
 // Shared State & Configuration
 import { mountEditor } from './editor.mjs';
 import { initOffline, queueAnswer, noteReachability } from './offline.mjs';
+import {
+  renderStudentContests, renderPracticePath, renderPlacement,
+  renderStudentVivas, renderFacultyVivas,
+  renderStudentGuardians, renderFacultyGuardians,
+  renderFacultyLiveLab, labObservationBanner
+} from './screens.mjs';
 
 const state = {
   user: null,
@@ -28,7 +34,8 @@ const state = {
       'Reports & Analytics',
       'Settings'
     ],
-    HOD: ['Overview', 'Faculty', 'Courses', 'Classes', 'Students', 'Assessments', 'Department reports'],
+    HOD: ['Overview', 'Faculty', 'Courses', 'Classes', 'Students', 'Assessments',
+      'Live Lab', 'Vivas', 'Family Updates', 'Department reports'],
     FACULTY: [
       'Dashboard',
       'My Classes',
@@ -47,7 +54,9 @@ const state = {
       'Notifications',
       'Profile & Settings'
     ],
-    STUDENT: ['Overview', 'University Lab', 'Practice Topics', 'Assignments', 'Examinations', 'Results', 'Certificates', 'Profile & Settings']
+    STUDENT: ['Overview', 'University Lab', 'Practice Topics', 'Practice Path', 'Contests',
+      'Placement', 'Assignments', 'Examinations', 'Results', 'My Vivas', 'Certificates',
+      'Family Updates', 'Profile & Settings']
   }
 };
 
@@ -57,6 +66,23 @@ const $ = s => document.querySelector(s);
 const $$ = s => document.querySelectorAll(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const roleLabel = r => ({ SUPER_ADMIN: 'Super Admin', HOD: 'Department Head (HoD)', FACULTY: 'Faculty', STUDENT: 'Student' })[r] || r;
+
+// Whatever the server called it, a person has one name in this app. The sign-in response
+// says `name` and /api/auth/me says `fullName`, so a page refresh used to lose it.
+function normaliseUser(user) {
+  if (!user) return user;
+  return { ...user, name: user.name || user.fullName || user.full_name || user.email || 'Account' };
+}
+
+
+// A temporary password worth the name. No l/1/O/0, because somebody has to read this one out
+// or write it down. Drawn from the browser's own randomness, never from Math.random.
+function generateTempPassword(length = 14) {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+  const bytes = new Uint32Array(length);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, b => alphabet[b % alphabet.length]).join('');
+}
 
 // =========================================================================
 // UNIVERSAL DYNAMIC TABLE SERIAL NUMBER (S.No.) SYSTEM ACROSS ALL FOUR PANELS
@@ -367,11 +393,11 @@ async function login(error = '', mode = 'signin') {
           <form id="login">
             <div class="field">
               <label for="email">University Email or Roll Number</label>
-              <input id="email" name="email" type="text" autocomplete="username" placeholder="name@university.edu or Roll Number" required value="smn@gmail.com">
+              <input id="email" name="email" type="text" autocomplete="username" placeholder="name@university.edu or Roll Number" required>
             </div>
             <div class="field">
               <label for="password">Password / Passcard Code</label>
-              <input id="password" name="password" type="password" autocomplete="current-password" placeholder="Enter password or passcard code" required value="1122">
+              <input id="password" name="password" type="password" autocomplete="current-password" placeholder="Enter password or passcard code" required>
             </div>
             <button class="btn" type="submit" style="width:100%;padding:12px;margin-top:10px">Sign in securely</button>
           </form>
@@ -381,11 +407,9 @@ async function login(error = '', mode = 'signin') {
           </div>
 
           <div class="demo-note" style="background:#f4f8f8;padding:14px;border-radius:10px;margin-top:20px;border:1px solid #e1ebed;font-size:12px;line-height:1.6">
-            <strong style="color:var(--teal-dark)">Demo Portal Credentials:</strong><br>
-            • <strong>Super Admin:</strong> smn@gmail.com (pwd: 1122)<br>
-            • <strong>HoD:</strong> hod@gmail.com (pwd: 1122)<br>
-            • <strong>Faculty:</strong> faculty@gmail.com (pwd: 1122)<br>
-            • <strong>Student:</strong> student@gmail.com (pwd: 1122)
+            <strong style="color:var(--teal-dark)">Can't sign in?</strong><br>
+            Your college issues your account. Ask your department office or your lecturer —
+            they can look up your email and reset your password.
           </div>
         ` : `
           <h2>Student Registration</h2>
@@ -472,7 +496,7 @@ async function login(error = '', mode = 'signin') {
           body: JSON.stringify({ email, password })
         });
         state.authToken = result.token;
-        state.user = result.user;
+        state.user = normaliseUser(result.user);
         localStorage.setItem('auth_token', result.token);
         render();
       } catch (err) {
@@ -505,7 +529,7 @@ async function login(error = '', mode = 'signin') {
           body: JSON.stringify({ fullName, rollNumber, tenantId, departmentId, className, email, password })
         });
         state.authToken = result.token;
-        state.user = result.user;
+        state.user = normaliseUser(result.user);
         localStorage.setItem('auth_token', result.token);
         toast('🎉 Welcome to CodeLab Campus! Registration successful.');
         render();
@@ -609,6 +633,13 @@ function shell() {
     'Profile & Settings': '⚙',
     'University Lab': '🔬',
     'Practice Topics': '📚',
+    'Practice Path': '🧭',
+    'Contests': '🏁',
+    'Placement': '🎯',
+    'My Vivas': '🎙',
+    'Vivas': '🎙',
+    'Family Updates': '👪',
+    'Live Lab': '📡',
     'Practice Compiler': '💻',
     'My learning': '🎯',
     'Practice library': '💡',
@@ -640,6 +671,7 @@ function shell() {
       group: 'ASSESSMENTS',
       items: [
         { name: 'Lab Assignments', icon: '🧪', badge: 'LIVE', badgeClass: 'live' },
+        { name: 'Live Lab', icon: '📡', badge: 'LIVE', badgeClass: 'live' },
         { name: 'Practice Sessions', icon: '💻', badge: 'LIVE', badgeClass: 'live' },
         { name: 'Assignments', icon: '📝' },
         { name: 'Examinations', icon: '🎯' }
@@ -649,8 +681,10 @@ function shell() {
       group: 'EVALUATION & RECORDS',
       items: [
         { name: 'Submissions & Evaluation', icon: '📥', badge: '4 New', badgeClass: 'pending' },
+        { name: 'Vivas', icon: '🎙' },
         { name: 'Student Performance', icon: '📈' },
-        { name: 'Reports & Analytics', icon: '📊' }
+        { name: 'Reports & Analytics', icon: '📊' },
+        { name: 'Family Updates', icon: '👪' }
       ]
     },
     {
@@ -899,6 +933,9 @@ function loadCurrentView() {
     if (view === 'Students') return renderHodStudents();
     if (view === 'Assessments') return renderGlobalAssessments();
     if (view === 'Department reports') return renderDepartmentReports();
+    if (view === 'Live Lab') return renderFacultyLiveLab();
+    if (view === 'Vivas') return renderFacultyVivas();
+    if (view === 'Family Updates') return renderFacultyGuardians();
   }
 
   // Faculty Views (16 Complete Professional Modules)
@@ -910,6 +947,9 @@ function loadCurrentView() {
     if (view === 'Student Credentials & Onboarding' || view === 'Student Credentials' || view === 'Student Onboarding') return renderFacultyStudentCredentials();
     if (view === 'AI Question Bank') return renderFacultyAIQuestionBank();
     if (view === 'Lab Assignments') return renderFacultyLabAssignments();
+    if (view === 'Live Lab') return renderFacultyLiveLab();
+    if (view === 'Vivas') return renderFacultyVivas();
+    if (view === 'Family Updates') return renderFacultyGuardians();
     if (view === 'Practice Sessions') return renderFacultyPracticeSessions();
     if (view === 'Assignments') return renderFacultyAssignments();
     if (view === 'Examinations') return renderFacultyExaminations();
@@ -928,6 +968,11 @@ function loadCurrentView() {
     if (view === 'Overview') return renderStudentOverview();
     if (view === 'University Lab' || view === 'My learning') return renderStudentLabs();
     if (view === 'Practice Topics' || view === 'Practice Compiler' || view === 'Code playground' || view === 'Practice library') return renderPracticeTopics();
+    if (view === 'Practice Path') return renderPracticePath();
+    if (view === 'Contests') return renderStudentContests();
+    if (view === 'Placement') return renderPlacement();
+    if (view === 'My Vivas') return renderStudentVivas();
+    if (view === 'Family Updates') return renderStudentGuardians();
     if (view === 'Assignments') return renderStudentAssessments('ASSIGNMENT');
     if (view === 'Examinations') return renderStudentAssessments('EXAMINATION');
     if (view === 'Results') return renderStudentResults();
@@ -1723,8 +1768,11 @@ function openOnboardUniversityWizard() {
         </div>
         <div class="form-group">
           <label>Temporary Password</label>
-          <input id="wz-admin-pwd" type="password" value="${esc(formData.adminPassword || '1122')}" placeholder="••••••••">
-          <small style="color:var(--muted)">Administrator will be prompted to setup secure MFA on first sign-in.</small>
+          <input id="wz-admin-pwd" type="text" value="${esc(formData.adminPassword || generateTempPassword())}" spellcheck="false" style="font-family:monospace">
+          <small style="color:var(--muted)">
+            Generated for this administrator. Copy it now and give it to them directly &mdash; you
+            will not be able to read it again. They set their own on first sign-in.
+          </small>
         </div>
       `;
     } else if (step === 3) {
@@ -1799,7 +1847,10 @@ function openOnboardUniversityWizard() {
         } else if (step === 2) {
           formData.adminName = $('#wz-admin-name').value.trim() || 'Tenant Administrator';
           formData.adminEmail = $('#wz-admin-email').value.trim();
-          formData.adminPassword = $('#wz-admin-pwd').value.trim() || '1122';
+          formData.adminPassword = $('#wz-admin-pwd').value.trim();
+          if (formData.adminPassword.length < 10) {
+            return toast('That temporary password is too short. Use the generated one.', 'error');
+          }
           if (!formData.adminEmail) return toast('Administrator Email is required.', 'error');
         } else if (step === 3) {
           formData.studentCapacity = Number($('#wz-capacity').value) || 1000;
@@ -10881,6 +10932,14 @@ async function renderStudentLabs() {
     const data = await request('/api/student/labs');
     const labs = data.labs || [];
 
+    // Filled in after the page is drawn, so a slow check never delays the labs themselves.
+    const tellThem = async () => {
+      for (const lab of labs) {
+        const banner = await labObservationBanner(lab.id);
+        if (banner && $('#lab-observation')) { $('#lab-observation').innerHTML = banner; return; }
+      }
+    };
+
     $('#page').innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:14px;margin-bottom:20px">
         <div>
@@ -10892,6 +10951,8 @@ async function renderStudentLabs() {
           <button class="btn btn-sm btn-light" id="open-standalone-practice">⚡ Practice Topics</button>
         </div>
       </div>
+
+      <div id="lab-observation"></div>
 
       <div class="lab-grid">
         ${labs.map(lab => `
@@ -10921,6 +10982,8 @@ async function renderStudentLabs() {
         `).join('')}
       </div>
     `;
+
+    tellThem();
 
     $('#open-standalone-practice').onclick = () => { state.view = 'Practice Topics'; shell(); };
 
@@ -14077,7 +14140,7 @@ async function initialize() {
   if (!state.authToken) return login();
   try {
     const result = await request('/api/auth/me');
-    state.user = result.user;
+    state.user = normaliseUser(result.user);
     render();
   } catch {
     localStorage.removeItem('auth_token');
