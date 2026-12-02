@@ -5661,12 +5661,34 @@ const routes = {
       list = list.filter(c => c.title.toLowerCase().includes(search) || c.code.toLowerCase().includes(search) || c.language.toLowerCase().includes(search));
     }
 
+    // `completionRate` and `enrolledStudents` were stored numbers that nothing kept up to
+    // date, and every screen reading them fell back to 65 or 68 when they were missing. A
+    // course with nobody enrolled and nothing submitted was shown at 88% complete, and the
+    // course filters and sorts on the admin screens ranked courses by it.
+    //
+    // They are now measured: how many of the department's students have submitted anything on
+    // this course, and what the graded work on it averages. Both come back null where there
+    // is nothing to measure, so a screen must say so rather than fall back to a number.
     const enriched = list.map(c => {
       const tenant = dbStore.tenants.find(t => t.id === c.tenantId);
       const dept = dbStore.departments.find(d => d.id === c.departmentId);
       const faculty = dbStore.users.find(u => u.id === c.facultyId);
+
+      const qIds = new Set(dbStore.questions.filter(q => q.courseId === c.id).map(q => q.id));
+      const aIds = new Set(dbStore.assessments.filter(a => a.courseId === c.id).map(a => a.id));
+      const subs = dbStore.submissions.filter(sub => aIds.has(sub.assessmentId) || qIds.has(sub.questionId));
+      const cohort = dbStore.users.filter(u => u.role === 'STUDENT' && u.active !== false
+        && (u.departmentId ?? u.department_id) === c.departmentId);
+      const whoSubmitted = new Set(subs.map(sub => sub.userId)).size;
+      const score = scoreSummary(subs);
+
       return {
         ...c,
+        enrolledStudents: cohort.length,
+        studentsWhoSubmitted: whoSubmitted,
+        completionRate: cohort.length ? Math.round((whoSubmitted / cohort.length) * 100) : null,
+        gradedSubmissions: score.graded,
+        averagePct: score.hasData ? score.averagePct : null,
         tenantName: tenant ? tenant.name : 'All Campuses',
         tenantCode: tenant ? tenant.code : 'UNIV',
         departmentName: dept ? dept.name : 'Engineering',

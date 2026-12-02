@@ -2705,7 +2705,8 @@ async function renderSuperAdminCourses() {
 
     const courses = (rawCourses || []).map(c => ({
       ...c,
-      completionRate: Number(c.completionRate ?? 68),
+      // A missing completion rate is missing, not 68.
+      completionRate: Number.isFinite(c.completionRate) ? Number(c.completionRate) : null,
       active: Boolean(c.active)
     }));
 
@@ -2822,6 +2823,9 @@ async function renderSuperAdminCourses() {
           if (!mTitle && !mCode && !mLang) return false;
         }
 
+        // A course with nothing measured matches no completion band, rather than silently
+        // landing in the lowest one.
+        if (comp && comp !== 'ALL' && !Number.isFinite(c.completionRate)) return false;
         if (comp === 'HIGH' && c.completionRate < 80) return false;
         if (comp === 'MED' && (c.completionRate < 60 || c.completionRate >= 80)) return false;
         if (comp === 'LOW' && c.completionRate >= 60) return false;
@@ -2835,8 +2839,9 @@ async function renderSuperAdminCourses() {
       });
 
       filtered.sort((a, b) => {
-        if (sortBy === 'COMPLETION_DESC') return b.completionRate - a.completionRate;
-        if (sortBy === 'COMPLETION_ASC') return a.completionRate - b.completionRate;
+        // Unmeasured courses sort to the end either way, instead of being treated as zero.
+        if (sortBy === 'COMPLETION_DESC') return (b.completionRate ?? -1) - (a.completionRate ?? -1);
+        if (sortBy === 'COMPLETION_ASC') return (a.completionRate ?? 101) - (b.completionRate ?? 101);
         if (sortBy === 'TITLE_ASC') return (a.title || '').localeCompare(b.title || '');
         if (sortBy === 'CODE_ASC') return (a.code || '').localeCompare(b.code || '');
         return 0;
@@ -2860,7 +2865,9 @@ async function renderSuperAdminCourses() {
       }
 
       tbody.innerHTML = filtered.map(c => {
-        const rate = c.completionRate || 0;
+        // null means nothing was measured, which is not the same as nobody having started.
+        const measured = Number.isFinite(c.completionRate);
+        const rate = measured ? c.completionRate : 0;
         const barGradient = rate >= 80 
           ? 'linear-gradient(90deg, #059669, #10b981)' 
           : (rate >= 60 ? 'linear-gradient(90deg, #0284c7, #38bdf8)' : 'linear-gradient(90deg, #ea580c, #f97316)');
@@ -2877,14 +2884,14 @@ async function renderSuperAdminCourses() {
               </span>
             </td>
             <td>${esc(c.tenantName || 'CampusCode University')}</td>
-            <td>${esc(c.facultyName || 'Prof. Anjali Singh')}</td>
-            <td>${c.enrolledStudents || 120}</td>
+            <td>${c.facultyName ? esc(c.facultyName) : '<span style="color:var(--muted)">Not assigned</span>'}</td>
+            <td>${Number.isFinite(c.enrolledStudents) ? c.enrolledStudents : 0}</td>
             <td>
               <div style="display:flex;align-items:center;gap:10px;min-width:140px">
                 <div class="progress" style="width:90px;height:8px;background:#e2e8f0;border-radius:9999px;overflow:hidden;box-shadow:inset 0 1px 2px rgba(0,0,0,0.06);position:relative">
                   <i style="display:block;height:100%;width:${rate}%;background:${barGradient};border-radius:9999px;transition:width 0.4s ease"></i>
                 </div>
-                <span style="font-size:11.5px;font-weight:700;color:${textColor}">${rate}%</span>
+                <span style="font-size:11.5px;font-weight:700;color:${measured ? textColor : 'var(--muted)'}">${measured ? rate + '%' : '—'}</span>
               </div>
             </td>
             <td><span class="pill ${c.active ? 'green' : 'red'}" style="font-weight:700">${c.active ? 'Active' : 'Archived'}</span></td>
@@ -4397,12 +4404,14 @@ async function renderSuperAdminSettings() {
 // ----------------------------------------------------
 async function renderHodOverview() {
   try {
-    const [coursesRes, usersRes, classesRes, hodRes] = await Promise.all([
+    const [coursesRes, usersRes, classesRes, hodRes, reportRes] = await Promise.all([
       request('/api/courses'),
       request('/api/users'),
       request('/api/classes'),
-      request('/api/hod/overview').catch(() => ({ stats: {} }))
+      request('/api/hod/overview').catch(() => ({ stats: {} })),
+      request('/api/reports/department').catch(() => ({ report: null }))
     ]);
+    const report = reportRes.report;
 
     const students = usersRes.users.filter(u => u.role === 'STUDENT');
     const faculty = usersRes.users.filter(u => u.role === 'FACULTY');
@@ -4415,7 +4424,7 @@ async function renderHodOverview() {
     $('#page').innerHTML = `
       <div class="welcome">
         <div>
-          <div class="eyebrow">DEPARTMENT OF COMPUTER SCIENCE &amp; ENGINEERING</div>
+          <div class="eyebrow">${esc((hodRes?.department?.name || report?.department?.name || 'Your department').toUpperCase())}</div>
           <h1 class="h1">Department Executive Overview</h1>
           <p class="sub">Academic governance, faculty license utilization, student performance, and class sections.</p>
         </div>
@@ -4473,30 +4482,44 @@ async function renderHodOverview() {
         <article class="stat">
           <div class="stat-head">Academic Sections<span class="stat-icon">🏫</span></div>
           <div class="stat-number">${classesRes.classes.length}</div>
-          <div class="stat-foot"><span>CS Section A &amp; Section B active</span></div>
+          <div class="stat-foot"><span>${classesRes.classes.length ? esc(classesRes.classes.slice(0, 3).map(c => c.name).join(', ')) : 'None set up yet'}</span></div>
         </article>
       </div>
 
       <div class="grid-main">
         <div>
           <article class="panel">
+            <!-- This was seven bars of fixed heights -- 78, 85, 92, 70, 88, 94, 82 -- labelled
+                 W1 to W7, with a legend reading "Section A (Average: 81.2%)" and "Section B
+                 (Average: 75.6%)". There are no weekly figures recorded anywhere, and the two
+                 averages were written here, so a head of department comparing their sections
+                 was comparing two numbers somebody typed. It is now the department's courses
+                 and what was actually graded on each. -->
             <div class="panel-head">
-              <div class="panel-title">Class-Wise Academic Performance</div>
-              <span class="pill green">Spring Term 2026</span>
+              <div class="panel-title">Average by course</div>
+              ${report && report.overall.hasData ? `<span class="pill green">${report.overall.averagePct}% overall</span>` : ''}
             </div>
-            <div class="chart">
-              ${[78, 85, 92, 70, 88, 94, 82].map((h, i) => `
-                <div class="bar-group">
-                  <i class="bar" style="height:${h * 0.72}%"></i>
-                  <i class="bar dark" style="height:${h}%"></i>
-                  <span class="bar-label">${['W1', 'W2', 'W3', 'W4', 'W5', 'W6', 'W7'][i]}</span>
+            ${(() => {
+              const withWork = (report?.courses || []).filter(c => c.hasData);
+              if (!withWork.length) {
+                return `<div class="empty" style="margin:0">
+                  Nothing in this department has been graded yet, so there is nothing to compare.
+                </div>`;
+              }
+              return `
+                <div class="chart">
+                  ${withWork.map(c => `
+                    <div class="bar-group" title="${esc(c.code + ' ' + c.title)}: ${c.averagePct}% from ${c.graded} graded submission${c.graded === 1 ? '' : 's'}">
+                      <i class="bar dark" style="height:${Math.round(c.averagePct)}%"></i>
+                      <span class="bar-label">${esc(c.code || '')}</span>
+                    </div>
+                  `).join('')}
                 </div>
-              `).join('')}
-            </div>
-            <div class="chart-legend">
-              <span><i class="legend-dot"></i> Section A (Average: 81.2%)</span>
-              <span><i class="legend-dot" style="background:#bbdeda"></i> Section B (Average: 75.6%)</span>
-            </div>
+                <p style="font-size:12px;color:var(--muted);margin:10px 0 0">
+                  ${withWork.length} of ${report.courses.length} courses have graded work.
+                  Weakest: ${esc(withWork[0].code || withWork[0].title)} at ${withWork[0].averagePct}%.
+                </p>`;
+            })()}
           </article>
 
           <article class="panel">
@@ -4510,9 +4533,9 @@ async function renderHodOverview() {
                 <div class="course-meta">
                   <strong>${esc(c.title)} (${esc(c.code)})</strong>
                   <small>${esc(c.description || 'Core curriculum course')}</small>
-                  <div class="progress"><i style="width:${c.completionRate || 65}%"></i></div>
+                  <div class="progress"><i style="width:${Number.isFinite(c.completionRate) ? c.completionRate : 0}%"></i></div>
                 </div>
-                <span class="percent">${c.completionRate || 65}%</span>
+                <span class="percent">${Number.isFinite(c.completionRate) ? c.completionRate + '%' : '—'}</span>
               </div>
             `).join('')}
           </article>
@@ -13772,7 +13795,7 @@ async function renderCoursesManagement() {
     const { courses: rawCourses } = await request('/api/courses');
     const courses = (rawCourses || []).map(c => ({
       ...c,
-      completionRate: Number(c.completionRate ?? 65),
+      completionRate: Number.isFinite(c.completionRate) ? Number(c.completionRate) : null,
       active: Boolean(c.active)
     }));
     const isHodOrAdmin = ['SUPER_ADMIN', 'HOD'].includes(state.user.role);
@@ -13890,6 +13913,9 @@ async function renderCoursesManagement() {
           if (!mTitle && !mCode && !mLang && !mDesc) return false;
         }
 
+        // A course with nothing measured matches no completion band, rather than silently
+        // landing in the lowest one.
+        if (comp && comp !== 'ALL' && !Number.isFinite(c.completionRate)) return false;
         if (comp === 'HIGH' && c.completionRate < 80) return false;
         if (comp === 'MED' && (c.completionRate < 60 || c.completionRate >= 80)) return false;
         if (comp === 'LOW' && c.completionRate >= 60) return false;
@@ -13903,8 +13929,9 @@ async function renderCoursesManagement() {
       });
 
       filtered.sort((a, b) => {
-        if (sortBy === 'COMPLETION_DESC') return b.completionRate - a.completionRate;
-        if (sortBy === 'COMPLETION_ASC') return a.completionRate - b.completionRate;
+        // Unmeasured courses sort to the end either way, instead of being treated as zero.
+        if (sortBy === 'COMPLETION_DESC') return (b.completionRate ?? -1) - (a.completionRate ?? -1);
+        if (sortBy === 'COMPLETION_ASC') return (a.completionRate ?? 101) - (b.completionRate ?? 101);
         if (sortBy === 'TITLE_ASC') return (a.title || '').localeCompare(b.title || '');
         if (sortBy === 'CODE_ASC') return (a.code || '').localeCompare(b.code || '');
         return 0;
@@ -13935,7 +13962,9 @@ async function renderCoursesManagement() {
       }
 
       tbody.innerHTML = filtered.map(c => {
-        const rate = c.completionRate || 0;
+        // null means nothing was measured, which is not the same as nobody having started.
+        const measured = Number.isFinite(c.completionRate);
+        const rate = measured ? c.completionRate : 0;
         const barGradient = rate >= 80 
           ? 'linear-gradient(90deg, #059669, #10b981)' 
           : (rate >= 60 ? 'linear-gradient(90deg, #0284c7, #38bdf8)' : 'linear-gradient(90deg, #ea580c, #f97316)');
@@ -13952,7 +13981,7 @@ async function renderCoursesManagement() {
                 <div class="progress" style="width:110px;height:9px;background:#e2e8f0;border-radius:9999px;overflow:hidden;box-shadow:inset 0 1px 2px rgba(0,0,0,0.06);position:relative">
                   <i style="display:block;height:100%;width:${rate}%;background:${barGradient};border-radius:9999px;transition:width 0.4s ease;box-shadow:0 1px 3px rgba(0,0,0,0.1)"></i>
                 </div>
-                <span style="font-size:12px;font-weight:700;color:${textColor};min-width:38px">${rate}%</span>
+                <span style="font-size:12px;font-weight:700;color:${measured ? textColor : 'var(--muted)'};min-width:38px">${measured ? rate + '%' : '—'}</span>
               </div>
             </td>
             <td>
