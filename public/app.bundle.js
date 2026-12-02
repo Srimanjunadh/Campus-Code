@@ -6174,87 +6174,126 @@ async function renderHodStudents() {
 async function renderDepartmentReports() {
   try {
     const { report } = await request2("/api/reports/department");
+    const { department, counts, overall, courses, topics, passMark, caveat } = report;
+    const pct = (value) => typeof value === "number" ? value + "%" : "\u2014";
     $("#page").innerHTML = `
       <div class="welcome">
         <div>
-          <div class="eyebrow">ANALYTICS & ACCREDITATION</div>
-          <h1 class="h1">Department Performance Report</h1>
-          <p class="sub">Comprehensive evaluation metrics across all courses, cohorts, and curricula.</p>
+          <div class="eyebrow">DEPARTMENT REPORT</div>
+          <h1 class="h1">${esc2(department.name)}</h1>
+          <p class="sub">
+            ${esc2(department.code || "")}${department.tenantName ? " \xB7 " + esc2(department.tenantName) : ""}
+            \xB7 ${esc2(caveat)}
+          </p>
         </div>
         <div style="display:flex;gap:10px">
           <button class="btn btn-light" id="export-csv">Export CSV</button>
-          <button class="btn" onclick="window.print()">Print Report (PDF)</button>
+          <button class="btn" onclick="window.print()">Print</button>
         </div>
       </div>
 
+      ${!overall.hasData ? `
+        <div class="empty">
+          No work in this department has been graded yet, so there is nothing to average.
+          ${counts.submissions ? esc2(counts.submissions + " submission(s) are waiting to be marked.") : ""}
+        </div>
+      ` : ""}
+
       <div class="cards">
         <article class="stat">
-          <div class="stat-head">Average Department Score<span class="stat-icon">\u2726</span></div>
-          <div class="stat-number">${report.averageScore}</div>
-          <div class="stat-foot"><span class="positive">\u2191 3.4% this semester</span></div>
+          <div class="stat-head">Average score<span class="stat-icon">\u2726</span></div>
+          <div class="stat-number">${pct(overall.averagePct)}</div>
+          <div class="stat-foot"><span>${esc2(overall.text)}</span></div>
         </article>
         <article class="stat">
-          <div class="stat-head">Overall Pass Rate<span class="stat-icon">\u2713</span></div>
-          <div class="stat-number">${report.passRate}</div>
-          <div class="stat-foot"><span class="positive">Exceeds university benchmark</span></div>
+          <div class="stat-head">Pass rate<span class="stat-icon">\u2713</span></div>
+          <div class="stat-number">${pct(overall.passRatePct)}</div>
+          <div class="stat-foot"><span>${overall.hasData ? esc2(overall.passed + " of " + overall.graded + " graded submissions reached " + passMark + "%") : "Nothing graded yet"}</span></div>
         </article>
         <article class="stat">
-          <div class="stat-head">Total Enrollments<span class="stat-icon">\u25CE</span></div>
-          <div class="stat-number">${report.activeEnrollments}</div>
-          <div class="stat-foot"><span>Across all CS programs</span></div>
+          <div class="stat-head">Students enrolled<span class="stat-icon">\u25CE</span></div>
+          <div class="stat-number">${counts.students}</div>
+          <div class="stat-foot"><span>${counts.studentsWhoSubmitted} have submitted work on this department\u2019s courses</span></div>
+        </article>
+        <article class="stat">
+          <div class="stat-head">Courses<span class="stat-icon">\u25A4</span></div>
+          <div class="stat-number">${counts.courses}</div>
+          <div class="stat-foot"><span>${counts.assessments} assessment${counts.assessments === 1 ? "" : "s"}, ${counts.questions} question${counts.questions === 1 ? "" : "s"}</span></div>
         </article>
       </div>
 
       <div class="grid-main">
         <article class="panel">
-          <div class="panel-head"><div class="panel-title">Class Performance Breakdown</div></div>
-          <table class="table">
-            <thead>
-              <tr>
-                <th>Cohort</th>
-                <th>Students</th>
-                <th>Average Score</th>
-                <th>Submissions Evaluated</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${report.classBreakdown.map((c) => `
-                <tr>
-                  <td><strong>${esc2(c.className)}</strong></td>
-                  <td>${c.students}</td>
-                  <td><span class="pill green">${esc2(c.avgScore)}</span></td>
-                  <td>${c.submissions}</td>
-                </tr>
-              `).join("")}
-            </tbody>
-          </table>
+          <div class="panel-head"><div class="panel-title">By course</div></div>
+          ${courses.length ? `
+            <table class="table">
+              <thead>
+                <tr><th>Course</th><th>Graded</th><th>Average</th><th>Pass rate</th><th>Students who submitted</th></tr>
+              </thead>
+              <tbody>
+                ${courses.map((c) => `
+                  <tr>
+                    <td><strong>${esc2(c.code || "")}</strong> ${esc2(c.title || "")}</td>
+                    <td>${c.graded}${c.ungraded ? ` <span style="color:var(--muted)">(+${c.ungraded} unmarked)</span>` : ""}</td>
+                    <td>${c.hasData ? `<span class="pill ${c.averagePct >= passMark ? "green" : "orange"}">${c.averagePct}%</span>` : '<span style="color:var(--muted)">No graded work</span>'}</td>
+                    <td>${c.hasData ? c.passRatePct + "%" : "\u2014"}</td>
+                    <td>${c.studentsWhoSubmitted}</td>
+                  </tr>
+                `).join("")}
+              </tbody>
+            </table>
+          ` : '<div class="empty">This department has no courses yet.</div>'}
         </article>
 
         <article class="panel">
-          <div class="panel-head"><div class="panel-title">Topic Mastery & Strengths</div></div>
-          ${report.topicStrengths.map((t) => `
+          <div class="panel-head"><div class="panel-title">By topic, weakest first</div></div>
+          ${topics.length ? topics.map((t) => `
             <div class="course" style="border-top:1px solid var(--line);padding:10px 0">
               <div class="course-meta">
                 <strong>${esc2(t.topic)}</strong>
-                <div class="progress"><i style="width:${esc2(t.mastery)}"></i></div>
+                <div class="progress"><i style="width:${t.averagePct}%"></i></div>
+                <small style="color:var(--muted)">${t.graded} graded submission${t.graded === 1 ? "" : "s"}</small>
               </div>
-              <span class="percent">${esc2(t.mastery)}</span>
+              <span class="percent">${t.averagePct}%</span>
             </div>
-          `).join("")}
+          `).join("") : '<div class="empty">No graded work yet, so no topic can be scored.</div>'}
         </article>
       </div>
     `;
     $("#export-csv").onclick = () => {
-      const csv = `Cohort,Students,Average Score,Submissions
-${report.classBreakdown.map((c) => `"${c.className}",${c.students},"${c.avgScore}",${c.submissions}`).join("\n")}`;
+      const esc22 = (v) => '"' + String(v ?? "").replace(/"/g, '""') + '"';
+      const rows = [
+        ["Department", department.name],
+        ["Graded submissions", overall.graded],
+        ["Ungraded submissions", overall.ungraded],
+        ["Average score", overall.hasData ? overall.averagePct + "%" : "not measured"],
+        ["Pass rate", overall.hasData ? overall.passRatePct + "%" : "not measured"],
+        ["Pass mark", passMark + "%"],
+        [],
+        ["Course", "Code", "Graded", "Ungraded", "Average", "Pass rate", "Students who submitted"],
+        ...courses.map((c) => [
+          c.title,
+          c.code,
+          c.graded,
+          c.ungraded,
+          c.hasData ? c.averagePct + "%" : "not measured",
+          c.hasData ? c.passRatePct + "%" : "not measured",
+          c.studentsWhoSubmitted
+        ]),
+        [],
+        ["Topic", "Graded", "Average"],
+        ...topics.map((t) => [t.topic, t.graded, t.averagePct + "%"])
+      ];
+      const csv = rows.map((r) => r.map(esc22).join(",")).join("\n");
       const blob = new Blob([csv], { type: "text/csv" });
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
-      a.download = "department-report-2026.csv";
+      a.download = `${department.code || "department"}-report.csv`;
       a.click();
-      toast2("Report exported to CSV.");
+      toast2("Report exported.");
     };
   } catch (err) {
+    $("#page").innerHTML = `<div class="empty">${esc2(err.message)}</div>`;
     toast2(err.message, "error");
   }
 }

@@ -51,6 +51,7 @@ import {
   dailySeries, seriesPath, breakdown, donutArcs,
   participation, responseTimes, uptimeSince
 } from './lib/admin-metrics.mjs';
+import { departmentReport } from './lib/department-report.mjs';
 
 // When this process came up, and how long its recent requests took. Both are needed because
 // the overview used to report "99.9% uptime" and "245 ms" without measuring either. A single
@@ -8306,26 +8307,39 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     return json(res, 201, { class: newClass });
   },
 
-  'GET /api/reports/department': async (req, res) => {
+  // This returned a literal. Every head of department, in every department, at every college,
+  // was shown "Computer Science & Engineering", an average of 81.4%, 126 enrolments, a 92.2%
+  // pass rate, two sections called CS Section A and CS Section B, and three topics at 91%,
+  // 82% and 76%. A head of Civil Engineering opening their own report read all of that.
+  //
+  // It is now counted from the records of the department being asked about, by
+  // lib/department-report.mjs, using the same pass mark the certificates are issued against.
+  'GET /api/reports/department': async (req, res, { query } = {}) => {
     const user = await profile(req);
     if (!user || (user.role !== 'SUPER_ADMIN' && user.role !== 'HOD')) return json(res, 403, { error: 'Access denied.' });
-    return json(res, 200, {
-      report: {
-        department: 'Computer Science & Engineering',
-        averageScore: '81.4%',
-        activeEnrollments: 126,
-        passRate: '92.2%',
-        classBreakdown: [
-          { className: 'CS Section A', students: 64, avgScore: '84.2%', submissions: 124 },
-          { className: 'CS Section B', students: 62, avgScore: '78.6%', submissions: 110 }
-        ],
-        topicStrengths: [
-          { topic: 'Control Flow & Functions', mastery: '91%' },
-          { topic: 'Data Structures & Algorithms', mastery: '82%' },
-          { topic: 'Object-Oriented Design', mastery: '76%' }
-        ]
-      }
-    });
+
+    const asked = query?.get('departmentId');
+    const own = user.departmentId ?? user.department_id ?? null;
+
+    // A head of department gets their own department and no other. Only a platform
+    // administrator may ask about one that is not theirs.
+    if (asked && user.role !== 'SUPER_ADMIN' && asked !== own) {
+      return json(res, 403, { error: 'You can only see your own department.' });
+    }
+
+    const departmentId = asked || own;
+    if (!departmentId) {
+      return json(res, 400, {
+        error: user.role === 'SUPER_ADMIN'
+          ? 'Name a department to report on.'
+          : 'Your account is not attached to a department, so there is no report to show. Ask your administrator to set one.'
+      });
+    }
+
+    const report = departmentReport(dbStore, departmentId);
+    if (!report) return json(res, 404, { error: 'That department could not be found.' });
+
+    return json(res, 200, { report });
   },
 
   // =========================================================================
