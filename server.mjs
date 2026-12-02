@@ -16,6 +16,7 @@ import { recount } from './lib/derived-counts.mjs';
 import { outputMatches, checkAttempt, clampScore, certificateStanding, attemptDeadline, remainingSeconds, checkClock } from './lib/exam-rules.mjs';
 import { findCertificate, publicView, verifyUrl, verifyPage, normaliseNumber, backfillNumbers } from './lib/certificates.mjs';
 import { planImport } from './lib/user-import.mjs';
+import { badgesOf, leaderboard, atRiskStudents, riskOf, streaks, submissionsOf } from './lib/engagement.mjs';
 import QRCode from 'qrcode';
 
 const { Pool } = pg;
@@ -5349,6 +5350,91 @@ const routes = {
       details: `Score ${was ?? 'none'} -> ${sub.score} for ${sub.rollNumber || sub.userId}.`
     });
     return json(res, 200, { submission: sub });
+  },
+
+  // 15b. Badges, streaks, leaderboards and at-risk students.
+  //
+  // All of it is worked out from the submissions on every read. Nothing is stored, so a
+  // streak cannot drift and a badge cannot be awarded twice.
+
+  // Which students a caller may see. A student sees their own class, faculty and heads see
+  // their department, a super administrator sees the campus they asked about.
+  'GET /api/engagement/leaderboard': async (req, res, { query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const scope = (query?.get('scope') || (user.role === 'STUDENT' ? 'class' : 'department')).toLowerCase();
+    const limit = Math.min(Math.max(Number(query?.get('limit')) || 20, 1), 100);
+    const sameCampus = u => u.role === 'STUDENT' && u.active !== false &&
+      (user.role === 'SUPER_ADMIN' || u.tenantId === user.tenant_id);
+
+    let students = dbStore.users.filter(sameCampus);
+    if (scope === 'class') {
+      const classId = query?.get('classId') || user.classId;
+      if (!classId) return json(res, 400, { error: 'No class to rank. Ask for the department or campus instead.' });
+      students = students.filter(u => u.classId === classId);
+    } else if (scope === 'department') {
+      const departmentId = query?.get('departmentId') || user.department_id;
+      if (!departmentId) return json(res, 400, { error: 'No department to rank.' });
+      students = students.filter(u => u.departmentId === departmentId);
+    } else if (scope !== 'campus') {
+      return json(res, 400, { error: 'Scope must be class, department or campus.' });
+    }
+
+    const rows = leaderboard(dbStore, { students, limit });
+    const mine = rows.find(r => r.userId === user.id) || null;
+    return json(res, 200, { scope, counted: students.length, leaderboard: rows, me: mine });
+  },
+
+  // A student's own standing: their badges, their streak and where they sit in their class.
+  'GET /api/engagement/me': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const { facts, badges } = badgesOf(dbStore, user.id);
+    const classmates = dbStore.users.filter(u =>
+      u.role === 'STUDENT' && u.active !== false && u.classId && u.classId === user.classId);
+    const board = leaderboard(dbStore, { students: classmates, limit: classmates.length });
+    const mine = board.find(r => r.userId === user.id) || null;
+
+    return json(res, 200, {
+      points: facts.points,
+      solved: facts.fullyPassed,
+      submissions: facts.submissions,
+      languages: facts.languages,
+      streak: streaks(submissionsOf(dbStore, user.id)),
+      badges,
+      earned: badges.filter(b => b.earned).length,
+      classRank: mine ? { rank: mine.rank, of: board.length } : null
+    });
+  },
+
+  // The students a tutor should have a word with, each with the figures behind it. A
+  // student can ask about themselves, so nobody is flagged behind their own back.
+  'GET /api/engagement/at-risk': async (req, res, { query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    if (user.role === 'STUDENT') {
+      const me = dbStore.users.find(u => u.id === user.id);
+      return json(res, 200, { students: [riskOf(dbStore, me)], scope: 'self' });
+    }
+
+    const departmentId = query?.get('departmentId')
+      || (user.role === 'SUPER_ADMIN' ? null : user.department_id);
+    let students = dbStore.users.filter(u => u.role === 'STUDENT' && u.active !== false &&
+      (user.role === 'SUPER_ADMIN' || u.tenantId === user.tenant_id));
+    if (departmentId) students = students.filter(u => u.departmentId === departmentId);
+    const classId = query?.get('classId');
+    if (classId) students = students.filter(u => u.classId === classId);
+
+    const flagged = atRiskStudents(dbStore, { students });
+    return json(res, 200, {
+      scope: classId ? 'class' : departmentId ? 'department' : 'campus',
+      considered: students.length,
+      atRisk: flagged.length,
+      students: flagged
+    });
   },
 
   // 16. Certificates
