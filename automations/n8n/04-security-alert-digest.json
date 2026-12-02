@@ -1,4 +1,5 @@
 {
+  "id": "AcCJRphgVWKEHyg5",
   "name": "Campus Code - Security alert digest",
   "nodes": [
     {
@@ -19,6 +20,17 @@
           ]
         }
       }
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ],
+      "id": "45adfa7e-c5b3-4dbe-b311-9d9f2222293e",
+      "name": "Run on demand"
     },
     {
       "id": "cc-2",
@@ -92,10 +104,11 @@
       },
       "credentials": {
         "telegramApi": {
-          "id": "",
+          "id": "CampusCodeTgBot1",
           "name": "Campus Code Telegram bot"
         }
-      }
+      },
+      "onError": "continueRegularOutput"
     }
   ],
   "connections": {
@@ -142,6 +155,17 @@
           }
         ]
       ]
+    },
+    "Run on demand": {
+      "main": [
+        [
+          {
+            "node": "Sign in to Campus Code",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
   "active": false,
@@ -152,10 +176,5 @@
   },
   "meta": {
     "templateCredsSetupCompleted": false
-  },
-  "tags": [
-    {
-      "name": "campus-code"
-    }
-  ]
+  }
 }

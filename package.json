@@ -14,7 +14,8 @@
     "test:collections": "node --test scripts/test-collections.mjs",
     "test:counts": "node --test scripts/test-derived-counts.mjs",
     "test:exam": "node --test scripts/test-exam-rules.mjs",
-    "test:certs": "node --test scripts/test-certificates.mjs"
+    "test:certs": "node --test scripts/test-certificates.mjs",
+    "test:import": "node --test scripts/test-user-import.mjs"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

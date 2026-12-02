@@ -1,4 +1,5 @@
 {
+  "id": "WHLtEqPOaFCpqQ2W",
   "name": "Campus Code - Pending question approvals reminder",
   "nodes": [
     {
@@ -20,6 +21,17 @@
           ]
         }
       }
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ],
+      "id": "e5c64a87-f272-4610-b735-1023e6ffbf36",
+      "name": "Run on demand"
     },
     {
       "id": "cc-2",
@@ -94,10 +106,11 @@
       },
       "credentials": {
         "smtp": {
-          "id": "",
+          "id": "CampusCodeSmtp01",
           "name": "Campus Code SMTP"
         }
-      }
+      },
+      "onError": "continueRegularOutput"
     }
   ],
   "connections": {
@@ -144,6 +157,17 @@
           }
         ]
       ]
+    },
+    "Run on demand": {
+      "main": [
+        [
+          {
+            "node": "Sign in to Campus Code",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
   "active": false,
@@ -154,10 +178,5 @@
   },
   "meta": {
     "templateCredsSetupCompleted": false
-  },
-  "tags": [
-    {
-      "name": "campus-code"
-    }
-  ]
+  }
 }

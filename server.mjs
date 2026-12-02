@@ -15,6 +15,7 @@ import { COLLECTIONS } from './lib/collections.mjs';
 import { recount } from './lib/derived-counts.mjs';
 import { outputMatches, checkAttempt, clampScore, certificateStanding, attemptDeadline, remainingSeconds, checkClock } from './lib/exam-rules.mjs';
 import { findCertificate, publicView, verifyUrl, verifyPage, normaliseNumber, backfillNumbers } from './lib/certificates.mjs';
+import { planImport } from './lib/user-import.mjs';
 import QRCode from 'qrcode';
 
 const { Pool } = pg;
@@ -4003,51 +4004,44 @@ const routes = {
     const user = await requireSuperAdmin(req, res);
     if (!user) return;
 
-    const { csvData, defaultTenantId, defaultRole = 'STUDENT' } = await readBody(req);
-    if (!csvData || !csvData.trim()) return json(res, 400, { error: 'CSV file contents are required.' });
+    const { csvData, defaultTenantId, defaultRole = 'STUDENT', dryRun = false } = await readBody(req);
 
-    const lines = csvData.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-    if (lines.length < 2) return json(res, 400, { error: 'CSV must contain a header row and at least one user record.' });
+    // The whole file is understood first, with a row number on every problem, so a bad row
+    // half-way down no longer leaves half an intake behind.
+    const planned = planImport(dbStore, { csvData, defaultTenantId, defaultRole });
+    if (planned.error) return json(res, 400, { error: planned.error });
 
-    const headers = lines[0].split(',').map(h => h.trim().toLowerCase().replace(/[^a-z]/g, ''));
-    let imported = 0;
-    const errors = [];
-
-    for (let i = 1; i < lines.length; i++) {
-      const parts = lines[i].split(',').map(p => p.trim());
-      if (parts.length < 2) continue;
-
-      const row = {};
-      headers.forEach((h, idx) => { row[h] = parts[idx] || ''; });
-
-      const email = (row.email || parts[1] || '').toLowerCase().trim();
-      const fullName = row.fullname || row.name || parts[0] || 'Imported User';
-      const role = (row.role || defaultRole).toUpperCase().trim();
-      const rollNumber = row.rollnumber || row.roll || parts[3] || null;
-
-      if (!email || !email.includes('@')) {
-        errors.push(`Row ${i + 1}: Invalid email address "${email}".`);
-        continue;
-      }
-
-      if (dbStore.users.find(u => u.email === email)) {
-        errors.push(`Row ${i + 1}: User with email "${email}" already exists.`);
-        continue;
-      }
-
-      dbStore.users.push({
-        id: 'usr-' + Date.now() + '-' + i,
-        email,
-        fullName,
-        role: ['SUPER_ADMIN', 'HOD', 'FACULTY', 'STUDENT'].includes(role) ? role : 'STUDENT',
-        tenantId: defaultTenantId || 'ten-1',
-        departmentId: 'dept-cs',
-        rollNumber,
-        active: true,
-        createdAt: new Date().toISOString()
+    const { plan, errors, read } = planned;
+    if (dryRun) {
+      return json(res, 200, {
+        dryRun: true, read, wouldImport: plan.length, errors,
+        preview: plan.map(({ row, email, fullName, role, rollNumber, tenantId, departmentId }) =>
+          ({ row, email, fullName, role, rollNumber, tenantId, departmentId }))
       });
-      imported++;
     }
+
+    // Every account gets a one-off password, hashed before it is stored. The importer used
+    // to create accounts with no password at all, so nobody it created could sign in.
+    const credentials = [];
+    for (const row of plan) {
+      const temporaryPassword = randomBytes(9).toString('base64url');
+      dbStore.users.push({
+        id: 'usr-' + Date.now() + '-' + row.row,
+        email: row.email,
+        fullName: row.fullName,
+        role: row.role,
+        tenantId: row.tenantId,
+        departmentId: row.departmentId,
+        rollNumber: row.rollNumber,
+        passwordHash: await bcrypt.hash(temporaryPassword, 10),
+        mustChangePassword: true,
+        active: true,
+        createdAt: new Date().toISOString(),
+        createdBy: user.id
+      });
+      credentials.push({ email: row.email, rollNumber: row.rollNumber, temporaryPassword });
+    }
+    const imported = credentials.length;
 
     recordAuditLog({
       actorId: user.id,
@@ -4056,11 +4050,13 @@ const routes = {
       action: 'USERS_BULK_IMPORT',
       entityType: 'USER',
       entityId: `Imported ${imported} users`,
-      details: `Bulk imported ${imported} accounts from CSV. Failed: ${errors.length}.`,
-      metadata: { importedCount: imported, errorsCount: errors.length }
+      details: `Read ${read} rows from CSV, created ${imported} accounts, rejected ${errors.length}.`,
+      metadata: { importedCount: imported, errorsCount: errors.length, read }
     });
 
-    return json(res, 200, { imported, errors });
+    // The temporary passwords are returned once, to the administrator who ran the import,
+    // and are never stored in the clear.
+    return json(res, 200, { imported, read, errors, credentials });
   },
 
   'POST /api/users/reset-password': async (req, res) => {

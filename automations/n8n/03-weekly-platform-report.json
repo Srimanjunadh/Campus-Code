@@ -1,4 +1,5 @@
 {
+  "id": "ivVcYKuNyqvZEZYD",
   "name": "Campus Code - Weekly platform report",
   "nodes": [
     {
@@ -23,6 +24,17 @@
           ]
         }
       }
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ],
+      "id": "704764a2-6222-4719-9be3-29b49e479b4c",
+      "name": "Run on demand"
     },
     {
       "id": "cc-2",
@@ -93,10 +105,11 @@
       },
       "credentials": {
         "smtp": {
-          "id": "",
+          "id": "CampusCodeSmtp01",
           "name": "Campus Code SMTP"
         }
-      }
+      },
+      "onError": "continueRegularOutput"
     }
   ],
   "connections": {
@@ -132,6 +145,17 @@
           }
         ]
       ]
+    },
+    "Run on demand": {
+      "main": [
+        [
+          {
+            "node": "Sign in to Campus Code",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
   "active": false,
@@ -142,10 +166,5 @@
   },
   "meta": {
     "templateCredsSetupCompleted": false
-  },
-  "tags": [
-    {
-      "name": "campus-code"
-    }
-  ]
+  }
 }

@@ -1,4 +1,5 @@
 {
+  "id": "RnihFMN7adSVc5cj",
   "name": "Campus Code - Error alerts",
   "nodes": [
     {
@@ -11,6 +12,17 @@
         0
       ],
       "parameters": {}
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ],
+      "id": "b215d667-891f-4551-8cfe-9c4c7b5fa16b",
+      "name": "Run on demand"
     },
     {
       "id": "cc-2",
@@ -30,10 +42,11 @@
       },
       "credentials": {
         "telegramApi": {
-          "id": "",
+          "id": "CampusCodeTgBot1",
           "name": "Campus Code Telegram bot"
         }
-      }
+      },
+      "onError": "continueRegularOutput"
     },
     {
       "id": "cc-3",
@@ -54,14 +67,31 @@
       },
       "credentials": {
         "smtp": {
-          "id": "",
+          "id": "CampusCodeSmtp01",
           "name": "Campus Code SMTP"
         }
-      }
+      },
+      "onError": "continueRegularOutput"
     }
   ],
   "connections": {
     "When any Campus Code workflow fails": {
+      "main": [
+        [
+          {
+            "node": "Alert admins on Telegram",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Email the admin",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run on demand": {
       "main": [
         [
           {
@@ -86,10 +116,5 @@
   },
   "meta": {
     "templateCredsSetupCompleted": false
-  },
-  "tags": [
-    {
-      "name": "campus-code"
-    }
-  ]
+  }
 }

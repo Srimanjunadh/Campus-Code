@@ -1,4 +1,5 @@
 {
+  "id": "tYVCkjA8FOImnZDB",
   "name": "Campus Code - Health monitor",
   "nodes": [
     {
@@ -20,6 +21,17 @@
           ]
         }
       }
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ],
+      "id": "89a738c5-183a-43d7-8e4a-d5927f8d7f9a",
+      "name": "Run on demand"
     },
     {
       "id": "cc-2",
@@ -94,10 +106,11 @@
       },
       "credentials": {
         "telegramApi": {
-          "id": "",
+          "id": "CampusCodeTgBot1",
           "name": "Campus Code Telegram bot"
         }
-      }
+      },
+      "onError": "continueRegularOutput"
     }
   ],
   "connections": {
@@ -133,6 +146,17 @@
           }
         ]
       ]
+    },
+    "Run on demand": {
+      "main": [
+        [
+          {
+            "node": "Check /api/health",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
   "active": false,
@@ -143,10 +167,5 @@
   },
   "meta": {
     "templateCredsSetupCompleted": false
-  },
-  "tags": [
-    {
-      "name": "campus-code"
-    }
-  ]
+  }
 }
