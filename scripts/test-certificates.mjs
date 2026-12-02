@@ -4,8 +4,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { normaliseNumber, findCertificate, publicView, verifyUrl, verifyPage, backfillNumbers } from '../lib/certificates.mjs';
 
+// The fixture now carries the work behind the grade. It did not before, and the public page
+// was happy to verify a certificate with nothing standing behind it -- which is the whole
+// finding, so the fixture had to stop representing that case by accident.
 const store = () => ({
   courses: [{ id: 'crs1', title: 'Programming Fundamentals', code: 'CS101' }],
+  questions: [{ id: 'q1', courseId: 'crs1' }],
+  assessments: [{ id: 'a1', courseId: 'crs1' }],
+  submissions: [{ userId: 'u1', questionId: 'q1', scorePct: 82 }],
   certificates: [{
     id: 'cert-1',
     certificateId: 'CERT-CC-2026-A1B2C3D4',
@@ -118,4 +124,70 @@ test('a certificate with no number is given one, and a number already held is le
   assert.equal(s.certificates[1].certificateId, 'CERT-CC-2026-BBBB2222', 'a number already in use is skipped, not reissued');
   assert.equal(s.certificates[2].certificateId, 'CERT-CC-2025-CCCC3333', 'the year comes from when it was issued');
   assert.equal(backfillNumbers(s, suffix), 0, 'running again changes nothing');
+});
+
+// ---------------------------------------------------------------------------
+// A grade the work does not bear out
+// ---------------------------------------------------------------------------
+
+test('a certificate with no graded work behind it is not verified', () => {
+  // Two of the certificates on record are like this: a percentage for a student who has
+  // submitted nothing that was ever marked. The page used to assert both as valid to
+  // anybody who scanned the code.
+  const s = store();
+  s.submissions = [];
+  const view = publicView(s, findCertificate(s, 'CERT-CC-2026-A1B2C3D4'));
+  assert.equal(view.found, true, 'the number was genuinely issued');
+  assert.equal(view.status, 'UNVERIFIED');
+  assert.equal(view.gradeCheck.status, 'unsupported');
+  assert.match(view.message, /not borne out by the work on record/);
+  assert.doesNotMatch(view.message, /and is valid/);
+});
+
+test('a certificate the work contradicts is not verified, and both figures are given', () => {
+  const s = store();
+  s.submissions = [{ userId: 'u1', questionId: 'q1', scorePct: 41 }];
+  const view = publicView(s, findCertificate(s, 'CERT-CC-2026-A1B2C3D4'));
+  assert.equal(view.status, 'UNVERIFIED');
+  assert.equal(view.gradeCheck.status, 'differs');
+  assert.equal(view.gradeCheck.fromWorkPct, 41);
+});
+
+test('an unverified grade is still not an excuse to leak anything extra', () => {
+  const s = store();
+  s.submissions = [];
+  const view = publicView(s, findCertificate(s, 'CERT-CC-2026-A1B2C3D4'));
+  const shown = JSON.stringify(view);
+  for (const secret of ['student@example.edu', '"u1"', 't1']) {
+    assert.equal(shown.includes(secret), false, secret + ' must not reach a page anyone can open');
+  }
+});
+
+test('a withdrawn certificate is reported as withdrawn, not merely unconfirmed', () => {
+  // Withdrawal is the stronger statement and the one the reader needs first.
+  const s = store();
+  s.submissions = [];
+  s.certificates[0].revokedAt = '2026-11-28T00:00:00.000Z';
+  const view = publicView(s, findCertificate(s, 'CERT-CC-2026-A1B2C3D4'));
+  assert.equal(view.status, 'REVOKED');
+  assert.match(view.message, /withdrawn/);
+});
+
+test('the page labels an unconfirmed result as issued, and gives what the work comes to', () => {
+  const s = store();
+  s.submissions = [{ userId: 'u1', questionId: 'q1', scorePct: 41 }];
+  const view = publicView(s, findCertificate(s, 'CERT-CC-2026-A1B2C3D4'));
+  const html = verifyPage(view, { qrPath: '/api/certificates/X/qr.svg', number: 'X' });
+  assert.match(html, /Issued, but the grade could not be confirmed/);
+  assert.match(html, /Result as issued/);
+  assert.match(html, /Work on record comes to/);
+  assert.match(html, /41%/);
+});
+
+test('a confirmed certificate is not hedged', () => {
+  const view = publicView(store(), findCertificate(store(), 'CERT-CC-2026-A1B2C3D4'));
+  const html = verifyPage(view, { qrPath: '/api/certificates/X/qr.svg', number: 'X' });
+  assert.match(html, /Certificate verified/);
+  assert.doesNotMatch(html, /could not be confirmed/);
+  assert.doesNotMatch(html, /Result as issued/);
 });

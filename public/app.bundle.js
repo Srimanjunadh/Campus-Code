@@ -1329,6 +1329,12 @@ function passCell(score) {
   if (!score || !score.hasData) return '<span style="color:var(--muted)">\u2014</span>';
   return `<span class="pill ${score.passRatePct >= 50 ? "green" : "orange"}">${score.passRatePct}%</span>`;
 }
+var PASS_MARK = 50;
+var GRADE_BANDS = [[90, "Distinction"], [75, "First class"], [60, "Second class"], [PASS_MARK, "Pass"]];
+function gradeBand(pct) {
+  if (!Number.isFinite(pct) || pct < PASS_MARK) return null;
+  return (GRADE_BANDS.find(([floor]) => pct >= floor) || [0, null])[1];
+}
 function trendPill(trend) {
   if (!trend) return "";
   if (trend.comparable && typeof trend.pct === "number") {
@@ -10163,15 +10169,20 @@ async function renderFacultyCertificates() {
         if (crs !== "ALL" && c.courseName !== crs) return false;
         if (elig === "ELIGIBLE" && !c.eligible) return false;
         if (elig === "INELIGIBLE" && c.eligible) return false;
-        if (tier === "DISTINCTION" && c.completionScorePct < 85) return false;
-        if (tier === "PASS" && (c.completionScorePct < 70 || c.completionScorePct >= 85)) return false;
-        if (tier === "FAIL" && c.completionScorePct >= 70) return false;
+        const band = gradeBand(c.completionScorePct);
+        if (tier === "UNRECORDED" && c.completionScorePct !== null) return false;
+        if (tier !== "ALL" && tier !== "UNRECORDED") {
+          if (c.completionScorePct === null) return false;
+          if (tier === "BELOW" && band !== null) return false;
+          if (tier !== "BELOW" && band !== tier) return false;
+        }
         return true;
       });
+      const score = (c) => c.completionScorePct === null ? null : c.completionScorePct;
       if (sort === "SCORE_DESC") {
-        filtered.sort((a, b) => b.completionScorePct - a.completionScorePct);
+        filtered.sort((a, b) => (score(b) ?? -1) - (score(a) ?? -1));
       } else if (sort === "SCORE_ASC") {
-        filtered.sort((a, b) => a.completionScorePct - b.completionScorePct);
+        filtered.sort((a, b) => (score(a) ?? 101) - (score(b) ?? 101));
       } else if (sort === "NAME_ASC") {
         filtered.sort((a, b) => (a.studentName || "").localeCompare(b.studentName || ""));
       } else if (sort === "SECTION_ASC") {
@@ -10186,24 +10197,31 @@ async function renderFacultyCertificates() {
         return;
       }
       tbody.innerHTML = filtered.map((c) => {
-        const barColor = c.completionScorePct >= 70 ? "#0f766e" : "#b91c1c";
-        const badgeColor = c.completionScorePct >= 70 ? "green" : "orange";
+        const pct = c.completionScorePct;
+        const band = gradeBand(pct);
+        const barColor = pct === null ? "#94a3b8" : band ? "#0f766e" : "#b91c1c";
+        const check = c.gradeCheck || {};
         return `
           <tr>
-            <td><strong>${esc2(c.studentName)}</strong></td>
-            <td><code>${esc2(c.rollNumber)}</code></td>
-            <td><span class="pill blue">${esc2(c.section)}</span></td>
-            <td>${esc2(c.courseName)}</td>
+            <td><strong>${esc2(c.studentName || "\u2014")}</strong></td>
+            <td><code>${esc2(c.rollNumber || "\u2014")}</code></td>
+            <td>${c.section ? `<span class="pill blue">${esc2(c.section)}</span>` : '<span style="color:var(--muted)">\u2014</span>'}</td>
+            <td>${c.courseName ? esc2(c.courseName) : '<span style="color:var(--muted)">\u2014</span>'}</td>
             <td>
+              ${pct === null ? '<span style="color:var(--muted);font-size:12px">No score recorded</span>' : `
               <div style="display:flex;align-items:center;gap:8px">
                 <div style="flex:1;height:8px;background:#e2e8f0;border-radius:4px;overflow:hidden;min-width:70px">
-                  <div style="width:${Math.min(100, c.completionScorePct)}%;height:100%;background:${barColor};border-radius:4px;transition:width 0.3s"></div>
+                  <div style="width:${Math.min(100, pct)}%;height:100%;background:${barColor};border-radius:4px;transition:width 0.3s"></div>
                 </div>
-                <strong style="color:${barColor};font-size:12px;min-width:44px">${c.completionScorePct}%</strong>
-              </div>
+                <strong style="color:${barColor};font-size:12px;min-width:44px">${pct}%</strong>
+              </div>`}
             </td>
             <td>
-              <span class="pill ${c.eligible ? "green" : "orange"}">${c.eligible ? "Eligible" : "Ineligible (< 70%)"}</span>
+              <!-- This column said "Ineligible (< 70%)" against a pass mark of 50. It now
+                   names the band on the system's own ladder, and says where the grade is not
+                   borne out by the student's submissions. -->
+              ${pct === null ? '<span class="pill blue">Not recorded</span>' : `<span class="pill ${band ? "green" : "orange"}">${band ? esc2(band) : "Below the " + PASS_MARK + "% pass mark"}</span>`}
+              ${check.status && check.status !== "confirmed" ? `<div style="font-size:11px;color:var(--muted);margin-top:3px">${check.status === "unsupported" ? "No graded work on record" : check.status === "differs" && Number.isFinite((check.fromWork || {}).pct) ? "Work on record: " + check.fromWork.pct + "%" : "Not checked"}</div>` : ""}
             </td>
             <td><small>${esc2(c.certificateId || "\u2014")}</small></td>
             <td>
@@ -10222,10 +10240,10 @@ async function renderFacultyCertificates() {
     const { certificates } = await request2("/api/faculty/certificates");
     const certs = (certificates || []).map((c) => ({
       ...c,
-      completionScorePct: Number(c.completionScorePct || 0),
+      completionScorePct: Number.isFinite(Number(c.completionScorePct)) && c.completionScorePct !== null ? Number(c.completionScorePct) : null,
       eligible: Boolean(c.eligible),
-      section: c.section || "Section A",
-      courseName: c.courseName || "Programming Fundamentals"
+      section: c.section || null,
+      courseName: c.courseName || null
     }));
     const sections = Array.from(new Set(certs.map((c) => c.section))).filter(Boolean);
     const courses = Array.from(new Set(certs.map((c) => c.courseName))).filter(Boolean);
@@ -10288,10 +10306,17 @@ async function renderFacultyCertificates() {
           <div style="display:flex;align-items:center;gap:6px">
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Score Tier:</label>
             <select id="cert-tier-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
-              <option value="ALL">All Tiers</option>
-              <option value="DISTINCTION">Distinction (&ge; 85%)</option>
-              <option value="PASS">Pass (70% \u2013 84%)</option>
-              <option value="FAIL">Below Benchmark (&lt; 70%)</option>
+              <!-- These four read Distinction at 85, Pass at 70-84 and Below Benchmark at
+                   under 70. The system has no such scale: the bands are 90, 75, 60 and a
+                   pass mark of 50. Filtering by a tier that does not exist returned a set
+                   nobody could explain. -->
+              <option value="ALL">All grades</option>
+              <option value="Distinction">Distinction (&ge; 90%)</option>
+              <option value="First class">First class (75&ndash;89%)</option>
+              <option value="Second class">Second class (60&ndash;74%)</option>
+              <option value="Pass">Pass (50&ndash;59%)</option>
+              <option value="BELOW">Below the 50% pass mark</option>
+              <option value="UNRECORDED">No score recorded</option>
             </select>
           </div>
 
@@ -11511,7 +11536,7 @@ async function renderStudentOverview() {
                   <div style="padding:12px 14px;background:#f8fafc;border-radius:10px;border:1px solid #e2e8f0">
                     <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                       <strong style="font-size:13px;color:var(--ink)">${esc2(c.courseName || c.courseTitle || "Course")}</strong>
-                      <span class="pill green" style="font-size:10px;padding:2px 6px">Issued</span>
+                      ${(c.gradeCheck || {}).status === "confirmed" ? '<span class="pill green" style="font-size:10px;padding:2px 6px">Issued</span>' : '<span class="pill amber" style="font-size:10px;padding:2px 6px">Issued, grade unconfirmed</span>'}
                     </div>
                     <div style="font-size:11.5px;color:var(--muted);margin-top:2px">
                       ${esc2(c.certificateNumber || c.certificateId || "")}${c.grade ? esc2(" \xB7 " + c.grade) : ""}
@@ -11522,7 +11547,7 @@ async function renderStudentOverview() {
             ` : `
               <div class="empty" style="margin:0">
                 You have no certificates yet. One is issued for a course once your graded work on
-                it averages ${50}% or more.
+                it averages ${state2.passMark ?? 50}% or more.
               </div>
             `}
           </article>
@@ -13915,18 +13940,38 @@ async function renderStudentCertificates() {
       </div>
 
       <div class="cards" style="grid-template-columns:repeat(auto-fit,minmax(280px,1fr))">
-        ${certificates.map((c) => `
+        <!-- Every card carried a green "VERIFIED CREDENTIAL" pill, on every certificate,
+             whatever stood behind it; and "Verify Authenticity" popped up the words
+             "cryptographically valid on university portal" without calling anything at all.
+             There is no cryptography here and there was no verification: the button asserted
+             what the reader wanted to hear. The pill now reflects the check against the
+             holder's work, and the button opens the real public verification page. -->
+        ${certificates.map((c) => {
+      const check = c.gradeCheck || {};
+      const pill = check.status === "confirmed" ? "green" : check.status === "differs" ? "red" : check.status === "unsupported" ? "amber" : "blue";
+      const label = check.status === "confirmed" ? "BORNE OUT BY THE WORK" : check.status === "differs" ? "DOES NOT MATCH THE WORK" : check.status === "unsupported" ? "NO GRADED WORK ON RECORD" : "NOT CHECKED";
+      const work = check.fromWork || {};
+      return `
           <article class="panel certificate-frame">
-            <span class="pill green">VERIFIED CREDENTIAL</span>
+            <span class="pill ${pill}">${label}</span>
             <h2 style="font:700 18px Manrope;margin:12px 0 6px">${esc2(c.courseName)}</h2>
-            <p style="color:var(--muted);font-size:12px;margin:0 0 12px">Awarded to <strong>${esc2(c.userName)}</strong></p>
+            <p style="color:var(--muted);font-size:12px;margin:0 0 12px">Awarded to <strong>${esc2(c.userName || c.studentName || "")}</strong></p>
+            <p style="font-size:13px;margin:0 0 4px">
+              ${check.status === "confirmed" ? "Result" : "Result as issued"}:
+              <strong>${esc2(c.grade || "\u2014")}</strong>
+            </p>
+            ${check.status === "confirmed" ? "" : `
+              <p style="font-size:12px;color:var(--muted);margin:0 0 12px;text-align:left">
+                ${Number.isFinite(work.pct) ? `The ${work.attempts} graded submission${work.attempts === 1 ? "" : "s"} on record come to
+                     <strong>${work.pct}%</strong>${work.grade ? " (" + esc2(work.grade) + ")" : ""}.` : "There is no graded work on this course for this student."}
+              </p>`}
             <div class="cert-id">CERT ID: ${esc2(c.certificateId)}</div>
             <div style="margin-top:16px;display:flex;justify-content:center;gap:8px">
               <button class="btn btn-sm btn-light print-cert-btn" data-id="${esc2(c.certificateId)}">\u{1F4C4} Download PDF</button>
-              <button class="btn btn-sm" onclick="toast('Certificate is cryptographically valid on university portal.')">Verify Authenticity</button>
+              <a class="btn btn-sm" href="/verify/${encodeURIComponent(c.certificateId || "")}" target="_blank" rel="noopener">Verify publicly</a>
             </div>
-          </article>
-        `).join("")}
+          </article>`;
+    }).join("")}
       </div>
     `;
     $("#claim-cert-btn").onclick = async () => {

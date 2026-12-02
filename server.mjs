@@ -53,6 +53,7 @@ import {
 } from './lib/admin-metrics.mjs';
 import { departmentReport, scoreSummary, PASS_MARK } from './lib/department-report.mjs';
 import { isActive, isDeactivated } from './lib/people.mjs';
+import { substantiateAll } from './lib/certificate-check.mjs';
 import { cohortFor, courseCompletion, deriveEnrolments } from './lib/enrolment.mjs';
 import { studentSnapshot } from './lib/student-progress.mjs';
 
@@ -7681,7 +7682,19 @@ const routes = {
     if (!user) return json(res, 401, { error: 'Please sign in.' });
     let list = dbStore.certificates;
     if (user.role === 'STUDENT') list = list.filter(c => c.userId === user.id);
-    return json(res, 200, { certificates: list });
+
+    // Each certificate's grade is restated against the holder's own submissions. Newly
+    // issued ones have been computed from the work for a while; the ones already on record
+    // were not, and every one of them disagrees with it -- two of them record a percentage
+    // for a student with no graded work at all. They are not rewritten: an issued
+    // certificate is a document somebody may be holding, and quietly changing what it says
+    // would be its own kind of dishonesty. It is restated instead, and the screen can lead
+    // with the ones that do not hold up.
+    const review = substantiateAll(dbStore, list);
+    return json(res, 200, {
+      certificates: review.checked.map(({ cert, check }) => ({ ...cert, gradeCheck: check })),
+      review: { counts: review.counts, allConfirmed: review.allConfirmed, text: review.text }
+    });
   },
 
   'POST /api/certificates/generate': async (req, res) => {
@@ -9977,65 +9990,14 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    const baseCerts = [
-      {
-        id: 'cert-py-01',
-        studentName: 'Arjun Sharma',
-        rollNumber: 'CS2026-042',
-        section: 'Section A',
-        courseName: 'Programming Fundamentals (Python)',
-        courseCode: 'CS101',
-        completionScorePct: 94.0,
-        eligible: true,
-        certificateId: 'CERT-CC-2026-PY042',
-        issuedAt: '2026-02-28T00:00:00Z',
-        status: 'ISSUED',
-        verifierUrl: 'https://codelab.campus.edu/verify/CERT-CC-2026-PY042'
-      },
-      {
-        id: 'cert-py-02',
-        studentName: 'Priya Patel',
-        rollNumber: 'CS2026-088',
-        section: 'Section A',
-        courseName: 'Programming Fundamentals (Python)',
-        courseCode: 'CS101',
-        completionScorePct: 88.5,
-        eligible: true,
-        certificateId: 'CERT-CC-2026-PY088',
-        issuedAt: '2026-03-01T00:00:00Z',
-        status: 'ISSUED',
-        verifierUrl: 'https://codelab.campus.edu/verify/CERT-CC-2026-PY088'
-      },
-      {
-        id: 'cert-py-03',
-        studentName: 'Kavya Nair',
-        rollNumber: 'AIT2026-019',
-        section: 'Section A',
-        courseName: 'Programming Fundamentals (Python)',
-        courseCode: 'CS101',
-        completionScorePct: 78.8,
-        eligible: true,
-        certificateId: 'CERT-CC-2026-PY019',
-        issuedAt: '2026-03-02T00:00:00Z',
-        status: 'ISSUED',
-        verifierUrl: 'https://codelab.campus.edu/verify/CERT-CC-2026-PY019'
-      },
-      {
-        id: 'cert-py-04',
-        studentName: 'Rohit Mehta',
-        rollNumber: 'CS2026-104',
-        section: 'Section B',
-        courseName: 'Programming Fundamentals (Python)',
-        courseCode: 'CS101',
-        completionScorePct: 60.5,
-        eligible: false,
-        certificateId: '',
-        issuedAt: null,
-        status: 'INELIGIBLE',
-        verifierUrl: ''
-      },
-      ...(dbStore.certificates || [])
-    ];
+    // Four certificates were written into this route -- Arjun Sharma CS2026-042 at 94%,
+    // CS2026-088 at 88.5%, AIT2026-019 at 96.5% and CS2026-104 at 44% -- and merged into the
+    // real ones before the list was returned. None of those four roll numbers belongs to a
+    // student on this system. They were certificates, with numbers and percentages and
+    // grades, for four people who do not exist, shown to teaching staff as their students
+    // record. Of everything this work has turned up, this is the one I would least want a
+    // registrar to find.
+    const baseCerts = [...(dbStore.certificates || [])];
     // Remove duplicates by rollNumber + courseName
     const seen = new Set();
     const certs = baseCerts.filter(c => {
@@ -10044,7 +10006,15 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       seen.add(key);
       return true;
     });
-    return json(res, 200, { certificates: certs });
+
+    // Each grade restated against the holder's own submissions, the same as the main
+    // certificate list. Without this the faculty screen was the one place a stored grade
+    // was still shown as fact.
+    const review = substantiateAll(dbStore, certs);
+    return json(res, 200, {
+      certificates: review.checked.map(({ cert, check }) => ({ ...cert, gradeCheck: check })),
+      review: { counts: review.counts, allConfirmed: review.allConfirmed, text: review.text }
+    });
   },
 
   // PAGE 15: Academic Calendar & Schedule with Conflict Detection
