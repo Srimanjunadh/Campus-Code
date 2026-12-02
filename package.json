@@ -11,7 +11,8 @@
     "test:security": "node --test --test-concurrency=1 scripts/test-security.mjs",
     "test:state": "node --test scripts/test-state-store.mjs",
     "build": "esbuild ./public/app.js --bundle --platform=browser --format=esm --target=es2022 --outfile=./public/app.bundle.js",
-    "test:collections": "node --test scripts/test-collections.mjs"
+    "test:collections": "node --test scripts/test-collections.mjs",
+    "test:counts": "node --test scripts/test-derived-counts.mjs"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

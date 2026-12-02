@@ -12,6 +12,7 @@ import bcrypt from 'bcryptjs';
 import { createStateStore } from './lib/state-store.mjs';
 import { createCollectionStore } from './lib/collection-store.mjs';
 import { COLLECTIONS } from './lib/collections.mjs';
+import { recount } from './lib/derived-counts.mjs';
 
 const { Pool } = pg;
 const connectionString = process.env.DATABASE_URL;
@@ -7587,7 +7588,7 @@ const server = http.createServer(async (req, res) => {
       }
       req.params = routeParams || {};
       const result = await routeHandler(req, res, { params: routeParams || {}, query: parsedUrl.searchParams });
-      if (req.method !== 'GET') { stateStore.scheduleSave(); scheduleCollectionSync(); }
+      if (req.method !== 'GET') { recount(dbStore); stateStore.scheduleSave(); scheduleCollectionSync(); }
       return result;
     }
 
@@ -7625,12 +7626,18 @@ const collectionStores = COLLECTIONS.map(spec => createCollectionStore(pool, dbS
 const collectionStatus = [];
 for (const cs of collectionStores) collectionStatus.push([cs, await cs.init()]);
 
+// The counts the dashboards show are worked out from the records, not trusted as stored.
+const counted = recount(dbStore);
+
 let collectionSyncTimer = null;
 function scheduleCollectionSync() {
   if (!collectionStores.some(cs => cs.ready)) return;
   clearTimeout(collectionSyncTimer);
   collectionSyncTimer = setTimeout(() => Promise.all(collectionStores.map(cs => cs.sync())), 1000);
 }
+
+// Corrections found at boot are saved straight away rather than waiting for a write.
+if (counted.changed) { stateStore.scheduleSave(); scheduleCollectionSync(); }
 
 setInterval(() => { stateStore.scheduleSave(); scheduleCollectionSync(); }, 60_000).unref();
 for (const signal of ['SIGINT', 'SIGTERM']) {
@@ -7649,4 +7656,5 @@ server.listen(PORT, HOST, () => {
     const what = state === 'loaded' ? 'loaded from the table' : state === 'seeded' ? 'written into the new table' : 'in the app_state document only';
     console.log(`🗄️  ${cs.table}: ${state ? (dbStore[cs.key] || []).length + ' ' + what : what}`);
   }
+  console.log(`📐 Counts: derived from ${counted.students} students and ${counted.faculty} faculty${counted.changed ? `, correcting ${counted.changed} stored figures` : ''}`);
 });
