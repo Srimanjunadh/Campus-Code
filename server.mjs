@@ -52,6 +52,7 @@ import {
   participation, responseTimes, uptimeSince
 } from './lib/admin-metrics.mjs';
 import { departmentReport } from './lib/department-report.mjs';
+import { studentSnapshot } from './lib/student-progress.mjs';
 
 // When this process came up, and how long its recent requests took. Both are needed because
 // the overview used to report "99.9% uptime" and "245 ms" without measuring either. A single
@@ -8305,6 +8306,58 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     };
     dbStore.classes.push(newClass);
     return json(res, 201, { class: newClass });
+  },
+
+  // What the student dashboard is allowed to say about a student.
+  //
+  // The dashboard used to tell every student they were roll number 23BCSE104 in section
+  // CSE-A with a cumulative GPA of 9.18, ranked 3rd of 126, having solved 48 of 60 problems
+  // at a 96.8% test case pass rate on a seven day streak. Every one of those was written
+  // into public/app.js. A student could read their rank, believe it, and tell their family.
+  //
+  // lib/student-progress.mjs computes what the records support and returns nothing for what
+  // they do not. There is deliberately no grade average and no class rank in it.
+  'GET /api/student/snapshot': async (req, res, { query } = {}) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const asked = query?.get('studentId');
+    const student = asked ? dbStore.users.find(u => u.id === asked) : user;
+    if (!student) return json(res, 404, { error: 'That student could not be found.' });
+    if (!mayActForStudent(user, student)) return json(res, 403, { error: 'Not your student.' });
+
+    const submissions = (dbStore.submissions || []).filter(sub => sub.userId === student.id);
+
+    // The questions a student has actually been set: those on the courses in their
+    // department. Not a round number, and not every question in the system.
+    const theirCourses = new Set((dbStore.courses || [])
+      .filter(c => (c.departmentId ?? c.department_id) === (student.departmentId ?? student.department_id))
+      .map(c => c.id));
+    const availableQuestionIds = (dbStore.questions || [])
+      .filter(q => theirCourses.has(q.courseId))
+      .map(q => q.id);
+
+    const labs = (dbStore.labs || []).filter(l =>
+      (l.departmentId ?? l.department_id) === (student.departmentId ?? student.department_id));
+
+    const assessmentCourse = new Map((dbStore.assessments || []).map(a => [a.id, a.courseId]));
+    const questionCourse = new Map((dbStore.questions || []).map(q => [q.id, q.courseId]));
+    const courseOfSubmission = sub =>
+      assessmentCourse.get(sub.assessmentId) ?? questionCourse.get(sub.questionId) ?? null;
+
+    const department = (dbStore.departments || []).find(d => d.id === (student.departmentId ?? student.department_id));
+    const tenant = (dbStore.tenants || []).find(t => t.id === (student.tenantId ?? student.tenant_id));
+
+    return json(res, 200, {
+      snapshot: studentSnapshot({
+        student: {
+          ...student,
+          departmentName: department?.name || null,
+          tenantName: tenant?.name || null
+        },
+        submissions, labs, availableQuestionIds, courseOfSubmission
+      })
+    });
   },
 
   // This returned a literal. Every head of department, in every department, at every college,

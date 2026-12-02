@@ -11190,13 +11190,17 @@ function openGradeSubmissionModal(subId, subs) {
 }
 async function renderStudentOverview() {
   try {
-    const [coursesRes, asmsRes, subsRes, labsRes] = await Promise.all([
+    const [coursesRes, asmsRes, subsRes, labsRes, snapRes, certsRes] = await Promise.all([
       request2("/api/courses"),
       request2("/api/assessments"),
       request2("/api/submissions"),
-      request2("/api/student/labs").catch(() => ({ labs: [] }))
+      request2("/api/student/labs").catch(() => ({ labs: [] })),
+      request2("/api/student/snapshot"),
+      request2("/api/certificates").catch(() => ({ certificates: [] }))
     ]);
-    const studentName = state2.user?.name || "Arjun Sharma";
+    const certificates = certsRes.certificates || [];
+    const snap = snapRes.snapshot;
+    const studentName = snap.who.name || state2.user?.name || "there";
     const labs = labsRes.labs || [];
     const assessments = asmsRes.assessments || [];
     const submissions = subsRes.submissions || [];
@@ -11205,14 +11209,14 @@ async function renderStudentOverview() {
       <section class="student-hero-banner">
         <div class="student-hero-left">
           <div class="student-hero-badges">
-            <span class="student-hero-badge">\u{1F393} B.Tech CSE \xB7 Year 3 \xB7 Sem V</span>
-            <span class="student-hero-badge" style="color:#fde047;border-color:rgba(253,224,71,0.3)">\u2726 Roll No: 23BCSE104</span>
-            <span class="student-hero-badge" style="color:#6ee7b7">\u2713 Section CSE-A</span>
-            <span class="student-hero-badge" style="color:#93c5fd">\u2756 Department of Computer Science</span>
+            ${snap.who.rollNumber ? `<span class="student-hero-badge">\u2726 Roll no. ${esc2(snap.who.rollNumber)}</span>` : ""}
+            ${snap.who.section ? `<span class="student-hero-badge" style="color:#6ee7b7">\u2713 ${esc2(snap.who.section)}</span>` : ""}
+            ${snap.who.departmentName ? `<span class="student-hero-badge" style="color:#93c5fd">\u2756 ${esc2(snap.who.departmentName)}</span>` : ""}
+            ${snap.who.tenantName ? `<span class="student-hero-badge">\u{1F393} ${esc2(snap.who.tenantName)}</span>` : ""}
           </div>
           <h1 class="student-hero-title">Welcome back, ${esc2(studentName.split(" ")[0])} \u{1F44B}</h1>
           <p class="student-hero-sub">
-            Your university coding workspace is synchronized. Access active university laboratories, practice with Siri-style AI hints, and execute live proctored coding assessments in one full-page IDE.
+            Your labs, practice problems and assessments in one place, with AI hints while you practise and a full editor when you sit an assessment.
           </p>
           <div class="student-hero-actions">
             <button class="btn btn-accent" id="hero-open-full-compiler">
@@ -11229,72 +11233,61 @@ async function renderStudentOverview() {
 
         <div class="student-hero-right">
           <div class="student-academic-card">
-            <span class="cgpa-label">Cumulative GPA</span>
-            <span class="cgpa-val">9.18</span>
-            <span class="standing-label">Class Rank: Top 4% (3rd / 126)</span>
-            <div style="font-size:10.5px;color:#a7f3d0;margin-top:4px;display:flex;align-items:center;gap:4px">
-              <span>\u25CF</span> Academic Term: Active
-            </div>
+            <span class="cgpa-label">Problems solved</span>
+            <span class="cgpa-val">${snap.problems.solved}${snap.problems.available ? '<span style="font-size:14px;opacity:.7"> / ' + snap.problems.available + "</span>" : ""}</span>
+            <span class="standing-label">${esc2(snap.problems.text)}</span>
+            <div style="font-size:10.5px;color:#a7f3d0;margin-top:4px">${esc2(snap.streak.text)}</div>
           </div>
         </div>
       </section>
 
-      <!-- 4 ENTERPRISE STAT CARDS WITH REAL METRICS & SPARKLINE -->
+      <!-- Four figures, each counted from this student's own submissions. -->
       <section class="cards">
         <article class="stat">
           <div class="stat-head">
             <span class="stat-icon">\u{1F52C}</span>
-            <span>Laboratory Completion</span>
+            <span>Labs with work submitted</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">83%</div>
-            <span class="trend-pill">\u2191 +14% this month</span>
+            <div class="stat-number">${snap.labs.hasData ? snap.labs.started + ' <span style="font-size:14px;color:var(--muted)">/ ' + snap.labs.total + "</span>" : "\u2014"}</div>
           </div>
-          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
-            <path d="M0 24 C 30 18, 60 26, 90 14 C 120 6, 140 12, 160 4" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
-          </svg>
+          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">${esc2(snap.labs.text)}</p>
         </article>
 
         <article class="stat">
           <div class="stat-head">
             <span class="stat-icon gold">\u{1F4BB}</span>
-            <span>Problems Solved</span>
+            <span>Problems solved</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">48 <span style="font-size:14px;color:var(--muted)">/ 60</span></div>
-            <span class="trend-pill">Python \xB7 C \xB7 Java</span>
+            <div class="stat-number">${snap.problems.solved}${snap.problems.available ? ` <span style="font-size:14px;color:var(--muted)">/ ${snap.problems.available}</span>` : ""}</div>
           </div>
-          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
-            <path d="M0 20 C 35 25, 70 12, 105 16 C 130 8, 145 10, 160 5" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/>
-          </svg>
+          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">
+            ${esc2(snap.problems.text)}${snap.problems.attempted > snap.problems.solved ? esc2(`. ${snap.problems.attempted} attempted in all.`) : ""}
+          </p>
         </article>
 
         <article class="stat">
           <div class="stat-head">
             <span class="stat-icon">\u{1F3AF}</span>
-            <span>Test Case Pass Rate</span>
+            <span>Test case pass rate</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">96.8%</div>
-            <span class="trend-pill">\u2191 3.2% vs avg</span>
+            <div class="stat-number">${snap.testCases.hasData ? snap.testCases.pct + "%" : "\u2014"}</div>
           </div>
-          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
-            <path d="M0 22 C 30 20, 60 14, 90 8 C 120 12, 140 4, 160 2" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
-          </svg>
+          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">${esc2(snap.testCases.text)}</p>
         </article>
 
         <article class="stat">
           <div class="stat-head">
             <span class="stat-icon gold">\u{1F525}</span>
-            <span>Active Coding Streak</span>
+            <span>Coding streak</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">7 Days</div>
-            <span class="trend-pill" style="color:#f59e0b;background:#fef3c7">Daily Goal Met</span>
+            <div class="stat-number">${snap.streak.days || "\u2014"}</div>
+            ${snap.streak.days >= 3 ? '<span class="trend-pill" style="color:#f59e0b;background:#fef3c7">Keep going</span>' : ""}
           </div>
-          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
-            <path d="M0 26 C 25 15, 65 24, 95 10 C 125 14, 145 6, 160 2" stroke="#f59e0b" stroke-width="2.5" stroke-linecap="round"/>
-          </svg>
+          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">${esc2(snap.streak.text)}</p>
         </article>
       </section>
 
@@ -11319,15 +11312,21 @@ async function renderStudentOverview() {
                 <h3 style="font:700 16px 'Manrope',sans-serif;margin:0 0 6px;color:var(--ink)">${esc2(l.name)}</h3>
                 <p style="font-size:12.5px;color:var(--muted);margin:0 0 14px;line-height:1.45">${esc2(l.description || "Hands-on practical laboratory programming.")}</p>
                 <div class="lab-incharge" style="margin-bottom:14px">
-                  <span>\u{1F468}\u200D\u{1F3EB}</span> Faculty Incharge: <strong>${esc2(l.facultyIncharge || "Prof. Faculty")}</strong>
+                  <span>\u{1F468}\u200D\u{1F3EB}</span> ${l.facultyIncharge || l.facultyName ? `Lab in charge: <strong>${esc2(l.facultyIncharge || l.facultyName)}</strong>` : '<span style="color:var(--muted)">No lecturer assigned yet</span>'}
                 </div>
               </div>
               <div>
-                <div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:700;margin-bottom:6px">
-                  <span>Lab Experiments Completed</span>
-                  <span style="color:var(--teal-primary)">${l.completedExperiments || 5} / ${l.totalExperiments || 6} Experiments</span>
-                </div>
-                <div class="progress" style="height:6px;margin-bottom:14px"><i style="width:${Math.round((l.completedExperiments || 5) / (l.totalExperiments || 6) * 100)}%"></i></div>
+                ${Number.isFinite(l.completedExperiments) && Number.isFinite(l.totalExperiments) && l.totalExperiments > 0 ? `
+                  <div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:700;margin-bottom:6px">
+                    <span>Experiments completed</span>
+                    <span style="color:var(--teal-primary)">${l.completedExperiments} / ${l.totalExperiments}</span>
+                  </div>
+                  <div class="progress" style="height:6px;margin-bottom:14px"><i style="width:${Math.round(l.completedExperiments / l.totalExperiments * 100)}%"></i></div>
+                ` : `
+                  <div style="font-size:11.5px;color:var(--muted);margin-bottom:14px">
+                    ${Number.isFinite(l.experimentsCount) ? esc2(l.experimentsCount + " experiment" + (l.experimentsCount === 1 ? "" : "s") + " in this lab. Nothing records which you have finished yet.") : "Progress through this lab is not recorded yet."}
+                  </div>
+                `}
                 <div style="display:flex;gap:8px">
                   <button class="btn btn-sm btn-light open-lab-ide-btn" data-lab="${esc2(l.id)}" style="flex:1">Open in IDE</button>
                   <button class="btn btn-sm open-lab-detail-btn" data-lab="${esc2(l.id)}" style="flex:1">View Experiments</button>
@@ -11392,64 +11391,78 @@ async function renderStudentOverview() {
         </div>
 
         <div>
-          <!-- WEEKLY CODING ACTIVITY CHART -->
+          <!-- Submissions over the last seven days, counted. The chart here was seven pairs of
+               numbers written into the source -- 55/40, 82/60, 95/70 and so on -- and it showed
+               the same busy week to every student, including one who had never submitted
+               anything. There is no record of hours spent in the editor at all, so that series
+               is gone rather than estimated. -->
           <article class="panel">
             <div class="panel-head">
-              <div class="panel-title">Weekly Coding Activity</div>
-              <span class="pill green" style="font-size:11px;font-weight:600">This Week</span>
+              <div class="panel-title">Your last seven days</div>
             </div>
-            <div class="chart">
-              ${[
-      { day: "Mon", ide: 55, tests: 40 },
-      { day: "Tue", ide: 82, tests: 60 },
-      { day: "Wed", ide: 64, tests: 48 },
-      { day: "Thu", ide: 95, tests: 70 },
-      { day: "Fri", ide: 78, tests: 58 },
-      { day: "Sat", ide: 92, tests: 68 },
-      { day: "Sun", ide: 60, tests: 44 }
-    ].map((d) => `
-                <div class="bar-group" title="${d.day}: ${Math.round(d.ide / 10)} hrs IDE, ${d.tests} test runs">
-                  <i class="bar" style="height:${Math.round(d.tests * 0.85)}%;background:#93c5fd"></i>
-                  <i class="bar dark" style="height:${Math.round(d.ide * 0.85)}%;background:#155EEF"></i>
-                  <span class="bar-label">${d.day}</span>
+            ${(() => {
+      const days = [];
+      for (let i = 6; i >= 0; i--) {
+        const d = new Date(Date.now() - i * 864e5);
+        const key = d.toISOString().slice(0, 10);
+        days.push({
+          key,
+          label: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.getDay()],
+          count: submissions.filter((sub) => (sub.submittedAt || "").slice(0, 10) === key).length
+        });
+      }
+      const max = Math.max(...days.map((d) => d.count));
+      if (!max) {
+        return `<div class="empty" style="margin:0">
+                  You have not submitted anything in the last seven days.
+                  ${snap.streak.lastActive ? esc2("Your last submission was on " + snap.streak.lastActive + ".") : ""}
+                </div>`;
+      }
+      return `
+                <div class="chart">
+                  ${days.map((d) => `
+                    <div class="bar-group" title="${esc2(d.label)}: ${d.count} submission${d.count === 1 ? "" : "s"}">
+                      <i class="bar dark" style="height:${Math.round(d.count / max * 85)}%;background:#155EEF"></i>
+                      <span class="bar-label">${esc2(d.label)}</span>
+                    </div>
+                  `).join("")}
                 </div>
-              `).join("")}
-            </div>
-            <div class="chart-legend">
-              <span><i class="legend-dot" style="background:#155EEF"></i> Active IDE Coding (hrs)</span>
-              <span><i class="legend-dot" style="background:#93c5fd"></i> Automated Test Runs</span>
-            </div>
+                <div class="chart-legend">
+                  <span><i class="legend-dot" style="background:#155EEF"></i> Submissions</span>
+                </div>`;
+    })()}
           </article>
 
-          <!-- ACCREDITED CREDENTIALS CARD -->
+          <!-- The student's own certificates. This panel used to list two fixed entries:
+               "Programming Fundamentals (Python) - Verified - ID: CERT-CC-2026-PY042 - Grade:
+               Distinction (94%)" and "Data Structures & Algorithms - Module Completion: 88% -
+               Projected Grade: A+", shown to every student whether or not they had passed
+               anything. Its Download button then minted a certificate carrying that grade. -->
           <article class="panel">
             <div class="panel-head">
-              <div class="panel-title">Accredited Credentials</div>
-              <button class="view-all-btn" id="goto-student-certs">View All \u2192</button>
+              <div class="panel-title">Your certificates</div>
+              <button class="view-all-btn" id="goto-student-certs">View all \u2192</button>
             </div>
-            <div style="display:flex;flex-direction:column;gap:10px">
-              <div style="padding:12px 14px;background:#f8fafc;border-radius:10px;border:1px solid #e2e8f0;display:flex;justify-content:space-between;align-items:center">
-                <div style="min-width:0;flex:1;margin-right:12px">
-                  <div style="display:flex;align-items:center;gap:6px">
-                    <strong style="font-size:13px;color:var(--ink)">Programming Fundamentals (Python)</strong>
-                    <span class="pill green" style="font-size:10px;padding:2px 6px">Verified</span>
+            ${certificates.length ? `
+              <div style="display:flex;flex-direction:column;gap:10px">
+                ${certificates.slice(0, 3).map((c) => `
+                  <div style="padding:12px 14px;background:#f8fafc;border-radius:10px;border:1px solid #e2e8f0">
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                      <strong style="font-size:13px;color:var(--ink)">${esc2(c.courseName || c.courseTitle || "Course")}</strong>
+                      <span class="pill green" style="font-size:10px;padding:2px 6px">Issued</span>
+                    </div>
+                    <div style="font-size:11.5px;color:var(--muted);margin-top:2px">
+                      ${esc2(c.certificateNumber || c.certificateId || "")}${c.grade ? esc2(" \xB7 " + c.grade) : ""}
+                    </div>
                   </div>
-                  <div style="font-size:11.5px;color:var(--muted);margin-top:2px">ID: CERT-CC-2026-PY042 \xB7 Grade: Distinction (94%)</div>
-                </div>
-                <button class="btn btn-sm btn-light" id="quick-download-cert" style="white-space:nowrap;font-size:11.5px;padding:5px 10px">\u{1F4C4} Download</button>
+                `).join("")}
               </div>
-
-              <div style="padding:12px 14px;background:#f8fafc;border-radius:10px;border:1px solid #e2e8f0;display:flex;justify-content:space-between;align-items:center">
-                <div style="min-width:0;flex:1;margin-right:12px">
-                  <div style="display:flex;align-items:center;gap:6px">
-                    <strong style="font-size:13px;color:var(--ink)">Data Structures & Algorithms</strong>
-                    <span class="pill blue" style="font-size:10px;padding:2px 6px">In Progress</span>
-                  </div>
-                  <div style="font-size:11.5px;color:var(--muted);margin-top:2px">Module Completion: 88% \xB7 Projected Grade: A+</div>
-                </div>
-                <button class="view-all-btn" id="quick-track-cert" style="white-space:nowrap;font-size:11.5px;padding:5px 10px">Track \u2192</button>
+            ` : `
+              <div class="empty" style="margin:0">
+                You have no certificates yet. One is issued for a course once your graded work on
+                it averages ${50}% or more.
               </div>
-            </div>
+            `}
           </article>
         </div>
       </div>
@@ -11498,18 +11511,6 @@ async function renderStudentOverview() {
         if (a) startAssessmentFlow(a);
       };
     });
-    const certBtn = $("#quick-download-cert");
-    if (certBtn) {
-      certBtn.onclick = () => {
-        downloadOfficialCertificate({
-          userName: state2.user?.name || "Arjun Sharma",
-          courseName: "Programming Fundamentals (Python)",
-          grade: "Distinction (94%)",
-          certificateId: "CERT-CC-2026-PY042",
-          issuedAt: "2026-02-28T00:00:00Z"
-        });
-      };
-    }
   } catch (err) {
     toast2(err.message, "error");
   }
