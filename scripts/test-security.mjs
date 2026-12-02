@@ -221,3 +221,64 @@ test('a certificate reflects the work done, not a fixed distinction', async () =
   const madeUp = await call(base, '/api/certificates/generate', { method: 'POST', token, body: { courseId: 'crs-nope' } });
   assert.equal(madeUp.status, 404);
 });
+
+// The integrations screen masked each key and then sent the object it came from alongside
+// the mask, so the real Groq key, the real compiler key and the whole DATABASE_URL -- with
+// its password -- all reached the browser next to their own asterisks. Nothing in this suite
+// caught it, because every test here asked whether a request was allowed and none asked what
+// came back in the body. These do.
+const SECRETS = {
+  GROQ_API_KEY: 'gsk_sentinel_groq_must_never_be_served_0001',
+  ONECOMPILER_API_KEY: 'oc_sentinel_compiler_must_never_be_served_0002',
+  DATABASE_URL: 'postgresql://sentinel_user:sentinel_password_0003@sentinel.host.example:5432/sentineldb'
+};
+
+test('the integrations screen is never sent a secret, only a mask of one', async () => {
+  // DATABASE_URL is set here on purpose: this is the one test that wants a connection string
+  // present, to prove it does not come back out. The pool will fail to reach that host, which
+  // is fine -- the route reports STANDALONE_FALLBACK and still must not leak the string.
+  const base = await startServer(3204, { ...DEMO, ...SECRETS });
+  const token = (await login(base, 'smn@gmail.com', '1122')).data.token;
+  assert.ok(token, 'super admin signed in');
+
+  const { status, data } = await call(base, '/api/integrations/config', { token });
+  assert.equal(status, 200);
+
+  const body = JSON.stringify(data);
+  for (const [name, secret] of Object.entries(SECRETS)) {
+    assert.ok(!body.includes(secret), `${name} must not appear in the response`);
+  }
+  // The password alone, in case a URL is ever taken apart and partly re-serialised.
+  assert.ok(!body.includes('sentinel_password_0003'), 'the database password must not appear');
+  // And no field named like a secret, however it is filled.
+  assert.ok(!('apiKey' in data.groq), 'no apiKey field on groq');
+  assert.ok(!('apiKey' in data.compiler), 'no apiKey field on compiler');
+  assert.ok(!('url' in data.database), 'no url field on database');
+
+  // What it may show: enough of the key to recognise, and the host without credentials.
+  assert.match(data.groq.apiKeyMasked, /^gsk_•{8}0001$/, 'four either side, the rest hidden');
+  assert.equal(data.groq.configured, true);
+  assert.equal(data.database.target, 'sentinel.host.example:5432/sentineldb');
+});
+
+test('integrations status and usage are measured, not asserted', async () => {
+  // Without a key, the status said ACTIVE and the screen drew it in green. The quota gauge
+  // read 1,420,800 of 5,000,000 tokens -- 28% -- off a figure that was typed into the seed
+  // data once and never counted.
+  const base = await startServer(3205, { ...DEMO, GROQ_API_KEY: '', ONECOMPILER_API_KEY: '' });
+  const token = (await login(base, 'smn@gmail.com', '1122')).data.token;
+
+  const { data } = await call(base, '/api/integrations/config', { token });
+  assert.equal(data.groq.status, 'NOT_CONFIGURED', 'a service with no key is not ACTIVE');
+  assert.equal(data.groq.configured, false);
+  assert.equal(data.groq.apiKeyMasked, '', 'nothing to mask');
+  assert.equal(data.compiler.status, 'NOT_CONFIGURED');
+
+  assert.equal(data.groq.usedTokensThisMonth, null,
+    'nothing has recorded a token count, so the answer is "not measured", not a number');
+
+  // No connection string, so there is no host to name -- and it must not fall back to the
+  // Supabase address that used to be hard-coded into the masked URL.
+  assert.equal(data.database.target, null);
+  assert.equal(data.database.status, 'STANDALONE_FALLBACK');
+});

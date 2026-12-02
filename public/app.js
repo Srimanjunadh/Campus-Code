@@ -3637,7 +3637,9 @@ async function renderSuperAdminIntegrations() {
         <article class="panel">
           <div class="panel-head">
             <h3 class="panel-title">🤖 &nbsp;Groq Cloud LLM Configuration</h3>
-            <span class="pill green">${esc(groq.status)}</span>
+            <!-- The pill was class="pill green" whatever the status said, so a service with
+                 no key at all showed NOT_CONFIGURED in the green of a healthy one. -->
+            <span class="pill ${groq.status === 'CONFIGURED' ? 'green' : 'orange'}">${esc(groq.status)}</span>
           </div>
           <div class="form-group">
             <label>API Key (Encrypted at Rest)</label>
