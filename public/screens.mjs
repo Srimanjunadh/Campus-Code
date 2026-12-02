@@ -5,9 +5,14 @@
 // and these are seven unrelated screens. Everything shared — request, state, esc, toast —
 // comes off window, which is how the inline handlers in app.js already work.
 
+// esc, and the other pure helpers, are imported rather than taken off window: they are the
+// same functions app.js uses, they are covered by scripts/test-view-helpers.mjs, and reaching
+// through window meant this module could not be loaded outside a browser to be tested at all.
+import { esc, figure, ratioPct, plural, formatTimeAgo } from './view-helpers.mjs';
+export { esc, figure, ratioPct, plural, formatTimeAgo };
+
 const w = () => (typeof window !== 'undefined' ? window : {});
 const request = (...a) => w().request(...a);
-const esc = v => w().esc(v);
 const toast = (...a) => w().toast(...a);
 const page = html => { w().$('#page').innerHTML = html; };
 const state = () => w().state;

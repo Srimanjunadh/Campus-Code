@@ -9,6 +9,15 @@ import {
   renderFacultyLiveLab, labObservationBanner
 } from './screens.mjs';
 
+// The pure part of the rendering layer, moved out so it can be tested. This file had one
+// test for fourteen thousand lines, and every defect found in the last two rounds was in it.
+// See public/view-helpers.mjs and scripts/test-view-helpers.mjs.
+import {
+  esc, roleLabel, normaliseUser, formatTimeAgo, gradeBand, PASS_MARK, SEGMENT_COLOURS,
+  scoreCell, passCell, trendPill, trendLine, donutMarkup, activityChartMarkup,
+  figure, ratioPct, plural
+} from './view-helpers.mjs';
+
 const state = {
   user: null,
   authToken: localStorage.getItem('auth_token'),
@@ -64,8 +73,6 @@ window.state = state;
 
 const $ = s => document.querySelector(s);
 const $$ = s => document.querySelectorAll(s);
-const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const roleLabel = r => ({ SUPER_ADMIN: 'Super Admin', HOD: 'Department Head (HoD)', FACULTY: 'Faculty', STUDENT: 'Student' })[r] || r;
 
 // A trend is only ever drawn as an arrow and a percentage when it was divided out of two
 // real counts. lib/trends.mjs decides that; this just refuses to dress up anything else.
@@ -76,138 +83,24 @@ const roleLabel = r => ({ SUPER_ADMIN: 'Super Admin', HOD: 'Department Head (HoD
 // Colours for a donut or a legend, in a fixed order so the same status keeps the same colour
 // between reloads. Deliberately a list rather than a hash of the label: a colour that jumps
 // around makes two readings of the same screen look like different data.
-const SEGMENT_COLOURS = ['#0f3e37', '#dfb76c', '#148376', '#cad8d4', '#6ee7b7', '#9a6b4f', '#8ba09d'];
 
 // Draws a series the server measured. Returns a note instead of a chart when there is nothing
 // in the window, because the thing this replaced was a fixed upward curve that looked like a
 // measurement on an empty database.
-function activityChartMarkup(chart) {
-  const series = chart && chart.series;
-  const path = chart && chart.path;
-
-  if (!series || !series.hasData || !path) {
-    const undated = series && series.undated
-      ? ` ${series.undated} record${series.undated === 1 ? '' : 's'} carry no date at all.`
-      : '';
-    const outside = series && series.outside
-      ? ` ${series.outside} fall outside this window.`
-      : '';
-    return `<div class="empty" style="margin:0">
-      Nothing was submitted in the last ${series ? series.days : 30} days, so there is no activity to chart.${esc(outside)}${esc(undated)}
-    </div>`;
-  }
-
-  const labelEvery = Math.max(1, Math.round(path.coords.length / 6));
-  const labels = path.coords.filter((_, i) => i % labelEvery === 0 || i === path.coords.length - 1);
-
-  return `
-    <div style="position:relative;width:100%;height:190px">
-      <svg viewBox="0 0 ${path.width} ${path.height}" preserveAspectRatio="none" style="width:100%;height:100%">
-        <defs>
-          <linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="#148376" stop-opacity="0.32"/>
-            <stop offset="100%" stop-color="#148376" stop-opacity="0.0"/>
-          </linearGradient>
-        </defs>
-        ${[0.25, 0.5, 0.75].map(f => `<line x1="0" y1="${(path.height * f).toFixed(1)}" x2="${path.width}" y2="${(path.height * f).toFixed(1)}" stroke="#f0f4f3" stroke-width="1"/>`).join('')}
-        <path d="${path.area}" fill="url(#areaGrad)"/>
-        <path d="${path.line}" fill="none" stroke="#0d6b61" stroke-width="2.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
-      </svg>
-    </div>
-    <div style="display:flex;justify-content:space-between;font-size:11px;color:#8ba09d;margin-top:8px">
-      ${labels.map(c => `<span>${esc(c.label)}</span>`).join('')}
-    </div>
-    <p style="font-size:12px;color:var(--muted);margin:10px 0 0">
-      ${series.total} submission${series.total === 1 ? '' : 's'} over ${series.days} days.
-      Busiest day: ${esc(series.peak.label)}, with ${series.peak.count}.
-      ${series.undated ? esc(`${series.undated} submissions carry no date and are not counted here.`) : ''}
-    </p>`;
-}
-
 // A donut whose arcs the server worked out from the counts. Shows a note when there is
 // nothing to divide, rather than an empty ring that reads as a measurement of zero.
-function donutMarkup(outcomes) {
-  if (!outcomes || !outcomes.hasData || !outcomes.arcs || !outcomes.arcs.length) {
-    return `<div class="empty" style="margin:0">No submissions yet, so there are no outcomes to break down.</div>`;
-  }
-
-  return `
-    <div class="donut-wrap">
-      <div style="width:140px;height:140px;position:relative;flex:0 0 auto">
-        <svg viewBox="0 0 100 100" style="width:100%;height:100%;transform:rotate(-90deg)">
-          <circle cx="50" cy="50" r="38" fill="none" stroke="#eef4f2" stroke-width="12"/>
-          ${outcomes.arcs.map((a, i) => `<circle cx="50" cy="50" r="38" fill="none" stroke="${SEGMENT_COLOURS[i % SEGMENT_COLOURS.length]}" stroke-width="12" stroke-dasharray="${a.dash}" stroke-dashoffset="${a.offset}"/>`).join('')}
-        </svg>
-        <div class="donut-center-text">
-          <strong>${outcomes.total.toLocaleString()}</strong>
-          <small>Total</small>
-        </div>
-      </div>
-      <div class="donut-legend">
-        ${outcomes.arcs.map((a, i) => `
-          <div class="legend-item">
-            <span class="legend-label"><i class="legend-dot" style="background:${SEGMENT_COLOURS[i % SEGMENT_COLOURS.length]}"></i> ${esc(a.label)}</span>
-            <span class="legend-val">${a.count} &middot; ${a.pct}%</span>
-          </div>
-        `).join('')}
-      </div>
-    </div>`;
-}
-
 // A score summary rendered as a table cell. Shows an em dash and a reason where nothing was
 // graded, so a column of figures never contains a number nobody measured.
-function scoreCell(score, { pill = false } = {}) {
-  if (!score || !score.hasData) return '<span style="color:var(--muted)">\u2014</span>';
-  const value = score.averagePct + '%';
-  return pill ? `<span class="pill ${score.averagePct >= (score.passMark || 50) ? 'green' : 'orange'}">${value}</span>` : `<strong>${value}</strong>`;
-}
-
-function passCell(score) {
-  if (!score || !score.hasData) return '<span style="color:var(--muted)">\u2014</span>';
-  return `<span class="pill ${score.passRatePct >= 50 ? 'green' : 'orange'}">${score.passRatePct}%</span>`;
-}
-
 // The grade bands, matching lib/grading-scale.mjs. The certificate screen had its own,
 // invented scale -- a distinction at 85, a pass at 70, and "Ineligible (< 70%)" against a
 // pass mark that is actually 50 -- so a student at 72% was shown as a pass on one screen and
 // a Second class on another, and one at 55% was called ineligible for a certificate the
 // server would have issued.
-const PASS_MARK = 50;
-const GRADE_BANDS = [[90, 'Distinction'], [75, 'First class'], [60, 'Second class'], [PASS_MARK, 'Pass']];
-
-function gradeBand(pct) {
-  if (!Number.isFinite(pct) || pct < PASS_MARK) return null;
-  return (GRADE_BANDS.find(([floor]) => pct >= floor) || [0, null])[1];
-}
-
-function trendPill(trend) {
-  if (!trend) return '';
-  if (trend.comparable && typeof trend.pct === 'number') {
-    const up = trend.pct > 0, down = trend.pct < 0;
-    return `<span class="trend-pill" title="${esc(trend.explain)}" style="${
-      down ? 'background:#fef2f2;color:#b91c1c' : up ? '' : 'background:#f1f5f9;color:#475569'}">${
-      up ? '↑ ' : down ? '↓ ' : ''}${esc(trend.text)}</span>`;
-  }
-  return `<span class="trend-pill" title="${esc(trend.explain || '')}"
-    style="background:#f1f5f9;color:#475569;font-weight:600">${esc(trend.text)}</span>`;
-}
 
 // The sparklines here were fixed SVG paths — the same rising curve on every card whatever
 // the data did. A line nobody measured is worse than no line, so there is a sentence instead.
-function trendLine(trend) {
-  if (!trend || !trend.explain) return '';
-  return `<div style="font-size:11px;color:var(--muted);margin-top:8px;line-height:1.45">${esc(trend.explain)}</div>`;
-}
-
-
 // Whatever the server called it, a person has one name in this app. The sign-in response
 // says `name` and /api/auth/me says `fullName`, so a page refresh used to lose it.
-function normaliseUser(user) {
-  if (!user) return user;
-  return { ...user, name: user.name || user.fullName || user.full_name || user.email || 'Account' };
-}
-
-
 // A temporary password worth the name. No l/1/O/0, because somebody has to read this one out
 // or write it down. Drawn from the browser's own randomness, never from Math.random.
 function generateTempPassword(length = 14) {
@@ -1351,15 +1244,6 @@ async function renderSuperAdminOverview() {
   } catch (err) {
     $('#page').innerHTML = `<div class="error">${esc(err.message)}</div>`;
   }
-}
-
-function formatTimeAgo(iso) {
-  if (!iso) return 'Just now';
-  const diffSec = Math.max(1, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
-  if (diffSec < 60) return `${diffSec}s ago`;
-  if (diffSec < 3600) return `${Math.round(diffSec / 60)} mins ago`;
-  if (diffSec < 86400) return `${Math.round(diffSec / 3600)} hour${Math.round(diffSec / 3600) > 1 ? 's' : ''} ago`;
-  return `${Math.round(diffSec / 86400)} days ago`;
 }
 
 // =========================================================================

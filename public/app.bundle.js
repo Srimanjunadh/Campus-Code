@@ -402,10 +402,135 @@ function initOffline({ sender } = {}) {
   }
 }
 
+// lib/grading-scale.mjs
+var PASS_MARK = 50;
+var GRADES = [
+  [90, "Distinction"],
+  [75, "First class"],
+  [60, "Second class"],
+  [PASS_MARK, "Pass"]
+];
+function gradeFor(pct, { passMark = PASS_MARK } = {}) {
+  if (!Number.isFinite(pct) || pct < passMark) return null;
+  return (GRADES.find(([floor]) => pct >= floor) || [0, null])[1];
+}
+
+// public/view-helpers.mjs
+var gradeBand = (pct) => gradeFor(pct);
+var SEGMENT_COLOURS = ["#0f3e37", "#dfb76c", "#148376", "#cad8d4", "#6ee7b7", "#9a6b4f", "#8ba09d"];
+var ENTITIES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+var esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ENTITIES[c]);
+var roleLabel = (r) => ({ SUPER_ADMIN: "Super Admin", HOD: "Department Head (HoD)", FACULTY: "Faculty", STUDENT: "Student" })[r] || r;
+function normaliseUser(user) {
+  if (!user) return user;
+  return { ...user, name: user.name || user.fullName || user.full_name || user.email || "Account" };
+}
+function formatTimeAgo(iso, now = Date.now()) {
+  if (!iso) return "Just now";
+  const then = new Date(iso).getTime();
+  if (!Number.isFinite(then)) return "Just now";
+  const diffSec = Math.max(1, Math.round((now - then) / 1e3));
+  if (diffSec < 60) return `${diffSec}s ago`;
+  if (diffSec < 3600) {
+    const mins = Math.round(diffSec / 60);
+    return `${mins} min${mins === 1 ? "" : "s"} ago`;
+  }
+  if (diffSec < 86400) {
+    const hours = Math.round(diffSec / 3600);
+    return `${hours} hour${hours === 1 ? "" : "s"} ago`;
+  }
+  const days = Math.round(diffSec / 86400);
+  return `${days} day${days === 1 ? "" : "s"} ago`;
+}
+function scoreCell(score, { pill = false } = {}) {
+  if (!score || !score.hasData) return '<span style="color:var(--muted)">\u2014</span>';
+  const value = score.averagePct + "%";
+  if (!pill) return `<strong>${value}</strong>`;
+  const passed = score.averagePct >= (score.passMark || PASS_MARK);
+  return `<span class="pill ${passed ? "green" : "orange"}">${value}</span>`;
+}
+function passCell(score) {
+  if (!score || !score.hasData) return '<span style="color:var(--muted)">\u2014</span>';
+  return `<span class="pill ${score.passRatePct >= PASS_MARK ? "green" : "orange"}">${score.passRatePct}%</span>`;
+}
+function trendPill(trend) {
+  if (!trend) return "";
+  if (trend.comparable && typeof trend.pct === "number") {
+    const up = trend.pct > 0, down = trend.pct < 0;
+    return `<span class="trend-pill" title="${esc(trend.explain)}" style="${down ? "background:#fef2f2;color:#b91c1c" : up ? "" : "background:#f1f5f9;color:#475569"}">${up ? "\u2191 " : down ? "\u2193 " : ""}${esc(trend.text)}</span>`;
+  }
+  return `<span class="trend-pill" title="${esc(trend.explain || "")}"
+    style="background:#f1f5f9;color:#475569;font-weight:600">${esc(trend.text)}</span>`;
+}
+function trendLine(trend) {
+  if (!trend || !trend.explain) return "";
+  return `<div style="font-size:11px;color:var(--muted);margin-top:8px;line-height:1.45">${esc(trend.explain)}</div>`;
+}
+function donutMarkup(outcomes) {
+  if (!outcomes || !outcomes.hasData || !outcomes.arcs || !outcomes.arcs.length) {
+    return '<div class="empty" style="margin:0">No submissions yet, so there are no outcomes to break down.</div>';
+  }
+  return `
+    <div class="donut-wrap">
+      <div style="width:140px;height:140px;position:relative;flex:0 0 auto">
+        <svg viewBox="0 0 100 100" style="width:100%;height:100%;transform:rotate(-90deg)">
+          <circle cx="50" cy="50" r="38" fill="none" stroke="#eef4f2" stroke-width="12"/>
+          ${outcomes.arcs.map((a, i) => `<circle cx="50" cy="50" r="38" fill="none" stroke="${SEGMENT_COLOURS[i % SEGMENT_COLOURS.length]}" stroke-width="12" stroke-dasharray="${a.dash}" stroke-dashoffset="${a.offset}"/>`).join("")}
+        </svg>
+        <div class="donut-center-text">
+          <strong>${outcomes.total.toLocaleString()}</strong>
+          <small>Total</small>
+        </div>
+      </div>
+      <div class="donut-legend">
+        ${outcomes.arcs.map((a, i) => `
+          <div class="legend-item">
+            <span class="legend-label"><i class="legend-dot" style="background:${SEGMENT_COLOURS[i % SEGMENT_COLOURS.length]}"></i> ${esc(a.label)}</span>
+            <span class="legend-val">${a.count} &middot; ${a.pct}%</span>
+          </div>
+        `).join("")}
+      </div>
+    </div>`;
+}
+function activityChartMarkup(chart) {
+  const series = chart && chart.series;
+  const path = chart && chart.path;
+  if (!series || !series.hasData || !path) {
+    const undated = series && series.undated ? ` ${series.undated} record${series.undated === 1 ? "" : "s"} carry no date at all.` : "";
+    const outside = series && series.outside ? ` ${series.outside} fall outside this window.` : "";
+    return `<div class="empty" style="margin:0">
+      Nothing was submitted in the last ${series ? series.days : 30} days, so there is no activity to chart.${esc(outside)}${esc(undated)}
+    </div>`;
+  }
+  const labelEvery = Math.max(1, Math.round(path.coords.length / 6));
+  const labels = path.coords.filter((_, i) => i % labelEvery === 0 || i === path.coords.length - 1);
+  return `
+    <div style="position:relative;width:100%;height:190px">
+      <svg viewBox="0 0 ${path.width} ${path.height}" preserveAspectRatio="none" style="width:100%;height:100%">
+        <defs>
+          <linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#148376" stop-opacity="0.32"/>
+            <stop offset="100%" stop-color="#148376" stop-opacity="0.0"/>
+          </linearGradient>
+        </defs>
+        ${[0.25, 0.5, 0.75].map((f) => `<line x1="0" y1="${(path.height * f).toFixed(1)}" x2="${path.width}" y2="${(path.height * f).toFixed(1)}" stroke="#f0f4f3" stroke-width="1"/>`).join("")}
+        <path d="${path.area}" fill="url(#areaGrad)"/>
+        <path d="${path.line}" fill="none" stroke="#0d6b61" stroke-width="2.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+      </svg>
+    </div>
+    <div style="display:flex;justify-content:space-between;font-size:11px;color:#8ba09d;margin-top:8px">
+      ${labels.map((c) => `<span>${esc(c.label)}</span>`).join("")}
+    </div>
+    <p style="font-size:12px;color:var(--muted);margin:10px 0 0">
+      ${series.total} submission${series.total === 1 ? "" : "s"} over ${series.days} days.
+      Busiest day: ${esc(series.peak.label)}, with ${series.peak.count}.
+      ${series.undated ? esc(`${series.undated} submissions carry no date and are not counted here.`) : ""}
+    </p>`;
+}
+
 // public/screens.mjs
 var w = () => typeof window !== "undefined" ? window : {};
 var request = (...a) => w().request(...a);
-var esc = (v) => w().esc(v);
 var toast = (...a) => w().toast(...a);
 var page = (html) => {
   w().$("#page").innerHTML = html;
@@ -1256,102 +1381,6 @@ var state2 = {
 window.state = state2;
 var $ = (s) => document.querySelector(s);
 var $$ = (s) => document.querySelectorAll(s);
-var esc2 = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-var roleLabel = (r) => ({ SUPER_ADMIN: "Super Admin", HOD: "Department Head (HoD)", FACULTY: "Faculty", STUDENT: "Student" })[r] || r;
-var SEGMENT_COLOURS = ["#0f3e37", "#dfb76c", "#148376", "#cad8d4", "#6ee7b7", "#9a6b4f", "#8ba09d"];
-function activityChartMarkup(chart) {
-  const series = chart && chart.series;
-  const path = chart && chart.path;
-  if (!series || !series.hasData || !path) {
-    const undated = series && series.undated ? ` ${series.undated} record${series.undated === 1 ? "" : "s"} carry no date at all.` : "";
-    const outside = series && series.outside ? ` ${series.outside} fall outside this window.` : "";
-    return `<div class="empty" style="margin:0">
-      Nothing was submitted in the last ${series ? series.days : 30} days, so there is no activity to chart.${esc2(outside)}${esc2(undated)}
-    </div>`;
-  }
-  const labelEvery = Math.max(1, Math.round(path.coords.length / 6));
-  const labels = path.coords.filter((_, i) => i % labelEvery === 0 || i === path.coords.length - 1);
-  return `
-    <div style="position:relative;width:100%;height:190px">
-      <svg viewBox="0 0 ${path.width} ${path.height}" preserveAspectRatio="none" style="width:100%;height:100%">
-        <defs>
-          <linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="#148376" stop-opacity="0.32"/>
-            <stop offset="100%" stop-color="#148376" stop-opacity="0.0"/>
-          </linearGradient>
-        </defs>
-        ${[0.25, 0.5, 0.75].map((f) => `<line x1="0" y1="${(path.height * f).toFixed(1)}" x2="${path.width}" y2="${(path.height * f).toFixed(1)}" stroke="#f0f4f3" stroke-width="1"/>`).join("")}
-        <path d="${path.area}" fill="url(#areaGrad)"/>
-        <path d="${path.line}" fill="none" stroke="#0d6b61" stroke-width="2.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
-      </svg>
-    </div>
-    <div style="display:flex;justify-content:space-between;font-size:11px;color:#8ba09d;margin-top:8px">
-      ${labels.map((c) => `<span>${esc2(c.label)}</span>`).join("")}
-    </div>
-    <p style="font-size:12px;color:var(--muted);margin:10px 0 0">
-      ${series.total} submission${series.total === 1 ? "" : "s"} over ${series.days} days.
-      Busiest day: ${esc2(series.peak.label)}, with ${series.peak.count}.
-      ${series.undated ? esc2(`${series.undated} submissions carry no date and are not counted here.`) : ""}
-    </p>`;
-}
-function donutMarkup(outcomes) {
-  if (!outcomes || !outcomes.hasData || !outcomes.arcs || !outcomes.arcs.length) {
-    return `<div class="empty" style="margin:0">No submissions yet, so there are no outcomes to break down.</div>`;
-  }
-  return `
-    <div class="donut-wrap">
-      <div style="width:140px;height:140px;position:relative;flex:0 0 auto">
-        <svg viewBox="0 0 100 100" style="width:100%;height:100%;transform:rotate(-90deg)">
-          <circle cx="50" cy="50" r="38" fill="none" stroke="#eef4f2" stroke-width="12"/>
-          ${outcomes.arcs.map((a, i) => `<circle cx="50" cy="50" r="38" fill="none" stroke="${SEGMENT_COLOURS[i % SEGMENT_COLOURS.length]}" stroke-width="12" stroke-dasharray="${a.dash}" stroke-dashoffset="${a.offset}"/>`).join("")}
-        </svg>
-        <div class="donut-center-text">
-          <strong>${outcomes.total.toLocaleString()}</strong>
-          <small>Total</small>
-        </div>
-      </div>
-      <div class="donut-legend">
-        ${outcomes.arcs.map((a, i) => `
-          <div class="legend-item">
-            <span class="legend-label"><i class="legend-dot" style="background:${SEGMENT_COLOURS[i % SEGMENT_COLOURS.length]}"></i> ${esc2(a.label)}</span>
-            <span class="legend-val">${a.count} &middot; ${a.pct}%</span>
-          </div>
-        `).join("")}
-      </div>
-    </div>`;
-}
-function scoreCell(score, { pill = false } = {}) {
-  if (!score || !score.hasData) return '<span style="color:var(--muted)">\u2014</span>';
-  const value = score.averagePct + "%";
-  return pill ? `<span class="pill ${score.averagePct >= (score.passMark || 50) ? "green" : "orange"}">${value}</span>` : `<strong>${value}</strong>`;
-}
-function passCell(score) {
-  if (!score || !score.hasData) return '<span style="color:var(--muted)">\u2014</span>';
-  return `<span class="pill ${score.passRatePct >= 50 ? "green" : "orange"}">${score.passRatePct}%</span>`;
-}
-var PASS_MARK = 50;
-var GRADE_BANDS = [[90, "Distinction"], [75, "First class"], [60, "Second class"], [PASS_MARK, "Pass"]];
-function gradeBand(pct) {
-  if (!Number.isFinite(pct) || pct < PASS_MARK) return null;
-  return (GRADE_BANDS.find(([floor]) => pct >= floor) || [0, null])[1];
-}
-function trendPill(trend) {
-  if (!trend) return "";
-  if (trend.comparable && typeof trend.pct === "number") {
-    const up = trend.pct > 0, down = trend.pct < 0;
-    return `<span class="trend-pill" title="${esc2(trend.explain)}" style="${down ? "background:#fef2f2;color:#b91c1c" : up ? "" : "background:#f1f5f9;color:#475569"}">${up ? "\u2191 " : down ? "\u2193 " : ""}${esc2(trend.text)}</span>`;
-  }
-  return `<span class="trend-pill" title="${esc2(trend.explain || "")}"
-    style="background:#f1f5f9;color:#475569;font-weight:600">${esc2(trend.text)}</span>`;
-}
-function trendLine(trend) {
-  if (!trend || !trend.explain) return "";
-  return `<div style="font-size:11px;color:var(--muted);margin-top:8px;line-height:1.45">${esc2(trend.explain)}</div>`;
-}
-function normaliseUser(user) {
-  if (!user) return user;
-  return { ...user, name: user.name || user.fullName || user.full_name || user.email || "Account" };
-}
 function generateTempPassword(length = 14) {
   const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
   const bytes = new Uint32Array(length);
@@ -1490,7 +1519,7 @@ async function request2(path, opt = {}) {
 function toast2(msg, type = "info") {
   const el = document.createElement("div");
   el.className = "toast";
-  el.innerHTML = `<span>${type === "error" ? "\u26A0\uFE0F" : "\u2713"}</span> <span>${esc2(msg)}</span>`;
+  el.innerHTML = `<span>${type === "error" ? "\u26A0\uFE0F" : "\u2713"}</span> <span>${esc(msg)}</span>`;
   if (type === "error") el.style.background = "#8e1b1b";
   document.body.append(el);
   setTimeout(() => el.remove(), 3400);
@@ -1517,7 +1546,7 @@ function showModal(title, bodyHtml, footHtml = "", isWide = false) {
     <div class="modal-backdrop" id="modal-bg">
       <div class="modal ${isWide ? "modal-wide" : ""}">
         <div class="modal-head">
-          <h3>${esc2(title)}</h3>
+          <h3>${esc(title)}</h3>
           <button class="modal-close" id="modal-x" type="button" aria-label="Close modal">\u2715</button>
         </div>
         <div class="modal-body">${bodyHtml}</div>
@@ -1616,7 +1645,7 @@ async function login(error = "", mode = "signin") {
         ${mode === "signin" ? `
           <h2>Welcome back</h2>
           <p>Sign in to your university workspace.</p>
-          ${error ? `<div class="error">${esc2(error)}</div>` : ""}
+          ${error ? `<div class="error">${esc(error)}</div>` : ""}
           <form id="login">
             <div class="field">
               <label for="email">University Email or Roll Number</label>
@@ -1641,7 +1670,7 @@ async function login(error = "", mode = "signin") {
         ` : `
           <h2>Student Registration</h2>
           <p>Register for official university coding labs and assessments.</p>
-          ${error ? `<div class="error">${esc2(error)}</div>` : ""}
+          ${error ? `<div class="error">${esc(error)}</div>` : ""}
           <form id="student-register-form">
             <div class="field">
               <label for="reg-name">Full Legal Name</label>
@@ -1658,14 +1687,14 @@ async function login(error = "", mode = "signin") {
               <div class="field">
                 <label for="reg-uni">University Campus</label>
                 <select id="reg-uni" name="tenantId" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:12px">
-                  ${(regOptions.universities || []).map((u) => `<option value="${esc2(u.id)}">${esc2(u.name)} (${esc2(u.code)})</option>`).join("")}
+                  ${(regOptions.universities || []).map((u) => `<option value="${esc(u.id)}">${esc(u.name)} (${esc(u.code)})</option>`).join("")}
                 </select>
               </div>
 
               <div class="field">
                 <label for="reg-dept">Department</label>
                 <select id="reg-dept" name="departmentId" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:12px">
-                  ${(regOptions.departments || []).map((d) => `<option value="${esc2(d.id)}">${esc2(d.name)}</option>`).join("")}
+                  ${(regOptions.departments || []).map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join("")}
                 </select>
               </div>
             </div>
@@ -1770,8 +1799,8 @@ async function loadNotificationsModal() {
       <div style="border-bottom:1px solid var(--line);padding:12px 0;display:flex;gap:12px">
         <div style="width:32px;height:32px;border-radius:50%;background:var(--teal-light);color:var(--teal-primary);display:grid;place-items:center;font-weight:700">\u{1F514}</div>
         <div style="flex:1">
-          <strong style="display:block;font-size:13px;color:var(--ink)">${esc2(n.title)}</strong>
-          <small style="color:#556c68;display:block;margin:3px 0">${esc2(n.body)}</small>
+          <strong style="display:block;font-size:13px;color:var(--ink)">${esc(n.title)}</strong>
+          <small style="color:#556c68;display:block;margin:3px 0">${esc(n.body)}</small>
           <small style="color:var(--muted)">${new Date(n.createdAt).toLocaleString()}</small>
         </div>
       </div>
@@ -1933,29 +1962,29 @@ function shell() {
 
         <div class="org">
           <small>${isSuperAdmin ? "PLATFORM ADMINISTRATION" : "UNIVERSITY TENANT"}</small>
-          <strong>${esc2(u.tenantName || (isSuperAdmin ? "Platform Command Center" : "Campus Workspace"))}</strong>
+          <strong>${esc(u.tenantName || (isSuperAdmin ? "Platform Command Center" : "Campus Workspace"))}</strong>
         </div>
 
-        ${u.role !== "FACULTY" ? `<span class="section-label">${esc2(roleLabel(u.role))} portal</span>` : ""}
+        ${u.role !== "FACULTY" ? `<span class="section-label">${esc(roleLabel(u.role))} portal</span>` : ""}
 
         <div class="sidebar-scrollable" id="sidebar-nav">
           ${u.role === "FACULTY" ? facultyNavSections.map((sec) => `
-            <div class="nav-group-header">${esc2(sec.group)}</div>
+            <div class="nav-group-header">${esc(sec.group)}</div>
             <div class="nav">
               ${sec.items.map((item) => `
-                <button class="${state2.view === item.name ? "active" : ""}" data-view="${esc2(item.name)}" title="${esc2(item.name)}">
+                <button class="${state2.view === item.name ? "active" : ""}" data-view="${esc(item.name)}" title="${esc(item.name)}">
                   <span class="ico">${item.icon}</span>
-                  <span class="nav-label">${esc2(item.name)}</span>
-                  ${item.badge ? `<span class="nav-badge ${item.badgeClass || ""}">${esc2(item.badge)}</span>` : ""}
+                  <span class="nav-label">${esc(item.name)}</span>
+                  ${item.badge ? `<span class="nav-badge ${item.badgeClass || ""}">${esc(item.badge)}</span>` : ""}
                 </button>
               `).join("")}
             </div>
           `).join("") : `
             <div class="nav">
               ${nav.map((n) => `
-                <button class="${state2.view === n ? "active" : ""}" data-view="${esc2(n)}" title="${esc2(n)}">
+                <button class="${state2.view === n ? "active" : ""}" data-view="${esc(n)}" title="${esc(n)}">
                   <span class="ico">${moduleIcons[n] || "\u2022"}</span>
-                  <span class="nav-label">${esc2(n)}</span>
+                  <span class="nav-label">${esc(n)}</span>
                 </button>
               `).join("")}
             </div>
@@ -1965,15 +1994,15 @@ function shell() {
         <div class="sidebar-bottom">
           ${u.departmentName || u.tenantName ? `
             <div class="support">
-              <strong>${esc2(u.departmentName || u.tenantName)}</strong>
-              ${esc2(u.departmentName && u.tenantName ? u.tenantName : "")}
+              <strong>${esc(u.departmentName || u.tenantName)}</strong>
+              ${esc(u.departmentName && u.tenantName ? u.tenantName : "")}
             </div>
           ` : ""}
           <div class="user-mini">
-            <div class="avatar">${esc2(initials)}</div>
+            <div class="avatar">${esc(initials)}</div>
             <div class="user-mini-details" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis">
-              <strong>${esc2(u.name)}</strong>
-              <small>${esc2(roleLabel(u.role))}</small>
+              <strong>${esc(u.name)}</strong>
+              <small>${esc(roleLabel(u.role))}</small>
             </div>
             <button class="icon-btn" id="logout" title="Sign out" aria-label="Sign out">\u238B</button>
           </div>
@@ -2002,10 +2031,10 @@ function shell() {
             </button>
             <button class="icon-btn" id="help-btn" title="Platform Documentation" aria-label="Help">?</button>
             <div class="user-profile-pill" id="profile-pill">
-              <div class="avatar">${esc2(initials)}</div>
+              <div class="avatar">${esc(initials)}</div>
               <div class="user-profile-info">
-                <strong>${esc2(u.name)}</strong>
-                <small>${esc2(roleLabel(u.role))}</small>
+                <strong>${esc(u.name)}</strong>
+                <small>${esc(roleLabel(u.role))}</small>
               </div>
               <span style="font-size:10px;color:var(--muted)">\u25BC</span>
             </div>
@@ -2013,7 +2042,7 @@ function shell() {
         </header>
 
         <section class="page" id="page">
-          <div class="loading">Loading ${esc2(state2.view)}\u2026</div>
+          <div class="loading">Loading ${esc(state2.view)}\u2026</div>
         </section>
       </main>
     </div>
@@ -2061,11 +2090,11 @@ function shell() {
   $("#profile-pill").onclick = () => {
     showModal("Administrator Profile", `
       <div style="display:flex;gap:16px;align-items:center;margin-bottom:16px">
-        <div class="avatar" style="width:54px;height:54px;font-size:20px">${esc2(initials)}</div>
+        <div class="avatar" style="width:54px;height:54px;font-size:20px">${esc(initials)}</div>
         <div>
-          <h3 style="margin:0;color:var(--teal-dark)">${esc2(u.name)}</h3>
-          <span class="pill purple">${esc2(roleLabel(u.role))}</span>
-          <div style="color:var(--muted);font-size:12px;margin-top:4px">${esc2(u.email)}</div>
+          <h3 style="margin:0;color:var(--teal-dark)">${esc(u.name)}</h3>
+          <span class="pill purple">${esc(roleLabel(u.role))}</span>
+          <div style="color:var(--muted);font-size:12px;margin-top:4px">${esc(u.email)}</div>
         </div>
       </div>
       <div style="background:#f8faf9;border:1px solid var(--line);border-radius:10px;padding:14px;font-size:12.5px;line-height:1.6">
@@ -2190,7 +2219,7 @@ function loadCurrentView() {
     if (view === "Certificates") return renderStudentCertificates();
     if (view === "Profile & Settings" || view === "Settings") return renderStudentProfileSettings();
   }
-  $("#page").innerHTML = `<div class="empty">Module "${esc2(view)}" initialized. Select an item from the sidebar to proceed.</div>`;
+  $("#page").innerHTML = `<div class="empty">Module "${esc(view)}" initialized. Select an item from the sidebar to proceed.</div>`;
 }
 async function renderSuperAdminOverview() {
   try {
@@ -2200,7 +2229,7 @@ async function renderSuperAdminOverview() {
       <!-- HERO COMMAND CENTER CARD -->
       <section class="hero-card">
         <div class="hero-left">
-          <div class="hero-greeting">Welcome back, ${esc2(state2.user.name)} \u{1F44B}</div>
+          <div class="hero-greeting">Welcome back, ${esc(state2.user.name)} \u{1F44B}</div>
           <h1 class="hero-title">AI Command Center</h1>
           <p class="hero-sub">
             Manage your entire university ecosystem with AI-powered insights, automation, and real-time intelligence.
@@ -2335,8 +2364,8 @@ async function renderSuperAdminOverview() {
               <div class="activity-item">
                 <div class="activity-icon-box">${a.action.includes("UNIVERSITY") ? "\u{1F3DB}" : a.action.includes("USER") ? "\u{1F465}" : "\u{1F3A5}"}</div>
                 <div class="activity-content">
-                  <strong>${esc2(a.title)}</strong>
-                  <small>${esc2(a.description)}</small>
+                  <strong>${esc(a.title)}</strong>
+                  <small>${esc(a.description)}</small>
                 </div>
                 <span class="activity-time">${formatTimeAgo(a.timestamp)}</span>
               </div>
@@ -2352,7 +2381,7 @@ async function renderSuperAdminOverview() {
           <div class="perf-grid">
             <div class="perf-tile">
               <div class="perf-icon">\u2197</div>
-              <div class="perf-val" style="font-size:19px">${esc2(performance.uptime.for || performance.uptime.text)}</div>
+              <div class="perf-val" style="font-size:19px">${esc(performance.uptime.for || performance.uptime.text)}</div>
               <!-- "Up 6 minutes" cannot tell a server just deployed from one crash-looping.
                    The restarts behind it can, and unlike an uptime percentage it is
                    something this system genuinely records. -->
@@ -2367,13 +2396,13 @@ async function renderSuperAdminOverview() {
               <div class="perf-lbl">${performance.response.hasData ? "Median response (" + performance.response.p95Ms + " ms at the 95th)" + (performance.response.excluded ? ", health checks excluded" : "") : "Response time not measured yet"}</div>
               ${(performance.response.slowest || []).length ? `
                 <p style="font-size:11px;color:var(--muted);margin:6px 0 0;text-align:left">
-                  Slowest: ${performance.response.slowest.slice(0, 3).map((r) => `${esc2(r.route)} <strong>${r.medianMs} ms</strong>`).join(" \xB7 ")}
+                  Slowest: ${performance.response.slowest.slice(0, 3).map((r) => `${esc(r.route)} <strong>${r.medianMs} ms</strong>`).join(" \xB7 ")}
                 </p>` : ""}
             </div>
             <div class="perf-tile">
               <div class="perf-icon">\u{1F4E5}</div>
               <div class="perf-val" style="font-size:19px">${performance.studentsWhoSubmitted.comparable ? performance.studentsWhoSubmitted.pct + "%" : "\u2014"}</div>
-              <div class="perf-lbl">Students who have submitted (${esc2(performance.studentsWhoSubmitted.text)})</div>
+              <div class="perf-lbl">Students who have submitted (${esc(performance.studentsWhoSubmitted.text)})</div>
             </div>
           </div>
         </article>
@@ -2386,7 +2415,7 @@ async function renderSuperAdminOverview() {
           </div>
           <div class="health-list">
             <p style="font-size:13px;color:var(--muted);margin:0 0 10px">
-              ${esc2(services.note || "Service health is checked live.")}
+              ${esc(services.note || "Service health is checked live.")}
             </p>
             <p style="font-size:12px;color:var(--muted);margin:0">
               The probe reaches the database, the code runner, static file storage and the API
@@ -2415,16 +2444,8 @@ async function renderSuperAdminOverview() {
       shell();
     };
   } catch (err) {
-    $("#page").innerHTML = `<div class="error">${esc2(err.message)}</div>`;
+    $("#page").innerHTML = `<div class="error">${esc(err.message)}</div>`;
   }
-}
-function formatTimeAgo(iso) {
-  if (!iso) return "Just now";
-  const diffSec = Math.max(1, Math.round((Date.now() - new Date(iso).getTime()) / 1e3));
-  if (diffSec < 60) return `${diffSec}s ago`;
-  if (diffSec < 3600) return `${Math.round(diffSec / 60)} mins ago`;
-  if (diffSec < 86400) return `${Math.round(diffSec / 3600)} hour${Math.round(diffSec / 3600) > 1 ? "s" : ""} ago`;
-  return `${Math.round(diffSec / 86400)} days ago`;
 }
 async function renderSuperAdminUniversities() {
   try {
@@ -2541,12 +2562,12 @@ async function renderSuperAdminUniversities() {
       return `
                   <tr data-status="${isRunning ? "RUNNING" : "STOPPED"}">
                     <td>
-                      <strong>${esc2(t.name)}</strong>
-                      <div style="font-size:11px;color:var(--muted)">${esc2(t.slug)}.edu \xB7 ${esc2(t.officialEmail)}</div>
+                      <strong>${esc(t.name)}</strong>
+                      <div style="font-size:11px;color:var(--muted)">${esc(t.slug)}.edu \xB7 ${esc(t.officialEmail)}</div>
                     </td>
                     <td>
-                      <code>${esc2(t.code || t.slug.toUpperCase())}</code>
-                      <div style="font-size:11px;color:var(--teal-primary);font-weight:600">${esc2(t.tier || "Enterprise Tier")}</div>
+                      <code>${esc(t.code || t.slug.toUpperCase())}</code>
+                      <div style="font-size:11px;color:var(--teal-primary);font-weight:600">${esc(t.tier || "Enterprise Tier")}</div>
                     </td>
                     <td>
                       <span class="pill ${isRunning ? "green" : "red"}" style="font-weight:700">
@@ -2581,16 +2602,16 @@ async function renderSuperAdminUniversities() {
                     </td>
                     <td>
                       <div style="display:flex;gap:6px;flex-wrap:wrap">
-                        <button class="btn btn-sm ${isRunning ? "btn-danger" : "btn"}" style="padding:4px 8px;font-size:11px" onclick="toggleTenantInstanceState('${esc2(t.id)}', '${isRunning ? "STOP" : "START"}', '${esc2(t.name)}')">
+                        <button class="btn btn-sm ${isRunning ? "btn-danger" : "btn"}" style="padding:4px 8px;font-size:11px" onclick="toggleTenantInstanceState('${esc(t.id)}', '${isRunning ? "STOP" : "START"}', '${esc(t.name)}')">
                           ${isRunning ? "\u25A0 Stop Instance" : "\u25B6 Start Instance"}
                         </button>
-                        <button class="btn btn-sm btn-light" style="padding:4px 8px;font-size:11px" onclick="openAdjustQuotasModal('${esc2(t.id)}', '${esc2(t.name)}', ${facMax}, ${stuMax})">
+                        <button class="btn btn-sm btn-light" style="padding:4px 8px;font-size:11px" onclick="openAdjustQuotasModal('${esc(t.id)}', '${esc(t.name)}', ${facMax}, ${stuMax})">
                           \u2696 Quotas
                         </button>
-                        <button class="btn btn-sm btn-light" style="padding:4px 8px;font-size:11px;background:#eef7f5;border-color:#b8ddd6;color:var(--teal-primary);font-weight:600" onclick="openProvisionHodModal('${esc2(t.id)}', '${esc2(t.name)}')">
+                        <button class="btn btn-sm btn-light" style="padding:4px 8px;font-size:11px;background:#eef7f5;border-color:#b8ddd6;color:var(--teal-primary);font-weight:600" onclick="openProvisionHodModal('${esc(t.id)}', '${esc(t.name)}')">
                           \uFF0B Provision HOD
                         </button>
-                        <button class="btn btn-sm btn-light" style="padding:4px 8px;font-size:11px" onclick="viewUniversityProfile('${esc2(t.id)}')">
+                        <button class="btn btn-sm btn-light" style="padding:4px 8px;font-size:11px" onclick="viewUniversityProfile('${esc(t.id)}')">
                           Details
                         </button>
                       </div>
@@ -2692,12 +2713,12 @@ async function openProvisionHodModal(tenantId, uniName) {
       `Provision Department Head (HoD): ${uniName}`,
       `
         <div style="font-size:12.5px;color:var(--muted);margin-bottom:14px">
-          Provision official HOD credentials for a department in <strong>${esc2(uniName)}</strong>. Super Admin can provision multiple HODs across departments.
+          Provision official HOD credentials for a department in <strong>${esc(uniName)}</strong>. Super Admin can provision multiple HODs across departments.
         </div>
         <div class="form-group">
           <label>Select Target Department</label>
           <select id="hod-prov-dept">
-            ${departments.map((d) => `<option value="${esc2(d.id)}">${esc2(d.name)} (${esc2(d.code)}) - Current: ${esc2(d.hodName || "Unassigned")}</option>`).join("")}
+            ${departments.map((d) => `<option value="${esc(d.id)}">${esc(d.name)} (${esc(d.code)}) - Current: ${esc(d.hodName || "Unassigned")}</option>`).join("")}
           </select>
         </div>
         <div class="form-row">
@@ -2761,30 +2782,30 @@ function showHodCredentialSlipModal(cred) {
       <div class="passcard-slip" id="hod-credential-print-area">
         <div class="passcard-header">
           <div class="passcard-title">
-            <span>\u{1F3DB}</span> ${esc2(cred.university)} \xB7 Institutional Access Slip
+            <span>\u{1F3DB}</span> ${esc(cred.university)} \xB7 Institutional Access Slip
           </div>
-          <span class="pill purple">ROLE: ${esc2(cred.role)}</span>
+          <span class="pill purple">ROLE: ${esc(cred.role)}</span>
         </div>
         <div class="passcard-grid">
           <div class="passcard-field">
             <label>Department</label>
-            <div><strong>${esc2(cred.department)}</strong></div>
+            <div><strong>${esc(cred.department)}</strong></div>
           </div>
           <div class="passcard-field">
             <label>HOD Officer</label>
-            <div><strong>${esc2(cred.fullName)}</strong></div>
+            <div><strong>${esc(cred.fullName)}</strong></div>
           </div>
           <div class="passcard-field">
             <label>Sign-in Username / Email</label>
-            <code>${esc2(cred.email)}</code>
+            <code>${esc(cred.email)}</code>
           </div>
           <div class="passcard-field">
             <label>Default Password</label>
-            <code>${esc2(cred.password)}</code>
+            <code>${esc(cred.password)}</code>
           </div>
           <div class="passcard-field" style="grid-column:1/-1">
             <label>Portal Sign-in Endpoint</label>
-            <div><a href="${esc2(cred.loginUrl)}" target="_blank" style="color:var(--teal-primary);font-weight:700">${esc2(cred.loginUrl)}</a></div>
+            <div><a href="${esc(cred.loginUrl)}" target="_blank" style="color:var(--teal-primary);font-weight:700">${esc(cred.loginUrl)}</a></div>
           </div>
         </div>
       </div>
@@ -2794,7 +2815,7 @@ function showHodCredentialSlipModal(cred) {
     `,
     `
       <button class="btn btn-light" onclick="closeModal()">Close</button>
-      <button class="btn" onclick="navigator.clipboard.writeText('Login URL: ${esc2(cred.loginUrl)}\\nUsername: ${esc2(cred.email)}\\nPassword: ${esc2(cred.password)}');toast('Credentials copied to clipboard!');">\u{1F4CB} Copy Credentials</button>
+      <button class="btn" onclick="navigator.clipboard.writeText('Login URL: ${esc(cred.loginUrl)}\\nUsername: ${esc(cred.email)}\\nPassword: ${esc(cred.password)}');toast('Credentials copied to clipboard!');">\u{1F4CB} Copy Credentials</button>
     `
   );
 }
@@ -2827,31 +2848,31 @@ function openOnboardUniversityWizard() {
 
         <div class="form-group">
           <label>University / Campus Full Name</label>
-          <input id="wz-name" value="${esc2(formData.name)}" placeholder="e.g. Stanford University School of Engineering" required>
+          <input id="wz-name" value="${esc(formData.name)}" placeholder="e.g. Stanford University School of Engineering" required>
         </div>
         <div class="form-row">
           <div class="form-group">
             <label>Institution Code</label>
-            <input id="wz-code" value="${esc2(formData.code)}" placeholder="e.g. STAN-ENG" required>
+            <input id="wz-code" value="${esc(formData.code)}" placeholder="e.g. STAN-ENG" required>
           </div>
           <div class="form-group">
             <label>Tenant Domain Slug</label>
-            <input id="wz-slug" value="${esc2(formData.slug)}" placeholder="e.g. stanford-eng" required>
+            <input id="wz-slug" value="${esc(formData.slug)}" placeholder="e.g. stanford-eng" required>
           </div>
         </div>
         <div class="form-row">
           <div class="form-group">
             <label>Official Institutional Email</label>
-            <input id="wz-email" type="email" value="${esc2(formData.officialEmail)}" placeholder="contact@stanford.edu" required>
+            <input id="wz-email" type="email" value="${esc(formData.officialEmail)}" placeholder="contact@stanford.edu" required>
           </div>
           <div class="form-group">
             <label>Contact Phone</label>
-            <input id="wz-phone" value="${esc2(formData.phone)}" placeholder="+1 (555) 019-2834">
+            <input id="wz-phone" value="${esc(formData.phone)}" placeholder="+1 (555) 019-2834">
           </div>
         </div>
         <div class="form-group">
           <label>Campus Physical Address</label>
-          <input id="wz-address" value="${esc2(formData.address)}" placeholder="450 Serra Mall, Stanford, CA 94305">
+          <input id="wz-address" value="${esc(formData.address)}" placeholder="450 Serra Mall, Stanford, CA 94305">
         </div>
       `;
     } else if (step === 2) {
@@ -2865,15 +2886,15 @@ function openOnboardUniversityWizard() {
 
         <div class="form-group">
           <label>Designated Campus Administrator Name</label>
-          <input id="wz-admin-name" value="${esc2(formData.adminName)}" placeholder="e.g. Dr. Arthur Miller" required>
+          <input id="wz-admin-name" value="${esc(formData.adminName)}" placeholder="e.g. Dr. Arthur Miller" required>
         </div>
         <div class="form-group">
           <label>Administrator Work Email</label>
-          <input id="wz-admin-email" type="email" value="${esc2(formData.adminEmail)}" placeholder="admin@stanford.edu" required>
+          <input id="wz-admin-email" type="email" value="${esc(formData.adminEmail)}" placeholder="admin@stanford.edu" required>
         </div>
         <div class="form-group">
           <label>Temporary Password</label>
-          <input id="wz-admin-pwd" type="text" value="${esc2(formData.adminPassword || generateTempPassword())}" spellcheck="false" style="font-family:monospace">
+          <input id="wz-admin-pwd" type="text" value="${esc(formData.adminPassword || generateTempPassword())}" spellcheck="false" style="font-family:monospace">
           <small style="color:var(--muted)">
             Generated for this administrator. Copy it now and give it to them directly &mdash; you
             will not be able to read it again. They set their own on first sign-in.
@@ -2918,10 +2939,10 @@ function openOnboardUniversityWizard() {
         </div>
 
         <div style="background:#f8faf9;border:1px solid var(--line);border-radius:12px;padding:16px;line-height:1.7;font-size:13px">
-          <div><strong>University:</strong> ${esc2(formData.name)} (${esc2(formData.code)})</div>
-          <div><strong>Slug:</strong> <code>${esc2(formData.slug)}</code></div>
-          <div><strong>Official Email:</strong> ${esc2(formData.officialEmail)}</div>
-          <div><strong>Tenant Admin:</strong> ${esc2(formData.adminName)} (${esc2(formData.adminEmail)})</div>
+          <div><strong>University:</strong> ${esc(formData.name)} (${esc(formData.code)})</div>
+          <div><strong>Slug:</strong> <code>${esc(formData.slug)}</code></div>
+          <div><strong>Official Email:</strong> ${esc(formData.officialEmail)}</div>
+          <div><strong>Tenant Admin:</strong> ${esc(formData.adminName)} (${esc(formData.adminEmail)})</div>
           <div><strong>Initial Departments:</strong> Computer Science, Data Science & AI</div>
           <div><strong>Seat Capacity:</strong> ${formData.studentCapacity} Seats</div>
         </div>
@@ -2988,10 +3009,10 @@ async function viewUniversityProfile(tenantId) {
       <div style="display:flex;gap:18px;align-items:flex-start;padding-bottom:16px;border-bottom:1px solid var(--line)">
         <div class="stat-icon" style="width:56px;height:56px;font-size:26px">\u{1F3DB}</div>
         <div style="flex:1">
-          <h2 style="margin:0;font-family:'Manrope',sans-serif;color:var(--teal-dark)">${esc2(university.name)}</h2>
+          <h2 style="margin:0;font-family:'Manrope',sans-serif;color:var(--teal-dark)">${esc(university.name)}</h2>
           <div style="display:flex;gap:10px;margin-top:6px;align-items:center">
-            <code>${esc2(university.code)}</code>
-            <span class="pill ${university.active ? "green" : "red"}">${esc2(university.status || "ACTIVE")}</span>
+            <code>${esc(university.code)}</code>
+            <span class="pill ${university.active ? "green" : "red"}">${esc(university.status || "ACTIVE")}</span>
             <span style="font-size:12px;color:var(--muted)">Provisioned: ${new Date(university.createdAt).toLocaleDateString()}</span>
           </div>
         </div>
@@ -3000,13 +3021,13 @@ async function viewUniversityProfile(tenantId) {
       <div class="form-row" style="margin-top:16px">
         <div>
           <div style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Official Contact</div>
-          <div style="font-size:13.5px;color:var(--ink);margin-top:4px">\u2709\uFE0F ${esc2(university.officialEmail)}</div>
-          <div style="font-size:13.5px;color:var(--ink);margin-top:2px">\u{1F4DE} ${esc2(university.phone || "N/A")}</div>
-          <div style="font-size:13.5px;color:var(--ink);margin-top:2px">\u{1F310} ${esc2(university.website || "N/A")}</div>
+          <div style="font-size:13.5px;color:var(--ink);margin-top:4px">\u2709\uFE0F ${esc(university.officialEmail)}</div>
+          <div style="font-size:13.5px;color:var(--ink);margin-top:2px">\u{1F4DE} ${esc(university.phone || "N/A")}</div>
+          <div style="font-size:13.5px;color:var(--ink);margin-top:2px">\u{1F310} ${esc(university.website || "N/A")}</div>
         </div>
         <div>
           <div style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Physical Campus Address</div>
-          <div style="font-size:13.5px;color:var(--ink);margin-top:4px">\u{1F4CD} ${esc2(university.address || "Campus Grounds")}</div>
+          <div style="font-size:13.5px;color:var(--ink);margin-top:4px">\u{1F4CD} ${esc(university.address || "Campus Grounds")}</div>
         </div>
       </div>
 
@@ -3026,9 +3047,9 @@ async function viewUniversityProfile(tenantId) {
             <tbody>
               ${university.departments.map((d) => `
                 <tr>
-                  <td><strong>${esc2(d.name)}</strong></td>
-                  <td><code>${esc2(d.code)}</code></td>
-                  <td>${esc2(d.hodName || "Unassigned")} <small style="color:var(--muted)">${d.hodEmail ? `(${d.hodEmail})` : ""}</small></td>
+                  <td><strong>${esc(d.name)}</strong></td>
+                  <td><code>${esc(d.code)}</code></td>
+                  <td>${esc(d.hodName || "Unassigned")} <small style="color:var(--muted)">${d.hodEmail ? `(${d.hodEmail})` : ""}</small></td>
                   <td>${d.facultyCount || 0}</td>
                   <td>${d.studentCount || 0}</td>
                 </tr>
@@ -3051,31 +3072,31 @@ async function editUniversityModal(tenantId) {
       `
         <div class="form-group">
           <label>University Name</label>
-          <input id="edit-uni-name" value="${esc2(university.name)}" required>
+          <input id="edit-uni-name" value="${esc(university.name)}" required>
         </div>
         <div class="form-row">
           <div class="form-group">
             <label>Institution Code</label>
-            <input id="edit-uni-code" value="${esc2(university.code || "")}" required>
+            <input id="edit-uni-code" value="${esc(university.code || "")}" required>
           </div>
           <div class="form-group">
             <label>Official Email</label>
-            <input id="edit-uni-email" type="email" value="${esc2(university.officialEmail)}" required>
+            <input id="edit-uni-email" type="email" value="${esc(university.officialEmail)}" required>
           </div>
         </div>
         <div class="form-row">
           <div class="form-group">
             <label>Contact Phone</label>
-            <input id="edit-uni-phone" value="${esc2(university.phone || "")}">
+            <input id="edit-uni-phone" value="${esc(university.phone || "")}">
           </div>
           <div class="form-group">
             <label>Website URL</label>
-            <input id="edit-uni-web" value="${esc2(university.website || "")}">
+            <input id="edit-uni-web" value="${esc(university.website || "")}">
           </div>
         </div>
         <div class="form-group">
           <label>Address</label>
-          <input id="edit-uni-addr" value="${esc2(university.address || "")}">
+          <input id="edit-uni-addr" value="${esc(university.address || "")}">
         </div>
       `,
       `
@@ -3131,7 +3152,7 @@ async function renderSuperAdminDepartments() {
           <div class="table-filters">
             <select id="dept-univ-filter">
               <option value="ALL">All Universities</option>
-              ${tenants.map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
+              ${tenants.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
             </select>
             <span class="pill blue">${departments.length} Departments</span>
           </div>
@@ -3155,11 +3176,11 @@ async function renderSuperAdminDepartments() {
             <tbody id="dept-table-body">
               ${departments.map((d) => `
                 <tr>
-                  <td><strong>${esc2(d.name)}</strong></td>
-                  <td><code>${esc2(d.code)}</code></td>
-                  <td>${esc2(d.tenantName)}</td>
+                  <td><strong>${esc(d.name)}</strong></td>
+                  <td><code>${esc(d.code)}</code></td>
+                  <td>${esc(d.tenantName)}</td>
                   <td>
-                    ${d.hodName && d.hodName !== "Unassigned" ? `<strong>${esc2(d.hodName)}</strong>` : '<span class="pill orange">Unassigned</span>'}
+                    ${d.hodName && d.hodName !== "Unassigned" ? `<strong>${esc(d.hodName)}</strong>` : '<span class="pill orange">Unassigned</span>'}
                   </td>
                   <td>${d.facultyCount || 0}</td>
                   <td>${d.studentCount || 0}</td>
@@ -3167,8 +3188,8 @@ async function renderSuperAdminDepartments() {
                   <td><span class="pill ${d.active ? "green" : "red"}">${d.active ? "Active" : "Inactive"}</span></td>
                   <td>
                     <div style="display:flex;gap:6px">
-                      <button class="btn btn-sm btn-light assign-hod-btn" data-id="${esc2(d.id)}">Assign HoD</button>
-                      <button class="btn btn-sm btn-light dept-details-btn" data-id="${esc2(d.id)}">Details</button>
+                      <button class="btn btn-sm btn-light assign-hod-btn" data-id="${esc(d.id)}">Assign HoD</button>
+                      <button class="btn btn-sm btn-light dept-details-btn" data-id="${esc(d.id)}">Details</button>
                     </div>
                   </td>
                 </tr>
@@ -3210,16 +3231,16 @@ function renderDepartmentRows(departments) {
   if (!tbody) return;
   tbody.innerHTML = departments.map((d) => `
     <tr>
-      <td><strong>${esc2(d.name)}</strong></td>
-      <td><code>${esc2(d.code)}</code></td>
-      <td>${esc2(d.tenantName)}</td>
-      <td>${d.hodName ? `<strong>${esc2(d.hodName)}</strong>` : '<span class="pill orange">Unassigned</span>'}</td>
+      <td><strong>${esc(d.name)}</strong></td>
+      <td><code>${esc(d.code)}</code></td>
+      <td>${esc(d.tenantName)}</td>
+      <td>${d.hodName ? `<strong>${esc(d.hodName)}</strong>` : '<span class="pill orange">Unassigned</span>'}</td>
       <td>${d.facultyCount || 0}</td>
       <td>${d.studentCount || 0}</td>
       <td>${d.coursesCount || 0}</td>
       <td><span class="pill ${d.active ? "green" : "red"}">${d.active ? "Active" : "Inactive"}</span></td>
       <td>
-        <button class="btn btn-sm btn-light assign-hod-btn" data-id="${esc2(d.id)}">Assign HoD</button>
+        <button class="btn btn-sm btn-light assign-hod-btn" data-id="${esc(d.id)}">Assign HoD</button>
       </td>
     </tr>
   `).join("");
@@ -3234,7 +3255,7 @@ function openCreateDepartmentModal(tenants) {
       <div class="form-group">
         <label>University Tenant</label>
         <select id="new-dept-tenant">
-          ${tenants.map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
+          ${tenants.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
         </select>
       </div>
       <div class="form-group">
@@ -3283,7 +3304,7 @@ async function openAssignHodModal(deptId) {
           <label>Assign from Existing Faculty</label>
           <select id="assign-hod-select">
             <option value="">-- Choose faculty member --</option>
-            ${faculty.map((f) => `<option value="${esc2(f.id)}">${esc2(f.fullName)} (${esc2(f.email)})</option>`).join("")}
+            ${faculty.map((f) => `<option value="${esc(f.id)}">${esc(f.fullName)} (${esc(f.email)})</option>`).join("")}
           </select>
         </div>
         <div style="text-align:center;color:var(--muted);margin:10px 0;font-weight:700">OR</div>
@@ -3329,11 +3350,11 @@ async function viewDepartmentDetails(deptId) {
     const { department } = await request2(`/api/departments/${deptId}/details`);
     const html = `
       <div style="margin-bottom:18px">
-        <h3 style="margin:0 0 6px;color:var(--teal-dark)">${esc2(department.name)} (${esc2(department.code)})</h3>
-        <div style="color:var(--muted);font-size:13px">University: <strong>${esc2(department.tenantName)}</strong></div>
+        <h3 style="margin:0 0 6px;color:var(--teal-dark)">${esc(department.name)} (${esc(department.code)})</h3>
+        <div style="color:var(--muted);font-size:13px">University: <strong>${esc(department.tenantName)}</strong></div>
         <div style="margin-top:6px">
-          Head of Department: <strong>${esc2(department.hod ? department.hod.name : "Unassigned")}</strong>
-          ${department.hod ? `<span style="color:var(--muted)">(${esc2(department.hod.email)})</span>` : ""}
+          Head of Department: <strong>${esc(department.hod ? department.hod.name : "Unassigned")}</strong>
+          ${department.hod ? `<span style="color:var(--muted)">(${esc(department.hod.email)})</span>` : ""}
         </div>
       </div>
 
@@ -3352,10 +3373,10 @@ async function viewDepartmentDetails(deptId) {
             <tbody>
               ${department.faculty.map((f) => `
                 <tr>
-                  <td><strong>${esc2(f.fullName)}</strong></td>
-                  <td>${esc2(f.email)}</td>
-                  <td><span class="pill blue">${esc2(f.role)}</span></td>
-                  <td><code>${esc2(f.employeeId || "FAC-01")}</code></td>
+                  <td><strong>${esc(f.fullName)}</strong></td>
+                  <td>${esc(f.email)}</td>
+                  <td><span class="pill blue">${esc(f.role)}</span></td>
+                  <td><code>${esc(f.employeeId || "FAC-01")}</code></td>
                 </tr>
               `).join("")}
             </tbody>
@@ -3405,7 +3426,7 @@ async function renderSuperAdminUsers() {
           <div class="table-filters">
             <select id="user-tenant-filter">
               <option value="ALL">All Institutions</option>
-              ${tenants.map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
+              ${tenants.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
             </select>
             <span class="pill green" id="user-count-badge">${users.length} Total Users</span>
           </div>
@@ -3429,26 +3450,26 @@ async function renderSuperAdminUsers() {
               ${users.map((u) => `
                 <tr>
                   <td>
-                    <strong>${esc2(u.fullName)}</strong>
-                    ${u.rollNumber ? `<div style="font-size:11px;color:var(--muted)">Roll: ${esc2(u.rollNumber)}</div>` : ""}
+                    <strong>${esc(u.fullName)}</strong>
+                    ${u.rollNumber ? `<div style="font-size:11px;color:var(--muted)">Roll: ${esc(u.rollNumber)}</div>` : ""}
                   </td>
-                  <td>${esc2(u.email)}</td>
+                  <td>${esc(u.email)}</td>
                   <td>
                     <span class="pill ${u.role === "SUPER_ADMIN" ? "purple" : u.role === "HOD" ? "orange" : u.role === "FACULTY" ? "blue" : "green"}">
-                      ${esc2(roleLabel(u.role))}
+                      ${esc(roleLabel(u.role))}
                     </span>
                   </td>
-                  <td>${u.tenantName ? esc2(u.tenantName) : u.role === "SUPER_ADMIN" ? "Platform Core" : '<span style="color:var(--muted)">No university on record</span>'}</td>
-                  <td>${esc2(u.departmentName || "\u2014")}</td>
+                  <td>${u.tenantName ? esc(u.tenantName) : u.role === "SUPER_ADMIN" ? "Platform Core" : '<span style="color:var(--muted)">No university on record</span>'}</td>
+                  <td>${esc(u.departmentName || "\u2014")}</td>
                   <td>
                     <span class="pill ${u.active ? "green" : "red"}">${u.active ? "Active" : "Suspended"}</span>
                   </td>
                   <td>${new Date(u.createdAt || Date.now()).toLocaleDateString()}</td>
                   <td>
                     <div style="display:flex;gap:6px">
-                      <button class="btn btn-sm btn-light assign-user-role-btn" data-id="${esc2(u.id)}" data-name="${esc2(u.fullName)}" data-role="${esc2(u.role)}">Role</button>
-                      <button class="btn btn-sm btn-light reset-user-pwd-btn" data-id="${esc2(u.id)}">Reset</button>
-                      <button class="btn btn-sm btn-light toggle-user-btn" data-id="${esc2(u.id)}">${u.active ? "Suspend" : "Activate"}</button>
+                      <button class="btn btn-sm btn-light assign-user-role-btn" data-id="${esc(u.id)}" data-name="${esc(u.fullName)}" data-role="${esc(u.role)}">Role</button>
+                      <button class="btn btn-sm btn-light reset-user-pwd-btn" data-id="${esc(u.id)}">Reset</button>
+                      <button class="btn btn-sm btn-light toggle-user-btn" data-id="${esc(u.id)}">${u.active ? "Suspend" : "Activate"}</button>
                     </div>
                   </td>
                 </tr>
@@ -3501,24 +3522,24 @@ function renderUserRows(users) {
   tbody.innerHTML = users.map((u) => `
     <tr>
       <td>
-        <strong>${esc2(u.fullName)}</strong>
-        ${u.rollNumber ? `<div style="font-size:11px;color:var(--muted)">Roll: ${esc2(u.rollNumber)}</div>` : ""}
+        <strong>${esc(u.fullName)}</strong>
+        ${u.rollNumber ? `<div style="font-size:11px;color:var(--muted)">Roll: ${esc(u.rollNumber)}</div>` : ""}
       </td>
-      <td>${esc2(u.email)}</td>
+      <td>${esc(u.email)}</td>
       <td>
         <span class="pill ${u.role === "SUPER_ADMIN" ? "purple" : u.role === "HOD" ? "orange" : u.role === "FACULTY" ? "blue" : "green"}">
-          ${esc2(roleLabel(u.role))}
+          ${esc(roleLabel(u.role))}
         </span>
       </td>
-      <td>${u.tenantName ? esc2(u.tenantName) : u.role === "SUPER_ADMIN" ? "Platform Core" : '<span style="color:var(--muted)">No university on record</span>'}</td>
-      <td>${esc2(u.departmentName || "\u2014")}</td>
+      <td>${u.tenantName ? esc(u.tenantName) : u.role === "SUPER_ADMIN" ? "Platform Core" : '<span style="color:var(--muted)">No university on record</span>'}</td>
+      <td>${esc(u.departmentName || "\u2014")}</td>
       <td><span class="pill ${u.active ? "green" : "red"}">${u.active ? "Active" : "Suspended"}</span></td>
       <td>${new Date(u.createdAt || Date.now()).toLocaleDateString()}</td>
       <td>
         <div style="display:flex;gap:6px">
-          <button class="btn btn-sm btn-light assign-user-role-btn" data-id="${esc2(u.id)}" data-name="${esc2(u.fullName)}" data-role="${esc2(u.role)}">Role</button>
-          <button class="btn btn-sm btn-light reset-user-pwd-btn" data-id="${esc2(u.id)}">Reset</button>
-          <button class="btn btn-sm btn-light toggle-user-btn" data-id="${esc2(u.id)}">${u.active ? "Suspend" : "Activate"}</button>
+          <button class="btn btn-sm btn-light assign-user-role-btn" data-id="${esc(u.id)}" data-name="${esc(u.fullName)}" data-role="${esc(u.role)}">Role</button>
+          <button class="btn btn-sm btn-light reset-user-pwd-btn" data-id="${esc(u.id)}">Reset</button>
+          <button class="btn btn-sm btn-light toggle-user-btn" data-id="${esc(u.id)}">${u.active ? "Suspend" : "Activate"}</button>
         </div>
       </td>
     </tr>
@@ -3560,7 +3581,7 @@ function openRoleAssignmentModal(userId, name, currentRole) {
       </p>
       <div class="form-group">
         <label>Selected User</label>
-        <input value="${esc2(name)}" disabled style="background:#f4f6f5">
+        <input value="${esc(name)}" disabled style="background:#f4f6f5">
       </div>
       <div class="form-group">
         <label>Assigned System Role</label>
@@ -3617,7 +3638,7 @@ function openInviteUserModal(tenants, departments) {
         <div class="form-group">
           <label>University Tenant</label>
           <select id="inv-tenant">
-            ${(tenants || []).map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
+            ${(tenants || []).map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
           </select>
         </div>
       </div>
@@ -3625,7 +3646,7 @@ function openInviteUserModal(tenants, departments) {
         <div class="form-group">
           <label>Department</label>
           <select id="inv-dept">
-            ${(departments || []).map((d) => `<option value="${esc2(d.id)}">${esc2(d.name)}</option>`).join("")}
+            ${(departments || []).map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join("")}
           </select>
         </div>
         <div class="form-group">
@@ -3677,7 +3698,7 @@ function openCsvImportModal(tenants) {
       <div class="form-group">
         <label>Assign to University</label>
         <select id="csv-target-tenant">
-          ${(tenants || []).map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
+          ${(tenants || []).map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
         </select>
       </div>
     `,
@@ -3765,22 +3786,22 @@ async function renderSuperAdminCourses() {
         const textColor = rate >= 80 ? "#059669" : rate >= 60 ? "#0284c7" : "#ea580c";
         return `
           <tr>
-            <td><code>${esc2(c.code)}</code></td>
-            <td><strong>${esc2(c.title)}</strong></td>
-            <td>${esc2(c.category || "Core Curriculum")}</td>
+            <td><code>${esc(c.code)}</code></td>
+            <td><strong>${esc(c.title)}</strong></td>
+            <td>${esc(c.category || "Core Curriculum")}</td>
             <td>
               <span class="pill ${c.language === "Python" ? "green" : c.language === "C++" ? "orange" : c.language === "Java" ? "purple" : "blue"}" style="font-weight:700">
-                ${esc2(c.language)}
+                ${esc(c.language)}
               </span>
             </td>
-            <td>${esc2(c.tenantName || "CampusCode University")}</td>
-            <td>${c.facultyName ? esc2(c.facultyName) : '<span style="color:var(--muted)">Not assigned</span>'}</td>
+            <td>${esc(c.tenantName || "CampusCode University")}</td>
+            <td>${c.facultyName ? esc(c.facultyName) : '<span style="color:var(--muted)">Not assigned</span>'}</td>
             <!-- This showed 0 where nothing was measured, which reads as a course nobody
                  has joined rather than one nobody has been put on; and the figure behind it
                  used to be the whole department, so every course in a department showed the
                  same number. It is now this course's own cohort, with a note saying whether
                  anybody enrolled them or it was inferred from the classes it is set to. -->
-            <td>${Number.isFinite(c.enrolledStudents) ? `<span title="${esc2(c.cohortText || "")}">${c.enrolledStudents}${c.cohortBasis === "class" ? ' <span style="color:var(--muted)" title="Inferred from the classes this course is set to, because nobody has been enrolled on it">*</span>' : ""}</span>` : '<span style="color:var(--muted)" title="Nobody is enrolled on this course yet">\u2014</span>'}</td>
+            <td>${Number.isFinite(c.enrolledStudents) ? `<span title="${esc(c.cohortText || "")}">${c.enrolledStudents}${c.cohortBasis === "class" ? ' <span style="color:var(--muted)" title="Inferred from the classes this course is set to, because nobody has been enrolled on it">*</span>' : ""}</span>` : '<span style="color:var(--muted)" title="Nobody is enrolled on this course yet">\u2014</span>'}</td>
             <td>
               <div style="display:flex;align-items:center;gap:10px;min-width:140px">
                 <div class="progress" style="width:90px;height:8px;background:#e2e8f0;border-radius:9999px;overflow:hidden;box-shadow:inset 0 1px 2px rgba(0,0,0,0.06);position:relative">
@@ -3792,8 +3813,8 @@ async function renderSuperAdminCourses() {
             <td><span class="pill ${c.active ? "green" : "red"}" style="font-weight:700">${c.active ? "Active" : "Archived"}</span></td>
             <td>
               <div style="display:flex;gap:6px">
-                <button class="btn btn-sm btn-light assign-course-btn" data-id="${esc2(c.id)}">Assign</button>
-                <button class="btn btn-sm btn-light archive-course-btn" data-id="${esc2(c.id)}">
+                <button class="btn btn-sm btn-light assign-course-btn" data-id="${esc(c.id)}">Assign</button>
+                <button class="btn btn-sm btn-light archive-course-btn" data-id="${esc(c.id)}">
                   ${c.active ? "Archive" : "Activate"}
                 </button>
               </div>
@@ -3983,7 +4004,7 @@ function openSuperAdminCreateCourseModal(tenants, departments) {
         <div class="form-group">
           <label>Assign to University</label>
           <select id="new-c-tenant">
-            ${(tenants || []).map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
+            ${(tenants || []).map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
           </select>
         </div>
       </div>
@@ -4025,13 +4046,13 @@ function openAssignCourseModal(courseId, tenants, departments) {
       <div class="form-group">
         <label>Select Target University Campus</label>
         <select id="assign-c-tenant">
-          ${tenants.map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
+          ${tenants.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
         </select>
       </div>
       <div class="form-group">
         <label>Target Department</label>
         <select id="assign-c-dept">
-          ${departments.map((d) => `<option value="${esc2(d.id)}">${esc2(d.name)}</option>`).join("")}
+          ${departments.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join("")}
         </select>
       </div>
     `,
@@ -4089,7 +4110,7 @@ async function renderSuperAdminAssessments() {
           <div class="table-filters">
             <select id="asm-tenant-filter">
               <option value="ALL">All Campuses</option>
-              ${tenants.map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
+              ${tenants.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
             </select>
           </div>
         </div>
@@ -4112,20 +4133,20 @@ async function renderSuperAdminAssessments() {
             <tbody id="asm-table-body">
               ${assessments.map((a) => `
                 <tr>
-                  <td><strong>${esc2(a.title)}</strong></td>
+                  <td><strong>${esc(a.title)}</strong></td>
                   <td>
                     <span class="pill ${a.kind === "EXAMINATION" ? "purple" : a.kind === "ASSIGNMENT" ? "blue" : "green"}">
-                      ${esc2(a.kind)}
+                      ${esc(a.kind)}
                     </span>
                   </td>
-                  <td><code>${esc2(a.courseCode)}</code></td>
-                  <td>${esc2(a.tenantName)}</td>
+                  <td><code>${esc(a.courseCode)}</code></td>
+                  <td>${esc(a.tenantName)}</td>
                   <td>${a.durationMinutes}m</td>
                   <td>${a.attemptsAllowed}</td>
                   <td>${a.submissionsCount || 0}</td>
                   <td>${a.evaluatedCount || 0}</td>
                   <td>
-                    <button class="btn btn-sm btn-light view-asm-subs" data-id="${esc2(a.id)}">Submissions</button>
+                    <button class="btn btn-sm btn-light view-asm-subs" data-id="${esc(a.id)}">Submissions</button>
                   </td>
                 </tr>
               `).join("")}
@@ -4173,7 +4194,7 @@ function openSuperAdminCreateAssessmentModal(courses, tenants) {
         <div class="form-group">
           <label>Course Curriculum</label>
           <select id="new-asm-course">
-            ${(courses || []).map((c) => `<option value="${esc2(c.id)}">${esc2(c.code)}: ${esc2(c.title)}</option>`).join("")}
+            ${(courses || []).map((c) => `<option value="${esc(c.id)}">${esc(c.code)}: ${esc(c.title)}</option>`).join("")}
           </select>
         </div>
       </div>
@@ -4181,7 +4202,7 @@ function openSuperAdminCreateAssessmentModal(courses, tenants) {
         <div class="form-group">
           <label>Target University Campus</label>
           <select id="new-asm-tenant">
-            ${(tenants || []).map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
+            ${(tenants || []).map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
           </select>
         </div>
         <div class="form-group">
@@ -4227,7 +4248,7 @@ async function openSubmissionsModal(assessmentId) {
     const { assessment, submissions } = await request2(`/api/assessments/${assessmentId}/submissions`);
     const html = `
       <div style="margin-bottom:14px">
-        <h4 style="margin:0 0 4px;color:var(--teal-dark)">${esc2(assessment.title)}</h4>
+        <h4 style="margin:0 0 4px;color:var(--teal-dark)">${esc(assessment.title)}</h4>
         <div style="font-size:12px;color:var(--muted)">Total Submissions: ${submissions.length}</div>
       </div>
 
@@ -4247,14 +4268,14 @@ async function openSubmissionsModal(assessmentId) {
           <tbody>
             ${submissions.length ? submissions.map((s) => `
               <tr>
-                <td><strong>${esc2(s.studentName)}</strong></td>
-                <td><span class="pill blue">${esc2(s.language)}</span></td>
+                <td><strong>${esc(s.studentName)}</strong></td>
+                <td><span class="pill blue">${esc(s.language)}</span></td>
                 <td>${s.passCount} / ${s.totalCount} Passed</td>
                 <td><strong>${s.score || 0} pts</strong></td>
-                <td><span class="pill ${s.status === "EVALUATED" ? "green" : "orange"}">${esc2(s.status)}</span></td>
+                <td><span class="pill ${s.status === "EVALUATED" ? "green" : "orange"}">${esc(s.status)}</span></td>
                 <td>${new Date(s.submittedAt).toLocaleTimeString()}</td>
                 <td>
-                  <button class="btn btn-sm btn-light grade-sub-btn" data-id="${esc2(s.id)}">Review</button>
+                  <button class="btn btn-sm btn-light grade-sub-btn" data-id="${esc(s.id)}">Review</button>
                 </td>
               </tr>
             `).join("") : '<tr><td colspan="7" class="loading">No submissions recorded for this assessment yet.</td></tr>'}
@@ -4279,7 +4300,7 @@ function openEvaluateModal(sub) {
     `
       <div style="margin-bottom:12px">
         <strong>Source Code:</strong>
-        <pre style="background:#0f2220;color:#7fe7d6;padding:12px;border-radius:8px;font-size:12px;overflow-x:auto;max-height:180px">${esc2(sub.sourceCode)}</pre>
+        <pre style="background:#0f2220;color:#7fe7d6;padding:12px;border-radius:8px;font-size:12px;overflow-x:auto;max-height:180px">${esc(sub.sourceCode)}</pre>
       </div>
       <div class="form-row">
         <div class="form-group">
@@ -4289,7 +4310,7 @@ function openEvaluateModal(sub) {
       </div>
       <div class="form-group">
         <label>Instructor Feedback</label>
-        <textarea id="eval-feedback" rows="3" placeholder="Provide constructive technical feedback...">${esc2(sub.feedback || "")}</textarea>
+        <textarea id="eval-feedback" rows="3" placeholder="Provide constructive technical feedback...">${esc(sub.feedback || "")}</textarea>
       </div>
     `,
     `
@@ -4369,29 +4390,29 @@ async function renderSuperAdminQuestionBank() {
               ${questions.map((q) => `
                 <tr>
                   <td>
-                    <strong>${esc2(q.title)}</strong>
-                    <div style="font-size:11px;color:var(--muted)">${esc2(q.topic)}</div>
+                    <strong>${esc(q.title)}</strong>
+                    <div style="font-size:11px;color:var(--muted)">${esc(q.topic)}</div>
                   </td>
-                  <td><span class="pill blue">${esc2(q.language)}</span></td>
+                  <td><span class="pill blue">${esc(q.language)}</span></td>
                   <td>
                     <span class="badge ${q.difficulty ? q.difficulty.toLowerCase() : "easy"}">
-                      ${esc2(q.difficulty)}
+                      ${esc(q.difficulty)}
                     </span>
                   </td>
                   <td><strong>${q.marks} pts</strong></td>
-                  <td><code>${esc2(q.courseCode || "CS101")}</code></td>
+                  <td><code>${esc(q.courseCode || "CS101")}</code></td>
                   <td>
                     <span class="pill ${q.approvalStatus === "APPROVED" ? "green" : q.approvalStatus === "PENDING" ? "orange" : "red"}">
-                      ${esc2(q.approvalStatus)}
+                      ${esc(q.approvalStatus)}
                     </span>
                   </td>
                   <td>${q.testCases ? q.testCases.length : 1} cases</td>
                   <td>
                     <div style="display:flex;gap:6px">
                       ${q.approvalStatus !== "APPROVED" ? `
-                        <button class="btn btn-sm btn-gold approve-q-btn" data-id="${esc2(q.id)}">Approve</button>
+                        <button class="btn btn-sm btn-gold approve-q-btn" data-id="${esc(q.id)}">Approve</button>
                       ` : ""}
-                      <button class="btn btn-sm btn-light preview-q-btn" data-id="${esc2(q.id)}">Preview</button>
+                      <button class="btn btn-sm btn-light preview-q-btn" data-id="${esc(q.id)}">Preview</button>
                     </div>
                   </td>
                 </tr>
@@ -4526,23 +4547,23 @@ function viewQuestionDetails(q) {
     `Question Details: ${q.title}`,
     `
       <div style="display:flex;gap:10px;margin-bottom:14px">
-        <span class="badge ${q.difficulty ? q.difficulty.toLowerCase() : "easy"}">${esc2(q.difficulty)}</span>
-        <span class="pill blue">${esc2(q.language)}</span>
-        <span class="pill green">${esc2(q.approvalStatus)}</span>
+        <span class="badge ${q.difficulty ? q.difficulty.toLowerCase() : "easy"}">${esc(q.difficulty)}</span>
+        <span class="pill blue">${esc(q.language)}</span>
+        <span class="pill green">${esc(q.approvalStatus)}</span>
         <span style="font-weight:700">${q.marks} Marks</span>
       </div>
       <div style="background:#f8faf9;border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px">
         <h4 style="margin:0 0 8px;font-size:13px;text-transform:uppercase;color:var(--muted)">Problem Statement</h4>
-        <div style="line-height:1.6;font-size:13.5px;white-space:pre-wrap">${esc2(q.statement)}</div>
+        <div style="line-height:1.6;font-size:13.5px;white-space:pre-wrap">${esc(q.statement)}</div>
       </div>
       <div class="form-row">
         <div style="background:#f8faf9;border:1px solid var(--line);border-radius:10px;padding:12px">
           <strong>Sample Input:</strong>
-          <pre style="margin:4px 0 0;font-size:12px;background:#fff;padding:8px;border-radius:6px;border:1px solid var(--line)">${esc2(q.sampleInput || "None")}</pre>
+          <pre style="margin:4px 0 0;font-size:12px;background:#fff;padding:8px;border-radius:6px;border:1px solid var(--line)">${esc(q.sampleInput || "None")}</pre>
         </div>
         <div style="background:#f8faf9;border:1px solid var(--line);border-radius:10px;padding:12px">
           <strong>Expected Output:</strong>
-          <pre style="margin:4px 0 0;font-size:12px;background:#fff;padding:8px;border-radius:6px;border:1px solid var(--line)">${esc2(q.sampleOutput || "None")}</pre>
+          <pre style="margin:4px 0 0;font-size:12px;background:#fff;padding:8px;border-radius:6px;border:1px solid var(--line)">${esc(q.sampleOutput || "None")}</pre>
         </div>
       </div>
     `,
@@ -4598,10 +4619,10 @@ async function pollLiveHealth() {
           <article class="panel" style="margin-bottom:0">
             <div class="panel-head">
               <div>
-                <span style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">${esc2(s.category)}</span>
-                <h4 style="margin:3px 0 0;font-size:15px;color:var(--teal-dark)">${esc2(s.name)}</h4>
+                <span style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">${esc(s.category)}</span>
+                <h4 style="margin:3px 0 0;font-size:15px;color:var(--teal-dark)">${esc(s.name)}</h4>
               </div>
-              <span class="pill ${s.operational ? "green" : "red"}">${esc2(s.status)}</span>
+              <span class="pill ${s.operational ? "green" : "red"}">${esc(s.status)}</span>
             </div>
             <div style="display:flex;justify-content:space-between;align-items:baseline;margin:12px 0 8px">
               <span style="font-size:12px;color:var(--muted)">Response Latency</span>
@@ -4611,14 +4632,14 @@ async function pollLiveHealth() {
                  measured, and the two looked alike. This server has no record of its own
                  availability over time, so there was nothing behind that figure. -->
             <div style="background:#f8faf9;border:1px solid var(--line);border-radius:8px;padding:10px;font-size:11.5px;color:#556c68">
-              ${esc2(s.details)}
+              ${esc(s.details)}
             </div>
           </article>
         `).join("")}
       </div>
     `;
   } catch (err) {
-    zone.innerHTML = `<div class="error">${esc2(err.message)}</div>`;
+    zone.innerHTML = `<div class="error">${esc(err.message)}</div>`;
   }
 }
 async function renderSuperAdminIntegrations() {
@@ -4640,11 +4661,11 @@ async function renderSuperAdminIntegrations() {
         <article class="panel">
           <div class="panel-head">
             <h3 class="panel-title">\u{1F916} &nbsp;Groq Cloud LLM Configuration</h3>
-            <span class="pill green">${esc2(groq.status)}</span>
+            <span class="pill green">${esc(groq.status)}</span>
           </div>
           <div class="form-group">
             <label>API Key (Encrypted at Rest)</label>
-            <input id="cfg-groq-key" value="${esc2(groq.apiKeyMasked)}" placeholder="gsk_\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022">
+            <input id="cfg-groq-key" value="${esc(groq.apiKeyMasked)}" placeholder="gsk_\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022">
           </div>
           <div class="form-row">
             <div class="form-group">
@@ -4679,7 +4700,7 @@ async function renderSuperAdminIntegrations() {
           </div>
           <div class="form-group">
             <label>OneCompiler API Key (For Cloud C/C++/Java)</label>
-            <input id="cfg-comp-key" value="${esc2(compiler.apiKeyMasked)}" placeholder="Enter API key for cloud compilation">
+            <input id="cfg-comp-key" value="${esc(compiler.apiKeyMasked)}" placeholder="Enter API key for cloud compilation">
           </div>
           <div class="form-row">
             <div class="form-group">
@@ -4758,9 +4779,9 @@ async function renderSuperAdminIntegrations() {
       resEl.innerHTML = '<span style="color:var(--muted)">Pinging Groq AI...</span>';
       try {
         const d = await request2("/api/integrations/test-groq", { method: "POST" });
-        resEl.innerHTML = `<span class="pill green">\u2713 ${esc2(d.response)} (${d.latencyMs} ms)</span>`;
+        resEl.innerHTML = `<span class="pill green">\u2713 ${esc(d.response)} (${d.latencyMs} ms)</span>`;
       } catch (e) {
-        resEl.innerHTML = `<span class="pill red">\u2717 ${esc2(e.message)}</span>`;
+        resEl.innerHTML = `<span class="pill red">\u2717 ${esc(e.message)}</span>`;
       }
     };
     $("#test-comp-btn").onclick = async () => {
@@ -4768,9 +4789,9 @@ async function renderSuperAdminIntegrations() {
       resEl.innerHTML = '<span style="color:var(--muted)">Executing Python test program...</span>';
       try {
         const d = await request2("/api/integrations/test-compiler", { method: "POST" });
-        resEl.innerHTML = `<span class="pill green">\u2713 Output: ${esc2(d.stdout)} (${d.latencyMs} ms)</span>`;
+        resEl.innerHTML = `<span class="pill green">\u2713 Output: ${esc(d.stdout)} (${d.latencyMs} ms)</span>`;
       } catch (e) {
-        resEl.innerHTML = `<span class="pill red">\u2717 ${esc2(e.message)}</span>`;
+        resEl.innerHTML = `<span class="pill red">\u2717 ${esc(e.message)}</span>`;
       }
     };
     $("#test-db-btn").onclick = async () => {
@@ -4778,9 +4799,9 @@ async function renderSuperAdminIntegrations() {
       resEl.innerHTML = '<span style="color:var(--muted)">Testing DB query roundtrip...</span>';
       try {
         const d = await request2("/api/integrations/test-database", { method: "POST" });
-        resEl.innerHTML = `<span class="pill green">\u2713 ${esc2(d.message)} (${d.latencyMs} ms)</span>`;
+        resEl.innerHTML = `<span class="pill green">\u2713 ${esc(d.message)} (${d.latencyMs} ms)</span>`;
       } catch (e) {
-        resEl.innerHTML = `<span class="pill red">\u2717 ${esc2(e.message)}</span>`;
+        resEl.innerHTML = `<span class="pill red">\u2717 ${esc(e.message)}</span>`;
       }
     };
     $("#save-integrations-btn").onclick = async () => {
@@ -4854,18 +4875,18 @@ async function renderSuperAdminNotifications() {
               ${broadcasts.map((b) => `
                 <tr>
                   <td>
-                    <strong>${esc2(b.title)}</strong>
+                    <strong>${esc(b.title)}</strong>
                     <div style="font-size:11.5px;color:var(--muted);max-width:320px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
-                      ${esc2(b.body)}
+                      ${esc(b.body)}
                     </div>
                   </td>
-                  <td>${esc2(b.targetTenantName)}</td>
-                  <td><span class="pill blue">${esc2(b.targetRole)}</span></td>
-                  <td><span class="pill ${b.type === "MAINTENANCE" ? "orange" : "green"}">${esc2(b.type)}</span></td>
+                  <td>${esc(b.targetTenantName)}</td>
+                  <td><span class="pill blue">${esc(b.targetRole)}</span></td>
+                  <td><span class="pill ${b.type === "MAINTENANCE" ? "orange" : "green"}">${esc(b.type)}</span></td>
                   <td>${b.recipientCount} accounts</td>
                   <td>${new Date(b.sentAt).toLocaleDateString()}</td>
                   <td>
-                    <button class="btn btn-sm btn-light del-broadcast-btn" data-id="${esc2(b.id)}">Delete</button>
+                    <button class="btn btn-sm btn-light del-broadcast-btn" data-id="${esc(b.id)}">Delete</button>
                   </td>
                 </tr>
               `).join("")}
@@ -4903,7 +4924,7 @@ function openBroadcastComposer(tenants) {
           <label>Target Audience</label>
           <select id="bc-tenant">
             <option value="">All Universities (Platform-Wide)</option>
-            ${tenants.map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
+            ${tenants.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
           </select>
         </div>
         <div class="form-group">
@@ -5003,20 +5024,20 @@ async function renderSuperAdminAuditLogs() {
                 <tr>
                   <td><code>${new Date(l.timestamp).toLocaleString()}</code></td>
                   <td>
-                    <strong>${esc2(l.actor)}</strong>
+                    <strong>${esc(l.actor)}</strong>
                   </td>
                   <td>
                     <span class="pill ${l.status === "BLOCKED" ? "red" : "purple"}">
-                      ${esc2(l.action)}
+                      ${esc(l.action)}
                     </span>
                   </td>
-                  <td>${esc2(l.entity)}</td>
+                  <td>${esc(l.entity)}</td>
                   <td>
                     <span class="pill ${l.status === "BLOCKED" ? "red" : "green"}">
-                      ${esc2(l.status || "SUCCESS")}
+                      ${esc(l.status || "SUCCESS")}
                     </span>
                   </td>
-                  <td>${esc2(l.details)}</td>
+                  <td>${esc(l.details)}</td>
                 </tr>
               `).join("")}
             </tbody>
@@ -5063,17 +5084,17 @@ async function renderSuperAdminReports() {
         <article class="stat">
           <div class="stat-head">Submissions</div>
           <div class="stat-number">${(assessmentStats.totalSubmissions || 0).toLocaleString()}</div>
-          <div class="stat-foot"><span>${esc2(assessmentStats.score.text)}</span></div>
+          <div class="stat-foot"><span>${esc(assessmentStats.score.text)}</span></div>
         </article>
         <article class="stat">
           <div class="stat-head">Average score</div>
           <div class="stat-number">${assessmentStats.score.hasData ? assessmentStats.score.averagePct + "%" : "\u2014"}</div>
-          <div class="stat-foot"><span>${assessmentStats.score.hasData ? esc2("Across every graded submission on the platform") : "Nothing graded yet"}</span></div>
+          <div class="stat-foot"><span>${assessmentStats.score.hasData ? esc("Across every graded submission on the platform") : "Nothing graded yet"}</span></div>
         </article>
         <article class="stat">
           <div class="stat-head">Pass rate</div>
           <div class="stat-number">${assessmentStats.score.hasData ? assessmentStats.score.passRatePct + "%" : "\u2014"}</div>
-          <div class="stat-foot"><span>${assessmentStats.score.hasData ? esc2(assessmentStats.score.passed + " of " + assessmentStats.score.graded + " reached " + assessmentStats.passMark + "%") : "Nothing graded yet"}</span></div>
+          <div class="stat-foot"><span>${assessmentStats.score.hasData ? esc(assessmentStats.score.passed + " of " + assessmentStats.score.graded + " reached " + assessmentStats.passMark + "%") : "Nothing graded yet"}</span></div>
         </article>
         <article class="stat">
           <div class="stat-head">Institutions</div>
@@ -5104,8 +5125,8 @@ async function renderSuperAdminReports() {
             <tbody>
               ${universityBreakdown.map((u) => `
                 <tr>
-                  <td><strong>${esc2(u.name)}</strong></td>
-                  <td><code>${esc2(u.code)}</code></td>
+                  <td><strong>${esc(u.name)}</strong></td>
+                  <td><code>${esc(u.code)}</code></td>
                   <td>${(u.studentsCount || 0).toLocaleString()}</td>
                   <td>${u.facultyCount}</td>
                   <td>${u.coursesCount}</td>
@@ -5141,9 +5162,9 @@ async function renderSuperAdminReports() {
             <tbody>
               ${departmentPerformance.map((d) => `
                 <tr>
-                  <td><strong>${esc2(d.name)}</strong></td>
-                  <td><code>${esc2(d.code)}</code></td>
-                  <td>${esc2(d.university || "\u2014")}</td>
+                  <td><strong>${esc(d.name)}</strong></td>
+                  <td><code>${esc(d.code)}</code></td>
+                  <td>${esc(d.university || "\u2014")}</td>
                   <td>${d.studentCount}</td>
                   <td>${d.facultyCount}</td>
                   <td>${d.totalSubmissions}</td>
@@ -5183,20 +5204,20 @@ async function renderSuperAdminSettings() {
           </div>
           <div class="form-group">
             <label>Platform Name</label>
-            <input id="set-plat-name" value="${esc2(platform.name)}">
+            <input id="set-plat-name" value="${esc(platform.name)}">
           </div>
           <div class="form-group">
             <label>Support Email Address</label>
-            <input id="set-plat-support" type="email" value="${esc2(platform.supportEmail)}">
+            <input id="set-plat-support" type="email" value="${esc(platform.supportEmail)}">
           </div>
           <div class="form-row">
             <div class="form-group">
               <label>Default Timezone</label>
-              <input id="set-plat-tz" value="${esc2(platform.timezone)}">
+              <input id="set-plat-tz" value="${esc(platform.timezone)}">
             </div>
             <div class="form-group">
               <label>Academic Year</label>
-              <input id="set-plat-year" value="${esc2(platform.academicYear)}">
+              <input id="set-plat-year" value="${esc(platform.academicYear)}">
             </div>
           </div>
         </article>
@@ -5255,16 +5276,16 @@ async function renderSuperAdminSettings() {
           </div>
           <div class="form-group">
             <label>Portal Title</label>
-            <input id="set-brand-title" value="${esc2(branding.portalTitle)}">
+            <input id="set-brand-title" value="${esc(branding.portalTitle)}">
           </div>
           <div class="form-row">
             <div class="form-group">
               <label>Primary Theme Color</label>
-              <input id="set-brand-primary" value="${esc2(branding.primaryColor)}" type="color" style="height:40px;padding:2px">
+              <input id="set-brand-primary" value="${esc(branding.primaryColor)}" type="color" style="height:40px;padding:2px">
             </div>
             <div class="form-group">
               <label>Gold Accent Color</label>
-              <input id="set-brand-accent" value="${esc2(branding.accentColor)}" type="color" style="height:40px;padding:2px">
+              <input id="set-brand-accent" value="${esc(branding.accentColor)}" type="color" style="height:40px;padding:2px">
             </div>
           </div>
         </article>
@@ -5328,7 +5349,7 @@ async function renderHodOverview() {
     $("#page").innerHTML = `
       <div class="welcome">
         <div>
-          <div class="eyebrow">${esc2((hodRes?.department?.name || report?.department?.name || "Your department").toUpperCase())}</div>
+          <div class="eyebrow">${esc((hodRes?.department?.name || report?.department?.name || "Your department").toUpperCase())}</div>
           <h1 class="h1">Department Executive Overview</h1>
           <p class="sub">Academic governance, faculty license utilization, student performance, and class sections.</p>
         </div>
@@ -5386,7 +5407,7 @@ async function renderHodOverview() {
         <article class="stat">
           <div class="stat-head">Academic Sections<span class="stat-icon">\u{1F3EB}</span></div>
           <div class="stat-number">${classesRes.classes.length}</div>
-          <div class="stat-foot"><span>${classesRes.classes.length ? esc2(classesRes.classes.slice(0, 3).map((c) => c.name).join(", ")) : "None set up yet"}</span></div>
+          <div class="stat-foot"><span>${classesRes.classes.length ? esc(classesRes.classes.slice(0, 3).map((c) => c.name).join(", ")) : "None set up yet"}</span></div>
         </article>
       </div>
 
@@ -5413,15 +5434,15 @@ async function renderHodOverview() {
       return `
                 <div class="chart">
                   ${withWork.map((c) => `
-                    <div class="bar-group" title="${esc2(c.code + " " + c.title)}: ${c.averagePct}% from ${c.graded} graded submission${c.graded === 1 ? "" : "s"}">
+                    <div class="bar-group" title="${esc(c.code + " " + c.title)}: ${c.averagePct}% from ${c.graded} graded submission${c.graded === 1 ? "" : "s"}">
                       <i class="bar dark" style="height:${Math.round(c.averagePct)}%"></i>
-                      <span class="bar-label">${esc2(c.code || "")}</span>
+                      <span class="bar-label">${esc(c.code || "")}</span>
                     </div>
                   `).join("")}
                 </div>
                 <p style="font-size:12px;color:var(--muted);margin:10px 0 0">
                   ${withWork.length} of ${report.courses.length} courses have graded work.
-                  Weakest: ${esc2(withWork[0].code || withWork[0].title)} at ${withWork[0].averagePct}%.
+                  Weakest: ${esc(withWork[0].code || withWork[0].title)} at ${withWork[0].averagePct}%.
                 </p>`;
     })()}
           </article>
@@ -5433,10 +5454,10 @@ async function renderHodOverview() {
             </div>
             ${coursesRes.courses.map((c) => `
               <div class="course">
-                <div class="course-icon teal">${esc2(c.code.slice(0, 2))}</div>
+                <div class="course-icon teal">${esc(c.code.slice(0, 2))}</div>
                 <div class="course-meta">
-                  <strong>${esc2(c.title)} (${esc2(c.code)})</strong>
-                  <small>${esc2(c.description || "Core curriculum course")}</small>
+                  <strong>${esc(c.title)} (${esc(c.code)})</strong>
+                  <small>${esc(c.description || "Core curriculum course")}</small>
                   <div class="progress"><i style="width:${Number.isFinite(c.completionRate) ? c.completionRate : 0}%"></i></div>
                 </div>
                 <span class="percent">${Number.isFinite(c.completionRate) ? c.completionRate + "%" : "\u2014"}</span>
@@ -5452,8 +5473,8 @@ async function renderHodOverview() {
               <div class="task">
                 <div class="task-icon">\u25A6</div>
                 <div style="flex:1">
-                  <strong>${esc2(cl.name)}</strong>
-                  <small>${esc2(cl.semester)} \xB7 ${esc2(cl.studentCount)} students enrolled</small>
+                  <strong>${esc(cl.name)}</strong>
+                  <small>${esc(cl.semester)} \xB7 ${esc(cl.studentCount)} students enrolled</small>
                 </div>
               </div>
             `).join("")}
@@ -5522,13 +5543,13 @@ async function renderHodFaculty() {
       }
       tbody.innerHTML = filtered.map((f) => `
         <tr>
-          <td><strong>${esc2(f.fullName)}</strong></td>
-          <td><code>${esc2(f.email)}</code></td>
-          <td>${esc2(f.employeeId || "EMP-FAC-" + f.id.slice(-4))}</td>
-          <td><span class="pill blue">${esc2(f.assignedSectionsStr)}</span></td>
+          <td><strong>${esc(f.fullName)}</strong></td>
+          <td><code>${esc(f.email)}</code></td>
+          <td>${esc(f.employeeId || "EMP-FAC-" + f.id.slice(-4))}</td>
+          <td><span class="pill blue">${esc(f.assignedSectionsStr)}</span></td>
           <td><span class="pill green">Active</span></td>
           <td>
-            <button class="btn btn-sm btn-light inspect-fac-btn" data-name="${esc2(f.fullName)}" data-email="${esc2(f.email)}">Credentials</button>
+            <button class="btn btn-sm btn-light inspect-fac-btn" data-name="${esc(f.fullName)}" data-email="${esc(f.email)}">Credentials</button>
           </td>
         </tr>
       `).join("");
@@ -5715,28 +5736,28 @@ function showFacultyPasscardModal(cred) {
           <div class="passcard-title">
             <span>\u{1F393}</span> Department Faculty Access Slip
           </div>
-          <span class="pill green">ROLE: ${esc2(cred.role)}</span>
+          <span class="pill green">ROLE: ${esc(cred.role)}</span>
         </div>
         <div class="passcard-grid">
           <div class="passcard-field">
             <label>Instructor Name</label>
-            <div><strong>${esc2(cred.fullName)}</strong></div>
+            <div><strong>${esc(cred.fullName)}</strong></div>
           </div>
           <div class="passcard-field">
             <label>Department</label>
-            <div><strong>${esc2(cred.department)}</strong></div>
+            <div><strong>${esc(cred.department)}</strong></div>
           </div>
           <div class="passcard-field">
             <label>Sign-in Email</label>
-            <code>${esc2(cred.email)}</code>
+            <code>${esc(cred.email)}</code>
           </div>
           <div class="passcard-field">
             <label>Default Password</label>
-            <code>${esc2(cred.password)}</code>
+            <code>${esc(cred.password)}</code>
           </div>
           <div class="passcard-field" style="grid-column:1/-1">
             <label>Platform Sign-in Portal</label>
-            <div><a href="${esc2(cred.loginUrl)}" target="_blank" style="color:var(--teal-primary);font-weight:700">${esc2(cred.loginUrl)}</a></div>
+            <div><a href="${esc(cred.loginUrl)}" target="_blank" style="color:var(--teal-primary);font-weight:700">${esc(cred.loginUrl)}</a></div>
           </div>
         </div>
       </div>
@@ -5746,7 +5767,7 @@ function showFacultyPasscardModal(cred) {
     `,
     `
       <button class="btn btn-light" onclick="closeModal()">Close</button>
-      <button class="btn" onclick="navigator.clipboard.writeText('Login URL: ${esc2(cred.loginUrl)}\\nUsername: ${esc2(cred.email)}\\nPassword: ${esc2(cred.password)}');toast('Credentials copied to clipboard!');">\u{1F4CB} Copy Credentials</button>
+      <button class="btn" onclick="navigator.clipboard.writeText('Login URL: ${esc(cred.loginUrl)}\\nUsername: ${esc(cred.email)}\\nPassword: ${esc(cred.password)}');toast('Credentials copied to clipboard!');">\u{1F4CB} Copy Credentials</button>
     `
   );
 }
@@ -5795,9 +5816,9 @@ async function renderHodClasses() {
         const pct = Math.min(100, Math.round(c.studentCount / c.maxCapacity * 100));
         return `
           <tr>
-            <td><strong>${esc2(c.name)}</strong></td>
-            <td>${esc2(c.academicYear)}</td>
-            <td><span class="pill blue" style="font-weight:700">${esc2(c.semester)}</span></td>
+            <td><strong>${esc(c.name)}</strong></td>
+            <td>${esc(c.academicYear)}</td>
+            <td><span class="pill blue" style="font-weight:700">${esc(c.semester)}</span></td>
             <td>
               <div style="display:flex;align-items:center;gap:10px;min-width:160px">
                 <div class="progress" style="width:100px;height:8px;background:#e2e8f0;border-radius:9999px;overflow:hidden;box-shadow:inset 0 1px 2px rgba(0,0,0,0.06)">
@@ -6046,16 +6067,16 @@ async function renderHodStudents() {
             <td>
               <div style="display:flex;align-items:center;gap:10px">
                 <div style="width:32px;height:32px;border-radius:50%;background:#e0f2fe;color:#0369a1;display:grid;place-items:center;font-weight:800;font-size:12px">
-                  ${esc2(s.fullName.slice(0, 2).toUpperCase())}
+                  ${esc(s.fullName.slice(0, 2).toUpperCase())}
                 </div>
                 <div>
-                  <strong>${esc2(s.fullName)}</strong>
+                  <strong>${esc(s.fullName)}</strong>
                 </div>
               </div>
             </td>
-            <td><code>${esc2(s.rollNumber || "CS2026-001")}</code></td>
-            <td><span class="pill blue" style="font-weight:700">${esc2(s.section)}</span></td>
-            <td><small style="color:var(--muted)">${esc2(s.email)}</small></td>
+            <td><code>${esc(s.rollNumber || "CS2026-001")}</code></td>
+            <td><span class="pill blue" style="font-weight:700">${esc(s.section)}</span></td>
+            <td><small style="color:var(--muted)">${esc(s.email)}</small></td>
             <td>
               <div style="display:flex;align-items:center;gap:8px">
                 <div class="progress" style="width:75px;height:7px"><i style="width:${pct}%"></i></div>
@@ -6070,7 +6091,7 @@ async function renderHodStudents() {
             <td><strong style="color:var(--teal-primary);font-size:13px">${s.overallAvgScore}%</strong></td>
             <td>${badgeHtml}</td>
             <td>
-              <button class="btn btn-sm btn-light hod-view-stu-btn" data-id="${esc2(s.id)}" style="padding:4px 8px;font-size:11px">Inspect</button>
+              <button class="btn btn-sm btn-light hod-view-stu-btn" data-id="${esc(s.id)}" style="padding:4px 8px;font-size:11px">Inspect</button>
             </td>
           </tr>
         `;
@@ -6234,10 +6255,10 @@ async function renderDepartmentReports() {
       <div class="welcome">
         <div>
           <div class="eyebrow">DEPARTMENT REPORT</div>
-          <h1 class="h1">${esc2(department.name)}</h1>
+          <h1 class="h1">${esc(department.name)}</h1>
           <p class="sub">
-            ${esc2(department.code || "")}${department.tenantName ? " \xB7 " + esc2(department.tenantName) : ""}
-            \xB7 ${esc2(caveat)}
+            ${esc(department.code || "")}${department.tenantName ? " \xB7 " + esc(department.tenantName) : ""}
+            \xB7 ${esc(caveat)}
           </p>
         </div>
         <div style="display:flex;gap:10px">
@@ -6249,7 +6270,7 @@ async function renderDepartmentReports() {
       ${!overall.hasData ? `
         <div class="empty">
           No work in this department has been graded yet, so there is nothing to average.
-          ${counts.submissions ? esc2(counts.submissions + " submission(s) are waiting to be marked.") : ""}
+          ${counts.submissions ? esc(counts.submissions + " submission(s) are waiting to be marked.") : ""}
         </div>
       ` : ""}
 
@@ -6257,12 +6278,12 @@ async function renderDepartmentReports() {
         <article class="stat">
           <div class="stat-head">Average score<span class="stat-icon">\u2726</span></div>
           <div class="stat-number">${pct(overall.averagePct)}</div>
-          <div class="stat-foot"><span>${esc2(overall.text)}</span></div>
+          <div class="stat-foot"><span>${esc(overall.text)}</span></div>
         </article>
         <article class="stat">
           <div class="stat-head">Pass rate<span class="stat-icon">\u2713</span></div>
           <div class="stat-number">${pct(overall.passRatePct)}</div>
-          <div class="stat-foot"><span>${overall.hasData ? esc2(overall.passed + " of " + overall.graded + " graded submissions reached " + passMark + "%") : "Nothing graded yet"}</span></div>
+          <div class="stat-foot"><span>${overall.hasData ? esc(overall.passed + " of " + overall.graded + " graded submissions reached " + passMark + "%") : "Nothing graded yet"}</span></div>
         </article>
         <article class="stat">
           <div class="stat-head">Students enrolled<span class="stat-icon">\u25CE</span></div>
@@ -6277,7 +6298,7 @@ async function renderDepartmentReports() {
         <article class="stat">
           <div class="stat-head">Teaching staff<span class="stat-icon">\u2691</span></div>
           <div class="stat-number">${counts.lecturers}</div>
-          <div class="stat-foot"><span>${counts.heads ? esc2(counts.heads + " head" + (counts.heads === 1 ? "" : "s") + " of department as well") : "No head of department assigned"}</span></div>
+          <div class="stat-foot"><span>${counts.heads ? esc(counts.heads + " head" + (counts.heads === 1 ? "" : "s") + " of department as well") : "No head of department assigned"}</span></div>
         </article>
       </div>
 
@@ -6292,7 +6313,7 @@ async function renderDepartmentReports() {
               <tbody>
                 ${courses.map((c) => `
                   <tr>
-                    <td><strong>${esc2(c.code || "")}</strong> ${esc2(c.title || "")}</td>
+                    <td><strong>${esc(c.code || "")}</strong> ${esc(c.title || "")}</td>
                     <td>${Number.isFinite(c.enrolled) ? c.enrolled + (c.cohortBasis === "class" ? '<span style="color:var(--muted)" title="Inferred from the classes this course is set to">*</span>' : "") : '<span style="color:var(--muted)">\u2014</span>'}</td>
                     <td>${c.graded}${c.ungraded ? ` <span style="color:var(--muted)">(+${c.ungraded} unmarked)</span>` : ""}</td>
                     <td>${c.hasData ? `<span class="pill ${c.averagePct >= passMark ? "green" : "orange"}">${c.averagePct}%</span>` : '<span style="color:var(--muted)">No graded work</span>'}</td>
@@ -6314,7 +6335,7 @@ async function renderDepartmentReports() {
           ${topics.length ? topics.map((t) => `
             <div class="course" style="border-top:1px solid var(--line);padding:10px 0">
               <div class="course-meta">
-                <strong>${esc2(t.topic)}</strong>
+                <strong>${esc(t.topic)}</strong>
                 <div class="progress"><i style="width:${t.averagePct}%"></i></div>
                 <small style="color:var(--muted)">${t.graded} graded submission${t.graded === 1 ? "" : "s"}</small>
               </div>
@@ -6325,7 +6346,7 @@ async function renderDepartmentReports() {
       </div>
     `;
     $("#export-csv").onclick = () => {
-      const esc22 = (v) => '"' + String(v ?? "").replace(/"/g, '""') + '"';
+      const esc2 = (v) => '"' + String(v ?? "").replace(/"/g, '""') + '"';
       const rows = [
         ["Department", department.name],
         ["Graded submissions", overall.graded],
@@ -6350,7 +6371,7 @@ async function renderDepartmentReports() {
         ["Topic", "Graded", "Average"],
         ...topics.map((t) => [t.topic, t.graded, t.averagePct + "%"])
       ];
-      const csv = rows.map((r) => r.map(esc22).join(",")).join("\n");
+      const csv = rows.map((r) => r.map(esc2).join(",")).join("\n");
       const blob = new Blob([csv], { type: "text/csv" });
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
@@ -6359,7 +6380,7 @@ async function renderDepartmentReports() {
       toast2("Report exported.");
     };
   } catch (err) {
-    $("#page").innerHTML = `<div class="empty">${esc2(err.message)}</div>`;
+    $("#page").innerHTML = `<div class="empty">${esc(err.message)}</div>`;
     toast2(err.message, "error");
   }
 }
@@ -6379,7 +6400,7 @@ async function renderFacultyDashboard() {
         <div>
           <div class="eyebrow" style="color:var(--teal-accent);font-weight:700">ACADEMIC TEACHING SUITE</div>
           <h1 class="h1" style="margin:2px 0 6px">Faculty Dashboard</h1>
-          <p class="sub" style="margin:0;color:var(--muted)">Welcome back, ${esc2(state2.user.name)}. Academic Year 2025\u20132026 \u2022 Semester 2</p>
+          <p class="sub" style="margin:0;color:var(--muted)">Welcome back, ${esc(state2.user.name)}. Academic Year 2025\u20132026 \u2022 Semester 2</p>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button class="btn btn-sm btn-light" id="dash-upload-syl">\u{1F4C4} Upload Syllabus</button>
@@ -6450,17 +6471,17 @@ async function renderFacultyDashboard() {
                 <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 14px;background:var(--paper-soft);border:1px solid var(--line);border-radius:10px">
                   <div style="display:flex;gap:14px;align-items:center">
                     <div style="background:${sc.status === "LIVE" ? "#e6f7f4" : "#f0f4f8"};border:1px solid ${sc.status === "LIVE" ? "#73d2c3" : "#cbd5e1"};padding:8px 12px;border-radius:8px;text-align:center;min-width:100px">
-                      <strong style="display:block;font-size:12px;color:var(--ink)">${esc2(sc.time.split("-")[0])}</strong>
-                      <small style="font-size:10px;color:var(--muted)">${esc2(sc.room)}</small>
+                      <strong style="display:block;font-size:12px;color:var(--ink)">${esc(sc.time.split("-")[0])}</strong>
+                      <small style="font-size:10px;color:var(--muted)">${esc(sc.room)}</small>
                     </div>
                     <div>
-                      <strong style="font-size:14px;display:block;color:var(--ink)">${esc2(sc.subject)} (${esc2(sc.code)})</strong>
-                      <small style="color:var(--muted)">${esc2(sc.className)} \xB7 <strong>${esc2(sc.section)}</strong> \xB7 ${sc.studentsCount} Students</small>
-                      <div style="font-size:11px;margin-top:2px;color:var(--teal-accent)">${esc2(sc.sessionType)}</div>
+                      <strong style="font-size:14px;display:block;color:var(--ink)">${esc(sc.subject)} (${esc(sc.code)})</strong>
+                      <small style="color:var(--muted)">${esc(sc.className)} \xB7 <strong>${esc(sc.section)}</strong> \xB7 ${sc.studentsCount} Students</small>
+                      <div style="font-size:11px;margin-top:2px;color:var(--teal-accent)">${esc(sc.sessionType)}</div>
                     </div>
                   </div>
                   <div>
-                    <span class="pill ${sc.status === "LIVE" ? "green" : "blue"}" style="font-weight:700">${esc2(sc.status)}</span>
+                    <span class="pill ${sc.status === "LIVE" ? "green" : "blue"}" style="font-weight:700">${esc(sc.status)}</span>
                   </div>
                 </div>
               `).join("")}
@@ -6478,10 +6499,10 @@ async function renderFacultyDashboard() {
                 <div style="padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--white)">
                   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
                     <div style="display:flex;gap:8px;align-items:center">
-                      <span class="pill ${act.type === "EXAMINATION" ? "orange" : act.type === "ASSIGNMENT" ? "blue" : "green"}">${esc2(act.type)}</span>
-                      <strong style="color:var(--ink);font-size:13.5px">${esc2(act.title)}</strong>
+                      <span class="pill ${act.type === "EXAMINATION" ? "orange" : act.type === "ASSIGNMENT" ? "blue" : "green"}">${esc(act.type)}</span>
+                      <strong style="color:var(--ink);font-size:13.5px">${esc(act.title)}</strong>
                     </div>
-                    <small style="font-weight:600;color:${act.status === "Due Soon" ? "#b91c1c" : "var(--muted)"}">${esc2(act.deadline)}</small>
+                    <small style="font-weight:600;color:${act.status === "Due Soon" ? "#b91c1c" : "var(--muted)"}">${esc(act.deadline)}</small>
                   </div>
                   <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--muted)">
                     <span>Submissions: <strong>${act.submissionsCount}</strong> / ${act.totalStudents} enrolled</span>
@@ -6529,7 +6550,7 @@ async function renderFacultyDashboard() {
               <tbody>
                 ${(perf.sectionComparison || []).map((sec) => `
                   <tr>
-                    <td><strong>${esc2(sec.section)}</strong></td>
+                    <td><strong>${esc(sec.section)}</strong></td>
                     <td>${sec.students}</td>
                     <td><strong>${sec.avgScore}%</strong></td>
                     <td>${sec.submissionRate}%</td>
@@ -6582,11 +6603,11 @@ async function renderFacultyDashboard() {
                   </div>
                   <div style="flex:1;min-width:0">
                     <div style="display:flex;justify-content:space-between">
-                      <strong style="font-size:12.5px;color:var(--ink)">${esc2(r.studentName)}</strong>
-                      <small style="color:var(--muted);font-size:10px">${esc2(r.timestamp)}</small>
+                      <strong style="font-size:12.5px;color:var(--ink)">${esc(r.studentName)}</strong>
+                      <small style="color:var(--muted);font-size:10px">${esc(r.timestamp)}</small>
                     </div>
-                    <div style="font-size:11.5px;color:var(--ink-secondary)">${esc2(r.action)}</div>
-                    <small style="color:var(--muted)">${esc2(r.section)} \xB7 Roll: ${esc2(r.rollNumber)}</small>
+                    <div style="font-size:11.5px;color:var(--ink-secondary)">${esc(r.action)}</div>
+                    <small style="color:var(--muted)">${esc(r.section)} \xB7 Roll: ${esc(r.rollNumber)}</small>
                   </div>
                 </div>
               `).join("")}
@@ -6684,8 +6705,8 @@ async function renderFacultyClasses() {
           <article class="panel">
             <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
               <div>
-                <span class="pill blue" style="margin-bottom:4px">${esc2(c.degree)} \xB7 ${esc2(c.year)} \xB7 ${esc2(c.semester)}</span>
-                <div class="panel-title" style="font-size:18px">${esc2(c.name)}</div>
+                <span class="pill blue" style="margin-bottom:4px">${esc(c.degree)} \xB7 ${esc(c.year)} \xB7 ${esc(c.semester)}</span>
+                <div class="panel-title" style="font-size:18px">${esc(c.name)}</div>
                 <small style="color:var(--muted)">Assigned Subjects: ${c.assignedSubjects.join(", ")}</small>
               </div>
               <div style="text-align:right">
@@ -6703,11 +6724,11 @@ async function renderFacultyClasses() {
                 ${c.sections.map((sec) => `
                   <div style="background:var(--white);padding:14px;border-radius:10px;border:2px solid var(--line)" class="section-card">
                     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-                      <strong style="font-size:15px;color:var(--ink)">${esc2(sec.name)}</strong>
+                      <strong style="font-size:15px;color:var(--ink)">${esc(sec.name)}</strong>
                       <span class="pill green">${allStudents.filter((st) => st.section === sec.name || st.className.includes(sec.name)).length || sec.studentCount} Students</span>
                     </div>
                     <div style="font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px">
-                      <div>Lab Venue: <strong>${esc2(sec.room)}</strong></div>
+                      <div>Lab Venue: <strong>${esc(sec.room)}</strong></div>
                       <div>Average Score: <strong style="color:var(--teal-primary)">${sec.avgScore}%</strong></div>
                       <div>Pass Rate: <strong>${sec.passRate}</strong> \xB7 Submissions: <strong>${sec.submissionRate}</strong></div>
                     </div>
@@ -6721,18 +6742,18 @@ async function renderFacultyClasses() {
               <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
                 <div style="flex:1;min-width:240px;position:relative">
                   <span style="position:absolute;left:10px;top:50%;transform:translateY(-50%);font-size:13px;color:var(--muted)">\u{1F50D}</span>
-                  <input id="cohort-search-${esc2(c.id)}" placeholder="Search roster by student name, roll number, or email\u2026" style="width:100%;padding:8px 12px 8px 32px;border:1px solid var(--line);border-radius:7px;font-size:12px;outline:none">
+                  <input id="cohort-search-${esc(c.id)}" placeholder="Search roster by student name, roll number, or email\u2026" style="width:100%;padding:8px 12px 8px 32px;border:1px solid var(--line);border-radius:7px;font-size:12px;outline:none">
                 </div>
                 <div style="display:flex;align-items:center;gap:8px">
-                  <span class="pill green" id="cohort-counter-${esc2(c.id)}" style="font-weight:700">Showing ${allStudents.length} of ${allStudents.length} Students</span>
-                  <button class="btn btn-sm btn-light" id="cohort-reset-${esc2(c.id)}" style="padding:6px 10px;font-size:11.5px">\u21BA Reset</button>
+                  <span class="pill green" id="cohort-counter-${esc(c.id)}" style="font-weight:700">Showing ${allStudents.length} of ${allStudents.length} Students</span>
+                  <button class="btn btn-sm btn-light" id="cohort-reset-${esc(c.id)}" style="padding:6px 10px;font-size:11.5px">\u21BA Reset</button>
                 </div>
               </div>
 
               <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
                 <div style="display:flex;align-items:center;gap:6px">
                   <label style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
-                  <select id="cohort-sec-${esc2(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
+                  <select id="cohort-sec-${esc(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
                     <option value="ALL">All Sections</option>
                     <option value="Section A">CS Section A</option>
                     <option value="Section B">CS Section B</option>
@@ -6742,7 +6763,7 @@ async function renderFacultyClasses() {
 
                 <div style="display:flex;align-items:center;gap:6px">
                   <label style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Practiced Labs:</label>
-                  <select id="cohort-labs-${esc2(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
+                  <select id="cohort-labs-${esc(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
                     <option value="ALL">All Progress</option>
                     <option value="HIGH">Completed \u2265 12 Labs</option>
                     <option value="MED">6 - 11 Labs</option>
@@ -6752,7 +6773,7 @@ async function renderFacultyClasses() {
 
                 <div style="display:flex;align-items:center;gap:6px">
                   <label style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Streak:</label>
-                  <select id="cohort-streak-${esc2(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
+                  <select id="cohort-streak-${esc(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
                     <option value="ALL">All Streaks</option>
                     <option value="HIGH">\u{1F525} Active (\u2265 7d)</option>
                     <option value="MED">\u{1F525} Moderate (3 - 6d)</option>
@@ -6762,7 +6783,7 @@ async function renderFacultyClasses() {
 
                 <div style="display:flex;align-items:center;gap:6px">
                   <label style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Academic Support:</label>
-                  <select id="cohort-support-${esc2(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
+                  <select id="cohort-support-${esc(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
                     <option value="ALL">All Standings</option>
                     <option value="CRITICAL">\u{1F6A8} Critical Support (&lt; 50%)</option>
                     <option value="NEEDS_SUPPORT">\u26A0\uFE0F Needs Support (50-64%)</option>
@@ -6773,7 +6794,7 @@ async function renderFacultyClasses() {
 
                 <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
                   <label style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Sort:</label>
-                  <select id="cohort-sort-${esc2(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
+                  <select id="cohort-sort-${esc(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
                     <option value="SCORE_DESC">Highest Score \u{1F4C8}</option>
                     <option value="SCORE_ASC">Lowest Score \u26A0\uFE0F</option>
                     <option value="STREAK_DESC">Highest Streak \u{1F525}</option>
@@ -6799,7 +6820,7 @@ async function renderFacultyClasses() {
                     <th>Action</th>
                   </tr>
                 </thead>
-                <tbody id="student-tbody-${esc2(c.id)}"></tbody>
+                <tbody id="student-tbody-${esc(c.id)}"></tbody>
               </table>
             </div>
           </article>
@@ -6873,9 +6894,9 @@ async function renderFacultyClasses() {
           }
           return `
             <tr>
-              <td><code>${esc2(st.rollNumber)}</code></td>
-              <td><strong>${esc2(st.fullName)}</strong></td>
-              <td><span class="pill blue" style="font-weight:700">${esc2(st.section)}</span></td>
+              <td><code>${esc(st.rollNumber)}</code></td>
+              <td><strong>${esc(st.fullName)}</strong></td>
+              <td><span class="pill blue" style="font-weight:700">${esc(st.section)}</span></td>
               <td>
                 <div style="display:flex;align-items:center;gap:6px">
                   <div class="progress" style="width:65px;height:5px"><i style="width:${pct}%"></i></div>
@@ -6890,7 +6911,7 @@ async function renderFacultyClasses() {
               <td><strong style="color:var(--teal-primary)">${st.overallAvgScore}%</strong></td>
               <td>${badgeHtml}</td>
               <td>
-                <button class="btn btn-sm btn-light view-student-btn" data-id="${esc2(st.id)}" style="padding:4px 10px;font-size:11px">Inspect</button>
+                <button class="btn btn-sm btn-light view-student-btn" data-id="${esc(st.id)}" style="padding:4px 10px;font-size:11px">Inspect</button>
               </td>
             </tr>
           `;
@@ -6941,16 +6962,16 @@ async function renderFacultySubjects() {
             <div>
               <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:12px">
                 <div>
-                  <span class="pill blue" style="font-weight:700">${esc2(s.code)}</span>
-                  <span class="pill green" style="margin-left:6px">${esc2(s.language)}</span>
-                  <h2 style="font-size:18px;margin:8px 0 4px;color:var(--ink)">${esc2(s.name)}</h2>
-                  <small style="color:var(--muted)">${esc2(s.department)} \xB7 ${s.credits} Credits \xB7 ${esc2(s.semester)}</small>
+                  <span class="pill blue" style="font-weight:700">${esc(s.code)}</span>
+                  <span class="pill green" style="margin-left:6px">${esc(s.language)}</span>
+                  <h2 style="font-size:18px;margin:8px 0 4px;color:var(--ink)">${esc(s.name)}</h2>
+                  <small style="color:var(--muted)">${esc(s.department)} \xB7 ${s.credits} Credits \xB7 ${esc(s.semester)}</small>
                 </div>
                 <div style="text-align:right">
-                  <span class="pill green" title="Syllabus Status">Syllabus: ${esc2(s.syllabusStatus)}</span>
+                  <span class="pill green" title="Syllabus Status">Syllabus: ${esc(s.syllabusStatus)}</span>
                 </div>
               </div>
-              <p style="font-size:12.5px;color:var(--ink-secondary);line-height:1.6;margin-bottom:16px">${esc2(s.description)}</p>
+              <p style="font-size:12.5px;color:var(--ink-secondary);line-height:1.6;margin-bottom:16px">${esc(s.description)}</p>
 
               <div style="background:var(--paper-soft);padding:14px;border-radius:10px;border:1px solid var(--line);margin-bottom:16px">
                 <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;text-align:center">
@@ -6971,8 +6992,8 @@ async function renderFacultySubjects() {
             </div>
 
             <div style="display:flex;gap:8px;border-top:1px solid var(--line);padding-top:14px">
-              <button class="btn btn-sm open-workspace-btn" data-id="${esc2(s.id)}" style="flex:1">\u{1F680} Open Subject Workspace</button>
-              <button class="btn btn-sm btn-light open-syllabus-btn" data-id="${esc2(s.id)}">Syllabus</button>
+              <button class="btn btn-sm open-workspace-btn" data-id="${esc(s.id)}" style="flex:1">\u{1F680} Open Subject Workspace</button>
+              <button class="btn btn-sm btn-light open-syllabus-btn" data-id="${esc(s.id)}">Syllabus</button>
             </div>
           </article>
         `).join("")}
@@ -6995,8 +7016,8 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
         return `
           <div style="display:grid;grid-template-columns:2fr 1fr;gap:18px">
             <div>
-              <h3 style="margin:0 0 8px;color:var(--teal-dark)">${esc2(sub.name)} (${esc2(sub.code)})</h3>
-              <p style="font-size:13px;color:var(--ink-secondary);line-height:1.6">${esc2(sub.description)}</p>
+              <h3 style="margin:0 0 8px;color:var(--teal-dark)">${esc(sub.name)} (${esc(sub.code)})</h3>
+              <p style="font-size:13px;color:var(--ink-secondary);line-height:1.6">${esc(sub.description)}</p>
               <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:16px 0">
                 <div style="background:#f4f8f7;padding:12px;border-radius:8px;border:1px solid var(--line)">
                   <small style="color:var(--muted)">Syllabus Coverage</small>
@@ -7045,7 +7066,7 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
                 ${units.map((u) => `
                   <tr>
                     <td><strong>Unit ${u.unit}</strong></td>
-                    <td><strong>${esc2(u.title)}</strong></td>
+                    <td><strong>${esc(u.title)}</strong></td>
                     <td>${u.topicsCount} Topics</td>
                     <td>${u.completedTopics} / ${u.topicsCount}</td>
                     <td><span class="pill blue">${u.mappedQuestions} Questions</span></td>
@@ -7061,7 +7082,7 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
         return `
           <div>
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
-              <strong>${questions.length} Questions Mapped to ${esc2(sub.code)}</strong>
+              <strong>${questions.length} Questions Mapped to ${esc(sub.code)}</strong>
               <button class="btn btn-sm" onclick="closeModal();state.view='AI Question Bank';shell();">\uFF0B Generate AI Questions</button>
             </div>
             <table class="table">
@@ -7069,8 +7090,8 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
               <tbody>
                 ${questions.map((q) => `
                   <tr>
-                    <td><strong>${esc2(q.title)}</strong></td>
-                    <td><span class="pill ${q.difficulty === "EASY" ? "green" : "orange"}">${esc2(q.difficulty)}</span></td>
+                    <td><strong>${esc(q.title)}</strong></td>
+                    <td><span class="pill ${q.difficulty === "EASY" ? "green" : "orange"}">${esc(q.difficulty)}</span></td>
                     <td>${q.marks || 10} pts</td>
                     <td><button class="btn btn-sm btn-light" onclick="showQuestionPreviewModal(${JSON.stringify(q).replace(/"/g, "&quot;")})">Preview</button></td>
                   </tr>
@@ -7158,21 +7179,21 @@ async function renderFacultyAcademicResources() {
             ${documents.map((d) => `
               <tr>
                 <td>
-                  <strong>${esc2(d.title)}</strong>
-                  <small style="display:block;color:var(--muted)">Uploaded by ${esc2(d.uploadedBy)} \xB7 ${new Date(d.uploadDate).toLocaleDateString()}</small>
+                  <strong>${esc(d.title)}</strong>
+                  <small style="display:block;color:var(--muted)">Uploaded by ${esc(d.uploadedBy)} \xB7 ${new Date(d.uploadDate).toLocaleDateString()}</small>
                 </td>
-                <td>${esc2(d.subjectName)}</td>
-                <td><span class="pill blue">${esc2(d.type)}</span></td>
-                <td><code>${esc2(d.version)}</code></td>
-                <td>${esc2(d.fileSize)}</td>
+                <td>${esc(d.subjectName)}</td>
+                <td><span class="pill blue">${esc(d.type)}</span></td>
+                <td><code>${esc(d.version)}</code></td>
+                <td>${esc(d.fileSize)}</td>
                 <td>
                   <span class="pill ${d.status === "APPROVED" ? "green" : d.status === "NEEDS_FACULTY_REVIEW" ? "orange" : "blue"}">
-                    ${esc2(d.status)}
+                    ${esc(d.status)}
                   </span>
                 </td>
                 <td>
-                  <button class="btn btn-sm btn-light inspect-doc-btn" data-id="${esc2(d.id)}" style="padding:4px 10px;font-size:11px">Inspect</button>
-                  ${d.status === "NEEDS_FACULTY_REVIEW" ? `<button class="btn btn-sm approve-doc-btn" data-id="${esc2(d.id)}" style="padding:4px 10px;font-size:11px;margin-left:4px">Approve</button>` : ""}
+                  <button class="btn btn-sm btn-light inspect-doc-btn" data-id="${esc(d.id)}" style="padding:4px 10px;font-size:11px">Inspect</button>
+                  ${d.status === "NEEDS_FACULTY_REVIEW" ? `<button class="btn btn-sm approve-doc-btn" data-id="${esc(d.id)}" style="padding:4px 10px;font-size:11px;margin-left:4px">Approve</button>` : ""}
                 </td>
               </tr>
             `).join("")}
@@ -7279,8 +7300,8 @@ function openInspectResourceModal(doc) {
     `Inspect Resource: ${doc.title}`,
     `
       <div style="font-size:12.5px;display:flex;flex-direction:column;gap:12px">
-        <div><strong>Type:</strong> <span class="pill blue">${esc2(doc.type)}</span> \xB7 <strong>Version:</strong> ${esc2(doc.version)} \xB7 <strong>Status:</strong> <span class="pill green">${esc2(doc.status)}</span></div>
-        <p style="color:var(--ink-secondary);line-height:1.6;margin:0">${esc2(doc.description || "University approved reference document.")}</p>
+        <div><strong>Type:</strong> <span class="pill blue">${esc(doc.type)}</span> \xB7 <strong>Version:</strong> ${esc(doc.version)} \xB7 <strong>Status:</strong> <span class="pill green">${esc(doc.status)}</span></div>
+        <p style="color:var(--ink-secondary);line-height:1.6;margin:0">${esc(doc.description || "University approved reference document.")}</p>
         <div style="background:var(--paper-soft);padding:14px;border-radius:10px;border:1px solid var(--line)">
           <strong style="display:block;margin-bottom:8px">Extracted Curriculum Architecture:</strong>
           <ul style="margin:0;padding-left:18px;line-height:1.6">
@@ -7344,22 +7365,22 @@ async function renderFacultyAIQuestionBank() {
       }
       tbody.innerHTML = filtered.map((item) => `
         <tr>
-          <td><strong>${esc2(item.title)}</strong></td>
-          <td>${esc2(item.topic || "Algorithmic Problem Solving")}</td>
+          <td><strong>${esc(item.title)}</strong></td>
+          <td>${esc(item.topic || "Algorithmic Problem Solving")}</td>
           <td>
             <span class="pill ${item.difficulty === "EASY" ? "green" : item.difficulty === "MODERATE" ? "blue" : "orange"}" style="font-weight:700">
-              ${esc2(item.difficulty)}
+              ${esc(item.difficulty)}
             </span>
           </td>
-          <td><span class="pill purple" style="font-weight:700">${esc2(item.type || "CODING")}</span></td>
+          <td><span class="pill purple" style="font-weight:700">${esc(item.type || "CODING")}</span></td>
           <td><strong>${item.marks} pts</strong></td>
           <td><span style="font-size:11.5px;color:var(--muted)">2 Vis + 5 Hid</span></td>
-          <td><span class="pill green" style="font-weight:700">${esc2(item.status || "APPROVED")}</span></td>
+          <td><span class="pill green" style="font-weight:700">${esc(item.status || "APPROVED")}</span></td>
           <td>
             <div style="display:flex;gap:6px">
-              <button class="btn btn-sm btn-light inspect-q-btn" data-id="${esc2(item.id)}">Inspect</button>
-              <button class="btn btn-sm btn-light variant-q-btn" data-id="${esc2(item.id)}">Variant</button>
-              <button class="btn btn-sm btn-teal approve-q-btn" data-id="${esc2(item.id)}">Approve</button>
+              <button class="btn btn-sm btn-light inspect-q-btn" data-id="${esc(item.id)}">Inspect</button>
+              <button class="btn btn-sm btn-light variant-q-btn" data-id="${esc(item.id)}">Variant</button>
+              <button class="btn btn-sm btn-teal approve-q-btn" data-id="${esc(item.id)}">Approve</button>
             </div>
           </td>
         </tr>
@@ -7636,10 +7657,10 @@ async function renderFacultyPracticeSessions() {
         return `
           <tr>
             <td>
-              <strong>${esc2(p.title)}</strong>
+              <strong>${esc(p.title)}</strong>
               <small style="display:block;color:var(--muted)">Created by Faculty \xB7 AI Mentor Active</small>
             </td>
-            <td><span class="pill blue" style="font-weight:700">${esc2(p.targetSectionsStr)}</span></td>
+            <td><span class="pill blue" style="font-weight:700">${esc(p.targetSectionsStr)}</span></td>
             <td><strong>${(p.questionIds || []).length} Problems</strong></td>
             <td>${p.durationMinutes} mins</td>
             <td>
@@ -7653,8 +7674,8 @@ async function renderFacultyPracticeSessions() {
             <td><span class="pill ${p.published ? "green" : "orange"}" style="font-weight:700">${p.published ? "Live" : "Draft"}</span></td>
             <td>
               <div style="display:flex;gap:6px">
-                <button class="btn btn-sm btn-light inspect-practice-btn" data-id="${esc2(p.id)}">Inspect</button>
-                <button class="btn btn-sm btn-light dup-practice-btn" data-id="${esc2(p.id)}">Duplicate</button>
+                <button class="btn btn-sm btn-light inspect-practice-btn" data-id="${esc(p.id)}">Inspect</button>
+                <button class="btn btn-sm btn-light dup-practice-btn" data-id="${esc(p.id)}">Duplicate</button>
               </div>
             </td>
           </tr>
@@ -7799,11 +7820,11 @@ function openCreatePracticeWizard() {
           </div>
           <div class="form-group">
             <label>Practice Session Title</label>
-            <input id="wiz-title" placeholder="e.g. Python Algorithmic Logic Practice" value="${esc2(formData.title)}" required>
+            <input id="wiz-title" placeholder="e.g. Python Algorithmic Logic Practice" value="${esc(formData.title)}" required>
           </div>
           <div class="form-group">
             <label>Description & Pedagogical Goal</label>
-            <textarea id="wiz-desc" rows="2" placeholder="Explain the key learning objectives for this practice session...">${esc2(formData.description)}</textarea>
+            <textarea id="wiz-desc" rows="2" placeholder="Explain the key learning objectives for this practice session...">${esc(formData.description)}</textarea>
           </div>
           <div class="form-row">
             <div class="form-group">
@@ -7921,7 +7942,7 @@ function openCreatePracticeWizard() {
             <span class="pill green">Ready to Publish</span>
           </div>
           <div style="background:var(--paper-soft);padding:14px;border-radius:10px;border:1px solid var(--line)">
-            <div><strong>Session:</strong> ${esc2(formData.title || "Python Algorithmic Logic Practice")}</div>
+            <div><strong>Session:</strong> ${esc(formData.title || "Python Algorithmic Logic Practice")}</div>
             <div><strong>Target Cohort:</strong> Section A & Section B (126 Students)</div>
             <div><strong>Problems:</strong> 3 Questions (35 Total Marks)</div>
             <div><strong>Duration:</strong> 60 minutes \xB7 Unlimited attempts</div>
@@ -8024,8 +8045,8 @@ async function renderFacultyAssignments() {
         const scoreColor = a.averageScore >= 80 ? "#059669" : a.averageScore >= 60 ? "#0284c7" : "#ea580c";
         return `
           <tr>
-            <td><strong>${esc2(a.title)}</strong></td>
-            <td><span class="pill blue" style="font-weight:700">${esc2(a.targetCohortStr)}</span></td>
+            <td><strong>${esc(a.title)}</strong></td>
+            <td><span class="pill blue" style="font-weight:700">${esc(a.targetCohortStr)}</span></td>
             <td>${new Date(a.endsAt).toLocaleDateString()}</td>
             <td>
               <div style="display:flex;align-items:center;gap:10px;min-width:140px">
@@ -8049,7 +8070,7 @@ async function renderFacultyAssignments() {
               </div>
             </td>
             <td>
-              <button class="btn btn-sm btn-light track-asm-btn" data-id="${esc2(a.id)}">Track Progress</button>
+              <button class="btn btn-sm btn-light track-asm-btn" data-id="${esc(a.id)}">Track Progress</button>
             </td>
           </tr>
         `;
@@ -8224,11 +8245,11 @@ async function renderFacultyLabAssignments() {
           <tr>
             <td><span class="pill purple" style="font-weight:700">Exp #${a.experimentNumber || 1}</span></td>
             <td>
-              <strong>${esc2(a.title)}</strong>
-              <div style="font-size:11px;color:var(--muted)">${esc2(a.moduleName || "Approved Curriculum Module")}</div>
+              <strong>${esc(a.title)}</strong>
+              <div style="font-size:11px;color:var(--muted)">${esc(a.moduleName || "Approved Curriculum Module")}</div>
             </td>
-            <td><span class="pill blue" style="font-weight:700">${esc2(a.courseCode)}</span></td>
-            <td>${a.className ? esc2(a.className) : '<span style="color:var(--muted)">No class set</span>'}</td>
+            <td><span class="pill blue" style="font-weight:700">${esc(a.courseCode)}</span></td>
+            <td>${a.className ? esc(a.className) : '<span style="color:var(--muted)">No class set</span>'}</td>
             <td>${Number.isFinite(a.durationMinutes) ? a.durationMinutes + " mins" : '<span style="color:var(--muted)">Not set</span>'}</td>
             <td>${new Date(a.endsAt).toLocaleDateString()}</td>
             <td><span class="pill green" style="font-weight:700">\u2713 Active (Unique Variables)</span></td>
@@ -8243,8 +8264,8 @@ async function renderFacultyLabAssignments() {
             </td>
             <td>
               <div style="display:flex;gap:6px">
-                <button class="btn btn-sm btn-light view-matrix-btn" data-id="${esc2(a.id)}" title="Inspect per-student dynamic variable variants">Variant Matrix</button>
-                <button class="btn btn-sm btn-teal view-lab-subs-btn" data-id="${esc2(a.id)}">Submissions</button>
+                <button class="btn btn-sm btn-light view-matrix-btn" data-id="${esc(a.id)}" title="Inspect per-student dynamic variable variants">Variant Matrix</button>
+                <button class="btn btn-sm btn-teal view-lab-subs-btn" data-id="${esc(a.id)}">Submissions</button>
               </div>
             </td>
           </tr>
@@ -8430,13 +8451,13 @@ function openCreateLabAssignmentModal(courses, classes) {
           <div style="flex:1">
             <label style="font-size:11px;font-weight:700">Course / Subject *</label>
             <select id="lab-asm-course" class="select" style="width:100%">
-              ${courses.map((c) => `<option value="${esc2(c.id)}">${esc2(c.code)} - ${esc2(c.title)}</option>`).join("")}
+              ${courses.map((c) => `<option value="${esc(c.id)}">${esc(c.code)} - ${esc(c.title)}</option>`).join("")}
             </select>
           </div>
           <div style="flex:1">
             <label style="font-size:11px;font-weight:700">Target Cohort / Section *</label>
             <select id="lab-asm-class" class="select" style="width:100%">
-              ${classes.map((c) => `<option value="${esc2(c.id)}">${esc2(c.name)}</option>`).join("")}
+              ${classes.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("")}
             </select>
           </div>
         </div>
@@ -8529,13 +8550,13 @@ Explanation: The contiguous subarray [5, 1, 3] of length 3 yields the maximum su
       $("#module-scanned-list").innerHTML = scannedQuestions.map((q, idx) => `
         <div style="background:#fff;border:1px solid #bae6fd;border-radius:6px;padding:10px;margin-bottom:8px">
           <div style="display:flex;justify-content:space-between;align-items:center">
-            <strong>${idx + 1}. ${esc2(q.title)}</strong>
+            <strong>${idx + 1}. ${esc(q.title)}</strong>
             <span class="pill green" style="font-size:10px">${(q.testCases || []).length} Test Cases</span>
           </div>
-          <div style="font-size:11.5px;color:#475569;margin-top:4px">${esc2(q.statement.slice(0, 160))}\u2026</div>
+          <div style="font-size:11.5px;color:#475569;margin-top:4px">${esc(q.statement.slice(0, 160))}\u2026</div>
           <div style="display:flex;gap:12px;margin-top:6px;font-size:11px;font-family:monospace;background:#f8fafc;padding:6px;border-radius:4px">
-            <div><strong style="color:#0369a1">Sample In:</strong> ${esc2(q.sampleInput)}</div>
-            <div><strong style="color:#10b981">Expected Out:</strong> ${esc2(q.sampleOutput)}</div>
+            <div><strong style="color:#0369a1">Sample In:</strong> ${esc(q.sampleInput)}</div>
+            <div><strong style="color:#10b981">Expected Out:</strong> ${esc(q.sampleOutput)}</div>
           </div>
         </div>
       `).join("");
@@ -8596,7 +8617,7 @@ async function openStudentVariantMatrixModal(assignmentId) {
               <span class="pill blue" style="font-size:10px">${matrix.length} Unique Student Variants</span>
             </div>
             <div style="font-size:11.5px;color:#94a3b8;margin-top:4px">
-              Base Question: <strong>${esc2(questionTitle)}</strong>. Each candidate below has uniquely mutated variable identifiers, domain skins, and distinct test vectors.
+              Base Question: <strong>${esc(questionTitle)}</strong>. Each candidate below has uniquely mutated variable identifiers, domain skins, and distinct test vectors.
             </div>
           </div>
 
@@ -8615,17 +8636,17 @@ async function openStudentVariantMatrixModal(assignmentId) {
             <tbody>
               ${matrix.map((m) => `
                 <tr>
-                  <td><strong style="color:#0284c7">${esc2(m.rollNumber)}</strong></td>
-                  <td><strong>${esc2(m.studentName)}</strong></td>
-                  <td><code style="color:#38bdf8;background:#0f172a;padding:2px 6px;border-radius:4px">${esc2(m.variantCode)}</code></td>
-                  <td><span class="pill purple" style="font-size:10.5px">${esc2(m.domainContext)}</span></td>
+                  <td><strong style="color:#0284c7">${esc(m.rollNumber)}</strong></td>
+                  <td><strong>${esc(m.studentName)}</strong></td>
+                  <td><code style="color:#38bdf8;background:#0f172a;padding:2px 6px;border-radius:4px">${esc(m.variantCode)}</code></td>
+                  <td><span class="pill purple" style="font-size:10.5px">${esc(m.domainContext)}</span></td>
                   <td>
                     <div style="font-family:monospace;font-size:11px;color:#475569">
                       ${Object.entries(m.variables).slice(0, 4).map(([k, v]) => `${k}\u2192<strong>${v}</strong>`).join(", ")}
                     </div>
                   </td>
-                  <td><code style="font-size:11px">${esc2(m.sampleInput)}</code></td>
-                  <td><code style="font-size:11px;color:#10b981;font-weight:700">${esc2(m.sampleOutput)}</code></td>
+                  <td><code style="font-size:11px">${esc(m.sampleInput)}</code></td>
+                  <td><code style="font-size:11px;color:#10b981;font-weight:700">${esc(m.sampleOutput)}</code></td>
                 </tr>
               `).join("")}
             </tbody>
@@ -8710,9 +8731,9 @@ async function renderFacultyStudentCredentials() {
             <tbody>
               ${students.map((s) => `
                 <tr>
-                  <td><strong style="color:#0284c7">${esc2(s.rollNumber)}</strong></td>
-                  <td><strong>${esc2(s.fullName)}</strong></td>
-                  <td><code style="font-size:11.5px">${esc2(s.email)}</code></td>
+                  <td><strong style="color:#0284c7">${esc(s.rollNumber)}</strong></td>
+                  <td><strong>${esc(s.fullName)}</strong></td>
+                  <td><code style="font-size:11.5px">${esc(s.email)}</code></td>
                   <!-- This cell printed the student's working password, and the button below
                        copied it. The server no longer sends it: passwords are stored as bcrypt
                        hashes, so there is nothing here to print, and a screen listing a whole
@@ -8720,10 +8741,10 @@ async function renderFacultyStudentCredentials() {
                        administrator needs is whether access is still outstanding, and a way to
                        issue a new password for one person when it is. -->
                   <td>${s.passwordPending ? '<span class="pill amber" style="font-size:11px">Temporary \u2014 not yet changed</span>' : '<span class="pill green" style="font-size:11px">Set by student</span>'}</td>
-                  <td>${s.className ? `<span class="pill blue">${esc2(s.className)}</span>` : '<span style="color:var(--muted)">\u2014</span>'}</td>
-                  <td><a href="${esc2(s.loginUrl || location.origin)}" target="_blank" rel="noopener" style="font-size:11px;color:#0284c7">${esc2((s.loginUrl || location.origin).replace(/^https?:\/\//, ""))}</a></td>
+                  <td>${s.className ? `<span class="pill blue">${esc(s.className)}</span>` : '<span style="color:var(--muted)">\u2014</span>'}</td>
+                  <td><a href="${esc(s.loginUrl || location.origin)}" target="_blank" rel="noopener" style="font-size:11px;color:#0284c7">${esc((s.loginUrl || location.origin).replace(/^https?:\/\//, ""))}</a></td>
                   <td>
-                    <button class="btn btn-sm btn-light reset-single-cred" data-id="${esc2(s.id)}" data-roll="${esc2(s.rollNumber)}" style="padding:3px 8px;font-size:11px">Issue new password</button>
+                    <button class="btn btn-sm btn-light reset-single-cred" data-id="${esc(s.id)}" data-roll="${esc(s.rollNumber)}" style="padding:3px 8px;font-size:11px">Issue new password</button>
                   </td>
                 </tr>
               `).join("")}
@@ -8743,7 +8764,7 @@ async function renderFacultyStudentCredentials() {
             <div style="flex:1">
               <label style="font-size:11px;font-weight:700">Target Cohort / Class</label>
               <select id="excel-target-class" class="select" style="width:100%">
-                ${classes.map((c) => `<option value="${esc2(c.name)}">${esc2(c.name)} (${esc2(c.academicYear)})</option>`).join("")}
+                ${classes.map((c) => `<option value="${esc(c.name)}">${esc(c.name)} (${esc(c.academicYear)})</option>`).join("")}
               </select>
             </div>
             <div style="flex:1;display:flex;align-items:flex-end">
@@ -8835,7 +8856,7 @@ async function renderFacultyStudentCredentials() {
             <div>
               <label style="font-size:11px;font-weight:700">Assigned Cohort / Class</label>
               <select id="single-class" class="select" style="width:100%">
-                ${classes.map((c) => `<option value="${esc2(c.name)}">${esc2(c.name)}</option>`).join("")}
+                ${classes.map((c) => `<option value="${esc(c.name)}">${esc(c.name)}</option>`).join("")}
               </select>
             </div>
             <div>
@@ -8985,11 +9006,11 @@ Temporary password: ${res.temporaryPassword}`;
             <tbody>
               ${extractedOcrCandidates.map((c, idx) => `
                 <tr>
-                  <td><input type="text" value="${esc2(c.rollNumber)}" id="ocr-roll-${idx}" class="input" style="padding:4px 8px;font-size:12px;font-weight:700"></td>
-                  <td><input type="text" value="${esc2(c.fullName)}" id="ocr-name-${idx}" class="input" style="padding:4px 8px;font-size:12px"></td>
-                  <td><input type="text" value="${esc2(c.email)}" id="ocr-email-${idx}" class="input" style="padding:4px 8px;font-size:12px"></td>
-                  <td><code>${esc2(c.generatedPassword)}</code></td>
-                  <td><span class="pill ${c.confidence === "HIGH" ? "green" : "blue"}">${esc2(c.confidence)}</span></td>
+                  <td><input type="text" value="${esc(c.rollNumber)}" id="ocr-roll-${idx}" class="input" style="padding:4px 8px;font-size:12px;font-weight:700"></td>
+                  <td><input type="text" value="${esc(c.fullName)}" id="ocr-name-${idx}" class="input" style="padding:4px 8px;font-size:12px"></td>
+                  <td><input type="text" value="${esc(c.email)}" id="ocr-email-${idx}" class="input" style="padding:4px 8px;font-size:12px"></td>
+                  <td><code>${esc(c.generatedPassword)}</code></td>
+                  <td><span class="pill ${c.confidence === "HIGH" ? "green" : "blue"}">${esc(c.confidence)}</span></td>
                 </tr>
               `).join("")}
             </tbody>
@@ -9070,13 +9091,13 @@ function openPrintStudentCardsModal(students) {
                 <span style="font-size:10px;font-weight:800;color:#0284c7;letter-spacing:0.5px">CAMPUSCODE UNIVERSITY</span>
                 <span class="pill blue" style="font-size:9px;padding:1px 6px">LAB ACCESS</span>
               </div>
-              <div style="font-size:14px;font-weight:700;color:#0f172a;margin-bottom:2px">${esc2(s.fullName)}</div>
-              <div style="font-size:11.5px;color:#64748b;margin-bottom:10px">${[s.className, s.department].filter(Boolean).map(esc2).join(" \xB7 ") || "No class recorded"}</div>
+              <div style="font-size:14px;font-weight:700;color:#0f172a;margin-bottom:2px">${esc(s.fullName)}</div>
+              <div style="font-size:11.5px;color:#64748b;margin-bottom:10px">${[s.className, s.department].filter(Boolean).map(esc).join(" \xB7 ") || "No class recorded"}</div>
               <div style="background:#fff;border:1px solid #e2e8f0;border-radius:6px;padding:8px;font-size:12px;display:flex;flex-direction:column;gap:4px">
-                <div><span style="color:#64748b;font-size:11px">Login ID (Roll):</span> <strong style="color:#0284c7">${esc2(s.rollNumber || "\u2014")}</strong></div>
+                <div><span style="color:#64748b;font-size:11px">Login ID (Roll):</span> <strong style="color:#0284c7">${esc(s.rollNumber || "\u2014")}</strong></div>
                 <!-- The password was printed here too. Same reason as the table above. -->
                 <div><span style="color:#64748b;font-size:11px">Password:</span> <span style="font-size:11px;color:${s.passwordPending ? "#b45309" : "#047857"}">${s.passwordPending ? "Temporary, not yet changed" : "Set by student"}</span></div>
-                <div><span style="color:#64748b;font-size:11px">Portal:</span> <span style="font-size:11px;color:#0284c7">${esc2(s.loginUrl || location.origin)}</span></div>
+                <div><span style="color:#64748b;font-size:11px">Portal:</span> <span style="font-size:11px;color:#0284c7">${esc(s.loginUrl || location.origin)}</span></div>
               </div>
               <div style="font-size:9.5px;color:#94a3b8;margin-top:8px;text-align:center">
                 Issue a new password from the credentials screen if access is needed
@@ -9127,14 +9148,14 @@ async function renderFacultyExaminations() {
       }
       tbody.innerHTML = filtered.map((e) => `
         <tr>
-          <td><strong>${esc2(e.title)}</strong></td>
-          <td>${esc2(e.windowStr)}</td>
+          <td><strong>${esc(e.title)}</strong></td>
+          <td>${esc(e.windowStr)}</td>
           <td><strong>${e.durationMinutes} mins</strong></td>
-          <td><span class="pill blue">${esc2(e.targetCohortStr)}</span></td>
-          <td><span class="pill ${e.negativeMarking === "None" ? "gray" : "orange"}">${esc2(e.negativeMarking)}</span></td>
-          <td><span class="pill ${e.status === "Live" ? "green" : "orange"}">${esc2(e.status)}</span></td>
+          <td><span class="pill blue">${esc(e.targetCohortStr)}</span></td>
+          <td><span class="pill ${e.negativeMarking === "None" ? "gray" : "orange"}">${esc(e.negativeMarking)}</span></td>
+          <td><span class="pill ${e.status === "Live" ? "green" : "orange"}">${esc(e.status)}</span></td>
           <td>
-            <button class="btn btn-sm btn-light preview-exam-btn" data-id="${esc2(e.id)}">Preview Environment</button>
+            <button class="btn btn-sm btn-light preview-exam-btn" data-id="${esc(e.id)}">Preview Environment</button>
           </td>
         </tr>
       `).join("");
@@ -9145,9 +9166,9 @@ async function renderFacultyExaminations() {
             showModal(
               `Examination Environment: ${ex.title}`,
               `<div style="line-height:1.6">
-                <p><strong>Window:</strong> ${esc2(ex.windowStr)}</p>
+                <p><strong>Window:</strong> ${esc(ex.windowStr)}</p>
                 <p><strong>Duration:</strong> ${ex.durationMinutes} minutes</p>
-                <p><strong>Target Cohort:</strong> ${esc2(ex.targetCohortStr)}</p>
+                <p><strong>Target Cohort:</strong> ${esc(ex.targetCohortStr)}</p>
                 <p><strong>Browser Lockdown:</strong> Full-screen enforcement, clipboard paste disablement, and tab blur monitoring active.</p>
                 <div style="background:#fef2f2;border:1px solid #fecaca;padding:12px;border-radius:8px;margin-top:14px;color:#991b1b">
                   \u26A0\uFE0F <em>Notice: Once the candidate enters the exam environment, web developer tools and split screens are strictly quarantined.</em>
@@ -9226,7 +9247,7 @@ async function renderFacultyExaminations() {
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Cohort:</label>
             <select id="exam-cohort-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
               <option value="ALL">All Target Cohorts</option>
-              ${cohorts.map((c) => `<option value="${esc2(c)}">${esc2(c)}</option>`).join("")}
+              ${cohorts.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("")}
             </select>
           </div>
 
@@ -9434,11 +9455,11 @@ async function renderFacultySubmissionsEvaluation() {
         const badgeColor = s.scorePct >= 80 ? "green" : s.scorePct >= 60 ? "orange" : "red";
         return `
           <tr>
-            <td><strong>${esc2(s.studentName)}</strong></td>
-            <td><code>${esc2(s.rollNumber)}</code></td>
-            <td><span class="pill blue">${esc2(s.section)}</span></td>
-            <td>${esc2(s.assessmentTitle)}</td>
-            <td><span class="pill blue">${esc2(s.language)}</span></td>
+            <td><strong>${esc(s.studentName)}</strong></td>
+            <td><code>${esc(s.rollNumber)}</code></td>
+            <td><span class="pill blue">${esc(s.section)}</span></td>
+            <td>${esc(s.assessmentTitle)}</td>
+            <td><span class="pill blue">${esc(s.language)}</span></td>
             <td>${new Date(s.submittedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</td>
             <td>
               <div style="display:flex;align-items:center;gap:8px">
@@ -9448,9 +9469,9 @@ async function renderFacultySubmissionsEvaluation() {
                 <span class="pill ${badgeColor}" style="font-weight:700;font-size:11px">${s.score}/${s.maxScore} (${s.scorePct}%)</span>
               </div>
             </td>
-            <td><span class="pill ${s.status === "EVALUATED" ? "green" : "orange"}">${esc2(s.status)}</span></td>
+            <td><span class="pill ${s.status === "EVALUATED" ? "green" : "orange"}">${esc(s.status)}</span></td>
             <td>
-              <button class="btn btn-sm btn-light eval-sub-btn" data-id="${esc2(s.id)}" style="padding:4px 8px;font-size:11px">Review &amp; Grade</button>
+              <button class="btn btn-sm btn-light eval-sub-btn" data-id="${esc(s.id)}" style="padding:4px 8px;font-size:11px">Review &amp; Grade</button>
             </td>
           </tr>
         `;
@@ -9510,7 +9531,7 @@ async function renderFacultySubmissionsEvaluation() {
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Assessment:</label>
             <select id="sub-asm-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff;max-width:200px">
               <option value="ALL">All Assessments</option>
-              ${assessments.map((a) => `<option value="${esc2(a)}">${esc2(a)}</option>`).join("")}
+              ${assessments.map((a) => `<option value="${esc(a)}">${esc(a)}</option>`).join("")}
             </select>
           </div>
 
@@ -9519,7 +9540,7 @@ async function renderFacultySubmissionsEvaluation() {
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
             <select id="sub-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
               <option value="ALL">All Sections</option>
-              ${sections.map((sec) => `<option value="${esc2(sec)}">${esc2(sec)}</option>`).join("")}
+              ${sections.map((sec) => `<option value="${esc(sec)}">${esc(sec)}</option>`).join("")}
             </select>
           </div>
 
@@ -9528,7 +9549,7 @@ async function renderFacultySubmissionsEvaluation() {
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Lang:</label>
             <select id="sub-lang-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
               <option value="ALL">All Languages</option>
-              ${languages.map((l) => `<option value="${esc2(l)}">${esc2(l)}</option>`).join("")}
+              ${languages.map((l) => `<option value="${esc(l)}">${esc(l)}</option>`).join("")}
             </select>
           </div>
 
@@ -9623,12 +9644,12 @@ function openEvaluateSubmissionModal(s) {
     `
       <div style="font-size:12.5px;display:flex;flex-direction:column;gap:12px">
         <div style="display:flex;justify-content:space-between;padding:10px;background:var(--paper-soft);border-radius:8px">
-          <div><strong>Student:</strong> ${esc2(s.studentName)} (${esc2(s.rollNumber)})</div>
-          <div><strong>Assessment:</strong> ${esc2(s.assessmentTitle)}</div>
+          <div><strong>Student:</strong> ${esc(s.studentName)} (${esc(s.rollNumber)})</div>
+          <div><strong>Assessment:</strong> ${esc(s.assessmentTitle)}</div>
         </div>
         <div>
-          <label style="font-weight:700">Submitted Code (${esc2(s.language)})</label>
-          <pre style="background:#0b1e22;color:#5eead4;padding:12px;border-radius:8px;max-height:180px;overflow-y:auto;font-family:monospace;font-size:12px">${esc2(s.sourceCode || "# No code submitted")}</pre>
+          <label style="font-weight:700">Submitted Code (${esc(s.language)})</label>
+          <pre style="background:#0b1e22;color:#5eead4;padding:12px;border-radius:8px;max-height:180px;overflow-y:auto;font-family:monospace;font-size:12px">${esc(s.sourceCode || "# No code submitted")}</pre>
         </div>
         <div style="background:var(--paper-soft);padding:10px;border-radius:8px;border:1px solid var(--line)">
           <strong>Test Case Verification Breakdown:</strong>
@@ -9649,7 +9670,7 @@ function openEvaluateSubmissionModal(s) {
         </div>
         <div class="form-group">
           <label>Pedagogical Feedback to Student</label>
-          <textarea id="eval-feedback" rows="2">${esc2(s.feedback || "Excellent algorithm and clean code style!")}</textarea>
+          <textarea id="eval-feedback" rows="2">${esc(s.feedback || "Excellent algorithm and clean code style!")}</textarea>
         </div>
       </div>
     `,
@@ -9750,16 +9771,16 @@ async function renderFacultyStudentPerformance() {
         }
         return `
           <tr>
-            <td><code>${esc2(st.rollNumber)}</code></td>
+            <td><code>${esc(st.rollNumber)}</code></td>
             <td>
               <div style="display:flex;align-items:center;gap:8px">
                 <div style="width:28px;height:28px;border-radius:50%;background:#e0f2fe;color:#0369a1;display:grid;place-items:center;font-weight:800;font-size:11px">
-                  ${esc2(st.fullName.slice(0, 2).toUpperCase())}
+                  ${esc(st.fullName.slice(0, 2).toUpperCase())}
                 </div>
-                <strong>${esc2(st.fullName)}</strong>
+                <strong>${esc(st.fullName)}</strong>
               </div>
             </td>
-            <td><span class="pill blue" style="font-weight:700">${esc2(st.section)}</span></td>
+            <td><span class="pill blue" style="font-weight:700">${esc(st.section)}</span></td>
             <td>
               <div style="display:flex;align-items:center;gap:8px">
                 <div class="progress" style="width:70px;height:6px"><i style="width:${pct}%"></i></div>
@@ -9776,7 +9797,7 @@ async function renderFacultyStudentPerformance() {
             <td><strong style="color:var(--teal-primary);font-size:13px">${st.overallAvgScore}%</strong></td>
             <td>${badgeHtml}</td>
             <td>
-              <button class="btn btn-sm btn-light inspect-st-btn" data-id="${esc2(st.id)}" style="padding:4px 8px;font-size:11px">Profile</button>
+              <button class="btn btn-sm btn-light inspect-st-btn" data-id="${esc(st.id)}" style="padding:4px 8px;font-size:11px">Profile</button>
             </td>
           </tr>
         `;
@@ -9934,10 +9955,10 @@ function openStudentDetailModal(st) {
     `
       <div style="font-size:12.5px;display:flex;flex-direction:column;gap:12px">
         <div style="display:flex;gap:14px;align-items:center;padding:12px;background:var(--paper-soft);border-radius:8px">
-          <div class="avatar" style="width:48px;height:48px;font-size:18px">${esc2(st.name.slice(0, 2))}</div>
+          <div class="avatar" style="width:48px;height:48px;font-size:18px">${esc(st.name.slice(0, 2))}</div>
           <div>
-            <strong style="font-size:15px;color:var(--ink)">${esc2(st.name)}</strong>
-            <small style="display:block;color:var(--muted)">${[st.className, st.section, st.email].filter(Boolean).map(esc2).join(" \xB7 ")}</small>
+            <strong style="font-size:15px;color:var(--ink)">${esc(st.name)}</strong>
+            <small style="display:block;color:var(--muted)">${[st.className, st.section, st.email].filter(Boolean).map(esc).join(" \xB7 ")}</small>
             <div style="margin-top:4px">
               ${Number.isFinite(st.overallAvgScore) ? `<span class="pill green">Overall: ${st.overallAvgScore}%</span>` : '<span class="pill blue">No graded work yet</span>'}
               ${Number.isFinite(st.streakDays) ? ` \xB7 <span class="pill blue">\u{1F525} ${st.streakDays} Day Streak</span>` : ""}
@@ -9957,7 +9978,7 @@ function openStudentDetailModal(st) {
         </div>
         <div class="form-group">
           <label>Faculty Academic Remarks (Confidential to Faculty):</label>
-          <textarea id="st-remarks" rows="2">${esc2(st.remarks || "")}</textarea>
+          <textarea id="st-remarks" rows="2">${esc(st.remarks || "")}</textarea>
         </div>
         <div class="form-group">
           <label>Recommend Targeted Practice Session:</label>
@@ -10013,7 +10034,7 @@ async function renderFacultyReportsAnalytics() {
             ${(analytics.sectionPerformance || []).map((sec) => `
               <div>
                 <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:4px">
-                  <strong>${esc2(sec.section)}</strong>
+                  <strong>${esc(sec.section)}</strong>
                   <span>Avg: <strong>${sec.avgScore}%</strong> \xB7 Pass: ${sec.passRate}%</span>
                 </div>
                 <div class="progress" style="height:8px"><i style="width:${sec.avgScore}%"></i></div>
@@ -10028,7 +10049,7 @@ async function renderFacultyReportsAnalytics() {
             ${(analytics.unitPerformance || []).map((u) => `
               <div style="display:flex;justify-content:space-between;align-items:center;padding:8px;background:var(--paper-soft);border-radius:6px">
                 <div>
-                  <strong style="font-size:12.5px">${esc2(u.unit)}</strong>
+                  <strong style="font-size:12.5px">${esc(u.unit)}</strong>
                   <small style="display:block;color:var(--muted)">${u.questionsSolved} submissions processed</small>
                 </div>
                 <div style="text-align:right">
@@ -10092,14 +10113,14 @@ async function renderFacultyAnnouncements() {
           <article class="panel">
             <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:8px">
               <div style="display:flex;gap:8px;align-items:center">
-                <span class="pill ${a.priority === "URGENT" ? "orange" : "blue"}">${esc2(a.priority)}</span>
-                <h3 style="font-size:15px;margin:0;color:var(--ink)">${esc2(a.title)}</h3>
+                <span class="pill ${a.priority === "URGENT" ? "orange" : "blue"}">${esc(a.priority)}</span>
+                <h3 style="font-size:15px;margin:0;color:var(--ink)">${esc(a.title)}</h3>
               </div>
               <small style="color:var(--muted)">${new Date(a.publishedAt).toLocaleDateString()}</small>
             </div>
-            <p style="font-size:13px;color:var(--ink-secondary);line-height:1.6;margin:0 0 12px">${esc2(a.message)}</p>
+            <p style="font-size:13px;color:var(--ink-secondary);line-height:1.6;margin:0 0 12px">${esc(a.message)}</p>
             <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--muted);border-top:1px solid var(--line);padding-top:10px">
-              <span>Target Cohort: <strong style="color:var(--ink)">${a.targetSections.join(", ")}</strong> \xB7 Subject: ${esc2(a.subjectName)}</span>
+              <span>Target Cohort: <strong style="color:var(--ink)">${a.targetSections.join(", ")}</strong> \xB7 Subject: ${esc(a.subjectName)}</span>
               <span>\u{1F441}\uFE0F ${a.viewsCount} student views</span>
             </div>
           </article>
@@ -10229,10 +10250,10 @@ async function renderFacultyCertificates() {
         const check = c.gradeCheck || {};
         return `
           <tr>
-            <td><strong>${esc2(c.studentName || "\u2014")}</strong></td>
-            <td><code>${esc2(c.rollNumber || "\u2014")}</code></td>
-            <td>${c.section ? `<span class="pill blue">${esc2(c.section)}</span>` : '<span style="color:var(--muted)">\u2014</span>'}</td>
-            <td>${c.courseName ? esc2(c.courseName) : '<span style="color:var(--muted)">\u2014</span>'}</td>
+            <td><strong>${esc(c.studentName || "\u2014")}</strong></td>
+            <td><code>${esc(c.rollNumber || "\u2014")}</code></td>
+            <td>${c.section ? `<span class="pill blue">${esc(c.section)}</span>` : '<span style="color:var(--muted)">\u2014</span>'}</td>
+            <td>${c.courseName ? esc(c.courseName) : '<span style="color:var(--muted)">\u2014</span>'}</td>
             <td>
               ${pct === null ? '<span style="color:var(--muted);font-size:12px">No score recorded</span>' : `
               <div style="display:flex;align-items:center;gap:8px">
@@ -10246,12 +10267,12 @@ async function renderFacultyCertificates() {
               <!-- This column said "Ineligible (< 70%)" against a pass mark of 50. It now
                    names the band on the system's own ladder, and says where the grade is not
                    borne out by the student's submissions. -->
-              ${pct === null ? '<span class="pill blue">Not recorded</span>' : `<span class="pill ${band ? "green" : "orange"}">${band ? esc2(band) : "Below the " + PASS_MARK + "% pass mark"}</span>`}
+              ${pct === null ? '<span class="pill blue">Not recorded</span>' : `<span class="pill ${band ? "green" : "orange"}">${band ? esc(band) : "Below the " + PASS_MARK + "% pass mark"}</span>`}
               ${check.status && check.status !== "confirmed" ? `<div style="font-size:11px;color:var(--muted);margin-top:3px">${check.status === "unsupported" ? "No graded work on record" : check.status === "differs" && Number.isFinite((check.fromWork || {}).pct) ? "Work on record: " + check.fromWork.pct + "%" : "Not checked"}</div>` : ""}
             </td>
-            <td><small>${esc2(c.certificateId || "\u2014")}</small></td>
+            <td><small>${esc(c.certificateId || "\u2014")}</small></td>
             <td>
-              ${c.eligible ? `<button class="btn btn-sm preview-cert-btn" data-id="${esc2(c.id)}" style="padding:4px 8px;font-size:11px">Inspect Certificate</button>` : `<span style="font-size:11px;color:var(--muted)">Ineligible</span>`}
+              ${c.eligible ? `<button class="btn btn-sm preview-cert-btn" data-id="${esc(c.id)}" style="padding:4px 8px;font-size:11px">Inspect Certificate</button>` : `<span style="font-size:11px;color:var(--muted)">Ineligible</span>`}
             </td>
           </tr>
         `;
@@ -10305,7 +10326,7 @@ async function renderFacultyCertificates() {
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
             <select id="cert-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
               <option value="ALL">All Sections</option>
-              ${sections.map((sec) => `<option value="${esc2(sec)}">${esc2(sec)}</option>`).join("")}
+              ${sections.map((sec) => `<option value="${esc(sec)}">${esc(sec)}</option>`).join("")}
             </select>
           </div>
 
@@ -10314,7 +10335,7 @@ async function renderFacultyCertificates() {
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Course:</label>
             <select id="cert-course-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff;max-width:220px">
               <option value="ALL">All Courses</option>
-              ${courses.map((crs) => `<option value="${esc2(crs)}">${esc2(crs)}</option>`).join("")}
+              ${courses.map((crs) => `<option value="${esc(crs)}">${esc(crs)}</option>`).join("")}
             </select>
           </div>
 
@@ -10415,12 +10436,12 @@ function openCertificatePreviewModal(cert) {
         <div style="font-size:24px;color:var(--teal-primary);margin-bottom:4px">\u2756 CODELAB CAMPUS</div>
         <div style="font-size:11px;font-weight:700;letter-spacing:2px;color:var(--muted);text-transform:uppercase">University Academic Credential</div>
         <p style="font-size:14px;margin:16px 0 6px">This certifies that</p>
-        <h2 style="font-size:24px;margin:0 0 10px;color:var(--ink)">${esc2(cert.studentName)}</h2>
+        <h2 style="font-size:24px;margin:0 0 10px;color:var(--ink)">${esc(cert.studentName)}</h2>
         <p style="font-size:12.5px;color:var(--ink-secondary);max-width:400px;margin:0 auto 16px">
-          has successfully satisfied all rigorous curriculum specifications for <strong>${esc2(cert.courseName)}</strong> with a verified cumulative score of <strong>${cert.completionScorePct}%</strong>.
+          has successfully satisfied all rigorous curriculum specifications for <strong>${esc(cert.courseName)}</strong> with a verified cumulative score of <strong>${cert.completionScorePct}%</strong>.
         </p>
         <div style="display:flex;justify-content:space-between;align-items:center;border-top:1px solid #cad8d4;padding-top:14px;font-size:11px;color:var(--muted)">
-          <div>Certificate ID: <strong>${esc2(cert.certificateId)}</strong></div>
+          <div>Certificate ID: <strong>${esc(cert.certificateId)}</strong></div>
           <div>Issued: ${cert.issuedAt ? new Date(cert.issuedAt).toLocaleDateString() : "Active"}</div>
           <div>Status: <span style="color:#059669;font-weight:700">VERIFIED AUTHENTIC</span></div>
         </div>
@@ -10462,12 +10483,12 @@ async function renderFacultyCalendar() {
                   ${ev.date}<br><small style="color:var(--muted)">${ev.startTime} - ${ev.endTime}</small>
                 </div>
                 <div>
-                  <strong style="font-size:14px;display:block;color:var(--ink)">${esc2(ev.title)}</strong>
-                  <small style="color:var(--muted)">Cohort: <strong>${esc2(ev.section)}</strong> \xB7 Type: ${esc2(ev.type)}</small>
+                  <strong style="font-size:14px;display:block;color:var(--ink)">${esc(ev.title)}</strong>
+                  <small style="color:var(--muted)">Cohort: <strong>${esc(ev.section)}</strong> \xB7 Type: ${esc(ev.type)}</small>
                 </div>
               </div>
               <div>
-                <span class="pill ${ev.type === "EXAMINATION" ? "orange" : ev.type === "ASSIGNMENT" ? "blue" : "green"}">${esc2(ev.type)}</span>
+                <span class="pill ${ev.type === "EXAMINATION" ? "orange" : ev.type === "ASSIGNMENT" ? "blue" : "green"}">${esc(ev.type)}</span>
               </div>
             </div>
           `).join("")}
@@ -10497,10 +10518,10 @@ async function renderFacultyNotifications() {
             <div style="width:36px;height:36px;border-radius:50%;background:#e4f3f0;color:var(--teal-primary);display:grid;place-items:center;font-size:16px">\u{1F514}</div>
             <div style="flex:1">
               <div style="display:flex;justify-content:space-between">
-                <strong style="font-size:13px;color:var(--ink)">${esc2(n.title)}</strong>
+                <strong style="font-size:13px;color:var(--ink)">${esc(n.title)}</strong>
                 <small style="color:var(--muted)">${new Date(n.createdAt).toLocaleDateString()}</small>
               </div>
-              <p style="margin:3px 0 0;font-size:12px;color:var(--ink-secondary)">${esc2(n.body)}</p>
+              <p style="margin:3px 0 0;font-size:12px;color:var(--ink-secondary)">${esc(n.body)}</p>
             </div>
           </div>
         `).join("")}
@@ -10530,17 +10551,17 @@ async function renderFacultyProfileSettings() {
         <article class="panel">
           <div class="panel-head"><div class="panel-title">Faculty Credentials</div></div>
           <div style="display:flex;gap:16px;align-items:center;margin-bottom:16px">
-            <div class="avatar" style="width:58px;height:58px;font-size:22px">${esc2(profile.name.slice(0, 2))}</div>
+            <div class="avatar" style="width:58px;height:58px;font-size:22px">${esc(profile.name.slice(0, 2))}</div>
             <div>
-              <h2 style="font-size:17px;margin:0;color:var(--ink)">${esc2(profile.name)}</h2>
-              <span class="pill green">${esc2(profile.designation)}</span>
-              <div style="font-size:12px;color:var(--muted);margin-top:4px">ID: <code>${esc2(profile.facultyId)}</code> \xB7 ${esc2(profile.department)}</div>
+              <h2 style="font-size:17px;margin:0;color:var(--ink)">${esc(profile.name)}</h2>
+              <span class="pill green">${esc(profile.designation)}</span>
+              <div style="font-size:12px;color:var(--muted);margin-top:4px">ID: <code>${esc(profile.facultyId)}</code> \xB7 ${esc(profile.department)}</div>
             </div>
           </div>
           <div style="font-size:12.5px;display:flex;flex-direction:column;gap:8px;border-top:1px solid var(--line);padding-top:14px">
-            <div><strong>Official Email:</strong> ${esc2(profile.officialEmail)}</div>
-            <div><strong>Cabin Location:</strong> ${esc2(profile.cabinLocation)}</div>
-            <div><strong>Contact:</strong> ${esc2(profile.phone)}</div>
+            <div><strong>Official Email:</strong> ${esc(profile.officialEmail)}</div>
+            <div><strong>Cabin Location:</strong> ${esc(profile.cabinLocation)}</div>
+            <div><strong>Contact:</strong> ${esc(profile.phone)}</div>
           </div>
           <!-- Read-only Security Notice -->
           <div style="margin-top:16px;background:var(--paper-soft);padding:12px;border-radius:8px;font-size:11.5px;color:var(--muted);border:1px solid var(--line)">
@@ -10554,13 +10575,13 @@ async function renderFacultyProfileSettings() {
           <div style="margin-bottom:16px">
             <strong style="font-size:13px;display:block;margin-bottom:6px">Assigned Subjects:</strong>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
-              ${profile.assignedSubjects.map((sub) => `<span class="pill blue">${esc2(sub)}</span>`).join("")}
+              ${profile.assignedSubjects.map((sub) => `<span class="pill blue">${esc(sub)}</span>`).join("")}
             </div>
           </div>
           <div style="margin-bottom:16px">
             <strong style="font-size:13px;display:block;margin-bottom:6px">Assigned Cohorts & Sections:</strong>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
-              ${profile.assignedSections.map((sec) => `<span class="pill green">${esc2(sec)}</span>`).join("")}
+              ${profile.assignedSections.map((sec) => `<span class="pill green">${esc(sec)}</span>`).join("")}
             </div>
           </div>
           <div style="border-top:1px solid var(--line);padding-top:14px;display:flex;flex-direction:column;gap:12px">
@@ -10636,18 +10657,18 @@ async function renderQuestionBank() {
       }
       tbody.innerHTML = filtered.map((item) => `
         <tr>
-          <td><strong>${esc2(item.title)}</strong></td>
-          <td>${esc2(item.topic)}</td>
-          <td><span class="badge ${item.difficulty.toLowerCase()}">${esc2(item.difficulty)}</span></td>
-          <td><span class="pill purple">${esc2(item.type)}</span></td>
+          <td><strong>${esc(item.title)}</strong></td>
+          <td>${esc(item.topic)}</td>
+          <td><span class="badge ${item.difficulty.toLowerCase()}">${esc(item.difficulty)}</span></td>
+          <td><span class="pill purple">${esc(item.type)}</span></td>
           <td><strong>${item.marks} pts</strong></td>
-          <td><small style="color:var(--muted)">${esc2(item.testCasesSummary)}</small></td>
-          <td><span class="pill ${item.approvalStatus === "APPROVED" ? "green" : "orange"}">${esc2(item.approvalStatus)}</span></td>
+          <td><small style="color:var(--muted)">${esc(item.testCasesSummary)}</small></td>
+          <td><span class="pill ${item.approvalStatus === "APPROVED" ? "green" : "orange"}">${esc(item.approvalStatus)}</span></td>
           <td>
             <div style="display:flex;gap:4px">
-              <button class="btn btn-sm btn-light preview-q" data-id="${esc2(item.id)}" style="padding:4px 8px;font-size:11px">Inspect</button>
-              <button class="btn btn-sm btn-light variant-q" data-id="${esc2(item.id)}" style="padding:4px 8px;font-size:11px">Variant</button>
-              ${item.approvalStatus !== "APPROVED" ? `<button class="btn btn-sm approve-q" data-id="${esc2(item.id)}" style="padding:4px 8px;font-size:11px;background:var(--teal-primary)">Approve</button>` : ""}
+              <button class="btn btn-sm btn-light preview-q" data-id="${esc(item.id)}" style="padding:4px 8px;font-size:11px">Inspect</button>
+              <button class="btn btn-sm btn-light variant-q" data-id="${esc(item.id)}" style="padding:4px 8px;font-size:11px">Variant</button>
+              ${item.approvalStatus !== "APPROVED" ? `<button class="btn btn-sm approve-q" data-id="${esc(item.id)}" style="padding:4px 8px;font-size:11px;background:var(--teal-primary)">Approve</button>` : ""}
             </div>
           </td>
         </tr>
@@ -10667,7 +10688,7 @@ async function renderQuestionBank() {
               `<div style="line-height:1.6">
                 <p>Generating parameterized problem variant with mutated variable names, randomized numeric constraints, and distinct test cases.</p>
                 <div style="background:#f0fdf4;border:1px solid #bbf7d0;padding:12px;border-radius:8px;margin-top:10px">
-                  <strong>Base Problem:</strong> ${esc2(item.title)} (${esc2(item.topic)})<br>
+                  <strong>Base Problem:</strong> ${esc(item.title)} (${esc(item.topic)})<br>
                   <strong>Mutated Variables:</strong> <code>nums \u2192 arr_seq</code>, <code>target \u2192 threshold_val</code><br>
                   <strong>Variant Seed:</strong> <code>VAR-${Date.now().toString(36).toUpperCase()}</code>
                 </div>
@@ -10729,7 +10750,7 @@ async function renderQuestionBank() {
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Topic:</label>
             <select id="q-topic-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff;max-width:200px">
               <option value="ALL">All Topics</option>
-              ${topics.map((t) => `<option value="${esc2(t)}">${esc2(t)}</option>`).join("")}
+              ${topics.map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join("")}
             </select>
           </div>
 
@@ -10818,17 +10839,17 @@ function showQuestionPreviewModal(q) {
     q.title,
     `
       <div style="font-size:12px;display:flex;flex-direction:column;gap:12px">
-        <div><span class="badge ${q.difficulty.toLowerCase()}">${esc2(q.difficulty)}</span> \xB7 <span class="pill blue">${esc2(q.language)}</span> \xB7 <strong>${q.marks} Marks</strong></div>
-        <div style="white-space:pre-wrap;line-height:1.6;color:var(--ink)">${esc2(q.statement)}</div>
-        ${q.constraints ? `<div class="hint"><strong>Constraints:</strong><pre style="margin:0">${esc2(q.constraints)}</pre></div>` : ""}
+        <div><span class="badge ${q.difficulty.toLowerCase()}">${esc(q.difficulty)}</span> \xB7 <span class="pill blue">${esc(q.language)}</span> \xB7 <strong>${q.marks} Marks</strong></div>
+        <div style="white-space:pre-wrap;line-height:1.6;color:var(--ink)">${esc(q.statement)}</div>
+        ${q.constraints ? `<div class="hint"><strong>Constraints:</strong><pre style="margin:0">${esc(q.constraints)}</pre></div>` : ""}
         <div class="form-row">
           <div>
             <label style="font-size:10px;font-weight:700">Sample Input</label>
-            <div class="example">${esc2(q.sampleInput || "None")}</div>
+            <div class="example">${esc(q.sampleInput || "None")}</div>
           </div>
           <div>
             <label style="font-size:10px;font-weight:700">Sample Output</label>
-            <div class="example">${esc2(q.sampleOutput || "None")}</div>
+            <div class="example">${esc(q.sampleOutput || "None")}</div>
           </div>
         </div>
       </div>
@@ -10940,13 +10961,13 @@ async function renderDocumentsWorkflow() {
               <div class="course" style="border-top:1px solid var(--line);padding:14px 0">
                 <div class="course-icon teal">\u{1F4C4}</div>
                 <div class="course-meta">
-                  <strong>${esc2(d.title)}</strong>
-                  <small>Uploaded by ${esc2(d.uploadedBy)} \xB7 ${new Date(d.createdAt).toLocaleDateString()}</small>
+                  <strong>${esc(d.title)}</strong>
+                  <small>Uploaded by ${esc(d.uploadedBy)} \xB7 ${new Date(d.createdAt).toLocaleDateString()}</small>
                   <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
-                    ${(d.topicsExtracted || []).map((t) => `<span class="pill blue" style="font-size:9px">${esc2(t)}</span>`).join("")}
+                    ${(d.topicsExtracted || []).map((t) => `<span class="pill blue" style="font-size:9px">${esc(t)}</span>`).join("")}
                   </div>
                 </div>
-                <button class="btn btn-sm generate-ai-btn" data-id="${esc2(d.id)}">\u{1F916} AI Draft Questions</button>
+                <button class="btn btn-sm generate-ai-btn" data-id="${esc(d.id)}">\u{1F916} AI Draft Questions</button>
               </div>
             `).join("")}
           </article>
@@ -11015,12 +11036,12 @@ function openAiGenerateModal(docId, docs) {
     "Draft Questions with Groq AI",
     `
       <p style="font-size:12px;color:var(--muted);margin:0 0 14px">
-        Groq will synthesize a new question and create hidden & visible test cases based on: <strong>${esc2(doc.title)}</strong>
+        Groq will synthesize a new question and create hidden & visible test cases based on: <strong>${esc(doc.title)}</strong>
       </p>
       <div class="form-group">
         <label>Target Topic</label>
         <select id="gen-topic">
-          ${topics.map((t) => `<option value="${esc2(t)}">${esc2(t)}</option>`).join("")}
+          ${topics.map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join("")}
         </select>
       </div>
       <div class="form-row">
@@ -11065,10 +11086,10 @@ function openAiGenerateModal(docId, docs) {
             <div style="background:#e8f4f3;padding:10px;border-radius:6px;color:#0d5952">
               \u2726 <strong>AI Generated Draft</strong>: Review statement and test cases before approving into live bank.
             </div>
-            <div><strong>Statement:</strong><p style="white-space:pre-wrap;line-height:1.5">${esc2(res.question.statement)}</p></div>
+            <div><strong>Statement:</strong><p style="white-space:pre-wrap;line-height:1.5">${esc(res.question.statement)}</p></div>
             <div class="form-row">
-              <div><small><strong>Sample Input:</strong></small><pre class="example">${esc2(res.question.sampleInput)}</pre></div>
-              <div><small><strong>Sample Output:</strong></small><pre class="example">${esc2(res.question.sampleOutput)}</pre></div>
+              <div><small><strong>Sample Input:</strong></small><pre class="example">${esc(res.question.sampleInput)}</pre></div>
+              <div><small><strong>Sample Output:</strong></small><pre class="example">${esc(res.question.sampleOutput)}</pre></div>
             </div>
           </div>
         `,
@@ -11097,7 +11118,7 @@ async function renderGlobalAssessments() {
     $("#page").innerHTML = `
       <div class="welcome">
         <div>
-          <div class="eyebrow">${esc2(roleLabel(state2.user.role))} WORKSPACE</div>
+          <div class="eyebrow">${esc(roleLabel(state2.user.role))} WORKSPACE</div>
           <h1 class="h1">Assessments & Examinations</h1>
           <p class="sub">Structured practice sessions, lab assignments, and proctored coding exams.</p>
         </div>
@@ -11124,8 +11145,8 @@ async function renderGlobalAssessments() {
           <tbody>
             ${assessments.map((a) => `
               <tr>
-                <td><strong>${esc2(a.title)}</strong></td>
-                <td><span class="pill ${a.kind === "EXAMINATION" ? "purple" : a.kind === "ASSIGNMENT" ? "blue" : "green"}">${esc2(a.kind)}</span></td>
+                <td><strong>${esc(a.title)}</strong></td>
+                <td><span class="pill ${a.kind === "EXAMINATION" ? "purple" : a.kind === "ASSIGNMENT" ? "blue" : "green"}">${esc(a.kind)}</span></td>
                 <td>${new Date(a.endsAt).toLocaleDateString()}</td>
                 <td>${a.durationMinutes} mins</td>
                 <td>${a.attemptsAllowed} max</td>
@@ -11226,14 +11247,14 @@ async function renderFacultySubmissions() {
           <tbody>
             ${submissions.map((s) => `
               <tr>
-                <td><strong>${esc2(s.studentName)}</strong></td>
-                <td>${esc2(s.assessmentTitle)}</td>
-                <td><span class="pill blue">${esc2(s.language)}</span></td>
+                <td><strong>${esc(s.studentName)}</strong></td>
+                <td>${esc(s.assessmentTitle)}</td>
+                <td><span class="pill blue">${esc(s.language)}</span></td>
                 <td>${new Date(s.submittedAt).toLocaleString()}</td>
                 <td><span class="pill ${s.passCount === s.totalCount ? "green" : "orange"}">${s.passCount}/${s.totalCount} passed</span></td>
                 <td><strong>${s.score}/10</strong></td>
-                <td><span class="pill green">${esc2(s.status)}</span></td>
-                <td><button class="btn btn-sm btn-light grade-btn" data-id="${esc2(s.id)}">Grade / Review</button></td>
+                <td><span class="pill green">${esc(s.status)}</span></td>
+                <td><button class="btn btn-sm btn-light grade-btn" data-id="${esc(s.id)}">Grade / Review</button></td>
               </tr>
             `).join("")}
           </tbody>
@@ -11253,9 +11274,9 @@ function openGradeSubmissionModal(subId, subs) {
     `Review Submission: ${s.studentName}`,
     `
       <div style="font-size:12px;display:flex;flex-direction:column;gap:12px">
-        <div><strong>Assessment:</strong> ${esc2(s.assessmentTitle)} \xB7 <span class="pill blue">${esc2(s.language)}</span></div>
+        <div><strong>Assessment:</strong> ${esc(s.assessmentTitle)} \xB7 <span class="pill blue">${esc(s.language)}</span></div>
         <div><strong>Submitted Source Code:</strong></div>
-        <pre class="example" style="max-height:180px;overflow-y:auto;background:#111d28;color:#2bb6a5">${esc2(s.sourceCode)}</pre>
+        <pre class="example" style="max-height:180px;overflow-y:auto;background:#111d28;color:#2bb6a5">${esc(s.sourceCode)}</pre>
         <div class="form-row">
           <div class="form-group">
             <label>Awarded Score (out of 10)</label>
@@ -11268,7 +11289,7 @@ function openGradeSubmissionModal(subId, subs) {
         </div>
         <div class="form-group">
           <label>Faculty Feedback to Student</label>
-          <textarea id="grade-feedback" rows="3">${esc2(s.feedback || "Great solution!")}</textarea>
+          <textarea id="grade-feedback" rows="3">${esc(s.feedback || "Great solution!")}</textarea>
         </div>
       </div>
     `,
@@ -11314,12 +11335,12 @@ async function renderStudentOverview() {
       <section class="student-hero-banner">
         <div class="student-hero-left">
           <div class="student-hero-badges">
-            ${snap.who.rollNumber ? `<span class="student-hero-badge">\u2726 Roll no. ${esc2(snap.who.rollNumber)}</span>` : ""}
-            ${snap.who.section ? `<span class="student-hero-badge" style="color:#6ee7b7">\u2713 ${esc2(snap.who.section)}</span>` : ""}
-            ${snap.who.departmentName ? `<span class="student-hero-badge" style="color:#93c5fd">\u2756 ${esc2(snap.who.departmentName)}</span>` : ""}
-            ${snap.who.tenantName ? `<span class="student-hero-badge">\u{1F393} ${esc2(snap.who.tenantName)}</span>` : ""}
+            ${snap.who.rollNumber ? `<span class="student-hero-badge">\u2726 Roll no. ${esc(snap.who.rollNumber)}</span>` : ""}
+            ${snap.who.section ? `<span class="student-hero-badge" style="color:#6ee7b7">\u2713 ${esc(snap.who.section)}</span>` : ""}
+            ${snap.who.departmentName ? `<span class="student-hero-badge" style="color:#93c5fd">\u2756 ${esc(snap.who.departmentName)}</span>` : ""}
+            ${snap.who.tenantName ? `<span class="student-hero-badge">\u{1F393} ${esc(snap.who.tenantName)}</span>` : ""}
           </div>
-          <h1 class="student-hero-title">Welcome back, ${esc2(studentName.split(" ")[0])} \u{1F44B}</h1>
+          <h1 class="student-hero-title">Welcome back, ${esc(studentName.split(" ")[0])} \u{1F44B}</h1>
           <p class="student-hero-sub">
             Your labs, practice problems and assessments in one place, with AI hints while you practise and a full editor when you sit an assessment.
           </p>
@@ -11340,8 +11361,8 @@ async function renderStudentOverview() {
           <div class="student-academic-card">
             <span class="cgpa-label">Problems solved</span>
             <span class="cgpa-val">${snap.problems.solved}${snap.problems.available ? '<span style="font-size:14px;opacity:.7"> / ' + snap.problems.available + "</span>" : ""}</span>
-            <span class="standing-label">${esc2(snap.problems.text)}</span>
-            <div style="font-size:10.5px;color:#a7f3d0;margin-top:4px">${esc2(snap.streak.text)}</div>
+            <span class="standing-label">${esc(snap.problems.text)}</span>
+            <div style="font-size:10.5px;color:#a7f3d0;margin-top:4px">${esc(snap.streak.text)}</div>
           </div>
         </div>
       </section>
@@ -11364,7 +11385,7 @@ async function renderStudentOverview() {
             <div class="progress" style="margin-top:8px">
               <i style="width:${Math.max(snap.labs.pct, 1.5)}%"></i>
             </div>` : ""}
-          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">${esc2(snap.labs.text)}</p>
+          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">${esc(snap.labs.text)}</p>
         </article>
 
         <article class="stat">
@@ -11376,7 +11397,7 @@ async function renderStudentOverview() {
             <div class="stat-number">${snap.problems.solved}${snap.problems.available ? ` <span style="font-size:14px;color:var(--muted)">/ ${snap.problems.available}</span>` : ""}</div>
           </div>
           <p style="font-size:12px;color:var(--muted);margin:8px 0 0">
-            ${esc2(snap.problems.text)}${snap.problems.attempted > snap.problems.solved ? esc2(`. ${snap.problems.attempted} attempted in all.`) : ""}
+            ${esc(snap.problems.text)}${snap.problems.attempted > snap.problems.solved ? esc(`. ${snap.problems.attempted} attempted in all.`) : ""}
           </p>
         </article>
 
@@ -11388,7 +11409,7 @@ async function renderStudentOverview() {
           <div class="stat-number-wrap">
             <div class="stat-number">${snap.testCases.hasData ? snap.testCases.pct + "%" : "\u2014"}</div>
           </div>
-          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">${esc2(snap.testCases.text)}</p>
+          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">${esc(snap.testCases.text)}</p>
         </article>
 
         <article class="stat">
@@ -11400,7 +11421,7 @@ async function renderStudentOverview() {
             <div class="stat-number">${snap.streak.days || "\u2014"}</div>
             ${snap.streak.days >= 3 ? '<span class="trend-pill" style="color:#f59e0b;background:#fef3c7">Keep going</span>' : ""}
           </div>
-          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">${esc2(snap.streak.text)}</p>
+          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">${esc(snap.streak.text)}</p>
         </article>
       </section>
 
@@ -11419,13 +11440,13 @@ async function renderStudentOverview() {
             <div class="panel lab-card" style="padding:20px;display:flex;flex-direction:column;justify-content:space-between">
               <div>
                 <div class="lab-card-header" style="margin-bottom:10px">
-                  <span class="lab-code-pill">${esc2(l.code)}</span>
-                  <span class="pill green">${esc2(l.department || "CSE")} \xB7 Sem ${l.semester || 5}</span>
+                  <span class="lab-code-pill">${esc(l.code)}</span>
+                  <span class="pill green">${esc(l.department || "CSE")} \xB7 Sem ${l.semester || 5}</span>
                 </div>
-                <h3 style="font:700 16px 'Manrope',sans-serif;margin:0 0 6px;color:var(--ink)">${esc2(l.name)}</h3>
-                <p style="font-size:12.5px;color:var(--muted);margin:0 0 14px;line-height:1.45">${esc2(l.description || "Hands-on practical laboratory programming.")}</p>
+                <h3 style="font:700 16px 'Manrope',sans-serif;margin:0 0 6px;color:var(--ink)">${esc(l.name)}</h3>
+                <p style="font-size:12.5px;color:var(--muted);margin:0 0 14px;line-height:1.45">${esc(l.description || "Hands-on practical laboratory programming.")}</p>
                 <div class="lab-incharge" style="margin-bottom:14px">
-                  <span>\u{1F468}\u200D\u{1F3EB}</span> ${l.facultyIncharge || l.facultyName ? `Lab in charge: <strong>${esc2(l.facultyIncharge || l.facultyName)}</strong>` : '<span style="color:var(--muted)">No lecturer assigned yet</span>'}
+                  <span>\u{1F468}\u200D\u{1F3EB}</span> ${l.facultyIncharge || l.facultyName ? `Lab in charge: <strong>${esc(l.facultyIncharge || l.facultyName)}</strong>` : '<span style="color:var(--muted)">No lecturer assigned yet</span>'}
                 </div>
               </div>
               <div>
@@ -11441,12 +11462,12 @@ async function renderStudentOverview() {
                   <div class="progress" style="height:6px;margin-bottom:14px"><i style="width:${Math.round(l.completedExperiments / l.totalExperiments * 100)}%"></i></div>
                 ` : `
                   <div style="font-size:11.5px;color:var(--muted);margin-bottom:14px">
-                    ${l.totalExperiments > 0 ? esc2(l.totalExperiments + " experiment" + (l.totalExperiments === 1 ? "" : "s") + " in this lab. You have not submitted on any of them yet.") : "No experiments have been set on this lab yet."}
+                    ${l.totalExperiments > 0 ? esc(l.totalExperiments + " experiment" + (l.totalExperiments === 1 ? "" : "s") + " in this lab. You have not submitted on any of them yet.") : "No experiments have been set on this lab yet."}
                   </div>
                 `}
                 <div style="display:flex;gap:8px">
-                  <button class="btn btn-sm btn-light open-lab-ide-btn" data-lab="${esc2(l.id)}" style="flex:1">Open in IDE</button>
-                  <button class="btn btn-sm open-lab-detail-btn" data-lab="${esc2(l.id)}" style="flex:1">View Experiments</button>
+                  <button class="btn btn-sm btn-light open-lab-ide-btn" data-lab="${esc(l.id)}" style="flex:1">Open in IDE</button>
+                  <button class="btn btn-sm open-lab-detail-btn" data-lab="${esc(l.id)}" style="flex:1">View Experiments</button>
                 </div>
               </div>
             </div>
@@ -11468,12 +11489,12 @@ async function renderStudentOverview() {
                 <div class="task-icon">${a.kind === "EXAMINATION" ? "\u23F1" : "\u{1F4DD}"}</div>
                 <div class="task-main">
                   <div style="display:flex;align-items:center;gap:8px">
-                    <strong style="color:var(--ink)">${esc2(a.title)}</strong>
-                    <span class="pill ${a.kind === "EXAMINATION" ? "orange" : "blue"}" style="font-size:10.5px">${esc2(a.kind)}</span>
+                    <strong style="color:var(--ink)">${esc(a.title)}</strong>
+                    <span class="pill ${a.kind === "EXAMINATION" ? "orange" : "blue"}" style="font-size:10.5px">${esc(a.kind)}</span>
                   </div>
                   <div class="task-meta">Duration: <strong>${a.durationMinutes || 60} mins</strong> \xB7 Closes: ${new Date(a.endsAt).toLocaleDateString()}</div>
                 </div>
-                <button class="btn btn-sm start-direct-exam-btn" data-id="${esc2(a.id)}" style="font-size:12px;white-space:nowrap;padding:6px 14px">
+                <button class="btn btn-sm start-direct-exam-btn" data-id="${esc(a.id)}" style="font-size:12px;white-space:nowrap;padding:6px 14px">
                   ${a.kind === "EXAMINATION" ? "Start Exam" : "Start Assignment"}
                 </button>
               </div>
@@ -11496,8 +11517,8 @@ async function renderStudentOverview() {
                 <div class="task-icon">\u{1F4BB}</div>
                 <div class="task-main">
                   <div style="display:flex;align-items:center;gap:8px">
-                    <strong style="color:var(--ink)">${esc2(s.assessmentTitle || "Programming Experiment")}</strong>
-                    <span class="pill blue" style="font-size:10.5px">${esc2(s.language || "Python")}</span>
+                    <strong style="color:var(--ink)">${esc(s.assessmentTitle || "Programming Experiment")}</strong>
+                    <span class="pill blue" style="font-size:10.5px">${esc(s.language || "Python")}</span>
                   </div>
                   <!-- This said "7/7 Tests Passed" and a score of 10 out of 10 for any
                        submission whose counts were missing: the student was shown a perfect
@@ -11535,15 +11556,15 @@ async function renderStudentOverview() {
       if (!max) {
         return `<div class="empty" style="margin:0">
                   You have not submitted anything in the last seven days.
-                  ${snap.streak.lastActive ? esc2("Your last submission was on " + snap.streak.lastActive + ".") : ""}
+                  ${snap.streak.lastActive ? esc("Your last submission was on " + snap.streak.lastActive + ".") : ""}
                 </div>`;
       }
       return `
                 <div class="chart">
                   ${days.map((d) => `
-                    <div class="bar-group" title="${esc2(d.label)}: ${d.count} submission${d.count === 1 ? "" : "s"}">
+                    <div class="bar-group" title="${esc(d.label)}: ${d.count} submission${d.count === 1 ? "" : "s"}">
                       <i class="bar dark" style="height:${Math.round(d.count / max * 85)}%;background:#155EEF"></i>
-                      <span class="bar-label">${esc2(d.label)}</span>
+                      <span class="bar-label">${esc(d.label)}</span>
                     </div>
                   `).join("")}
                 </div>
@@ -11568,11 +11589,11 @@ async function renderStudentOverview() {
                 ${certificates.slice(0, 3).map((c) => `
                   <div style="padding:12px 14px;background:#f8fafc;border-radius:10px;border:1px solid #e2e8f0">
                     <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                      <strong style="font-size:13px;color:var(--ink)">${esc2(c.courseName || c.courseTitle || "Course")}</strong>
+                      <strong style="font-size:13px;color:var(--ink)">${esc(c.courseName || c.courseTitle || "Course")}</strong>
                       ${(c.gradeCheck || {}).status === "confirmed" ? '<span class="pill green" style="font-size:10px;padding:2px 6px">Issued</span>' : '<span class="pill amber" style="font-size:10px;padding:2px 6px">Issued, grade unconfirmed</span>'}
                     </div>
                     <div style="font-size:11.5px;color:var(--muted);margin-top:2px">
-                      ${esc2(c.certificateNumber || c.certificateId || "")}${c.grade ? esc2(" \xB7 " + c.grade) : ""}
+                      ${esc(c.certificateNumber || c.certificateId || "")}${c.grade ? esc(" \xB7 " + c.grade) : ""}
                     </div>
                   </div>
                 `).join("")}
@@ -11664,16 +11685,16 @@ async function renderStudentLabs() {
 
       <div class="lab-grid">
         ${labs.map((lab) => `
-          <div class="lab-card" data-lab-id="${esc2(lab.id)}">
+          <div class="lab-card" data-lab-id="${esc(lab.id)}">
             <div class="lab-meta">
-              <span class="pill green">${esc2(lab.code)} \xB7 ${lab.credits} Credits</span>
-              <span>${esc2(lab.semester)}</span>
+              <span class="pill green">${esc(lab.code)} \xB7 ${lab.credits} Credits</span>
+              <span>${esc(lab.semester)}</span>
             </div>
             <div>
-              <h3 class="lab-title">${esc2(lab.name)}</h3>
+              <h3 class="lab-title">${esc(lab.name)}</h3>
               <div class="lab-incharge" style="margin-top:6px">
                 <span>\u{1F468}\u200D\u{1F3EB} Incharge:</span>
-                ${lab.facultyName ? `<strong>${esc2(lab.facultyName)}</strong>` : '<span style="color:var(--muted)">Not assigned</span>'}
+                ${lab.facultyName ? `<strong>${esc(lab.facultyName)}</strong>` : '<span style="color:var(--muted)">Not assigned</span>'}
               </div>
             </div>
             <div style="background:var(--paper-soft);border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:12px;color:var(--ink-secondary)">
@@ -11697,7 +11718,7 @@ async function renderStudentLabs() {
               `}
             </div>
             <div style="display:flex;gap:8px;margin-top:auto">
-              <button class="btn btn-sm open-lab-btn" data-id="${esc2(lab.id)}" style="flex:1;justify-content:center">Enter Laboratory Workspace \u2192</button>
+              <button class="btn btn-sm open-lab-btn" data-id="${esc(lab.id)}" style="flex:1;justify-content:center">Enter Laboratory Workspace \u2192</button>
             </div>
           </div>
         `).join("")}
@@ -11726,8 +11747,8 @@ async function openLabWorkspace(labId) {
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:10px">
         <div>
           <button class="text-link" id="back-to-labs" style="margin-bottom:4px">\u2190 Back to All Laboratories</button>
-          <h1 class="h1" style="margin:0">${esc2(lab.name)} (${esc2(lab.code)})</h1>
-          <p class="sub" style="margin:2px 0 0;color:var(--muted)">Department of ${esc2(lab.department)} \xB7 Incharge: ${esc2(lab.facultyName)}</p>
+          <h1 class="h1" style="margin:0">${esc(lab.name)} (${esc(lab.code)})</h1>
+          <p class="sub" style="margin:2px 0 0;color:var(--muted)">Department of ${esc(lab.department)} \xB7 Incharge: ${esc(lab.facultyName)}</p>
         </div>
         <div style="display:flex;gap:8px">
           <button class="btn btn-sm btn-light" id="lab-quick-compiler">\u26A1 Launch Compiler</button>
@@ -11767,13 +11788,13 @@ async function openLabWorkspace(labId) {
                 </div>
                 <div style="flex:1;min-width:0">
                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                    <strong style="font-size:14px;color:var(--ink)">${esc2(exp.title)}</strong>
-                    <span class="badge ${exp.difficulty.toLowerCase()}">${esc2(exp.difficulty)}</span>
+                    <strong style="font-size:14px;color:var(--ink)">${esc(exp.title)}</strong>
+                    <span class="badge ${exp.difficulty.toLowerCase()}">${esc(exp.difficulty)}</span>
                     ${scheduleBadge}
                     ${!isUnlocked ? `<span class="pill orange" style="font-weight:700">\u{1F512} Locked (Complete Exp #0${exp.prevRequiredExpNumber} first)</span>` : ""}
                     ${exp.status === "SUBMITTED" ? `<span class="pill green" style="font-size:10px">Evaluated (${exp.marksAwarded}/${exp.marks} Marks)</span>` : ""}
                   </div>
-                  <p style="margin:4px 0 0;font-size:12px;color:var(--muted)">${esc2(exp.aim)}</p>
+                  <p style="margin:4px 0 0;font-size:12px;color:var(--muted)">${esc(exp.aim)}</p>
                   
                   <div style="display:flex;align-items:center;gap:12px;margin-top:6px;font-size:11.5px">
                     <span>Practice Session: ${exp.practiceCompleted ? '<strong style="color:#0f766e">\u2713 Completed</strong>' : '<span style="color:#d97706">Pending</span>'}</span>
@@ -11785,7 +11806,7 @@ async function openLabWorkspace(labId) {
                 <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
                   <!-- Practice Session Button -->
                   ${canAttemptPractice ? `
-                    <button class="btn btn-sm btn-light run-exp-practice" data-exp-id="${esc2(exp.id)}" data-q-id="${esc2(exp.questionId)}" title="Solve in interactive practice workspace with AI Mentor voice &amp; continuous monitoring">
+                    <button class="btn btn-sm btn-light run-exp-practice" data-exp-id="${esc(exp.id)}" data-q-id="${esc(exp.questionId)}" title="Solve in interactive practice workspace with AI Mentor voice &amp; continuous monitoring">
                       \u26A1 Practice Session
                     </button>
                   ` : `
@@ -11796,7 +11817,7 @@ async function openLabWorkspace(labId) {
 
                   <!-- Lab Exam Button (Requires Practice Completion or Faculty Override) -->
                   ${canAttemptExam ? `
-                    <button class="btn btn-sm run-exp-exam" data-exp-id="${esc2(exp.id)}" data-q-id="${esc2(exp.questionId)}" style="background:#092c27" title="Attempt as Formal Proctored Lab Examination">
+                    <button class="btn btn-sm run-exp-exam" data-exp-id="${esc(exp.id)}" data-q-id="${esc(exp.questionId)}" style="background:#092c27" title="Attempt as Formal Proctored Lab Examination">
                       \u23F1 Take Lab Exam
                     </button>
                   ` : `
@@ -11807,7 +11828,7 @@ async function openLabWorkspace(labId) {
 
                   <!-- Faculty Schedule & Unlock Management Button -->
                   ${isFacultyOrAdmin ? `
-                    <button class="btn btn-sm btn-light faculty-manage-exp-btn" data-exp-id="${esc2(exp.id)}" data-exp-num="${exp.number}" data-open="${esc2(exp.openAt || "")}" data-close="${esc2(exp.closeAt || "")}" style="border:1px solid #0f766e;color:#0f766e">
+                    <button class="btn btn-sm btn-light faculty-manage-exp-btn" data-exp-id="${esc(exp.id)}" data-exp-num="${exp.number}" data-open="${esc(exp.openAt || "")}" data-close="${esc(exp.closeAt || "")}" style="border:1px solid #0f766e;color:#0f766e">
                       \u2699\uFE0F Manage Window
                     </button>
                   ` : ""}
@@ -11821,12 +11842,12 @@ async function openLabWorkspace(labId) {
       <!-- Tab 2: Syllabus & Manual -->
       <div id="tab-syllabus" class="lab-tab-content" style="display:none">
         <article class="panel">
-          <div class="panel-head"><div class="panel-title">University Curriculum Syllabus \u2014 ${esc2(lab.name)}</div></div>
+          <div class="panel-head"><div class="panel-title">University Curriculum Syllabus \u2014 ${esc(lab.name)}</div></div>
           <div style="display:flex;flex-direction:column;gap:14px">
             ${(lab.syllabus || []).map((unit) => `
               <div style="padding:12px 14px;background:var(--paper-soft);border:1px solid var(--line);border-radius:8px">
-                <strong style="color:var(--ink);display:block;margin-bottom:4px">${esc2(unit.split(":")[0])}</strong>
-                <span style="color:var(--ink-secondary);font-size:13px">${esc2(unit.split(":")[1] || unit)}</span>
+                <strong style="color:var(--ink);display:block;margin-bottom:4px">${esc(unit.split(":")[0])}</strong>
+                <span style="color:var(--ink-secondary);font-size:13px">${esc(unit.split(":")[1] || unit)}</span>
               </div>
             `).join("")}
           </div>
@@ -11840,8 +11861,8 @@ async function openLabWorkspace(labId) {
           <div style="display:flex;gap:16px;align-items:center;margin-bottom:16px">
             <div class="avatar" style="width:64px;height:64px;font-size:24px">AS</div>
             <div>
-              <h3 style="margin:0">${esc2(lab.facultyName)}</h3>
-              <p style="margin:2px 0 0;color:var(--muted)">${esc2(lab.facultyEmail || "faculty@campuscode.edu")}</p>
+              <h3 style="margin:0">${esc(lab.facultyName)}</h3>
+              <p style="margin:2px 0 0;color:var(--muted)">${esc(lab.facultyEmail || "faculty@campuscode.edu")}</p>
               <span class="pill blue" style="margin-top:6px;display:inline-block">Head of Practical Instruction</span>
             </div>
           </div>
@@ -11883,7 +11904,7 @@ async function openLabWorkspace(labId) {
             <tbody>
               ${experiments.map((e) => `
                 <tr>
-                  <td><strong>Exp #0${e.number}: ${esc2(e.title)}</strong></td>
+                  <td><strong>Exp #0${e.number}: ${esc(e.title)}</strong></td>
                   <td><span class="pill blue">Python 3</span></td>
                   <td>5 / 5 Visible + Hidden</td>
                   <td><strong>${e.marksAwarded || (e.status === "SUBMITTED" ? 10 : 0)} / ${e.marks}</strong></td>
@@ -12093,7 +12114,7 @@ async function renderPracticeTopics() {
         <div class="practice-toolbar">
           <div class="practice-search-wrapper">
             <span class="search-icon">\u{1F50D}</span>
-            <input type="text" id="practice-search-input" class="practice-search-input" placeholder="Search by topic, concept (e.g. loops, arrays, stack), or problem..." value="${esc2(searchQuery)}">
+            <input type="text" id="practice-search-input" class="practice-search-input" placeholder="Search by topic, concept (e.g. loops, arrays, stack), or problem..." value="${esc(searchQuery)}">
             ${searchQuery ? `<button class="search-clear-btn" id="practice-search-clear">\u2715</button>` : ""}
           </div>
 
@@ -12120,48 +12141,48 @@ async function renderPracticeTopics() {
         const firstQ = t.questions?.[0];
         const diffBadge = t.difficulty === "EASY" ? "green" : t.difficulty === "MODERATE" ? "orange" : "red";
         return `
-                <div class="practice-topic-card" id="card-${esc2(t.id || t.name)}">
+                <div class="practice-topic-card" id="card-${esc(t.id || t.name)}">
                   <div>
                     <div class="topic-card-top">
                       <div class="topic-icon-badge">${t.icon || "\u26A1"}</div>
                       <div style="flex:1">
                         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-                          <h3 class="topic-card-title">${esc2(t.name)}</h3>
-                          <span class="pill ${diffBadge}">${esc2(t.difficulty || "EASY")}</span>
+                          <h3 class="topic-card-title">${esc(t.name)}</h3>
+                          <span class="pill ${diffBadge}">${esc(t.difficulty || "EASY")}</span>
                         </div>
                         <div class="topic-meta-sub">${qCount} ${qCount === 1 ? "Problem" : "Problems"} Available \xB7 Multi-Language</div>
                       </div>
                     </div>
 
-                    <p class="topic-card-desc">${esc2(t.description || "Hands-on algorithm and programming exercises.")}</p>
+                    <p class="topic-card-desc">${esc(t.description || "Hands-on algorithm and programming exercises.")}</p>
 
                     <div class="topic-tags-row">
-                      ${(t.tags || []).map((tg) => `<span class="topic-concept-chip">${esc2(tg)}</span>`).join("")}
+                      ${(t.tags || []).map((tg) => `<span class="topic-concept-chip">${esc(tg)}</span>`).join("")}
                     </div>
                   </div>
 
                   <div>
                     <div class="topic-card-footer">
-                      <button class="btn btn-primary start-topic-btn" data-topic="${esc2(t.name)}" data-firstq="${esc2(firstQ?.id || "q-1")}">
+                      <button class="btn btn-primary start-topic-btn" data-topic="${esc(t.name)}" data-firstq="${esc(firstQ?.id || "q-1")}">
                         Start Practice \u2192
                       </button>
-                      <button class="btn btn-light toggle-questions-btn" data-topic-id="${esc2(t.id || t.name)}">
+                      <button class="btn btn-light toggle-questions-btn" data-topic-id="${esc(t.id || t.name)}">
                         Problems (${qCount}) \u25BE
                       </button>
                     </div>
 
                     <!-- ACCORDION PROBLEMS LIST (COLLAPSIBLE) -->
-                    <div class="topic-problems-accordion" id="accordion-${esc2(t.id || t.name)}" style="display:none">
+                    <div class="topic-problems-accordion" id="accordion-${esc(t.id || t.name)}" style="display:none">
                       <div class="accordion-inner">
                         <div style="font-size:11.5px;font-weight:700;color:var(--ink-secondary);margin-bottom:8px;text-transform:uppercase;letter-spacing:0.5px">Problems in this topic:</div>
                         ${(t.questions || []).map((q, idx) => `
-                          <div class="accordion-problem-row" data-qid="${esc2(q.id)}" data-topic="${esc2(t.name)}">
+                          <div class="accordion-problem-row" data-qid="${esc(q.id)}" data-topic="${esc(t.name)}">
                             <div style="display:flex;align-items:center;gap:8px;flex:1">
                               <span class="problem-num-badge">${idx + 1}</span>
-                              <span class="problem-row-title">${esc2(q.title)}</span>
+                              <span class="problem-row-title">${esc(q.title)}</span>
                             </div>
                             <div style="display:flex;align-items:center;gap:8px">
-                              <span class="badge ${q.difficulty?.toLowerCase()}">${esc2(q.difficulty || "Easy")}</span>
+                              <span class="badge ${q.difficulty?.toLowerCase()}">${esc(q.difficulty || "Easy")}</span>
                               <button class="btn-solve-mini">Solve \u2192</button>
                             </div>
                           </div>
@@ -12385,11 +12406,11 @@ function renderCompilerWorkspace(opts = {}) {
           <div class="enterprise-assessment-header">
             <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
               <div class="assessment-brand">
-                <span class="exam-title-badge" style="color:#ffffff;font-size:14px;font-weight:800;letter-spacing:0.3px">${esc2(activeAssessment?.title || assessmentTitle || (mode === "ASSIGNMENT" ? "Laboratory Assignment" : "Proctored Examination"))}</span>
+                <span class="exam-title-badge" style="color:#ffffff;font-size:14px;font-weight:800;letter-spacing:0.3px">${esc(activeAssessment?.title || assessmentTitle || (mode === "ASSIGNMENT" ? "Laboratory Assignment" : "Proctored Examination"))}</span>
               </div>
               <div class="exam-candidate-pill">
                 <span>\u{1F464}</span>
-                <span>${esc2(state2.user?.name || "Arjun Sharma")}</span>
+                <span>${esc(state2.user?.name || "Arjun Sharma")}</span>
                 <span style="color:#475569">\u2022</span>
                 <span style="color:#94a3b8">Roll: 23BCSE104</span>
                 <span style="color:#475569">\u2022</span>
@@ -12406,7 +12427,7 @@ function renderCompilerWorkspace(opts = {}) {
       const isAnswered = answeredSet.has(item.id);
       const classes = ["exam-palette-btn", "palette-btn", isCurrent ? "active" : "", isAnswered ? "answered" : ""].filter(Boolean).join(" ");
       return `
-                    <button class="${classes}" data-qid="${item.id}" title="Question ${idx + 1}: ${esc2(item.title)}">
+                    <button class="${classes}" data-qid="${item.id}" title="Question ${idx + 1}: ${esc(item.title)}">
                       ${isAnswered ? "\u2713 " : ""}Q${idx + 1}
                     </button>
                   `;
@@ -12449,7 +12470,7 @@ function renderCompilerWorkspace(opts = {}) {
                 <select class="ide-select ide-q-select" id="ide-problem-select" title="Switch Question">
                   ${filteredQuestions.map((item, idx) => `
                     <option value="${item.id}" ${item.id === q.id ? "selected" : ""}>
-                      [${idx + 1}/${filteredQuestions.length}] ${esc2(item.title)}
+                      [${idx + 1}/${filteredQuestions.length}] ${esc(item.title)}
                     </option>
                   `).join("")}
                 </select>
@@ -12457,7 +12478,7 @@ function renderCompilerWorkspace(opts = {}) {
               </div>
 
               <span class="pill green ide-badge-pill">PRACTICE</span>
-              <span class="badge ${q.difficulty.toLowerCase()} ide-badge-pill">${esc2(q.difficulty)}</span>
+              <span class="badge ${q.difficulty.toLowerCase()} ide-badge-pill">${esc(q.difficulty)}</span>
             </div>
 
             <!-- Center Group: Language & Continuous Monitoring Toggle -->
@@ -12495,11 +12516,11 @@ function renderCompilerWorkspace(opts = {}) {
               <div class="anti-cheat-card" style="background:#0f172a;border:1px solid #0284c7;border-radius:8px;padding:12px;margin-bottom:14px;color:#f8fafc">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
                   <span style="font-weight:700;color:#38bdf8;font-size:11.5px;letter-spacing:0.5px">\u{1F6E1}\uFE0F ACADEMIC ANTI-CHEATING INTEGRITY ENGINE</span>
-                  <span class="pill blue" style="font-size:9.5px;padding:2px 8px">${esc2(q.antiCheatWatermark.variantId)}</span>
+                  <span class="pill blue" style="font-size:9.5px;padding:2px 8px">${esc(q.antiCheatWatermark.variantId)}</span>
                 </div>
                 <div style="font-size:11.5px;color:#94a3b8;margin-top:6px;line-height:1.4">
-                  Unique variant generated for <strong>${esc2(q.antiCheatWatermark.studentName)}</strong> (${esc2(q.antiCheatWatermark.rollNumber)}).<br>
-                  Domain: <strong style="color:#e2e8f0">${esc2(q.antiCheatWatermark.domainContext)}</strong>
+                  Unique variant generated for <strong>${esc(q.antiCheatWatermark.studentName)}</strong> (${esc(q.antiCheatWatermark.rollNumber)}).<br>
+                  Domain: <strong style="color:#e2e8f0">${esc(q.antiCheatWatermark.domainContext)}</strong>
                 </div>
                 <div style="font-size:11px;color:#cbd5e1;background:#1e293b;border-radius:6px;padding:6px 10px;margin-top:8px;font-family:monospace;line-height:1.5">
                   <strong>Assigned Variable Names:</strong><br>
@@ -12513,32 +12534,32 @@ function renderCompilerWorkspace(opts = {}) {
 
             <div class="spec-section">
               <span class="spec-title">Problem Description</span>
-              <p style="margin:0;color:var(--ink)">${esc2(q.problemDescription || q.statement)}</p>
+              <p style="margin:0;color:var(--ink)">${esc(q.problemDescription || q.statement)}</p>
             </div>
 
             <div class="spec-section">
               <span class="spec-title">Input Format</span>
-              <p style="margin:0;color:var(--ink-secondary)">${esc2(q.inputFormat || "Read inputs from standard input (stdin).")}</p>
+              <p style="margin:0;color:var(--ink-secondary)">${esc(q.inputFormat || "Read inputs from standard input (stdin).")}</p>
             </div>
 
             <div class="spec-section">
               <span class="spec-title">Output Format</span>
-              <p style="margin:0;color:var(--ink-secondary)">${esc2(q.outputFormat || "Print results to standard output (stdout).")}</p>
+              <p style="margin:0;color:var(--ink-secondary)">${esc(q.outputFormat || "Print results to standard output (stdout).")}</p>
             </div>
 
             <div class="spec-section">
               <span class="spec-title">Constraints</span>
-              <div class="example-box" style="font-family:monospace;background:#f8fafc">${esc2(q.constraints || "Standard memory and time limits apply.")}</div>
+              <div class="example-box" style="font-family:monospace;background:#f8fafc">${esc(q.constraints || "Standard memory and time limits apply.")}</div>
             </div>
 
             <div class="spec-section">
               <span class="spec-title">Example 1</span>
               <div class="example-box">
                 <div><strong>Input:</strong></div>
-                <pre>${esc2(q.example1?.input || q.sampleInput || "10 20")}</pre>
+                <pre>${esc(q.example1?.input || q.sampleInput || "10 20")}</pre>
                 <div style="margin-top:6px"><strong>Expected Output:</strong></div>
-                <pre>${esc2(q.example1?.output || q.sampleOutput || "30")}</pre>
-                ${q.example1?.explanation ? `<div style="margin-top:6px;font-size:11px;color:#64748b"><em>Explanation: ${esc2(q.example1.explanation)}</em></div>` : ""}
+                <pre>${esc(q.example1?.output || q.sampleOutput || "30")}</pre>
+                ${q.example1?.explanation ? `<div style="margin-top:6px;font-size:11px;color:#64748b"><em>Explanation: ${esc(q.example1.explanation)}</em></div>` : ""}
               </div>
             </div>
 
@@ -12546,10 +12567,10 @@ function renderCompilerWorkspace(opts = {}) {
               <span class="spec-title">Example 2</span>
               <div class="example-box">
                 <div><strong>Input:</strong></div>
-                <pre>${esc2(q.example2?.input || "-5 15")}</pre>
+                <pre>${esc(q.example2?.input || "-5 15")}</pre>
                 <div style="margin-top:6px"><strong>Expected Output:</strong></div>
-                <pre>${esc2(q.example2?.output || "10")}</pre>
-                ${q.example2?.explanation ? `<div style="margin-top:6px;font-size:11px;color:#64748b"><em>Explanation: ${esc2(q.example2.explanation)}</em></div>` : ""}
+                <pre>${esc(q.example2?.output || "10")}</pre>
+                ${q.example2?.explanation ? `<div style="margin-top:6px;font-size:11px;color:#64748b"><em>Explanation: ${esc(q.example2.explanation)}</em></div>` : ""}
               </div>
             </div>
 
@@ -12594,7 +12615,7 @@ function renderCompilerWorkspace(opts = {}) {
                     <span class="inline-hint-step" id="inline-badge-step">STEP 1 HINT:</span>
                   </div>
                   <div class="inline-hint-body">
-                    <span class="inline-hint-text" id="inline-hint-text">${esc2(initialStepHints[currentLang] || initialStepHints.Python)}</span>
+                    <span class="inline-hint-text" id="inline-hint-text">${esc(initialStepHints[currentLang] || initialStepHints.Python)}</span>
                   </div>
                 </div>
                 <div id="inline-hint-action-wrap"></div>
@@ -12604,7 +12625,7 @@ function renderCompilerWorkspace(opts = {}) {
               <div class="editor-action-strip">
                 <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
                   <span style="font-size:11px;color:#64748b;font-weight:800;letter-spacing:0.5px">Q${currIdx + 1} OF ${filteredQuestions.length}:</span>
-                  <span style="font-size:12.5px;color:#38bdf8;font-weight:700">${esc2(q.title)}</span>
+                  <span style="font-size:12.5px;color:#38bdf8;font-weight:700">${esc(q.title)}</span>
                   ${answeredSet.has(q.id) ? '<span class="pill green" style="font-size:10px;padding:2px 8px">\u2713 ANSWERED</span>' : '<span class="pill orange" style="font-size:10px;padding:2px 8px">UNANSWERED</span>'}
                 </div>
                 <div style="display:flex;align-items:center;gap:8px">
@@ -12656,8 +12677,8 @@ function renderCompilerWorkspace(opts = {}) {
                     <strong style="color:var(--ink)">Test Case ${idx + 1}</strong>
                     <span class="pill" id="tc-status-${tc.id}" style="background:#e2e8f0;color:#475569">Pending</span>
                   </div>
-                  <div style="font-size:11.5px;color:var(--muted)">Input: <code style="color:#0f172a">${esc2(tc.input)}</code></div>
-                  <div style="font-size:11.5px;color:var(--muted)">Expected: <code style="color:#0f172a">${esc2(tc.expected)}</code></div>
+                  <div style="font-size:11.5px;color:var(--muted)">Input: <code style="color:#0f172a">${esc(tc.input)}</code></div>
+                  <div style="font-size:11.5px;color:var(--muted)">Expected: <code style="color:#0f172a">${esc(tc.expected)}</code></div>
                   <div id="tc-actual-wrap-${tc.id}" style="display:none;font-size:11.5px;margin-top:4px">
                     Actual: <code id="tc-actual-${tc.id}"></code>
                   </div>
@@ -13487,7 +13508,7 @@ function renderCompilerWorkspace(opts = {}) {
             bannerText.textContent = res2.isCompleted ? "\u2713 All Steps Completed! Solution Ready" : `\u2713 Step ${res2.currentStep} Correct! Next Step: ${res2.nextStep}`;
           }
           if (hintBox) {
-            hintBox.innerHTML = `<strong>Step ${res2.nextStep} Hint:</strong> ${esc2(res2.hint)}`;
+            hintBox.innerHTML = `<strong>Step ${res2.nextStep} Hint:</strong> ${esc(res2.hint)}`;
           }
           if (contentText) {
             contentText.textContent = `"${res2.voiceMessage}"`;
@@ -13521,7 +13542,7 @@ function renderCompilerWorkspace(opts = {}) {
             bannerText.textContent = `\u26A0\uFE0F Step ${res2.currentStep} Needs Attention`;
           }
           if (hintBox) {
-            hintBox.innerHTML = `<strong>Hint for Step ${res2.currentStep}:</strong> ${esc2(res2.hint)}`;
+            hintBox.innerHTML = `<strong>Hint for Step ${res2.currentStep}:</strong> ${esc(res2.hint)}`;
           }
           if (contentText) {
             contentText.textContent = `"${res2.voiceMessage}"`;
@@ -13669,7 +13690,7 @@ ${firstActual}
 Execution Time: ${evalRes.executionTime}ms | Peak Memory: ${evalRes.memory} KB
 Verdict: ${evalRes.status}`;
         if (evalRes.compileError) {
-          $("#compiler-diag-box").innerHTML = `<div class="error" style="margin:0">${esc2(evalRes.compileError)}</div>`;
+          $("#compiler-diag-box").innerHTML = `<div class="error" style="margin:0">${esc(evalRes.compileError)}</div>`;
           if (!isExamMode) {
             triggerAiAvatarState("error-help", "Compilation error detected.");
             requestAiHint("compiler-error", evalRes.compileError);
@@ -13702,7 +13723,7 @@ Verdict: ${evalRes.status}`;
                 <h2 style="margin:0;color:var(--teal-dark)">${evalRes.scorePct}% Score Evaluated</h2>
                 <p style="color:var(--muted);margin:6px 0 16px">${evalRes.totalPassed} of ${evalRes.totalTests} test cases passed (${evalRes.hiddenSummary?.passed || 0}/5 hidden).</p>
                 <div class="hint">
-                  <strong>Verdict:</strong> ${esc2(evalRes.status)}<br>
+                  <strong>Verdict:</strong> ${esc(evalRes.status)}<br>
                   \u2022 Active Typing Time: <strong>${$("#metric-active-time")?.textContent || "00:00"}</strong><br>
                   \u2022 Submission recorded with verifiable cryptographic audit timestamp.
                 </div>
@@ -13711,7 +13732,7 @@ Verdict: ${evalRes.status}`;
             `
               ${isExamMode ? nextQ ? `
                 <button class="btn btn-primary-exam" id="modal-next-q-btn" style="background:#0284c7;color:#fff;font-weight:700">
-                  Proceed to Next Question (Q${currIdx + 2}: ${esc2(nextQ.title)}) \u25B6
+                  Proceed to Next Question (Q${currIdx + 2}: ${esc(nextQ.title)}) \u25B6
                 </button>
               ` : `
                 <button class="btn btn-exam-submit" id="modal-finish-btn" style="background:#059669;color:#fff;font-weight:700">
@@ -13851,13 +13872,13 @@ async function renderStudentAssessments(kindFilter) {
           <tbody>
             ${filtered.map((a) => `
               <tr>
-                <td><strong>${esc2(a.title)}</strong></td>
+                <td><strong>${esc(a.title)}</strong></td>
                 <td>${a.durationMinutes} minutes</td>
                 <td>${new Date(a.endsAt).toLocaleDateString()}</td>
                 <td>${a.attemptsAllowed} attempt(s)</td>
                 <td><span class="pill green">Open for Submission</span></td>
                 <td>
-                  <button class="btn btn-sm ${a.kind === "EXAMINATION" ? "" : "btn-light"} start-asm-btn" data-id="${esc2(a.id)}">
+                  <button class="btn btn-sm ${a.kind === "EXAMINATION" ? "" : "btn-light"} start-asm-btn" data-id="${esc(a.id)}">
                     ${a.kind === "EXAMINATION" ? "Start Examination \u23F1" : "Open"}
                   </button>
                 </td>
@@ -13891,7 +13912,7 @@ function startAssessmentFlow(a) {
         <div style="display:flex;align-items:center;gap:12px;margin-bottom:14px">
           <div style="font-size:36px;background:#0f172a;padding:8px 12px;border-radius:10px;border:1px solid #1e293b">${isExam ? "\u{1F3DB}" : "\u{1F4DD}"}</div>
           <div>
-            <h3 style="margin:0;color:var(--ink);font-size:16px">${esc2(a.title)}</h3>
+            <h3 style="margin:0;color:var(--ink);font-size:16px">${esc(a.title)}</h3>
             <div style="font-size:12px;color:var(--muted);margin-top:2px">Proctored Institutional Assessment Portal</div>
           </div>
         </div>
@@ -13952,12 +13973,12 @@ async function renderStudentResults() {
           <tbody>
             ${submissions.map((s) => `
               <tr>
-                <td><strong>${esc2(s.assessmentTitle)}</strong></td>
+                <td><strong>${esc(s.assessmentTitle)}</strong></td>
                 <td>${new Date(s.submittedAt).toLocaleDateString()}</td>
-                <td><span class="pill blue">${esc2(s.language)}</span></td>
+                <td><span class="pill blue">${esc(s.language)}</span></td>
                 <td><span class="pill ${s.passCount === s.totalCount ? "green" : "orange"}">${s.passCount}/${s.totalCount} passed</span></td>
                 <td><strong>${s.score}/10</strong></td>
-                <td>${esc2(s.feedback || "Evaluated")}</td>
+                <td>${esc(s.feedback || "Evaluated")}</td>
               </tr>
             `).join("")}
           </tbody>
@@ -13996,21 +14017,21 @@ async function renderStudentCertificates() {
       return `
           <article class="panel certificate-frame">
             <span class="pill ${pill}">${label}</span>
-            <h2 style="font:700 18px Manrope;margin:12px 0 6px">${esc2(c.courseName)}</h2>
-            <p style="color:var(--muted);font-size:12px;margin:0 0 12px">Awarded to <strong>${esc2(c.userName || c.studentName || "")}</strong></p>
+            <h2 style="font:700 18px Manrope;margin:12px 0 6px">${esc(c.courseName)}</h2>
+            <p style="color:var(--muted);font-size:12px;margin:0 0 12px">Awarded to <strong>${esc(c.userName || c.studentName || "")}</strong></p>
             <p style="font-size:13px;margin:0 0 4px">
               ${check.status === "confirmed" ? "Result" : "Result as issued"}:
-              <strong>${esc2(c.grade || "\u2014")}</strong>
+              <strong>${esc(c.grade || "\u2014")}</strong>
             </p>
             ${check.status === "confirmed" ? "" : `
               <p style="font-size:12px;color:var(--muted);margin:0 0 12px;text-align:left">
                 ${Number.isFinite(work.pct) ? `The ${work.attempts} graded submission${work.attempts === 1 ? "" : "s"} on record
                      ${work.attempts === 1 ? "comes" : "come"} to
-                     <strong>${work.pct}%</strong>${work.grade ? " (" + esc2(work.grade) + ")" : ""}.` : "There is no graded work on this course for this student."}
+                     <strong>${work.pct}%</strong>${work.grade ? " (" + esc(work.grade) + ")" : ""}.` : "There is no graded work on this course for this student."}
               </p>`}
-            <div class="cert-id">CERT ID: ${esc2(c.certificateId)}</div>
+            <div class="cert-id">CERT ID: ${esc(c.certificateId)}</div>
             <div style="margin-top:16px;display:flex;justify-content:center;gap:8px">
-              <button class="btn btn-sm btn-light print-cert-btn" data-id="${esc2(c.certificateId)}">\u{1F4C4} Download PDF</button>
+              <button class="btn btn-sm btn-light print-cert-btn" data-id="${esc(c.certificateId)}">\u{1F4C4} Download PDF</button>
               <a class="btn btn-sm" href="/verify/${encodeURIComponent(c.certificateId || "")}" target="_blank" rel="noopener">Verify publicly</a>
             </div>
           </article>`;
@@ -14212,10 +14233,10 @@ async function renderCoursesManagement() {
         const textColor = rate >= 80 ? "#059669" : rate >= 60 ? "#0284c7" : "#ea580c";
         return `
           <tr>
-            <td><strong>${esc2(c.title)}</strong></td>
-            <td><code>${esc2(c.code)}</code></td>
-            <td><span class="pill blue" style="font-weight:700">${esc2(c.language || "Python")}</span></td>
-            <td style="max-width:340px;color:var(--muted);font-size:12.5px">${esc2(c.description)}</td>
+            <td><strong>${esc(c.title)}</strong></td>
+            <td><code>${esc(c.code)}</code></td>
+            <td><span class="pill blue" style="font-weight:700">${esc(c.language || "Python")}</span></td>
+            <td style="max-width:340px;color:var(--muted);font-size:12.5px">${esc(c.description)}</td>
             <td>
               <div style="display:flex;align-items:center;gap:10px;min-width:160px">
                 <div class="progress" style="width:110px;height:9px;background:#e2e8f0;border-radius:9999px;overflow:hidden;box-shadow:inset 0 1px 2px rgba(0,0,0,0.06);position:relative">
@@ -14250,7 +14271,7 @@ async function renderCoursesManagement() {
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
-          <div class="eyebrow">${esc2(roleLabel(state2.user.role))} WORKSPACE</div>
+          <div class="eyebrow">${esc(roleLabel(state2.user.role))} WORKSPACE</div>
           <h1 class="h1">Curriculum &amp; Courses</h1>
           <p class="sub">Degree programs, coding syllabi, course modules, completion rates, and visual status indicators.</p>
         </div>
@@ -14437,7 +14458,7 @@ async function renderStudentProfileSettings() {
             <div class="form-group">
               <label>Student Legal Name</label>
               <div class="locked-field-container">
-                <input value="${esc2(profile.fullName)}" disabled readonly title="Locked by University Registrar">
+                <input value="${esc(profile.fullName)}" disabled readonly title="Locked by University Registrar">
                 <span class="locked-icon-badge" title="Locked by University Registrar">\u{1F512} Locked</span>
               </div>
               <small style="color:var(--muted)">Verified by Academic Registrar \xB7 Immutable</small>
@@ -14447,7 +14468,7 @@ async function renderStudentProfileSettings() {
               <div class="form-group">
                 <label>Official Roll Number</label>
                 <div class="locked-field-container">
-                  <input value="${esc2(profile.rollNumber)}" disabled readonly>
+                  <input value="${esc(profile.rollNumber)}" disabled readonly>
                   <span class="locked-icon-badge">\u{1F512} Locked</span>
                 </div>
               </div>
@@ -14460,7 +14481,7 @@ async function renderStudentProfileSettings() {
             <div class="form-group">
               <label>Institutional Email Address</label>
               <div class="locked-field-container">
-                <input value="${esc2(profile.email)}" disabled readonly>
+                <input value="${esc(profile.email)}" disabled readonly>
                 <span class="locked-icon-badge">\u{1F512} Locked</span>
               </div>
               <small style="color:var(--muted)">Assigned institutional domain account</small>
@@ -14469,17 +14490,17 @@ async function renderStudentProfileSettings() {
             <div class="form-row">
               <div class="form-group">
                 <label>University / Campus</label>
-                <input value="${esc2(profile.tenantName)}" disabled readonly>
+                <input value="${esc(profile.tenantName)}" disabled readonly>
               </div>
               <div class="form-group">
                 <label>Academic Department</label>
-                <input value="${esc2(profile.departmentName)}" disabled readonly>
+                <input value="${esc(profile.departmentName)}" disabled readonly>
               </div>
             </div>
 
             <div class="form-group">
               <label>Class Section &amp; Cohort</label>
-              <input value="${esc2(profile.className)}" disabled readonly>
+              <input value="${esc(profile.className)}" disabled readonly>
             </div>
           </article>
         </div>
@@ -14598,7 +14619,7 @@ if (typeof window !== "undefined") {
   window.state = state2;
   window.$ = $;
   window.$$ = $$;
-  window.esc = esc2;
+  window.esc = esc;
   window.toast = toast2;
   window.request = request2;
   window.closeModal = closeModal;
