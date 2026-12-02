@@ -20,6 +20,7 @@ import { badgesOf, leaderboard, atRiskStudents, riskOf, streaks, submissionsOf }
 import { similarPairs, similarity, fingerprint, aiSignals } from './lib/similarity.mjs';
 import { createRunner, canonicalLanguage, LANGUAGES } from './lib/runner.mjs';
 import { stateOf, isOpen, clockOf, standings, standingsVersion, myProgress, validateContest, visibleContests } from './lib/contests.mjs';
+import { practicePath, topicStanding, nextSteps } from './lib/practice.mjs';
 import QRCode from 'qrcode';
 
 const { Pool } = pg;
@@ -5527,6 +5528,38 @@ const routes = {
       considered: students.length,
       atRisk: flagged.length,
       students: flagged
+    });
+  },
+
+  // 15.4 Adaptive practice
+  //
+  // What to practise next, worked out from what this student has actually submitted:
+  // lib/practice.mjs. Nothing is stored, so the answer is about this morning's work rather
+  // than a plan made last term, and every step carries the reason it is there.
+  'GET /api/practice/path': async (req, res, { query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    // Staff may look at one student's path; a student only ever sees their own.
+    const wanted = query?.get('userId');
+    const staff = ['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role);
+    if (wanted && wanted !== user.id && !staff) {
+      return json(res, 403, { error: 'You can only see your own practice.' });
+    }
+
+    const targetId = (staff && wanted) || user.id;
+    const target = dbStore.users.find(u => u.id === targetId);
+    if (!target) return json(res, 404, { error: 'No such student.' });
+
+    const me = dbStore.users.find(u => u.id === user.id);
+    if (staff && user.role !== 'SUPER_ADMIN' && me?.tenantId && target.tenantId !== me.tenantId) {
+      return json(res, 403, { error: 'That student is on another campus.' });
+    }
+
+    const count = Math.min(Math.max(Number(query?.get('count')) || 5, 1), 20);
+    return json(res, 200, {
+      student: { id: target.id, name: target.fullName || target.name, rollNumber: target.rollNumber },
+      ...practicePath(dbStore, targetId, { count })
     });
   },
 
