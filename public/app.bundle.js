@@ -6228,6 +6228,11 @@ async function renderDepartmentReports() {
           <div class="stat-number">${counts.courses}</div>
           <div class="stat-foot"><span>${counts.assessments} assessment${counts.assessments === 1 ? "" : "s"}, ${counts.questions} question${counts.questions === 1 ? "" : "s"}</span></div>
         </article>
+        <article class="stat">
+          <div class="stat-head">Teaching staff<span class="stat-icon">\u2691</span></div>
+          <div class="stat-number">${counts.lecturers}</div>
+          <div class="stat-foot"><span>${counts.heads ? esc2(counts.heads + " head" + (counts.heads === 1 ? "" : "s") + " of department as well") : "No head of department assigned"}</span></div>
+        </article>
       </div>
 
       <div class="grid-main">

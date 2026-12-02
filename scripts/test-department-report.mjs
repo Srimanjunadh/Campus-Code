@@ -136,6 +136,8 @@ test('a department sees its own courses, students and staff and no others', () =
   assert.deepEqual(sc.courses.map(c => c.id), ['c1', 'c2']);
   assert.deepEqual(sc.students.map(u => u.id), ['u1', 'u2', 'u3']);
   assert.deepEqual(sc.faculty.map(u => u.id).sort(), ['f1', 'h1']);
+  assert.deepEqual(sc.lecturers.map(u => u.id), ['f1'], 'lecturers alone, for a teaching quota');
+  assert.deepEqual(sc.heads.map(u => u.id), ['h1'], 'and the head counted separately');
   assert.equal(sc.classes.length, 1);
 });
 
@@ -169,6 +171,45 @@ test('enrolled students and students who submitted are counted as the two things
   assert.doesNotMatch(r.caveat, /2 of 1/, 'never phrased as a fraction of the enrolled students');
   assert.match(r.caveat, /2 students/);
   assert.match(r.caveat, /1 student enrolled/);
+});
+
+test('a deactivated student is not in the headcount', () => {
+  // The head of department's own overview counts active students. This counted all of them,
+  // so two deactivated test records made one screen say 26 and another 28, with nothing on
+  // either to say which was right.
+  const s = store();
+  s.users.push({ id: 'uGone', role: 'STUDENT', departmentId: 'dept-cs', active: false });
+  assert.equal(scopeToDepartment(s, 'dept-cs').students.length, 3, 'still three, not four');
+  assert.equal(departmentReport(s, 'dept-cs').counts.students, 3);
+});
+
+test('a record that was never deactivated is active', () => {
+  // Most records do not carry the field at all. Testing `active === true` would empty every
+  // department in the system.
+  const s = store();
+  assert.ok(s.users.every(u => !('active' in u)), 'the fixture deliberately omits the field');
+  assert.equal(scopeToDepartment(s, 'dept-cs').students.length, 3);
+});
+
+test('a deactivated lecturer is not in the staff count either', () => {
+  const s = store();
+  s.users.push({ id: 'fGone', role: 'FACULTY', departmentId: 'dept-cs', active: false });
+  assert.equal(scopeToDepartment(s, 'dept-cs').faculty.length, 2);
+});
+
+test('an unassigned student belongs to no department, not to all of them', () => {
+  // The overview route used to match `(u.departmentId === deptId || !u.departmentId)`, so one
+  // unassigned student was counted in every department of the college at once and the
+  // departments added up to more people than the college had.
+  const s = store();
+  s.users.push({ id: 'uLoose', role: 'STUDENT' });
+  assert.equal(scopeToDepartment(s, 'dept-cs').students.length, 3);
+  assert.equal(scopeToDepartment(s, 'dept-civ').students.length, 1);
+
+  const total = s.departments.reduce((t, d) => t + departmentReport(s, d.id).counts.students, 0);
+  const enrolled = s.users.filter(u => u.role === 'STUDENT').length;
+  assert.ok(total < enrolled, 'the departments must not add up to more than the college has');
+  assert.equal(total, 4);
 });
 
 test('an empty department is empty, not a template', () => {
@@ -287,7 +328,9 @@ test('the report is about the department asked for, by name', () => {
 test('the headline numbers are the real counts', () => {
   const r = departmentReport(store(), 'dept-cs');
   assert.equal(r.counts.students, 3);
-  assert.equal(r.counts.faculty, 2);
+  assert.equal(r.counts.faculty, 2, 'everyone attached to the department');
+  assert.equal(r.counts.lecturers, 1, 'the lecturer count the overview shows');
+  assert.equal(r.counts.heads, 1);
   assert.equal(r.counts.courses, 2);
   assert.equal(r.counts.submissions, 4);
   assert.equal(r.counts.studentsWhoSubmitted, 2);

@@ -4347,7 +4347,12 @@ const routes = {
     const universityParticipation = dbStore.tenants.map(t => {
       const depts = dbStore.departments.filter(d => d.tenantId === t.id);
       const students = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'STUDENT');
-      const faculty = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'FACULTY');
+      // An unassigned record belongs to no department. These filters used to read
+    // `(u.departmentId === deptId || !u.departmentId)`, which counted every unassigned
+    // student and lecturer in the college towards EVERY department's totals at once, so the
+    // same person was in three headcounts and the departments added up to more than the
+    // college had.
+    const faculty = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'FACULTY');
       const courses = dbStore.courses.filter(c => c.tenantId === t.id);
       // Every one of these counts used to fall back to an invented number when the real one
       // was zero -- a college with no departments was shown as having 1, with no courses as
@@ -4928,12 +4933,12 @@ const routes = {
     const tenant = dbStore.tenants.find(t => t.id === tenantId);
     const dept = dbStore.departments.find(d => d.id === deptId) || dbStore.departments.find(d => d.tenantId === tenantId);
 
-    const faculty = dbStore.users.filter(u => u.tenantId === tenantId && (u.departmentId === deptId || !u.departmentId) && u.role === 'FACULTY' && u.active);
+    const faculty = dbStore.users.filter(u => u.tenantId === tenantId && u.departmentId === deptId && u.role === 'FACULTY' && u.active);
     const allTenantFaculty = dbStore.users.filter(u => u.tenantId === tenantId && u.role === 'FACULTY' && u.active);
-    const students = dbStore.users.filter(u => u.tenantId === tenantId && (u.departmentId === deptId || !u.departmentId) && u.role === 'STUDENT' && u.active);
+    const students = dbStore.users.filter(u => u.tenantId === tenantId && u.departmentId === deptId && u.role === 'STUDENT' && u.active);
     const allTenantStudents = dbStore.users.filter(u => u.tenantId === tenantId && u.role === 'STUDENT' && u.active);
-    const courses = dbStore.courses.filter(c => c.tenantId === tenantId && (c.departmentId === deptId || !c.departmentId));
-    const classes = dbStore.classes.filter(c => c.tenantId === tenantId && (c.departmentId === deptId || !c.departmentId));
+    const courses = dbStore.courses.filter(c => c.tenantId === tenantId && c.departmentId === deptId);
+    const classes = dbStore.classes.filter(c => c.tenantId === tenantId && c.departmentId === deptId);
 
     const maxFaculty = tenant ? (tenant.maxFaculty || 50) : 50;
     const maxStudents = tenant ? (tenant.maxStudents || 1000) : 1000;
