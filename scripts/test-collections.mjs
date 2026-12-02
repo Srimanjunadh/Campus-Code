@@ -182,7 +182,7 @@ test('every collection has a unique key, table, and an id column it can write', 
     assert.ok(/^[a-z_]+$/.test(c.table), `${c.table} is a plain table name`);
     for (const [name, type, read] of c.columns) {
       assert.ok(/^[a-z_]+$/.test(name), `${c.table}.${name} is a plain column name`);
-      assert.ok(/^(text|boolean|integer|timestamptz|jsonb)$/.test(type), `${c.table}.${name} has a known type`);
+      assert.ok(/^(text|boolean|integer|numeric|timestamptz|jsonb)$/.test(type), `${c.table}.${name} has a known type`);
       assert.equal(typeof read, 'function');
       // An empty record must not throw, and must give back nothing or a plain value of
       // the column's own kind (active defaults to true).
@@ -212,4 +212,38 @@ test('a column added later is backfilled into rows that were written without it'
   const steady = pool.seen.insert;
   assert.equal(await createCollectionStore(pool, { things: [] }, wider, { log: quiet }).init(), 'loaded');
   assert.equal(pool.seen.insert, steady, 'a second load writes nothing');
+});
+
+test('a first fill that cannot finish leaves no rows behind', async () => {
+  // A pool that refuses the third insert, the way a column too narrow for a value does.
+  const table = new Map();
+  let inserts = 0;
+  const client = {
+    async query(sql, params = []) {
+      if (sql === 'BEGIN' || sql === 'COMMIT') return { rows: [] };
+      if (sql === 'ROLLBACK') { table.clear(); return { rows: [] }; }
+      if (sql.startsWith('INSERT')) {
+        if (++inserts === 3) throw new Error('invalid input syntax for type integer: "88.5"');
+        table.set(params[0], params);
+        return { rows: [] };
+      }
+      return { rows: [] };
+    },
+    release() {}
+  };
+  const pool = {
+    async query(sql) {
+      if (sql.startsWith('SELECT')) return { rows: [...table.values()].map(() => ({})) };
+      return { rows: [] };
+    },
+    async connect() { return client; }
+  };
+
+  const store = { things: [{ id: 'a' }, { id: 'b' }, { id: 'c' }, { id: 'd' }] };
+  const s = createCollectionStore(pool, store, { key: 'things', table: 'things', columns: [], indexes: [] }, { log: quiet });
+  assert.equal(await s.init(), false, 'the fill failed, so the collection stays where it was');
+  assert.equal(s.ready, false);
+  assert.equal(table.size, 0, 'the two rows that did go in were rolled back');
+  assert.equal(s.count, 0);
+  assert.equal(store.things.length, 4, 'the in-memory records are untouched');
 });
