@@ -31,6 +31,11 @@ import {
   safeReturnTo, roleForNewUser, auditLine, PROVIDER_KINDS, SIGN_IN_TTL_SECONDS
 } from './lib/sso.mjs';
 import { createHash } from 'node:crypto';
+import {
+  validateLink as validateGuardianLink, sendableLinks, whyNot, withinSendingHours,
+  studentWeek, composeMessage, planRun, recordDelivery, needingAttention, maskContact,
+  LINK_STATES, CHANNELS as GUARDIAN_CHANNELS, LANGUAGES as GUARDIAN_LANGUAGES
+} from './lib/guardians.mjs';
 import { generateKeyPair, exportJWK, importPKCS8, createRemoteJWKSet, calculateJwkThumbprint } from 'jose';
 import QRCode from 'qrcode';
 
@@ -1765,7 +1770,11 @@ const dbStore = {
   ltiRegistrations: [],
   // Each university's own identity provider, for "Sign in with your college account".
   // Empty for the same reason.
-  ssoProviders: []
+  ssoProviders: [],
+  // Parents and guardians who have agreed to hear how their son or daughter is getting on.
+  guardianLinks: [],
+  // Every message sent to a guardian, word for word, so the student it is about can read it.
+  guardianMessages: []
 };
 
 // ===========================================================================
@@ -1922,6 +1931,73 @@ async function ltiUserFor(launch, registration) {
 }
 
 // ===========================================================================
+// Telling a parent how their son or daughter is getting on
+//
+// lib/guardians.mjs decides who may be written to and what it says. Here is the sending,
+// and the one rule that cannot live in a pure file: every message is kept, word for word,
+// where the student it is about can read it.
+// ===========================================================================
+
+/**
+ * Sends one message.
+ *
+ * WhatsApp is through Meta's Cloud API, which needs a token and a phone number id. Without
+ * them nothing is sent and the run says so plainly, because a run that silently sends
+ * nothing and reports success is how a college finds out in March that no parent has heard
+ * from them since August.
+ */
+async function sendToGuardian(message) {
+  if (message.channel === 'whatsapp') {
+    const token = process.env.WHATSAPP_TOKEN;
+    const phoneId = process.env.WHATSAPP_PHONE_ID;
+    if (!token || !phoneId) {
+      return { ok: false, error: 'WhatsApp is not set up on this server (WHATSAPP_TOKEN and WHATSAPP_PHONE_ID).', notConfigured: true };
+    }
+    try {
+      const r = await fetch(`https://graph.facebook.com/v21.0/${phoneId}/messages`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          to: message.sendTo.replace(/^\+/, ''),
+          type: 'text',
+          text: { body: message.body }
+        }),
+        signal: AbortSignal.timeout(15_000)
+      });
+      const payload = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        return { ok: false, error: payload?.error?.message || `WhatsApp answered ${r.status}.` };
+      }
+      return { ok: true, id: payload?.messages?.[0]?.id || null };
+    } catch (err) {
+      return { ok: false, error: err.message || 'Could not reach WhatsApp.' };
+    }
+  }
+
+  if (message.channel === 'sms') {
+    return { ok: false, error: 'SMS is not set up on this server.', notConfigured: true };
+  }
+
+  if (message.channel === 'email') {
+    return { ok: false, error: 'Email to guardians is not set up on this server.', notConfigured: true };
+  }
+
+  return { ok: false, error: `Campus Code cannot send over ${message.channel}.` };
+}
+
+/** Which students a member of staff may set up or read guardian links for. */
+function mayActForStudent(actor, student) {
+  if (!student) return false;
+  if (actor.role === 'SUPER_ADMIN') return true;
+  if (actor.id === student.id) return true;                                  // their own
+  if (!['FACULTY', 'HOD'].includes(actor.role)) return false;
+  if (actor.tenant_id !== student.tenantId) return false;
+  if (actor.role === 'HOD') return true;
+  return actor.department_id === student.departmentId;
+}
+
+// ===========================================================================
 // Single sign-on — signing in with the college's own account
 //
 // lib/sso.mjs holds the rules. Here are the parts that need a browser, a network and a
@@ -2049,6 +2125,28 @@ function ssoUserFor(identity, provider) {
   };
   dbStore.users.push(user);
   return { user, created: true };
+}
+
+/** The guardian links a member of staff is responsible for. */
+function guardianLinksFor(user) {
+  if (user.role === 'SUPER_ADMIN') return dbStore.guardianLinks;
+  return dbStore.guardianLinks.filter(link => {
+    const student = dbStore.users.find(u => u.id === link.studentId);
+    if (!student || student.tenantId !== user.tenant_id) return false;
+    if (user.role === 'HOD') return true;
+    return student.departmentId === user.department_id;
+  });
+}
+
+/** A plain page for a guardian, who is not a Campus Code user and has no account. */
+function guardianPage(heading, body) {
+  const esc = s => String(s).replace(/[<>&"]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c]));
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${esc(heading)}</title>
+<style>body{font:17px/1.6 system-ui,sans-serif;margin:0;padding:48px 24px;color:#102c28;background:#f6f8f7}
+main{max-width:30rem;margin:0 auto}h1{font-size:21px;margin:0 0 14px}p{margin:0;color:#3c4f4b}</style>
+</head><body><main><h1>${esc(heading)}</h1><p>${esc(body)}</p></main></body></html>`;
 }
 
 function json(res, status, value) {
@@ -2950,6 +3048,280 @@ const routes = {
         tenantName: targetTenant.name
       },
       message: 'Student account registered successfully!'
+    });
+  },
+
+  // -------------------------------------------------------------------------
+  // Guardians
+  // -------------------------------------------------------------------------
+
+  // A student sees who hears about them, and every word that was said. Staff see the links
+  // for their own students.
+  'GET /api/guardians': async (req, res, { query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const studentId = query?.get('studentId') || user.id;
+    const student = dbStore.users.find(u => u.id === studentId);
+    if (!mayActForStudent(user, student)) {
+      return json(res, 403, { error: 'You can only see guardians for your own students.' });
+    }
+
+    const links = dbStore.guardianLinks.filter(l => l.studentId === studentId);
+    const own = user.id === studentId;
+
+    return json(res, 200, {
+      studentId,
+      links: links.map(l => ({
+        id: l.id,
+        guardianName: l.guardianName,
+        relationship: l.relationship,
+        channel: l.channel,
+        language: l.language,
+        state: l.state,
+        // The student sees the whole contact detail, because it is their own family and
+        // they are the one who should notice a wrong number. Everyone else sees enough to
+        // tell which one it is.
+        sendTo: own ? l.sendTo : maskContact(l.sendTo, l.channel),
+        invitedAt: l.invitedAt || null,
+        confirmedAt: l.confirmedAt || null,
+        lastSentAt: l.lastSentAt || null,
+        lastError: l.lastError || null,
+        heldBecause: whyNot(l)
+      })),
+      channels: GUARDIAN_CHANNELS,
+      languages: GUARDIAN_LANGUAGES
+    });
+  },
+
+  // Every message sent about this student, in full. This is the rule the whole feature rests
+  // on: nothing is said about someone behind their back.
+  'GET /api/guardians/messages': async (req, res, { query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const studentId = query?.get('studentId') || user.id;
+    const student = dbStore.users.find(u => u.id === studentId);
+    if (!mayActForStudent(user, student)) {
+      return json(res, 403, { error: 'You can only see messages about your own students.' });
+    }
+
+    const messages = dbStore.guardianMessages
+      .filter(m => m.studentId === studentId)
+      .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
+      .slice(0, 100);
+
+    return json(res, 200, { studentId, messages });
+  },
+
+  // Adding a guardian. Invited, not active: nothing is sent until they confirm.
+  'POST /api/guardians': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const body = await readBody(req);
+    const studentId = body.studentId || user.id;
+    const student = dbStore.users.find(u => u.id === studentId);
+    if (!mayActForStudent(user, student)) {
+      return json(res, 403, { error: 'You can only add a guardian for your own students.' });
+    }
+
+    const link = {
+      id: 'gl-' + randomBytes(6).toString('hex'),
+      studentId,
+      tenantId: student.tenantId,
+      guardianName: (body.guardianName || '').trim(),
+      relationship: (body.relationship || '').trim(),
+      channel: body.channel,
+      sendTo: String(body.sendTo || '').trim(),
+      language: body.language || 'en',
+      // Invited until the guardian themselves says yes. A number typed by a member of staff
+      // is a claim about who that number belongs to, not consent from the person holding it.
+      state: LINK_STATES.INVITED,
+      confirmToken: randomBytes(24).toString('base64url'),
+      invitedBy: user.id,
+      invitedAt: new Date().toISOString(),
+      lastSentAt: null,
+      failureCount: 0
+    };
+
+    const checked = validateGuardianLink(link);
+    if (!checked.ok) return json(res, 400, { error: checked.problems.join(' '), problems: checked.problems });
+
+    const already = dbStore.guardianLinks.find(l =>
+      l.studentId === studentId && l.sendTo === link.sendTo && l.state !== LINK_STATES.DECLINED);
+    if (already) return json(res, 409, { error: 'That guardian is already on this student\'s list.' });
+
+    dbStore.guardianLinks.push(link);
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: 'GUARDIAN_INVITED', entityType: 'STUDENT', entityId: studentId,
+      details: `Invited ${link.guardianName} (${link.relationship}) to receive updates about ${student.fullName}.`
+    });
+
+    const { confirmToken, ...safe } = link;
+    return json(res, 201, {
+      link: safe,
+      // The college sends this to the guardian however it already talks to them. Campus Code
+      // does not assume it can message someone who has not agreed to be messaged.
+      confirmUrl: `${publicBase(req)}/api/guardians/confirm?token=${confirmToken}`
+    });
+  },
+
+  // The guardian confirming, from the link they were sent. Public, because the token is the
+  // only thing that could identify them, and asking them to make an account first would mean
+  // nobody ever confirms.
+  'GET /api/guardians/confirm': async (req, res, { query }) => {
+    const token = query?.get('token');
+    const decline = query?.get('decline') === '1';
+    const link = token && dbStore.guardianLinks.find(l => l.confirmToken === token);
+
+    if (!link) {
+      return htmlPage(res, 404, guardianPage('This link has expired',
+        'Please ask the college to send it again.'));
+    }
+
+    if (decline) {
+      link.state = LINK_STATES.DECLINED;
+      link.confirmToken = null;
+      return htmlPage(res, 200, guardianPage('No updates will be sent',
+        'You will not hear from Campus Code about this student again.'));
+    }
+
+    link.state = LINK_STATES.ACTIVE;
+    link.confirmedAt = new Date().toISOString();
+    link.confirmToken = null;        // one use
+
+    const student = dbStore.users.find(u => u.id === link.studentId);
+    recordAuditLog({
+      action: 'GUARDIAN_CONFIRMED', entityType: 'STUDENT', entityId: link.studentId,
+      details: `${link.guardianName} confirmed updates about ${student?.fullName || 'a student'}.`
+    });
+
+    return htmlPage(res, 200, guardianPage('Thank you',
+      `You will hear how ${student?.fullName?.split(' ')[0] || 'they'} is getting on, about once a fortnight. ` +
+      'Reply STOP to any message to stop.'));
+  },
+
+  // The student withdrawing consent, or a member of staff pausing it.
+  'POST /api/guardians/:id/state': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const link = dbStore.guardianLinks.find(l => l.id === params.id);
+    if (!link) return json(res, 404, { error: 'That guardian is not on the list.' });
+
+    const student = dbStore.users.find(u => u.id === link.studentId);
+    if (!mayActForStudent(user, student)) {
+      return json(res, 403, { error: 'That guardian belongs to another student.' });
+    }
+
+    const body = await readBody(req);
+    const wanted = body.state;
+    const allowed = user.id === link.studentId
+      // A student may stop updates about themselves, and start them again. They may not
+      // mark a guardian as having confirmed: that is the guardian's to give.
+      ? [LINK_STATES.REVOKED, LINK_STATES.PAUSED, LINK_STATES.ACTIVE]
+      : [LINK_STATES.PAUSED, LINK_STATES.ACTIVE];
+
+    if (!allowed.includes(wanted)) {
+      return json(res, 400, { error: `You can set this to: ${allowed.join(', ')}.` });
+    }
+    if (wanted === LINK_STATES.ACTIVE && !link.confirmedAt) {
+      return json(res, 400, { error: 'That guardian has not confirmed yet, so updates cannot be switched on.' });
+    }
+
+    link.state = wanted;
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: 'GUARDIAN_STATE_CHANGED', entityType: 'STUDENT', entityId: link.studentId,
+      details: `Updates to ${link.guardianName} are now ${wanted}.`
+    });
+    return json(res, 200, { id: link.id, state: link.state });
+  },
+
+  // What a run would send, without sending any of it. Worth looking at before a wrong number
+  // becomes a wrong number somebody received.
+  'GET /api/guardians/run': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 403, { error: 'Only staff can see what would be sent.' });
+    }
+
+    const mine = guardianLinksFor(user);
+    const plan = planRun(dbStore, mine);
+    return json(res, 200, {
+      ...plan,
+      held: plan.held.map(h => ({ guardianName: h.link.guardianName, studentId: h.link.studentId, reason: h.reason })),
+      needingAttention: needingAttention(mine),
+      channelsReady: {
+        whatsapp: !!(process.env.WHATSAPP_TOKEN && process.env.WHATSAPP_PHONE_ID),
+        sms: false,
+        email: false
+      }
+    });
+  },
+
+  // Actually sending. An HOD's decision, not a cron job nobody is watching.
+  'POST /api/guardians/run': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!['HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 403, { error: 'Only a department head can send updates to guardians.' });
+    }
+
+    const plan = planRun(dbStore, guardianLinksFor(user));
+    if (!plan.sendingHours) {
+      return json(res, 409, { error: 'It is outside sending hours (8am to 8pm). Nothing was sent.' });
+    }
+    if (!plan.outbox.length) {
+      return json(res, 200, { sent: 0, failed: 0, nothingToSend: true, held: plan.counts.held });
+    }
+
+    const sent = [];
+    const failed = [];
+    for (const message of plan.outbox) {
+      const link = dbStore.guardianLinks.find(l => l.id === message.linkId);
+      if (!link) continue;
+
+      const result = await sendToGuardian(message);
+      const applied = recordDelivery(link, result);
+      Object.assign(link, applied.link);
+
+      // Kept whether or not it arrived, and kept in full. The student can read exactly what
+      // was said about them, and a failure is a thing a person can see rather than a thing
+      // that quietly did not happen.
+      dbStore.guardianMessages.push({
+        id: 'gm-' + randomBytes(6).toString('hex'),
+        linkId: link.id,
+        studentId: message.studentId,
+        guardianName: message.guardianName,
+        channel: message.channel,
+        language: message.language,
+        body: message.body,
+        summary: message.summary,
+        delivered: !!result.ok,
+        error: result.ok ? null : result.error,
+        at: new Date().toISOString(),
+        sentBy: user.id
+      });
+
+      (result.ok ? sent : failed).push({ guardianName: message.guardianName, error: result.error || null });
+    }
+
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: 'GUARDIAN_RUN', entityType: 'STUDENT',
+      details: `Sent ${sent.length} guardian update(s); ${failed.length} could not be sent.`,
+      status: failed.length ? 'PARTIAL' : 'SUCCESS'
+    });
+
+    return json(res, 200, {
+      sent: sent.length,
+      failed: failed.length,
+      failures: failed,
+      notConfigured: failed.length === plan.outbox.length && failed.every(f => /not set up/i.test(f.error || ''))
     });
   },
 
