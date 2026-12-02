@@ -382,3 +382,54 @@ test('no figure in the whole report was invented', () => {
   assert.ok(!r.courses.some(c => /Section [AB]/.test(c.title || '')));
   assert.ok(!r.topics.some(t => [91, 82, 76].includes(t.averagePct) && t.graded < 2));
 });
+
+// ---------------------------------------------------------------------------
+// The enrolled figure on a course row
+// ---------------------------------------------------------------------------
+
+test('a course row ignores a stored enrolment figure and counts the cohort', () => {
+  // The stored field said 3 and 2 on these courses. Nothing kept it up to date, while the
+  // courses screen counted the cohort live, so the two screens agreed only by luck.
+  const s = store();
+  s.courses[0].enrolledStudents = 999;
+  const r = departmentReport(s, 'dept-cs');
+  const row = r.courses.find(c => c.id === 'c1');
+  assert.notEqual(row.enrolled, 999, 'the stored figure must not be believed');
+});
+
+test('a course row says which basis its enrolled figure rests on', () => {
+  const r = departmentReport(store(), 'dept-cs');
+  for (const row of r.courses) {
+    assert.ok(['enrolment', 'class', 'none'].includes(row.cohortBasis), row.code + ': ' + row.cohortBasis);
+  }
+});
+
+test('an explicit enrolment is what the course row reports', () => {
+  const s = store();
+  const studentId = s.users.find(u => u.role === 'STUDENT' && u.departmentId === 'dept-cs').id;
+  s.enrolments = [{ id: 'e1', courseId: 'c1', userId: studentId }];
+  const row = departmentReport(s, 'dept-cs').courses.find(c => c.id === 'c1');
+  assert.equal(row.enrolled, 1);
+  assert.equal(row.cohortBasis, 'enrolment');
+});
+
+test('a course nobody is on reports no enrolment rather than the department', () => {
+  const s = store();
+  s.courses.push({ id: 'c-empty', code: 'CS999', title: 'Nobody takes this', departmentId: 'dept-cs' });
+  const row = departmentReport(s, 'dept-cs').courses.find(c => c.id === 'c-empty');
+  assert.equal(row.enrolled, null);
+  assert.equal(row.cohortBasis, 'none');
+});
+
+test('two courses in one department do not automatically report the same enrolment', () => {
+  // The finding: every course in a department reported the department's own student count.
+  const s = store();
+  const deptStudents = s.users.filter(u => u.role === 'STUDENT' && u.departmentId === 'dept-cs').length;
+  const r = departmentReport(s, 'dept-cs');
+  for (const row of r.courses) {
+    if (row.enrolled !== null) {
+      assert.notEqual(row.enrolled, deptStudents,
+        row.code + ' reports the whole department as its cohort');
+    }
+  }
+});

@@ -2885,7 +2885,16 @@ async function renderSuperAdminCourses() {
             </td>
             <td>${esc(c.tenantName || 'CampusCode University')}</td>
             <td>${c.facultyName ? esc(c.facultyName) : '<span style="color:var(--muted)">Not assigned</span>'}</td>
-            <td>${Number.isFinite(c.enrolledStudents) ? c.enrolledStudents : 0}</td>
+            <!-- This showed 0 where nothing was measured, which reads as a course nobody
+                 has joined rather than one nobody has been put on; and the figure behind it
+                 used to be the whole department, so every course in a department showed the
+                 same number. It is now this course's own cohort, with a note saying whether
+                 anybody enrolled them or it was inferred from the classes it is set to. -->
+            <td>${Number.isFinite(c.enrolledStudents)
+              ? `<span title="${esc(c.cohortText || '')}">${c.enrolledStudents}${
+                  c.cohortBasis === 'class' ? ' <span style="color:var(--muted)" title="Inferred from the classes this course is set to, because nobody has been enrolled on it">*</span>' : ''
+                }</span>`
+              : '<span style="color:var(--muted)" title="Nobody is enrolled on this course yet">\u2014</span>'}</td>
             <td>
               <div style="display:flex;align-items:center;gap:10px;min-width:140px">
                 <div class="progress" style="width:90px;height:8px;background:#e2e8f0;border-radius:9999px;overflow:hidden;box-shadow:inset 0 1px 2px rgba(0,0,0,0.06);position:relative">
@@ -5454,12 +5463,15 @@ async function renderDepartmentReports() {
           ${courses.length ? `
             <table class="table">
               <thead>
-                <tr><th>Course</th><th>Graded</th><th>Average</th><th>Pass rate</th><th>Students who submitted</th></tr>
+                <tr><th>Course</th><th>Enrolled</th><th>Graded</th><th>Average</th><th>Pass rate</th><th>Students who submitted</th></tr>
               </thead>
               <tbody>
                 ${courses.map(c => `
                   <tr>
                     <td><strong>${esc(c.code || '')}</strong> ${esc(c.title || '')}</td>
+                    <td>${Number.isFinite(c.enrolled)
+                      ? c.enrolled + (c.cohortBasis === 'class' ? '<span style="color:var(--muted)" title="Inferred from the classes this course is set to">*</span>' : '')
+                      : '<span style="color:var(--muted)">\u2014</span>'}</td>
                     <td>${c.graded}${c.ungraded ? ` <span style="color:var(--muted)">(+${c.ungraded} unmarked)</span>` : ''}</td>
                     <td>${c.hasData ? `<span class="pill ${c.averagePct >= passMark ? 'green' : 'orange'}">${c.averagePct}%</span>` : '<span style="color:var(--muted)">No graded work</span>'}</td>
                     <td>${c.hasData ? c.passRatePct + '%' : '\u2014'}</td>
@@ -5468,6 +5480,12 @@ async function renderDepartmentReports() {
                 `).join('')}
               </tbody>
             </table>
+            ${courses.some(c => c.cohortBasis === 'class')
+              ? `<p style="font-size:12px;color:var(--muted);margin:10px 0 0">
+                   * Nobody has been enrolled on this course, so the figure is the students in
+                   the classes its assessments are set to. Enrol them to make it exact.
+                 </p>`
+              : ''}
           ` : '<div class="empty">This department has no courses yet.</div>'}
         </article>
 
@@ -5498,10 +5516,11 @@ async function renderDepartmentReports() {
         ['Pass rate', overall.hasData ? overall.passRatePct + '%' : 'not measured'],
         ['Pass mark', passMark + '%'],
         [],
-        ['Course', 'Code', 'Graded', 'Ungraded', 'Average', 'Pass rate', 'Students who submitted'],
+        ['Course', 'Code', 'Graded', 'Ungraded', 'Average', 'Pass rate', 'Students who submitted', 'Enrolled', 'Cohort basis'],
         ...courses.map(c => [c.title, c.code, c.graded, c.ungraded,
           c.hasData ? c.averagePct + '%' : 'not measured',
-          c.hasData ? c.passRatePct + '%' : 'not measured', c.studentsWhoSubmitted]),
+          c.hasData ? c.passRatePct + '%' : 'not measured', c.studentsWhoSubmitted,
+          Number.isFinite(c.enrolled) ? c.enrolled : 'nobody enrolled', c.cohortBasis || '']),
         [],
         ['Topic', 'Graded', 'Average'],
         ...topics.map(t => [t.topic, t.graded, t.averagePct + '%'])

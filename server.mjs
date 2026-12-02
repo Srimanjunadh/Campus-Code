@@ -53,6 +53,7 @@ import {
 } from './lib/admin-metrics.mjs';
 import { departmentReport, scoreSummary, PASS_MARK } from './lib/department-report.mjs';
 import { isActive, isDeactivated } from './lib/people.mjs';
+import { cohortFor, courseCompletion, deriveEnrolments } from './lib/enrolment.mjs';
 import { studentSnapshot } from './lib/student-progress.mjs';
 
 // When this process came up, and how long its recent requests took. Both are needed because
@@ -852,6 +853,9 @@ const dbStore = {
       enrolledClasses: ['cls-1']
     }
   ],
+  // Who is on which course. Seeded empty and derived at boot from the classes each
+  // course's assessments were set to, so the figures do not jump when it fills.
+  enrolments: [],
   experiments: [
     {
       id: 'exp-1',
@@ -2019,6 +2023,22 @@ async function sendToGuardian(message) {
 }
 
 /** Which students a member of staff may set up or read guardian links for. */
+// Whose course this is. A super administrator manages any; a head of department manages
+// their own department's; a lecturer manages the ones they teach. Deliberately not "any
+// member of staff in the department", because enrolling students changes every figure the
+// department reports and the lecturer who teaches it is the one who knows the cohort.
+function mayManageCourse(actor, course) {
+  if (!actor || !course) return false;
+  if (actor.role === 'SUPER_ADMIN') return true;
+
+  const courseDept = course.departmentId ?? course.department_id ?? null;
+  const actorDept = actor.departmentId ?? actor.department_id ?? null;
+
+  if (actor.role === 'HOD') return courseDept !== null && courseDept === actorDept;
+  if (actor.role === 'FACULTY') return course.facultyId === actor.id;
+  return false;
+}
+
 function mayActForStudent(actor, student) {
   if (!student) return false;
   if (actor.role === 'SUPER_ADMIN') return true;
@@ -5678,16 +5698,23 @@ const routes = {
       const qIds = new Set(dbStore.questions.filter(q => q.courseId === c.id).map(q => q.id));
       const aIds = new Set(dbStore.assessments.filter(a => a.courseId === c.id).map(a => a.id));
       const subs = dbStore.submissions.filter(sub => aIds.has(sub.assessmentId) || qIds.has(sub.questionId));
-      const cohort = dbStore.users.filter(u => u.role === 'STUDENT' && isActive(u)
-        && (u.departmentId ?? u.department_id) === c.departmentId);
-      const whoSubmitted = new Set(subs.map(sub => sub.userId)).size;
       const score = scoreSummary(subs);
+
+      // The cohort was every active student in the department, so all ten Computer Science
+      // courses reported the same 26 and completion was a share of the department rather
+      // than of the course. It is now the students actually on this course, and the figure
+      // says which basis it rests on so a screen can qualify it rather than overstate it.
+      const cohort = cohortFor(dbStore, c);
+      const completion = courseCompletion(cohort, subs);
 
       return {
         ...c,
-        enrolledStudents: cohort.length,
-        studentsWhoSubmitted: whoSubmitted,
-        completionRate: cohort.length ? Math.round((whoSubmitted / cohort.length) * 100) : null,
+        enrolledStudents: cohort.count,
+        cohortBasis: cohort.basis,
+        cohortText: cohort.text,
+        studentsWhoSubmitted: completion.studentsWhoSubmitted,
+        completionRate: completion.pct,
+        completionText: completion.text,
         gradedSubmissions: score.graded,
         averagePct: score.hasData ? score.averagePct : null,
         tenantName: tenant ? tenant.name : 'All Campuses',
@@ -5811,6 +5838,140 @@ const routes = {
     });
 
     return json(res, 200, { course });
+  },
+
+  // --- Enrolment -----------------------------------------------------------
+  //
+  // Who is on a course was never recorded, so every screen that needed the figure used the
+  // whole department and course completion was measured against it. These three routes make
+  // it a record somebody can correct rather than an inference nobody can change.
+
+  'GET /api/courses/:id/enrolments': async (req, res, { params } = {}) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const course = dbStore.courses.find(c => c.id === params?.id);
+    if (!course) return json(res, 404, { error: 'Course not found.' });
+    if (!mayManageCourse(user, course)) {
+      return json(res, 403, { error: 'That course is not yours to look at.' });
+    }
+
+    const cohort = cohortFor(dbStore, course);
+    return json(res, 200, {
+      course: { id: course.id, code: course.code, title: course.title },
+      basis: cohort.basis,
+      text: cohort.text,
+      count: cohort.count,
+      students: cohort.students.map(u => ({
+        id: u.id, fullName: u.fullName, rollNumber: u.rollNumber,
+        email: u.email, classId: u.classId || null
+      }))
+    });
+  },
+
+  'POST /api/courses/:id/enrolments': async (req, res, { params } = {}) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const course = dbStore.courses.find(c => c.id === params?.id);
+    if (!course) return json(res, 404, { error: 'Course not found.' });
+    if (!mayManageCourse(user, course)) {
+      return json(res, 403, { error: 'That course is not yours to enrol students on.' });
+    }
+
+    const body = await readBody(req);
+    const asked = Array.isArray(body?.userIds) ? body.userIds : (body?.userId ? [body.userId] : []);
+    if (!asked.length) return json(res, 400, { error: 'Name at least one student to enrol.' });
+
+    const courseDept = course.departmentId ?? course.department_id ?? null;
+    const enrolled = [];
+    const refused = [];
+
+    for (const userId of asked) {
+      const student = dbStore.users.find(u => u.id === userId);
+      if (!student || student.role !== 'STUDENT') {
+        refused.push({ userId, reason: 'Not a student on this system.' });
+        continue;
+      }
+      if (isDeactivated(student)) {
+        refused.push({ userId, reason: 'That account has been deactivated.' });
+        continue;
+      }
+      // A course is taught by a department to its own students. Enrolling somebody from
+      // another department would put work in a report that department never set.
+      if ((student.departmentId ?? student.department_id ?? null) !== courseDept) {
+        refused.push({ userId, reason: 'That student is in another department.' });
+        continue;
+      }
+
+      const existing = dbStore.enrolments.find(e => e.courseId === course.id && e.userId === userId);
+      if (existing) {
+        // Re-enrolling somebody who withdrew reinstates the row rather than adding a second
+        // one: two rows for one student would inflate the cohort and deflate completion.
+        if (isDeactivated(existing)) {
+          existing.active = true;
+          existing.enrolledAt = new Date().toISOString();
+          existing.source = 'MANUAL';
+          enrolled.push(userId);
+        } else {
+          refused.push({ userId, reason: 'Already enrolled.' });
+        }
+        continue;
+      }
+
+      dbStore.enrolments.push({
+        id: `enr-${course.id}-${userId}`,
+        tenantId: course.tenantId ?? student.tenantId ?? null,
+        courseId: course.id,
+        userId,
+        classId: student.classId || null,
+        enrolledAt: new Date().toISOString(),
+        source: 'MANUAL',
+        active: true
+      });
+      enrolled.push(userId);
+    }
+
+    if (enrolled.length) {
+      recordAuditLog({
+        actorId: user.id, actorEmail: user.email, actorRole: user.role,
+        action: 'COURSE_ENROLMENT_ADDED', entityType: 'COURSE', entityId: course.code,
+        details: `Enrolled ${enrolled.length} student(s) on ${course.code}.`
+      });
+    }
+
+    const cohort = cohortFor(dbStore, course);
+    return json(res, 200, { enrolled, refused, count: cohort.count, basis: cohort.basis });
+  },
+
+  'DELETE /api/courses/:id/enrolments/:userId': async (req, res, { params } = {}) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const course = dbStore.courses.find(c => c.id === params?.id);
+    if (!course) return json(res, 404, { error: 'Course not found.' });
+    if (!mayManageCourse(user, course)) {
+      return json(res, 403, { error: 'That course is not yours to withdraw students from.' });
+    }
+
+    const row = dbStore.enrolments.find(e => e.courseId === course.id && e.userId === params?.userId);
+    if (!row || isDeactivated(row)) {
+      return json(res, 404, { error: 'That student is not enrolled on this course.' });
+    }
+
+    // Marked withdrawn rather than deleted, so the record of their having been on the course
+    // survives -- their submissions are still on it and still belong in its marks.
+    row.active = false;
+    row.withdrawnAt = new Date().toISOString();
+
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: 'COURSE_ENROLMENT_WITHDRAWN', entityType: 'COURSE', entityId: course.code,
+      details: `Withdrew ${params.userId} from ${course.code}.`
+    });
+
+    const cohort = cohortFor(dbStore, course);
+    return json(res, 200, { withdrawn: params.userId, count: cohort.count, basis: cohort.basis });
   },
 
   // =========================================================================
@@ -10047,6 +10208,19 @@ for (const cs of collectionStores) collectionStatus.push([cs, await cs.init()]);
 // A certificate with no number cannot be verified by anybody, so every certificate gets one.
 const numbered = backfillNumbers(dbStore, () => randomBytes(4).toString('hex').toUpperCase());
 
+// Nothing recorded who was on which course, so every screen used the whole department and
+// course completion was measured against it. The first time this runs it writes an explicit
+// enrolment for every student in a class one of their department's courses was set to -- the
+// same cohort the fallback was already reporting, so no figure moves, but from now on it is
+// a record somebody can correct rather than an inference. A course whose assessments name no
+// class derives nobody and stays honestly empty.
+const derivedEnrolments = deriveEnrolments(dbStore);
+if (derivedEnrolments.length) {
+  dbStore.enrolments.push(...derivedEnrolments);
+  console.log(`Enrolment: derived ${derivedEnrolments.length} enrolments from the classes `
+    + `each course's assessments were set to.`);
+}
+
 // The counts the dashboards show are worked out from the records, not trusted as stored.
 const counted = recount(dbStore);
 
@@ -10058,7 +10232,7 @@ function scheduleCollectionSync() {
 }
 
 // Corrections found at boot are saved straight away rather than waiting for a write.
-if (counted.changed || numbered) { stateStore.scheduleSave(); scheduleCollectionSync(); }
+if (counted.changed || numbered || derivedEnrolments.length) { stateStore.scheduleSave(); scheduleCollectionSync(); }
 
 setInterval(() => { stateStore.scheduleSave(); scheduleCollectionSync(); }, 60_000).unref();
 for (const signal of ['SIGINT', 'SIGTERM']) {
