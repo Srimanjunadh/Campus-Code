@@ -10,6 +10,7 @@ import pg from 'pg';
 import { SignJWT, jwtVerify } from 'jose';
 import bcrypt from 'bcryptjs';
 import { createStateStore } from './lib/state-store.mjs';
+import { createUsersStore } from './lib/users-store.mjs';
 
 const { Pool } = pg;
 const connectionString = process.env.DATABASE_URL;
@@ -7496,7 +7497,7 @@ const server = http.createServer(async (req, res) => {
       }
       req.params = routeParams || {};
       const result = await routeHandler(req, res, { params: routeParams || {}, query: parsedUrl.searchParams });
-      if (req.method !== 'GET') stateStore.scheduleSave();
+      if (req.method !== 'GET') { stateStore.scheduleSave(); scheduleUsersSync(); }
       return result;
     }
 
@@ -7527,13 +7528,31 @@ const HOST = process.env.HOST || '0.0.0.0';
 
 const stateStore = createStateStore(pool, dbStore);
 const persisted = await stateStore.init();
-setInterval(() => stateStore.scheduleSave(), 60_000).unref();
+
+// Users have their own table now, and it is the source of truth for them. The app_state
+// document still holds everything else; collections move across one at a time.
+const usersStore = createUsersStore(pool, dbStore);
+const usersPersisted = await usersStore.init();
+
+let usersSyncTimer = null;
+function scheduleUsersSync() {
+  if (!usersStore.ready) return;
+  clearTimeout(usersSyncTimer);
+  usersSyncTimer = setTimeout(() => usersStore.sync(), 1000);
+}
+
+setInterval(() => { stateStore.scheduleSave(); scheduleUsersSync(); }, 60_000).unref();
 for (const signal of ['SIGINT', 'SIGTERM']) {
-  process.on(signal, async () => { await stateStore.flush(); process.exit(0); });
+  process.on(signal, async () => {
+    clearTimeout(usersSyncTimer);
+    await Promise.all([stateStore.flush(), usersStore.sync()]);
+    process.exit(0);
+  });
 }
 
 server.listen(PORT, HOST, () => {
   console.log(`🚀 CodeLab Campus Server running on http://${HOST}:${PORT}`);
   console.log(`✨ Environment: ${process.env.NODE_ENV || 'development'}`);
   console.log(`🔐 Database: ${persisted ? 'PostgreSQL (data is saved)' : 'NOT connected - data is in memory only and is lost on restart'}`);
+  console.log(`👥 Users: ${usersPersisted === 'loaded' ? `${dbStore.users.length} loaded from the users table` : usersPersisted === 'seeded' ? `${dbStore.users.length} written into the new users table` : 'in the app_state document only'}`);
 });
