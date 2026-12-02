@@ -11,6 +11,7 @@ import { SignJWT, jwtVerify } from 'jose';
 import bcrypt from 'bcryptjs';
 import { createStateStore } from './lib/state-store.mjs';
 import { seedData } from './lib/seed-data.mjs';
+import { scrubSecrets } from './lib/response-guard.mjs';
 import { createCollectionStore } from './lib/collection-store.mjs';
 import { COLLECTIONS } from './lib/collections.mjs';
 import { recount } from './lib/derived-counts.mjs';
@@ -622,14 +623,54 @@ main{max-width:30rem;margin:0 auto}h1{font-size:21px;margin:0 0 14px}p{margin:0;
 </head><body><main><h1>${esc(heading)}</h1><p>${esc(body)}</p></main></body></html>`;
 }
 
-function json(res, status, value) {
+/**
+ * Every JSON response in this server goes through here -- 530 call sites -- which makes it
+ * the one place a guarantee about response bodies can actually be made.
+ *
+ * GET /api/integrations/config used to mask an API key and then spread the object it came
+ * from alongside the mask, sending the real Groq key, the real compiler key and the whole
+ * DATABASE_URL with its password to the browser. Auditing every route by hand would have
+ * found that one and not the next. lib/response-guard.mjs checks each body on the way out,
+ * by field name and against the secrets this process is actually holding.
+ *
+ * In development a leak throws, so it fails a test rather than being logged where nobody
+ * reads it. In production it is stripped and recorded as a CRITICAL audit entry: a stripped
+ * field may break a screen, but serving the credential is worse, and silently serving it is
+ * worse still.
+ *
+ * `allow` names the paths a route is entitled to return -- issuing a one-time temporary
+ * password is the point of a password reset. Exact paths, so allowing `credentials.password`
+ * does not allow `student.password`.
+ */
+function json(res, status, value, { allow } = {}) {
+  const { value: safe, found } = scrubSecrets(value, allow ? { allow } : undefined);
+
+  if (found.length) {
+    const where = found.join(', ');
+    if (IS_PRODUCTION) {
+      console.error(`[response-guard] stripped from a response body: ${where}`);
+      recordAuditLog({
+        actorId: null, actorEmail: null, actorRole: 'SYSTEM',
+        action: 'RESPONSE_SECRET_STRIPPED', entityType: 'HTTP_RESPONSE', entityId: null,
+        details: `Secret fields were about to be served and were removed: ${where}`,
+        status: 'CRITICAL', metadata: { paths: found }
+      });
+    } else {
+      throw new Error(
+        `A response was about to carry a secret: ${where}. ` +
+        `Name the fields the route returns instead of spreading a stored record, ` +
+        `or pass { allow: ['${found[0]}'] } to json() if returning it is deliberate.`
+      );
+    }
+  }
+
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'same-origin'
   });
-  res.end(JSON.stringify(value));
+  res.end(JSON.stringify(safe));
 }
 
 /** A 302 to somewhere we have already decided is safe. */
@@ -7863,7 +7904,13 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       details: `Faculty registered student ${newStudent.fullName} (${newStudent.rollNumber}). Credentials generated.`
     });
 
-    return json(res, 201, { student: publicUser(newStudent), credentials: { rollNumber: cleanRoll, email: cleanEmail, password: finalPassword } });
+    // The one-time credential for an account just created, handed to the member of staff who
+    // created it so they can pass it on. Allowed by exact path: `student.password` is not
+    // covered by this, and publicUser() strips it from the record regardless.
+    return json(res, 201, {
+      student: publicUser(newStudent),
+      credentials: { rollNumber: cleanRoll, email: cleanEmail, password: finalPassword }
+    }, { allow: ['credentials.password'] });
   },
 
   'POST /api/faculty/students/import-excel': async (req, res) => {

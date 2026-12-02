@@ -282,3 +282,151 @@ test('integrations status and usage are measured, not asserted', async () => {
   assert.equal(data.database.target, null);
   assert.equal(data.database.status, 'STANDALONE_FALLBACK');
 });
+
+// The two tests above prove the integrations route was fixed. These prove the guard that
+// stops the next one is actually wired into json(), not merely correct in isolation --
+// lib/response-guard.mjs has its own 16 tests for that, and a module that works but is
+// never called is exactly the kind of thing that passes a suite and protects nothing.
+
+// Every GET route in the server that takes no path parameter. Generated from the routes
+// object rather than chosen, because a sample proves whatever the person choosing it
+// already believed -- the first version of this test was eleven paths I picked, and three
+// of them did not exist, so a quarter of it was asserting things about 404s.
+const PARAMETERLESS_GETS = [
+    '/api/admin/notifications',
+    '/api/assessments',
+    '/api/assessments/attempt',
+    '/api/audit-logs',
+    '/api/auth/me',
+    '/api/auth/registration-options',
+    '/api/certificates',
+    '/api/classes',
+    '/api/contests',
+    '/api/courses',
+    '/api/departments',
+    '/api/documents',
+    '/api/engagement/at-risk',
+    '/api/engagement/leaderboard',
+    '/api/engagement/me',
+    '/api/faculty/analytics',
+    '/api/faculty/announcements',
+    '/api/faculty/assessments',
+    '/api/faculty/calendar',
+    '/api/faculty/certificates',
+    '/api/faculty/classes',
+    '/api/faculty/dashboard',
+    '/api/faculty/lab-assignments',
+    '/api/faculty/notifications',
+    '/api/faculty/profile',
+    '/api/faculty/resources',
+    '/api/faculty/students',
+    '/api/faculty/students/credentials',
+    '/api/faculty/subjects',
+    '/api/faculty/submissions',
+    '/api/guardians',
+    '/api/guardians/confirm',
+    '/api/guardians/messages',
+    '/api/guardians/run',
+    '/api/health',
+    '/api/hod/overview',
+    '/api/integrations/config',
+    '/api/integrity/similar',
+    '/api/labs',
+    '/api/lti/config',
+    '/api/lti/jwks',
+    '/api/lti/login',
+    '/api/lti/registrations',
+    '/api/notifications',
+    '/api/placement/tracks',
+    '/api/platform/health-live',
+    '/api/practice/path',
+    '/api/practice/topics',
+    '/api/questions',
+    '/api/reports/department',
+    '/api/reports/export/csv',
+    '/api/reports/platform',
+    '/api/sandbox/status',
+    '/api/settings/platform',
+    '/api/sso/callback',
+    '/api/sso/options',
+    '/api/sso/providers',
+    '/api/sso/start',
+    '/api/student/labs',
+    '/api/student/profile',
+    '/api/student/snapshot',
+    '/api/submissions',
+    '/api/superadmin/overview',
+    '/api/superadmin/revenue',
+    '/api/tenants',
+    '/api/users',
+    '/api/viva'
+];
+
+test('no route hands over a password hash, whatever it was asked for', async () => {
+  // Walked as a super administrator, who can see the most. The guard in json() throws in
+  // development rather than stripping, so a route that leaks fails here with the path of
+  // the offending field.
+  const base = await startServer(3206, DEMO);
+  const token = (await login(base, 'smn@gmail.com', '1122')).data.token;
+
+  // Give the accounts real credentials before looking. Not one account in lib/seed-data.mjs
+  // holds a password or a hash -- the demo sign-ins are let through by isDemoPassword, which
+  // compares the string directly -- so a sweep run against the seed as it ships cannot catch
+  // a credential leak, because there is no credential to leak. The first version of this test
+  // did exactly that: I injected a deliberate leak into GET /api/users and the sweep passed.
+  const issued = await call(base, '/api/users/reset-passwords-bulk', { method: 'POST', token });
+  assert.equal(issued.status, 200, JSON.stringify(issued.data));
+  assert.ok(issued.data.count > 0, 'accounts now hold a hash there is something to leak');
+
+  let answered = 0;
+  const serverErrors = [];
+
+  for (const path of PARAMETERLESS_GETS) {
+    const res = await fetch(base + path, { headers: { Authorization: `Bearer ${token}` } });
+    const body = await res.text();
+    if (res.status >= 500) { serverErrors.push(`${path} -> ${res.status}`); continue; }
+    if (res.status !== 200) continue;
+    answered++;
+
+    for (const field of ['passwordHash', '"password"', 'password_hash', 'passwordPlain']) {
+      assert.ok(!body.includes(field), `${path} must not carry ${field}`);
+    }
+    assert.ok(!/\$2[aby]\$\d\d\$/.test(body), `${path} must not carry a bcrypt hash`);
+    assert.ok(!/postgres(ql)?:\/\/[^\s"]*:[^\s"@]+@/.test(body), `${path} must not carry a connection string`);
+  }
+
+  // Without this the test would still pass if every route started refusing the request, or
+  // if the list went stale and matched nothing. It is the check on the check.
+  assert.ok(answered >= 30, `only ${answered} routes answered 200; the sweep is not covering anything`);
+  assert.deepEqual(serverErrors, [], 'no route answered with a server error');
+});
+
+test('registering one student still hands its one-time credential to the staff member', async () => {
+  // This route had no test at all, which is how it came to be the only place in the server
+  // that deliberately returns a password -- and why adding the guard could have broken it
+  // silently. It is allowed by the exact path `credentials.password`; the student record
+  // beside it is not.
+  const base = await startServer(3207, DEMO);
+  const token = (await login(base, 'hod@gmail.com', '1122')).data.token;
+  assert.ok(token, 'the department head signed in');
+
+  const { status, data } = await call(base, '/api/faculty/students/register-single', {
+    method: 'POST',
+    token,
+    body: {
+      fullName: 'Guard Test Student',
+      rollNumber: 'CS2026-GUARD-1',
+      email: 'guard.test.student@example.edu',
+      departmentId: 'dept-cs'
+    }
+  });
+
+  assert.equal(status, 201, JSON.stringify(data));
+  assert.ok(data.credentials, 'credentials came back');
+  assert.ok(data.credentials.password, 'including the one-time password the staff member passes on');
+  assert.ok(data.credentials.password.length >= 12, 'which is the generated kind, not a pattern');
+
+  // And the account record alongside it carries neither the password nor its hash.
+  assert.ok(!('password' in data.student), 'the student record has no password');
+  assert.ok(!('passwordHash' in data.student), 'nor a hash');
+});
