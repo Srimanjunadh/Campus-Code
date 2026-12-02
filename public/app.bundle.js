@@ -11403,6 +11403,10 @@ async function renderStudentOverview() {
                 </div>
               </div>
               <div>
+                <!-- The fallback used to print the stored experimentsCount, a number
+                     nothing keeps right: four of the five labs claim six experiments each
+                     and have none on record. It now shows what is actually set. A backtick
+                     cannot appear in this comment: it would close the template literal. -->
                 ${Number.isFinite(l.completedExperiments) && Number.isFinite(l.totalExperiments) && l.totalExperiments > 0 ? `
                   <div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:700;margin-bottom:6px">
                     <span>Experiments completed</span>
@@ -11411,7 +11415,7 @@ async function renderStudentOverview() {
                   <div class="progress" style="height:6px;margin-bottom:14px"><i style="width:${Math.round(l.completedExperiments / l.totalExperiments * 100)}%"></i></div>
                 ` : `
                   <div style="font-size:11.5px;color:var(--muted);margin-bottom:14px">
-                    ${Number.isFinite(l.experimentsCount) ? esc2(l.experimentsCount + " experiment" + (l.experimentsCount === 1 ? "" : "s") + " in this lab. Nothing records which you have finished yet.") : "Progress through this lab is not recorded yet."}
+                    ${l.totalExperiments > 0 ? esc2(l.totalExperiments + " experiment" + (l.totalExperiments === 1 ? "" : "s") + " in this lab. You have not submitted on any of them yet.") : "No experiments have been set on this lab yet."}
                   </div>
                 `}
                 <div style="display:flex;gap:8px">

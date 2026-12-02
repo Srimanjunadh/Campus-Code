@@ -55,7 +55,7 @@ import { departmentReport, scoreSummary, PASS_MARK } from './lib/department-repo
 import { isActive, isDeactivated } from './lib/people.mjs';
 import { substantiateAll } from './lib/certificate-check.mjs';
 import { cohortFor, courseCompletion, deriveEnrolments } from './lib/enrolment.mjs';
-import { studentSnapshot } from './lib/student-progress.mjs';
+import { studentSnapshot, isSolved } from './lib/student-progress.mjs';
 
 // When this process came up, and how long its recent requests took. Both are needed because
 // the overview used to report "99.9% uptime" and "245 ms" without measuring either. A single
@@ -3212,7 +3212,38 @@ const routes = {
       return (lab.enrolledClasses || []).includes(user.classId);
     });
 
-    return json(res, 200, { labs });
+    // A student's own progress through each lab. The card said "6 experiments in this lab.
+    // Nothing records which you have finished yet", which stopped being true once lab work
+    // was measured through experiments: a submission names the experiment it was made
+    // against, so the system does know. The card has a progress bar for exactly this and
+    // nothing was filling it.
+    const mine = user.role === 'STUDENT'
+      ? (dbStore.submissions || []).filter(sub => sub.userId === user.id && sub.experimentId)
+      : [];
+    const done = new Set();
+    const started = new Set();
+    for (const sub of mine) {
+      started.add(sub.experimentId);
+      if (isSolved(sub)) done.add(sub.experimentId);
+    }
+
+    const withProgress = labs.map(lab => {
+      const experiments = (dbStore.experiments || []).filter(e => e.labId === lab.id);
+
+      // `experimentsCount` is a stored number and nothing keeps it right: four of the five
+      // labs claim six experiments each and have none on record at all. The counted figure
+      // goes out under its own name, for every role, so a screen can show what is really
+      // there and say plainly where a lab has nothing set yet.
+      const base = { ...lab, totalExperiments: experiments.length };
+      if (user.role !== 'STUDENT') return base;
+      return {
+        ...base,
+        completedExperiments: experiments.filter(e => done.has(e.id)).length,
+        attemptedExperiments: experiments.filter(e => started.has(e.id)).length
+      };
+    });
+
+    return json(res, 200, { labs: withProgress });
   },
 
   'GET /api/labs/:id/live': async (req, res, { params }) => {
