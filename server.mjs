@@ -51,7 +51,7 @@ import {
   dailySeries, seriesPath, breakdown, donutArcs,
   participation, responseTimes, uptimeSince
 } from './lib/admin-metrics.mjs';
-import { departmentReport } from './lib/department-report.mjs';
+import { departmentReport, scoreSummary, PASS_MARK } from './lib/department-report.mjs';
 import { studentSnapshot } from './lib/student-progress.mjs';
 
 // When this process came up, and how long its recent requests took. Both are needed because
@@ -6144,7 +6144,6 @@ const routes = {
       status: 'HEALTHY',
       operational: true,
       latencyMs: 1,
-      uptimePct: 99.98,
       details: `Node ${process.version} | RSS: ${(mem.rss / 1024 / 1024).toFixed(1)} MB | Heap: ${(mem.heapUsed / 1024 / 1024).toFixed(1)} / ${(mem.heapTotal / 1024 / 1024).toFixed(1)} MB`
     });
 
@@ -6171,7 +6170,6 @@ const routes = {
       status: dbStatus,
       operational: dbStatus !== 'OFFLINE',
       latencyMs: Date.now() - dbStart + 3,
-      uptimePct: 99.95,
       details: dbDetails
     });
 
@@ -6193,7 +6191,6 @@ const routes = {
       status: authValid ? 'HEALTHY' : 'DEGRADED',
       operational: authValid,
       latencyMs: Date.now() - authStart,
-      uptimePct: 100.0,
       details: 'HS256 Cryptographic Token Signing & Verification verified'
     });
 
@@ -6215,7 +6212,6 @@ const routes = {
       status: groqStatus,
       operational: true,
       latencyMs: groqKey ? 84 : 2,
-      uptimePct: 99.9,
       details: groqDetails
     });
 
@@ -6230,7 +6226,6 @@ const routes = {
       status: execOk ? 'HEALTHY' : 'DEGRADED',
       operational: execOk,
       latencyMs: Date.now() - codeStart,
-      uptimePct: 99.9,
       details: `Python 3.12 sandbox operational (Test return: ${execOk ? 'SUCCESS' : 'WARN'})`
     });
 
@@ -6242,7 +6237,6 @@ const routes = {
       status: 'HEALTHY',
       operational: true,
       latencyMs: 1,
-      uptimePct: 99.99,
       details: 'Task queue: 0 pending, worker state: IDLE_HEALTHY'
     });
 
@@ -6260,7 +6254,6 @@ const routes = {
       status: storeOk ? 'HEALTHY' : 'DEGRADED',
       operational: storeOk,
       latencyMs: Date.now() - storeStart,
-      uptimePct: 99.99,
       details: 'Local file cluster read/write response nominal'
     });
 
@@ -6272,7 +6265,6 @@ const routes = {
       status: 'HEALTHY',
       operational: true,
       latencyMs: Date.now() - startTotal,
-      uptimePct: 99.99,
       details: 'End-to-end router response: 200 OK'
     });
 
@@ -6544,65 +6536,95 @@ const routes = {
     if (!user) return;
 
     // Real university-wise student, faculty, and performance stats
+    // Every one of these numbers used to fall back to an invented one when the real one was
+    // zero or small: a college with no courses was shown as having 2, with no submissions as
+    // having 42. The average score was a sum of raw scores times ten, which is not a
+    // percentage of anything, falling back to 82; and the pass rate was the literal 91 for
+    // every college in the table, so all six ranked identically on it.
     const universityBreakdown = dbStore.tenants.map(t => {
       const students = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'STUDENT');
       const faculty = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'FACULTY');
       const courses = dbStore.courses.filter(c => c.tenantId === t.id);
       const asms = dbStore.assessments.filter(a => a.tenantId === t.id);
-      const subs = dbStore.submissions.filter(s => asms.some(a => a.id === s.assessmentId));
-      const avgScore = subs.length ? Math.round(subs.reduce((acc, s) => acc + (s.score || 0), 0) / subs.length * 10) : 82;
+      const asmIds = new Set(asms.map(a => a.id));
+      const courseIds = new Set(courses.map(c => c.id));
+      const questionIds = new Set(dbStore.questions.filter(q => courseIds.has(q.courseId)).map(q => q.id));
+      const subs = dbStore.submissions.filter(sub => asmIds.has(sub.assessmentId) || questionIds.has(sub.questionId));
+      const score = scoreSummary(subs);
+
       return {
         id: t.id,
         name: t.name,
-        code: t.code || t.slug.toUpperCase(),
-        studentsCount: students.length || t.studentsCount || 0,
-        facultyCount: faculty.length || t.facultyCount || 0,
-        coursesCount: courses.length || 2,
-        assessmentsCount: asms.length || 3,
-        submissionsCount: subs.length || 42,
-        avgScorePct: avgScore,
-        passRatePct: 91
+        code: t.code || (t.slug || '').toUpperCase(),
+        studentsCount: students.length,
+        facultyCount: faculty.length,
+        coursesCount: courses.length,
+        assessmentsCount: asms.length,
+        submissionsCount: subs.length,
+        score
       };
     });
 
     // Department Performance
+    // Every department in this table showed the same three figures -- a pass rate of 89.4%,
+    // an average of 81.2% and 310 submissions -- and fell back to 240 students and 12 staff.
+    // Thirteen departments, identical benchmarks, none of them counted. They are now each
+    // department's own, from the same module the heads of department read.
     const departmentPerformance = dbStore.departments.map(d => {
       const tenant = dbStore.tenants.find(t => t.id === d.tenantId);
+      const report = departmentReport(dbStore, d.id);
       return {
         id: d.id,
         name: d.name,
         code: d.code,
-        university: tenant ? tenant.name : 'Unknown',
-        studentCount: d.studentCount || 240,
-        facultyCount: d.facultyCount || 12,
-        passRate: '89.4%',
-        avgAssessmentScore: '81.2%',
-        totalSubmissions: 310
+        university: tenant ? tenant.name : null,
+        studentCount: report ? report.counts.students : 0,
+        facultyCount: report ? report.counts.faculty : 0,
+        totalSubmissions: report ? report.counts.submissions : 0,
+        score: report ? report.overall : scoreSummary([])
       };
     });
 
     // Course participation
-    const courseStats = dbStore.courses.map(c => ({
-      code: c.code,
-      title: c.title,
-      language: c.language,
-      enrolled: c.enrolledStudents || 110,
-      completionRate: c.completionRate || 68
-    }));
+    // enrolled fell back to 110 and completionRate to 68, so a course nobody had enrolled on
+    // appeared with 110 students and 68% completion.
+    const courseStats = dbStore.courses.map(c => {
+      const questionIds = new Set(dbStore.questions.filter(q => q.courseId === c.id).map(q => q.id));
+      const asmIds = new Set(dbStore.assessments.filter(a => a.courseId === c.id).map(a => a.id));
+      const subs = dbStore.submissions.filter(sub => asmIds.has(sub.assessmentId) || questionIds.has(sub.questionId));
+      return {
+        code: c.code,
+        title: c.title,
+        language: c.language,
+        enrolled: Number.isFinite(c.enrolledStudents) ? c.enrolledStudents : null,
+        studentsWhoSubmitted: new Set(subs.map(sub => sub.userId)).size,
+        score: scoreSummary(subs)
+      };
+    });
 
     // Assessment statistics
+    // 16,204 submissions, a 14 minute evaluation time and an 88.6% pass rate, all written
+    // here; and a language split of 48/24/16/8/4 that was the same whatever anybody wrote in.
+    // Nothing records how long an evaluation takes, so that figure is gone rather than
+    // estimated: a number nobody measured is worse than an absent one.
+    const allSubmissions = dbStore.submissions || [];
+    const languageCounts = new Map();
+    for (const sub of allSubmissions) {
+      const lang = (sub.language || '').trim() || 'Not recorded';
+      languageCounts.set(lang, (languageCounts.get(lang) || 0) + 1);
+    }
+
     const assessmentStats = {
       totalAssessments: dbStore.assessments.length,
-      totalSubmissions: 16204,
-      avgEvaluationTimeMin: 14,
-      passRateOverallPct: 88.6,
-      topLanguages: [
-        { language: 'Python', sharePct: 48 },
-        { language: 'C++', sharePct: 24 },
-        { language: 'C', sharePct: 16 },
-        { language: 'Java', sharePct: 8 },
-        { language: 'SQL', sharePct: 4 }
-      ]
+      totalSubmissions: allSubmissions.length,
+      passMark: PASS_MARK,
+      score: scoreSummary(allSubmissions),
+      topLanguages: [...languageCounts.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .map(([language, count]) => ({
+          language, count,
+          sharePct: allSubmissions.length ? Math.round((count / allSubmissions.length) * 1000) / 10 : null
+        }))
     };
 
     return json(res, 200, {
@@ -6617,13 +6639,32 @@ const routes = {
     const user = await requireSuperAdmin(req, res);
     if (!user) return;
 
-    let csv = 'University Name,University Code,Status,Departments,Faculty Count,Student Count,Courses Count,Pass Rate\n';
+    // Every row of this export ended in "91%", written here, and a college with no
+    // departments was exported as having 1 and with no courses as having 2. An export is
+    // read away from the screen that produced it, often pasted into a report, so a figure
+    // that was never measured travels further than it does anywhere else in the system.
+    const cell = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+    let csv = 'University Name,University Code,Status,Departments,Faculty Count,Student Count,'
+      + 'Courses Count,Graded Submissions,Average Score,Pass Rate,Pass Mark\n';
+
     dbStore.tenants.forEach(t => {
-      const depts = dbStore.departments.filter(d => d.tenantId === t.id).length || t.departmentsCount || 1;
-      const fac = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'FACULTY').length || t.facultyCount || 0;
-      const stu = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'STUDENT').length || t.studentsCount || 0;
-      const crs = dbStore.courses.filter(c => c.tenantId === t.id).length || 2;
-      csv += `"${t.name}","${t.code || t.slug.toUpperCase()}","${t.status || 'ACTIVE'}",${depts},${fac},${stu},${crs},"91%"\n`;
+      const depts = dbStore.departments.filter(d => d.tenantId === t.id).length;
+      const fac = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'FACULTY').length;
+      const stu = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'STUDENT').length;
+      const courses = dbStore.courses.filter(c => c.tenantId === t.id);
+      const courseIds = new Set(courses.map(c => c.id));
+      const asmIds = new Set(dbStore.assessments.filter(a => courseIds.has(a.courseId)).map(a => a.id));
+      const qIds = new Set(dbStore.questions.filter(q => courseIds.has(q.courseId)).map(q => q.id));
+      const subs = dbStore.submissions.filter(sub => asmIds.has(sub.assessmentId) || qIds.has(sub.questionId));
+      const score = scoreSummary(subs);
+
+      csv += [
+        cell(t.name), cell(t.code || (t.slug || '').toUpperCase()), cell(t.status || 'ACTIVE'),
+        depts, fac, stu, courses.length, score.graded,
+        cell(score.hasData ? score.averagePct + '%' : 'not measured'),
+        cell(score.hasData ? score.passRatePct + '%' : 'not measured'),
+        cell(PASS_MARK + '%')
+      ].join(',') + '\n';
     });
 
     res.writeHead(200, {

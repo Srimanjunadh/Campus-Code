@@ -154,6 +154,19 @@ function donutMarkup(outcomes) {
     </div>`;
 }
 
+// A score summary rendered as a table cell. Shows an em dash and a reason where nothing was
+// graded, so a column of figures never contains a number nobody measured.
+function scoreCell(score, { pill = false } = {}) {
+  if (!score || !score.hasData) return '<span style="color:var(--muted)">\u2014</span>';
+  const value = score.averagePct + '%';
+  return pill ? `<span class="pill ${score.averagePct >= (score.passMark || 50) ? 'green' : 'orange'}">${value}</span>` : `<strong>${value}</strong>`;
+}
+
+function passCell(score) {
+  if (!score || !score.hasData) return '<span style="color:var(--muted)">\u2014</span>';
+  return `<span class="pill ${score.passRatePct >= 50 ? 'green' : 'orange'}">${score.passRatePct}%</span>`;
+}
+
 function trendPill(trend) {
   if (!trend) return '';
   if (trend.comparable && typeof trend.pct === 'number') {
@@ -3638,10 +3651,9 @@ async function pollLiveHealth() {
               <span style="font-size:12px;color:var(--muted)">Response Latency</span>
               <code style="font-size:14px;font-weight:700;color:var(--teal-dark)">${s.latencyMs} ms</code>
             </div>
-            <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:12px">
-              <span style="font-size:12px;color:var(--muted)">Uptime SLA</span>
-              <span style="font-size:12px;font-weight:700;color:#059669">${s.uptimePct}%</span>
-            </div>
+            <!-- An "Uptime SLA" of 99.9% sat here next to the latency the probe genuinely
+                 measured, and the two looked alike. This server has no record of its own
+                 availability over time, so there was nothing behind that figure. -->
             <div style="background:#f8faf9;border:1px solid var(--line);border-radius:8px;padding:10px;font-size:11.5px;color:#556c68">
               ${esc(s.details)}
             </div>
@@ -4125,24 +4137,24 @@ async function renderSuperAdminReports() {
       <!-- Overview Stats -->
       <section class="cards">
         <article class="stat">
-          <div class="stat-head">Total Submissions</div>
-          <div class="stat-number">16,204</div>
-          <div class="stat-foot"><span class="positive">↑ 27% This Month</span></div>
+          <div class="stat-head">Submissions</div>
+          <div class="stat-number">${(assessmentStats.totalSubmissions || 0).toLocaleString()}</div>
+          <div class="stat-foot"><span>${esc(assessmentStats.score.text)}</span></div>
         </article>
         <article class="stat">
-          <div class="stat-head">Average Pass Rate</div>
-          <div class="stat-number">88.6%</div>
-          <div class="stat-foot"><span class="positive">Across all assessments</span></div>
+          <div class="stat-head">Average score</div>
+          <div class="stat-number">${assessmentStats.score.hasData ? assessmentStats.score.averagePct + '%' : '—'}</div>
+          <div class="stat-foot"><span>${assessmentStats.score.hasData ? esc('Across every graded submission on the platform') : 'Nothing graded yet'}</span></div>
         </article>
         <article class="stat">
-          <div class="stat-head">Evaluation Latency</div>
-          <div class="stat-number">14 min</div>
-          <div class="stat-foot"><span>Automated + Manual</span></div>
+          <div class="stat-head">Pass rate</div>
+          <div class="stat-number">${assessmentStats.score.hasData ? assessmentStats.score.passRatePct + '%' : '—'}</div>
+          <div class="stat-foot"><span>${assessmentStats.score.hasData ? esc(assessmentStats.score.passed + ' of ' + assessmentStats.score.graded + ' reached ' + assessmentStats.passMark + '%') : 'Nothing graded yet'}</span></div>
         </article>
         <article class="stat">
-          <div class="stat-head">Active Campuses</div>
+          <div class="stat-head">Institutions</div>
           <div class="stat-number">${universityBreakdown.length}</div>
-          <div class="stat-foot"><span class="positive">100% Operational</span></div>
+          <div class="stat-foot"><span>${universityBreakdown.filter(u => u.submissionsCount > 0).length} with work submitted</span></div>
         </article>
       </section>
 
@@ -4170,12 +4182,12 @@ async function renderSuperAdminReports() {
                 <tr>
                   <td><strong>${esc(u.name)}</strong></td>
                   <td><code>${esc(u.code)}</code></td>
-                  <td>${u.studentsCount.toLocaleString()}</td>
+                  <td>${(u.studentsCount || 0).toLocaleString()}</td>
                   <td>${u.facultyCount}</td>
                   <td>${u.coursesCount}</td>
-                  <td>${u.submissionsCount || 42}</td>
-                  <td><strong>${u.avgScorePct}%</strong></td>
-                  <td><span class="pill green">${u.passRatePct}%</span></td>
+                  <td>${u.submissionsCount}</td>
+                  <td>${scoreCell(u.score)}</td>
+                  <td>${passCell(u.score)}</td>
                 </tr>
               `).join('')}
             </tbody>
@@ -4207,12 +4219,12 @@ async function renderSuperAdminReports() {
                 <tr>
                   <td><strong>${esc(d.name)}</strong></td>
                   <td><code>${esc(d.code)}</code></td>
-                  <td>${esc(d.university)}</td>
+                  <td>${esc(d.university || '\u2014')}</td>
                   <td>${d.studentCount}</td>
                   <td>${d.facultyCount}</td>
                   <td>${d.totalSubmissions}</td>
-                  <td><strong>${d.avgAssessmentScore}</strong></td>
-                  <td><span class="pill green">${d.passRate}</span></td>
+                  <td>${scoreCell(d.score)}</td>
+                  <td>${passCell(d.score)}</td>
                 </tr>
               `).join('')}
             </tbody>
