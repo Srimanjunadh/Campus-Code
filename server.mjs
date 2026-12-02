@@ -19,6 +19,7 @@ import { planImport } from './lib/user-import.mjs';
 import { badgesOf, leaderboard, atRiskStudents, riskOf, streaks, submissionsOf } from './lib/engagement.mjs';
 import { similarPairs, similarity, fingerprint, aiSignals } from './lib/similarity.mjs';
 import { createRunner, canonicalLanguage, LANGUAGES } from './lib/runner.mjs';
+import { stateOf, isOpen, clockOf, standings, standingsVersion, myProgress, validateContest, visibleContests } from './lib/contests.mjs';
 import QRCode from 'qrcode';
 
 const { Pool } = pg;
@@ -1741,7 +1742,10 @@ const dbStore = {
       accentColor: '#dfb76c',
       portalTitle: 'CodeLab Campus — Enterprise Learning & Assessment'
     }
-  }
+  },
+  // Coding contests. Seeded empty: a contest belongs to whoever sets it, and a made-up one
+  // on a real campus would be a contest students could enter.
+  contests: []
 };
 
 function json(res, status, value) {
@@ -5524,6 +5528,199 @@ const routes = {
       atRisk: flagged.length,
       students: flagged
     });
+  },
+
+  // 15.5 Coding contests
+  //
+  // A contest is a set of questions and a window of time. Who is winning is never stored:
+  // lib/contests.mjs works the standing out from the submissions each time it is asked
+  // for, so there is no separate tally to go wrong, and a submission corrected after the
+  // fact corrects the standing with it. Entrants answer through the ordinary compiler
+  // endpoint; a submission counts for the contest when it is theirs, against one of its
+  // questions, inside its window.
+  'GET /api/contests': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const me = dbStore.users.find(u => u.id === user.id) || user;
+    const visible = visibleContests(dbStore.contests, { role: user.role, tenantId: me.tenantId });
+
+    return json(res, 200, {
+      contests: visible.map(({ contest, state }) => ({
+        id: contest.id,
+        title: contest.title,
+        description: contest.description || '',
+        state,
+        startsAt: contest.startsAt,
+        endsAt: contest.endsAt,
+        freezeMinutes: contest.freezeMinutes,
+        questionCount: (contest.questionIds || []).length,
+        entrantCount: (contest.entrants || []).length,
+        entered: (contest.entrants || []).some(e => (e.userId || e) === user.id),
+        ...clockOf(contest)
+      }))
+    });
+  },
+
+  'POST /api/contests': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 403, { error: 'Only staff can set a contest.' });
+    }
+
+    const body = await readBody(req);
+    const me = dbStore.users.find(u => u.id === user.id) || user;
+    const contest = {
+      id: `ct-${Date.now()}`,
+      title: String(body.title || '').trim(),
+      description: String(body.description || '').trim(),
+      tenantId: body.tenantId || me.tenantId || null,
+      departmentId: body.departmentId || me.departmentId || null,
+      createdBy: user.id,
+      published: body.published !== false,
+      startsAt: body.startsAt,
+      endsAt: body.endsAt,
+      freezeMinutes: body.freezeMinutes,
+      questionIds: Array.isArray(body.questionIds) ? body.questionIds : [],
+      entrants: [],
+      createdAt: new Date().toISOString()
+    };
+
+    const errors = validateContest(contest, { questions: dbStore.questions });
+    if (errors.length) return json(res, 400, { error: errors[0], errors });
+
+    dbStore.contests.unshift(contest);
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: 'CONTEST_CREATED', entityType: 'CONTEST', entityId: contest.id,
+      details: `${contest.title}, ${contest.questionIds.length} questions`
+    });
+
+    return json(res, 201, { contest: { ...contest, state: stateOf(contest) } });
+  },
+
+  'GET /api/contests/:id': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const contest = dbStore.contests.find(c => c.id === params.id);
+    if (!contest) return json(res, 404, { error: 'No such contest.' });
+
+    const state = stateOf(contest);
+    if (state === 'DRAFT' && !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 404, { error: 'No such contest.' });
+    }
+
+    // While a contest runs, its questions are only for the people in it.
+    const entered = (contest.entrants || []).some(e => (e.userId || e) === user.id);
+    const staff = ['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role);
+    const maySeeQuestions = staff || (entered && state !== 'UPCOMING');
+
+    const questions = maySeeQuestions
+      ? (contest.questionIds || []).map(id => {
+          const q = dbStore.questions.find(x => x.id === id);
+          return q ? { id: q.id, title: q.title, difficulty: q.difficulty } : { id, title: 'Missing question' };
+        })
+      : [];
+
+    return json(res, 200, {
+      contest: {
+        id: contest.id,
+        title: contest.title,
+        description: contest.description || '',
+        state,
+        startsAt: contest.startsAt,
+        endsAt: contest.endsAt,
+        freezeMinutes: contest.freezeMinutes,
+        questionCount: (contest.questionIds || []).length,
+        entrantCount: (contest.entrants || []).length,
+        entered,
+        ...clockOf(contest)
+      },
+      questions,
+      me: entered ? myProgress(contest, dbStore.submissions, user.id) : null
+    });
+  },
+
+  'POST /api/contests/:id/enter': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const contest = dbStore.contests.find(c => c.id === params.id);
+    if (!contest) return json(res, 404, { error: 'No such contest.' });
+
+    const state = stateOf(contest);
+    if (state === 'DRAFT') return json(res, 404, { error: 'No such contest.' });
+    if (state === 'ENDED') return json(res, 409, { error: 'That contest is over.' });
+
+    const me = dbStore.users.find(u => u.id === user.id) || user;
+    if (contest.tenantId && me.tenantId && contest.tenantId !== me.tenantId) {
+      return json(res, 403, { error: 'That contest belongs to another campus.' });
+    }
+
+    contest.entrants = contest.entrants || [];
+    if (!contest.entrants.some(e => (e.userId || e) === user.id)) {
+      // Entering late is allowed, and the clock does not restart for them: a contest is
+      // the same hour for everyone, which is the whole point of a standing.
+      contest.entrants.push({ userId: user.id, enteredAt: new Date().toISOString() });
+    }
+
+    return json(res, 200, {
+      entered: true,
+      entrantCount: contest.entrants.length,
+      ...clockOf(contest)
+    });
+  },
+
+  'GET /api/contests/:id/standings': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const contest = dbStore.contests.find(c => c.id === params.id);
+    if (!contest) return json(res, 404, { error: 'No such contest.' });
+    if (stateOf(contest) === 'DRAFT' && !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 404, { error: 'No such contest.' });
+    }
+
+    const asAdmin = ['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role);
+    const board = standings(contest, dbStore.submissions, dbStore.users, { asAdmin });
+
+    return json(res, 200, {
+      ...board,
+      title: contest.title,
+      // A page watching a contest asks for this and redraws only when it changes, rather
+      // than rebuilding the board every few seconds for nothing.
+      version: standingsVersion(contest, dbStore.submissions),
+      ...clockOf(contest),
+      // Your own result is yours, frozen board or not.
+      me: myProgress(contest, dbStore.submissions, user.id)
+    });
+  },
+
+  'POST /api/contests/:id/publish': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 403, { error: 'Only staff can publish a contest.' });
+    }
+
+    const contest = dbStore.contests.find(c => c.id === params.id);
+    if (!contest) return json(res, 404, { error: 'No such contest.' });
+
+    const body = await readBody(req);
+    const published = body.published !== false;
+    const errors = validateContest({ ...contest, published }, { questions: dbStore.questions });
+    if (published && errors.length) return json(res, 400, { error: errors[0], errors });
+
+    contest.published = published;
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: published ? 'CONTEST_PUBLISHED' : 'CONTEST_WITHDRAWN',
+      entityType: 'CONTEST', entityId: contest.id, details: contest.title
+    });
+
+    return json(res, 200, { contest: { ...contest, state: stateOf(contest) } });
   },
 
   // 16. Certificates

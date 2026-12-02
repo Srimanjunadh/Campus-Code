@@ -8,7 +8,7 @@
     "dev": "node --watch server.mjs",
     "db:migrate": "node scripts/apply-schema.mjs",
     "db:seed": "node scripts/seed.mjs",
-    "test": "node --test --test-concurrency=1 scripts/test-state-store.mjs scripts/test-collections.mjs scripts/test-derived-counts.mjs scripts/test-exam-rules.mjs scripts/test-certificates.mjs scripts/test-user-import.mjs scripts/test-engagement.mjs scripts/test-similarity.mjs scripts/test-runner.mjs scripts/test-security.mjs",
+    "test": "node --test --test-concurrency=1 scripts/test-state-store.mjs scripts/test-collections.mjs scripts/test-derived-counts.mjs scripts/test-exam-rules.mjs scripts/test-certificates.mjs scripts/test-user-import.mjs scripts/test-engagement.mjs scripts/test-similarity.mjs scripts/test-runner.mjs scripts/test-contests.mjs scripts/test-security.mjs",
     "test:security": "node --test --test-concurrency=1 scripts/test-security.mjs",
     "test:state": "node --test scripts/test-state-store.mjs",
     "build": "esbuild ./public/app.js --bundle --platform=browser --format=esm --target=es2022 --outfile=./public/app.bundle.js",
@@ -19,7 +19,8 @@
     "test:import": "node --test scripts/test-user-import.mjs",
     "test:engagement": "node --test scripts/test-engagement.mjs",
     "test:similarity": "node --test scripts/test-similarity.mjs",
-    "test:runner": "node --test scripts/test-runner.mjs"
+    "test:runner": "node --test scripts/test-runner.mjs",
+    "test:contests": "node --test scripts/test-contests.mjs"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
