@@ -56,3 +56,90 @@ test('no pool means nothing is attempted', async () => {
   const s = createStateStore(null, { users: [] }, { log: quiet });
   assert.equal(await s.init(), false);
 });
+
+// --- the debounce cannot defer a save for ever -----------------------------------------
+//
+// scheduleSave used to clear its timer and set a new one, with no upper bound. A write every
+// half second therefore pushed the save back every half second and it never ran: the busiest
+// period was the one during which nothing reached the database. These cover the cap.
+
+function countingPool() {
+  const pool = fakePool();
+  pool.writes = 0;
+  const inner = pool.query;
+  pool.query = async (sql, params) => {
+    if (sql.startsWith('INSERT')) pool.writes += 1;
+    return inner(sql, params);
+  };
+  return pool;
+}
+
+const tick = ms => new Promise(r => setTimeout(r, ms));
+
+test('a burst of writes inside the debounce window is one save', async () => {
+  const pool = countingPool();
+  const s = createStateStore(pool, { users: [] }, { log: quiet, debounceMs: 40, maxWaitMs: 10_000 });
+  await s.init();
+  const before = pool.writes;
+  for (let i = 0; i < 5; i++) { s.scheduleSave(); await tick(5); }
+  await tick(80);
+  assert.equal(pool.writes - before, 1, 'the burst should coalesce into a single save');
+});
+
+test('a steady stream of writes is still saved, rather than deferred for ever', async () => {
+  const pool = countingPool();
+  // A write every 10ms with a 40ms debounce: the old code would never have saved at all.
+  const s = createStateStore(pool, { users: [] }, { log: quiet, debounceMs: 40, maxWaitMs: 60 });
+  await s.init();
+  const before = pool.writes;
+  for (let i = 0; i < 20; i++) { s.scheduleSave(); await tick(10); }
+  assert.ok(pool.writes - before >= 2, `expected the cap to force saves, saw ${pool.writes - before}`);
+});
+
+test('the cap is measured from the oldest unsaved change, not from the last one', async () => {
+  const pool = countingPool();
+  const s = createStateStore(pool, { users: [] }, { log: quiet, debounceMs: 1000, maxWaitMs: 50 });
+  await s.init();
+  const before = pool.writes;
+  s.scheduleSave();          // oldest pending starts here
+  await tick(60);            // past the cap, but well inside the 1000ms debounce
+  s.scheduleSave();          // so this call must save rather than re-arm the timer
+  await tick(10);
+  assert.equal(pool.writes - before, 1, 'the second call should have saved immediately');
+});
+
+test('after a save the clock starts again, so the next burst still coalesces', async () => {
+  const pool = countingPool();
+  const s = createStateStore(pool, { users: [] }, { log: quiet, debounceMs: 30, maxWaitMs: 50 });
+  await s.init();
+  s.scheduleSave();
+  await tick(60);                       // let it save and clear the pending marker
+  const after = pool.writes;
+  s.scheduleSave(); s.scheduleSave();   // a fresh burst
+  await tick(60);
+  assert.equal(pool.writes - after, 1, 'the next burst is one save, not one per call');
+});
+
+test('flush clears the pending marker, so a later write is not treated as overdue', async () => {
+  // The first version of this waited 60ms after scheduleSave with a 40ms debounce, so the
+  // timer had already fired and cleared the marker before flush was ever called. Removing the
+  // line flush exists for therefore changed nothing, and a mutation run proved it: the test
+  // passed against a flush that left the marker set.
+  //
+  // The debounce here is long enough that nothing fires on its own, so the marker really is
+  // set when flush runs, and really does have to be flush that clears it.
+  const pool = countingPool();
+  const s = createStateStore(pool, { users: [] }, { log: quiet, debounceMs: 10_000, maxWaitMs: 50 });
+  await s.init();
+
+  s.scheduleSave();        // marker set; the 10s debounce means nothing will fire by itself
+  await tick(60);          // now past maxWaitMs, so the marker is stale and overdue
+  await s.flush();         // which this must clear
+  const after = pool.writes;
+
+  s.scheduleSave();        // a fresh change: must wait for the debounce, not save at once
+  await tick(20);
+  assert.equal(pool.writes - after, 0, 'a write after a flush should not be treated as overdue');
+  await s.flush();         // tidy up rather than waiting ten seconds
+  assert.equal(pool.writes - after, 1);
+});

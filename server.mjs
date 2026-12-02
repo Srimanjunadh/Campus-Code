@@ -55,7 +55,9 @@ import { departmentReport, scoreSummary, PASS_MARK } from './lib/department-repo
 import { isActive, isDeactivated } from './lib/people.mjs';
 import { substantiateAll } from './lib/certificate-check.mjs';
 import { cohortFor, courseCompletion, deriveEnrolments } from './lib/enrolment.mjs';
-import { studentSnapshot, isSolved } from './lib/student-progress.mjs';
+import { studentSnapshot, isSolved, labsAssignedTo } from './lib/student-progress.mjs';
+import { temporaryPassword as temporaryPassword_ } from './lib/temporary-password.mjs';
+import { submissionPct } from './lib/grading-scale.mjs';
 
 // When this process came up, and how long its recent requests took. Both are needed because
 // the overview used to report "99.9% uptime" and "245 ms" without measuring either. A single
@@ -125,8 +127,10 @@ function rateLimited(key, limit, windowMs) {
   return bucket.count > limit;
 }
 
-// Shared password hash for demo accounts ('1122')
-const DEMO_PASSWORD_HASH = '$2a$10$wT0l/eW6b2yQOaW/Zg2mQODVwYVv6O0hI8/XpP7/45rY3s4m2G5Q.';
+// A DEMO_PASSWORD_HASH constant used to sit here, a bcrypt hash of '1122'. Nothing read it:
+// the demo accounts are let in by isDemoPassword above, which compares the string directly.
+// A hash nobody checks reads as though hashing is happening somewhere, which is the opposite
+// of what the code does, so it is gone rather than left to mislead the next person.
 
 // Comprehensive In-Memory Data Store with production-ready multi-tenant relational data
 const dbStore = {
@@ -767,7 +771,6 @@ const dbStore = {
         'Unit 4: Strings, Lists, Tuples, Dictionaries, and Sets',
         'Unit 5: File Handling, Exceptions, and Object-Oriented Principles'
       ],
-      experimentsCount: 6,
       enrolledClasses: ['cls-1', 'cls-2']
     },
     {
@@ -789,7 +792,6 @@ const dbStore = {
         'Unit 4: Pointers, Memory Allocation, and Pointer Arithmetic',
         'Unit 5: Structures, Unions, and File Processing'
       ],
-      experimentsCount: 6,
       enrolledClasses: ['cls-1', 'cls-2']
     },
     {
@@ -811,7 +813,6 @@ const dbStore = {
         'Unit 4: Binary Trees, BST Traversal, and Heap Data Structure',
         'Unit 5: Graph Representations, BFS, DFS, and Shortest Paths'
       ],
-      experimentsCount: 6,
       enrolledClasses: ['cls-1', 'cls-2']
     },
     {
@@ -833,7 +834,6 @@ const dbStore = {
         'Unit 4: Multithreading and Synchronization',
         'Unit 5: Java Collections Framework and Streams'
       ],
-      experimentsCount: 6,
       enrolledClasses: ['cls-1', 'cls-2']
     },
     {
@@ -855,7 +855,6 @@ const dbStore = {
         'Unit 4: PL/SQL Blocks, Cursors, and Exception Handlers',
         'Unit 5: Triggers and Stored Procedures'
       ],
-      experimentsCount: 6,
       enrolledClasses: ['cls-1']
     }
   ],
@@ -2037,6 +2036,49 @@ async function sendToGuardian(message) {
 // their own department's; a lecturer manages the ones they teach. Deliberately not "any
 // member of staff in the department", because enrolling students changes every figure the
 // department reports and the lecturer who teaches it is the one who knows the cohort.
+// The faculty a course is actually owned by, by id, or null. The downloaded certificate used
+// to carry two invented signatories; where it names anybody now it has to be somebody the
+// records hold, and an unassigned course names nobody rather than "Prof. Unassigned".
+// A user record as it may leave the server. Several routes returned the whole record,
+// which carried the password hash out to the browser -- and, before the plaintext field was
+// removed, the password itself. A hash is not a credential an attacker can use directly, but
+// it is one they can work on offline at their leisure, and no client has any use for it.
+function publicUser(u) {
+  if (!u) return null;
+  const { password, passwordHash, ...rest } = u;
+  return rest;
+}
+
+// Accounts created before the login route stopped accepting a plaintext comparison have a
+// `password` field and no hash. Leaving them would lock those people out; leaving the field
+// would keep the credential in the clear in the database. So each one is hashed into
+// `passwordHash` and the plaintext is deleted, once, at boot.
+async function migratePlaintextPasswords(store) {
+  const stale = (store.users || []).filter(u => u && u.password);
+  for (const u of stale) {
+    if (!u.passwordHash) u.passwordHash = await bcrypt.hash(String(u.password), 10);
+    delete u.password;
+  }
+  return stale.length;
+}
+
+// The address this portal is actually reachable at. Four responses used to hand the browser
+// the literal 'http://127.0.0.1:3101', which is correct only on the machine the server is
+// running on -- and it is the address an administrator copies and sends to a student.
+function portalUrl() {
+  if (process.env.PUBLIC_BASE_URL) return process.env.PUBLIC_BASE_URL.replace(/\/+$/, '');
+  // HOST defaults to 0.0.0.0, which is an address to listen on rather than one to visit.
+  const host = !HOST || HOST === '0.0.0.0' || HOST === '::' ? '127.0.0.1' : HOST;
+  return `http://${host}:${PORT}`;
+}
+
+function courseFacultyName(store, courseId) {
+  const course = (store.courses || []).find(c => c.id === courseId);
+  if (!course || !course.facultyId) return null;
+  const faculty = (store.users || []).find(u => u.id === course.facultyId);
+  return faculty ? (faculty.fullName || faculty.name || null) : null;
+}
+
 function mayManageCourse(actor, course) {
   if (!actor || !course) return false;
   if (actor.role === 'SUPER_ADMIN') return true;
@@ -2286,7 +2328,10 @@ async function readBody(req) {
 
 function recordAuditLog({ actorId, actorEmail, actorRole, action, entityType, entityId, details, status = 'SUCCESS', metadata = {} }) {
   const logEntry = {
-    id: String(Date.now()) + '-' + Math.random().toString(36).substr(2, 4),
+    // Math.random gave four base-36 characters here. Two audit entries written in the same
+    // millisecond collided about once in 840,000, and the audit trail is the one record that
+    // has to be able to account for itself.
+    id: String(Date.now()) + '-' + randomBytes(6).toString('hex'),
     timestamp: new Date().toISOString(),
     actorId: actorId || null,
     actor: actorEmail ? `${actorEmail} (${actorRole || 'SYSTEM'})` : 'System',
@@ -2723,8 +2768,9 @@ ${promptText}`
               const roll = s.rollNumber || `CS2026-${String(idx + 101).padStart(3, '0')}`;
               const name = s.fullName || s.name || `Student ${idx + 1}`;
               const sec = s.section ? (s.section.toLowerCase().includes('section') ? s.section : `CS Section ${s.section.toUpperCase()}`) : className;
-              const rollDigits = roll.replace(/\D/g, '').slice(-4) || '2026';
-              const randSuffix = Math.floor(100 + Math.random() * 900);
+              // The password here used to be built from the roll number -- which is the
+              // student's own sign-in identifier -- plus three random digits, leaving 900
+              // possibilities. See lib/temporary-password.mjs.
               return {
                 id: 'ocr-cand-' + Date.now() + '-' + idx,
                 rollNumber: roll,
@@ -2734,7 +2780,7 @@ ${promptText}`
                 section: sec,
                 departmentId,
                 tenantId,
-                generatedPassword: `CC@${rollDigits}#${randSuffix}`,
+                generatedPassword: temporaryPassword_(),
                 confidence: 'HIGH',
                 extractedVia: 'Groq High-Speed AI OCR Engine (gpt-oss-120b)'
               };
@@ -2809,9 +2855,8 @@ ${promptText}`
     if (seenRolls.has(rollNumber)) continue;
     seenRolls.add(rollNumber);
 
-    const rollSuffix = rollNumber.replace(/[^0-9]/g, '').slice(-4) || '2026';
-    const randCode = Math.floor(100 + Math.random() * 900);
-    const generatedPassword = `CC@${rollSuffix}#${randCode}`;
+    // Built from the roll number until now, so all but 900 possibilities were public.
+    const generatedPassword = temporaryPassword_();
 
     candidates.push({
       rollNumber,
@@ -3067,7 +3112,7 @@ const routes = {
       fullName: cleanName,
       email: cleanEmail,
       rollNumber: cleanRoll,
-      password: strPassword,
+      passwordHash: await bcrypt.hash(strPassword, 10),
       role: 'STUDENT',
       tenantId: targetTenantId,
       departmentId: targetDeptId,
@@ -4186,9 +4231,15 @@ const routes = {
       )
     );
     if (u) {
+      // `strPassword === u.password` used to sit in the middle of this. It was not a
+      // fallback for old records -- accounts were being created with a plaintext `password`
+      // field and no hash at all, so for those accounts it was the only check that ran, and
+      // the password sat in the store and in the jsonb column in the database in the clear.
+      // Any read of the users table, any backup, any log that dumped a user record, handed
+      // over working credentials. It is gone, and the accounts that relied on it are migrated
+      // to bcrypt at boot (migratePlaintextPasswords below).
       const valid =
         isDemoPassword(strPassword) ||
-        (u.password && strPassword === u.password) ||
         (u.passwordHash && await bcrypt.compare(strPassword, u.passwordHash).catch(() => false));
 
       if (valid) {
@@ -4860,7 +4911,9 @@ const routes = {
     const cleanEmail = email.toLowerCase().trim();
     const cleanName = fullName.trim();
     const deptCode = dept.code || 'DEPT';
-    const finalPassword = password && password.trim() ? password.trim() : `HOD@${deptCode}#${Math.floor(1000 + Math.random() * 9000)}`;
+    // `HOD@${deptCode}#${4 digits}` until now: the department code is public, so a head of
+    // department's temporary password was one of nine thousand guessable strings.
+    const finalPassword = password && password.trim() ? password.trim() : temporaryPassword_();
 
     let hodUser = dbStore.users.find(u => u.email === cleanEmail);
     if (hodUser) {
@@ -4868,7 +4921,9 @@ const routes = {
       hodUser.role = 'HOD';
       hodUser.tenantId = tenant.id;
       hodUser.departmentId = dept.id;
-      hodUser.password = finalPassword;
+      hodUser.passwordHash = await bcrypt.hash(finalPassword, 10);
+      delete hodUser.password;
+      hodUser.mustChangePassword = true;
       hodUser.active = true;
       if (phone) hodUser.phone = phone.trim();
       if (employeeId) hodUser.employeeId = employeeId.trim();
@@ -4880,8 +4935,12 @@ const routes = {
         role: 'HOD',
         tenantId: tenant.id,
         departmentId: dept.id,
-        password: finalPassword,
-        phone: phone ? phone.trim() : '+1 (555) 002-' + Math.floor(1000 + Math.random() * 9000),
+        passwordHash: await bcrypt.hash(finalPassword, 10),
+        mustChangePassword: true,
+        // A random '+1 (555) 002-xxxx' used to be written here when no phone number was
+        // given. It is a made-up contact number stored against a real member of staff, and
+        // anything that later tries to reach them on it fails for a reason nobody can see.
+        phone: phone ? phone.trim() : null,
         employeeId: employeeId ? employeeId.trim() : `EMP-HOD-${deptCode}`,
         active: true,
         createdAt: new Date().toISOString()
@@ -4906,7 +4965,7 @@ const routes = {
 
     return json(res, 201, {
       success: true,
-      hodUser,
+      hodUser: publicUser(hodUser),
       credentials: {
         role: 'Department Head (HoD)',
         university: tenant.name,
@@ -4914,7 +4973,7 @@ const routes = {
         fullName: cleanName,
         email: cleanEmail,
         password: finalPassword,
-        loginUrl: 'http://127.0.0.1:3101'
+        loginUrl: portalUrl()
       },
       department: dept
     });
@@ -5095,8 +5154,15 @@ const routes = {
 
     if (body.editorTheme) studentUser.editorTheme = body.editorTheme;
     if (body.fontSize) studentUser.fontSize = body.fontSize;
-    if (body.password && body.password.trim()) {
-      studentUser.password = body.password.trim();
+    // A password used to be settable here, in the clear, with no check of the current one --
+    // a second way in beside POST /api/auth/change-password, which rate limits, verifies the
+    // existing password and hashes the new one. A preferences endpoint has no business
+    // setting a credential, so it no longer does; the request is refused rather than quietly
+    // ignored, so a client doing this finds out.
+    if (body.password) {
+      return json(res, 400, {
+        error: 'Passwords are not changed here. Use the change password form, which verifies your current password.'
+      });
     }
 
     return json(res, 200, { success: true, message: 'Preferences updated successfully.' });
@@ -5364,24 +5430,60 @@ const routes = {
       );
     }
 
-    // Enrich with tenant, department, section & academic metrics
+    // This route built an academic profile for every student out of nothing. A student with
+    // no record of their own was given ten labs completed out of sixteen, a five day streak
+    // and an average of 70% -- and then `academicSupport` was derived from that 70, so the
+    // administrator's own list told them every such student was "ON_TRACK". It also put any
+    // student with no class into "CS Section A", a real section belonging to other people,
+    // and labelled a user whose tenant was missing as "Independent" and their department as
+    // "General", both of which read as findings rather than as gaps.
+    //
+    // A figure nobody recorded is null, and the screen says so. The lab and score figures
+    // that can be measured are measured, from submissions, the same way every other screen
+    // does it; the rest are left absent.
     const enriched = list.map(u => {
       const tenant = dbStore.tenants.find(t => t.id === u.tenantId);
       const dept = dbStore.departments.find(d => d.id === u.departmentId);
       const cls = dbStore.classes.find(c => c.id === u.classId);
-      const className = u.className || (cls ? cls.name : (u.role === 'STUDENT' ? 'CS Section A' : null));
-      const sec = (className || '').includes('Section C') ? 'Section C' : ((className || '').includes('Section B') ? 'Section B' : 'Section A');
+      const className = u.className || (cls ? cls.name : null);
+      const section = className
+        ? (className.includes('Section C') ? 'Section C' : className.includes('Section B') ? 'Section B' : className.includes('Section A') ? 'Section A' : null)
+        : null;
+
+      const isStudent = u.role === 'STUDENT';
+      const labs = isStudent ? labsAssignedTo(u, dbStore.labs || []) : [];
+      const labIds = new Set(labs.map(l => l.id));
+      const labExperiments = (dbStore.experiments || []).filter(e => e && labIds.has(e.labId));
+      const expIds = new Set(labExperiments.map(e => e.id));
+      const myLabSubs = isStudent
+        ? (dbStore.submissions || []).filter(sub => sub && sub.userId === u.id && expIds.has(sub.experimentId))
+        : [];
+      const labsCompleted = isStudent ? new Set(myLabSubs.filter(isSolved).map(sub => sub.experimentId)).size : null;
+
+      const myScored = isStudent
+        ? (dbStore.submissions || []).filter(sub => sub && sub.userId === u.id).map(submissionPct).filter(pct => pct !== null)
+        : [];
+      const overallAvgScore = myScored.length
+        ? Math.round(myScored.reduce((a, b) => a + b, 0) / myScored.length)
+        : null;
+
       return {
-        ...u,
+        ...publicUser(u),
         className,
-        section: u.role === 'STUDENT' ? sec : null,
-        labsCompleted: u.labsCompleted ?? (u.role === 'STUDENT' ? 10 : null),
-        totalLabs: u.totalLabs ?? (u.role === 'STUDENT' ? 16 : null),
-        streakDays: u.streakDays ?? (u.role === 'STUDENT' ? 5 : null),
-        overallAvgScore: u.overallAvgScore ?? (u.role === 'STUDENT' ? 70 : null),
-        academicSupport: u.academicSupport || (u.role === 'STUDENT' ? (u.overallAvgScore < 50 ? 'CRITICAL_SUPPORT' : (u.overallAvgScore < 65 ? 'NEEDS_SUPPORT' : (u.overallAvgScore < 85 ? 'ON_TRACK' : 'HIGH_PERFORMER'))) : null),
-        tenantName: tenant ? tenant.name : (u.role === 'SUPER_ADMIN' ? 'Platform Core' : 'Independent'),
-        departmentName: dept ? dept.name : (u.role === 'SUPER_ADMIN' ? 'Platform Administration' : 'General')
+        section,
+        labsCompleted,
+        totalLabs: isStudent ? labExperiments.length : null,
+        // A streak is only a streak if something recorded it. There is no activity log here
+        // to reconstruct one from, so an absent streak stays absent rather than becoming five.
+        streakDays: Number.isFinite(u.streakDays) ? u.streakDays : null,
+        overallAvgScore,
+        academicSupport: overallAvgScore === null
+          ? null
+          : overallAvgScore < 50 ? 'CRITICAL_SUPPORT'
+          : overallAvgScore < 65 ? 'NEEDS_SUPPORT'
+          : overallAvgScore < 85 ? 'ON_TRACK' : 'HIGH_PERFORMER',
+        tenantName: tenant ? tenant.name : null,
+        departmentName: dept ? dept.name : null
       };
     });
 
@@ -5489,7 +5591,7 @@ const routes = {
       const given = String(currentPassword || '');
       const ok =
         (target.passwordHash && await bcrypt.compare(given, target.passwordHash).catch(() => false)) ||
-        (target.password && given === target.password);
+        false; // was `given === target.password`, a plaintext comparison -- see the login route.
       if (!ok) return json(res, 401, { error: 'Current password is incorrect.' });
     }
 
@@ -5528,13 +5630,17 @@ const routes = {
       return json(res, 200, { success: true, count: 0, issued: [], message: 'Every account already has a password of its own.' });
     }
 
-    const issued = targets.map(t => {
-      const temporaryPassword = randomBytes(9).toString('base64url');
-      t.password = temporaryPassword;
-      delete t.passwordHash;
+    // Same as the single reset above: the hash is what is kept, and the plaintext goes back
+    // in this response once. bcrypt is deliberately slow, so this is sequential rather than a
+    // map over promises -- a bulk reset over a whole campus should not open hundreds at once.
+    const issued = [];
+    for (const t of targets) {
+      const temporaryPassword = temporaryPassword_();
+      t.passwordHash = await bcrypt.hash(temporaryPassword, 10);
+      delete t.password;
       t.mustChangePassword = true;
-      return { id: t.id, email: t.email, rollNumber: t.rollNumber || null, role: t.role, tenantId: t.tenantId || null, temporaryPassword };
-    });
+      issued.push({ id: t.id, email: t.email, rollNumber: t.rollNumber || null, role: t.role, tenantId: t.tenantId || null, temporaryPassword });
+    }
 
     recordAuditLog({
       actorId: user.id,
@@ -5684,9 +5790,14 @@ const routes = {
     if (!target) return json(res, 404, { error: 'User not found.' });
 
     // One-off random temporary password, shown once to the admin who reset it.
-    const temporaryPassword = randomBytes(9).toString('base64url');
-    target.password = temporaryPassword;
-    delete target.passwordHash;
+    //
+    // This used to write the plaintext to `target.password` and delete the hash, so a reset
+    // account could only sign in through the plaintext comparison in the login route. That
+    // comparison is gone, so the reset has to leave behind something the login route can
+    // actually check -- and the password itself has no business being on the record.
+    const temporaryPassword = temporaryPassword_();
+    target.passwordHash = await bcrypt.hash(temporaryPassword, 10);
+    delete target.password;
     target.mustChangePassword = true;
 
     recordAuditLog({
@@ -7723,7 +7834,11 @@ const routes = {
     // with the ones that do not hold up.
     const review = substantiateAll(dbStore, list);
     return json(res, 200, {
-      certificates: review.checked.map(({ cert, check }) => ({ ...cert, gradeCheck: check })),
+      certificates: review.checked.map(({ cert, check }) => ({
+        ...cert,
+        gradeCheck: check,
+        facultyName: courseFacultyName(dbStore, cert.courseId)
+      })),
       review: { counts: review.counts, allConfirmed: review.allConfirmed, text: review.text }
     });
   },
@@ -8423,24 +8538,47 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
   'GET /api/student/labs': async (req, res) => {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });
-    const userClassId = user.classId || 'cls-1';
-    const assignedLabs = (dbStore.labs || []).filter(l => (l.enrolledClasses || []).includes(userClassId));
-    return json(res, 200, { labs: assignedLabs });
+
+    // This used to read `user.classId || 'cls-1'`. A student with no class recorded was
+    // therefore treated as a member of cls-1 -- a real class belonging to other people --
+    // and shown its labs. A missing class is not a default class, so they now see the labs
+    // that name no class at all and nothing that belongs to a cohort they are not in.
+    const assignedLabs = labsAssignedTo(user, dbStore.labs || []);
+
+    // The cards used to print the stored `experimentsCount`, and a progress bar hardcoded to
+    // a third full. Four of the five labs claim six experiments and have none, so the number
+    // was wrong on four cards out of five and the bar was never a measurement of anything.
+    // Both are counted here from the experiments and submissions on record.
+    const labs = assignedLabs.map(lab => {
+      const experiments = (dbStore.experiments || []).filter(e => e && e.labId === lab.id);
+      const expIds = new Set(experiments.map(e => e.id));
+      const mine = (dbStore.submissions || []).filter(sub => sub && sub.userId === user.id && expIds.has(sub.experimentId));
+      const attempted = new Set(mine.map(sub => sub.experimentId));
+      const completed = new Set(mine.filter(isSolved).map(sub => sub.experimentId));
+      return {
+        ...lab,
+        totalExperiments: experiments.length,
+        attemptedExperiments: attempted.size,
+        completedExperiments: completed.size
+      };
+    });
+
+    return json(res, 200, { labs });
   },
 
   'GET /api/student/labs/:id': async (req, res, { params } = {}) => {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });
     const labId = params?.id || req.params?.id;
-    let lab = (dbStore.labs || []).find(l => l.id === labId);
-    if (!lab) {
-      lab = (dbStore.labs || [])[0] || {
-        id: labId || 'lab-1',
-        name: 'Computer Science Practical Laboratory',
-        code: 'CS101L',
-        department: 'Computer Science & Engineering',
-        facultyName: 'Prof. Anjali Singh'
-      };
+    // Asking for a lab that does not exist used to return the first lab in the store, or a
+    // lab invented on the spot with a real lecturer's name on it. Either way the student was
+    // shown one lab's experiments under another lab's id, with nothing saying so.
+    const lab = (dbStore.labs || []).find(l => l.id === labId);
+    if (!lab) return json(res, 404, { error: 'That laboratory does not exist.' });
+
+    // And a lab that exists but is not theirs is not theirs to open.
+    if (!labsAssignedTo(user, [lab]).length && !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 403, { error: 'That laboratory is not assigned to your class.' });
     }
 
     const experiments = (dbStore.experiments || []).filter(e => e.labId === lab.id || e.labId === labId);
@@ -8557,13 +8695,21 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       }
     }
 
-    const replies = [
-      `💡 **Tutor Hint**: Look closely at how your loops and indices are structured. If you're solving for target sums or reversals, consider using two pointers or an index-based lookup dictionary to save time.`,
-      `🔍 **Code Review**: Your approach is promising! Check your base cases and ensure your function handles empty inputs and single-element inputs without out-of-bounds errors.`,
-      `🚀 **Optimization Tip**: Can you reduce the time complexity from O(N²) to O(N)? A hash map allows you to check complements in O(1) average time!`
-    ];
-    const reply = replies[Math.floor(Math.random() * replies.length)];
-    return json(res, 200, { reply });
+    // When the model is unreachable this used to pick one of three canned paragraphs at
+    // random and return it as the tutor's answer: "Your approach is promising! Check your
+    // base cases...", "Can you reduce the time complexity from O(N^2) to O(N)?". They read
+    // as a review of the student's code and were written before the student existed. A
+    // student who asked for help on working code was told to check base cases it did not
+    // have; one with a genuine complexity problem had a one-in-three chance of a hint about
+    // it, by coincidence.
+    //
+    // A tutor that cannot answer has to say it cannot answer. There is no honest fallback
+    // for an opinion about code nothing read, so it returns 503 and the screen says the
+    // tutor is unavailable rather than putting words in its mouth.
+    return json(res, 503, {
+      error: 'The tutor is unavailable at the moment, so there is no feedback on your code to give you. Your work is saved; please try again shortly.',
+      tutorUnavailable: true
+    });
   },
 
   // 19. Classes & Departments (Legacy Support)
@@ -9239,12 +9385,19 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         fullName: s.fullName || s.name,
         rollNumber: s.rollNumber || 'N/A',
         email: s.email,
-        password: s.password || 'Set by student (use Reset to issue a new one)',
-        className: cls ? cls.name : (s.className || 'CS Section A'),
-        department: 'Computer Science & Engineering',
+        // This returned the account's password. Every administrator screen that listed
+        // students shipped the whole cohort's working credentials to the browser, where they
+        // sat in the page, in memory and in any copy of the response. An administrator needs
+        // to know whether a temporary password is still outstanding, which is this flag; to
+        // give somebody access they issue a new one.
+        passwordPending: Boolean(s.mustChangePassword),
+        className: cls ? cls.name : (s.className || null),
+        department: (dbStore.departments || []).find(d => d.id === s.departmentId)?.name || null,
         active: Boolean(s.active),
-        createdAt: s.createdAt || '2026-02-01T00:00:00Z',
-        loginUrl: 'http://127.0.0.1:3101'
+        // A fixed February date used to stand in for a missing createdAt, so an account with
+        // no recorded creation date looked like one created on 1 February.
+        createdAt: s.createdAt || null,
+        loginUrl: portalUrl()
       };
     });
 
@@ -9284,15 +9437,17 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       return json(res, 409, { error: `Student with email "${cleanEmail}" or roll number "${cleanRoll}" already exists.` });
     }
 
-    const rollSuffix = cleanRoll.replace(/[^0-9]/g, '').slice(-4) || '2026';
-    const finalPassword = password && password.trim() ? password.trim() : `CC@${rollSuffix}#${Math.floor(100 + Math.random() * 900)}`;
+    const finalPassword = password && password.trim() ? password.trim() : temporaryPassword_();
 
     const newStudent = {
       id: 'usr-stu-' + Date.now(),
       fullName: fullName.trim(),
       email: cleanEmail,
       rollNumber: cleanRoll,
-      password: finalPassword,
+      // Only the hash is kept. The plaintext goes back in this response once, for the
+      // administrator to hand over, and is never written to the store.
+      passwordHash: await bcrypt.hash(finalPassword, 10),
+      mustChangePassword: true,
       role: 'STUDENT',
       tenantId: user.tenant_id || 'ten-1',
       departmentId: user.department_id || 'dept-cs',
@@ -9316,7 +9471,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       details: `Faculty registered student ${newStudent.fullName} (${newStudent.rollNumber}). Credentials generated.`
     });
 
-    return json(res, 201, { student: newStudent, credentials: { rollNumber: cleanRoll, email: cleanEmail, password: finalPassword } });
+    return json(res, 201, { student: publicUser(newStudent), credentials: { rollNumber: cleanRoll, email: cleanEmail, password: finalPassword } });
   },
 
   'POST /api/faculty/students/import-excel': async (req, res) => {
@@ -9363,15 +9518,17 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         continue;
       }
 
-      const rollSuffix = rollNumber.replace(/[^0-9]/g, '').slice(-4) || '2026';
-      const password = it.password || it.generatedPassword || `CC@${rollSuffix}#${Math.floor(100 + Math.random() * 900)}`;
+      const password = it.password || it.generatedPassword || temporaryPassword_();
 
       const newStudent = {
         id: 'usr-stu-' + Date.now() + '-' + i,
         fullName,
         email,
         rollNumber,
-        password,
+        // The plaintext used to be stored on the record. Only the hash is kept; the password
+        // itself goes back in this response once, for the administrator to hand over.
+        passwordHash: await bcrypt.hash(password, 10),
+        mustChangePassword: true,
         role: 'STUDENT',
         tenantId: user.tenant_id || 'ten-1',
         departmentId: user.department_id || 'dept-cs',
@@ -9389,9 +9546,9 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         fullName: newStudent.fullName,
         rollNumber: newStudent.rollNumber,
         email: newStudent.email,
-        password: newStudent.password,
+        password,
         className: newStudent.className,
-        loginUrl: 'http://127.0.0.1:3101'
+        loginUrl: portalUrl()
       });
     }
 
@@ -9465,7 +9622,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       const rollNumber = (c.rollNumber || '').trim().toUpperCase();
       const fullName = (c.fullName || '').trim();
       const email = (c.email || `${rollNumber.toLowerCase()}@campuscode.edu`).trim().toLowerCase();
-      const password = c.generatedPassword || c.password || `CC@2026#${Math.floor(100 + Math.random() * 900)}`;
+      const password = c.generatedPassword || c.password || temporaryPassword_();
 
       if (dbStore.users.some(u => u.email === email || (u.rollNumber && u.rollNumber.toUpperCase() === rollNumber))) {
         skipped.push({ rollNumber, fullName, reason: 'Already registered' });
@@ -9477,7 +9634,10 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         fullName,
         email,
         rollNumber,
-        password,
+        // The plaintext used to be stored on the record. Only the hash is kept; the password
+        // itself goes back in this response once, for the administrator to hand over.
+        passwordHash: await bcrypt.hash(password, 10),
+        mustChangePassword: true,
         role: 'STUDENT',
         tenantId: user.tenant_id || 'ten-1',
         departmentId: user.department_id || 'dept-cs',
@@ -9495,9 +9655,9 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         fullName: newStudent.fullName,
         rollNumber: newStudent.rollNumber,
         email: newStudent.email,
-        password: newStudent.password,
+        password,
         className: newStudent.className,
-        loginUrl: 'http://127.0.0.1:3101'
+        loginUrl: portalUrl()
       });
     }
 
@@ -9846,37 +10006,82 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       studentUsers = studentUsers.filter(s => (s.className || '').includes(sectionFilter));
     }
 
-    const students = studentUsers.map((s, idx) => {
+    // The student performance screen. Every figure on it used to be computed from the row's
+    // position in the list whenever the record was missing, and the records are mostly
+    // missing:
+    //
+    //   totalSubmissions  14 + (idx * 6) % 25
+    //   overallAvgScore   75 + (idx * 7) % 20
+    //   practiceCompletion 60 + (idx * 8) % 35
+    //   streakDays        idx % 10 + 1
+    //   rollNumber        CS2026-00{idx + 1}
+    //
+    // So a teacher opening this page saw a full profile for every student in the cohort, and
+    // the numbers moved when the list was filtered or sorted, because they were a function of
+    // where the row happened to sit. The roll numbers are the worst of them: a student with
+    // none was given CS2026-001, CS2026-002 and so on -- the roll numbers of real students in
+    // the same cohort, which are also their sign-in identifiers.
+    //
+    // Two things were invented outright rather than derived. `examAvgScore` was the assignment
+    // average minus four, for everybody, so the two columns could never disagree about
+    // anything. And topicStrengths and topicNeedsImprovement were three fixed strings and one
+    // fixed string, identical for every student: "Arrays & Strings, Two-Pointer Algorithms,
+    // Lookup Hash Tables" and "Graph Traversals (BFS/DFS)". A teacher comparing two students
+    // read the same strengths and the same weakness, and would have had no way to tell those
+    // were not findings about the two of them. There is nothing in the records that supports a
+    // per-topic judgement, so there are no such fields any more.
+    //
+    // There was also a scale defect underneath: where submissions did exist, the average was
+    // taken over the raw `score` and then compared against 50, 65 and 85 as though it were a
+    // percentage. A student with three submissions marked 8 out of 10 averaged 8, and the
+    // screen put them in CRITICAL_SUPPORT. submissionPct converts properly.
+    const students = studentUsers.map(s => {
       const cls = dbStore.classes.find(c => c.id === s.classId);
-      const studentSubs = (dbStore.submissions || []).filter(sub => sub.userId === s.id);
-      const totalSubs = studentSubs.length || (s.totalSubmissions ?? (14 + (idx * 6) % 25));
-      const avgScore = s.overallAvgScore ?? (studentSubs.length
-        ? Math.round((studentSubs.reduce((acc, x) => acc + (x.score || 0), 0) / studentSubs.length) * 10) / 10
-        : (75 + (idx * 7) % 20));
+      const studentSubs = (dbStore.submissions || []).filter(sub => sub && sub.userId === s.id);
+      const scored = studentSubs.map(submissionPct).filter(pct => pct !== null);
+      const avgScore = scored.length
+        ? Math.round((scored.reduce((a, b) => a + b, 0) / scored.length) * 10) / 10
+        : null;
 
-      const sec = (s.className || '').includes('Section C') ? 'Section C' : ((s.className || '').includes('Section B') ? 'Section B' : 'Section A');
+      const labs = labsAssignedTo(s, dbStore.labs || []);
+      const labIds = new Set(labs.map(l => l.id));
+      const labExperiments = (dbStore.experiments || []).filter(e => e && labIds.has(e.labId));
+      const expIds = new Set(labExperiments.map(e => e.id));
+      const myLabSubs = studentSubs.filter(sub => expIds.has(sub.experimentId));
+
+      const className = cls ? cls.name : (s.className || null);
+      const section = className
+        ? (className.includes('Section C') ? 'Section C' : className.includes('Section B') ? 'Section B' : className.includes('Section A') ? 'Section A' : null)
+        : null;
+
+      const assessmentIds = new Set((dbStore.assessments || []).filter(a => a && a.kind === 'EXAM').map(a => a.id));
+      const examScored = studentSubs.filter(sub => assessmentIds.has(sub.assessmentId)).map(submissionPct).filter(pct => pct !== null);
 
       return {
         id: s.id,
-        name: s.fullName || s.name,
-        rollNumber: s.rollNumber || `CS2026-${String(idx + 1).padStart(3, '0')}`,
-        className: cls ? cls.name : (s.className || 'CS Section A'),
-        section: sec,
+        name: s.fullName || s.name || null,
+        rollNumber: s.rollNumber || null,
+        className,
+        section,
         email: s.email,
-        password: s.password || 'Set by student (use Reset to issue a new one)',
-        practiceCompletionPct: s.progressPct ?? (60 + (idx * 8) % 35),
-        labsCompleted: s.labsCompleted ?? Math.round(((s.progressPct || 65) / 100) * 16),
-        totalLabs: s.totalLabs || 16,
+        passwordPending: Boolean(s.mustChangePassword),
+        labsCompleted: new Set(myLabSubs.filter(isSolved).map(sub => sub.experimentId)).size,
+        totalLabs: labExperiments.length,
         assignmentAvgScore: avgScore,
-        examAvgScore: Math.max(45, avgScore - 4),
+        examAvgScore: examScored.length
+          ? Math.round((examScored.reduce((a, b) => a + b, 0) / examScored.length) * 10) / 10
+          : null,
         overallAvgScore: avgScore,
-        streakDays: s.streakDays ?? (idx % 10 + 1),
-        academicSupport: s.academicSupport || (avgScore < 50 ? 'CRITICAL_SUPPORT' : (avgScore < 65 ? 'NEEDS_SUPPORT' : (avgScore < 85 ? 'ON_TRACK' : 'HIGH_PERFORMER'))),
-        totalSubmissions: totalSubs,
-        topicStrengths: ['Arrays & Strings', 'Two-Pointer Algorithms', 'Lookup Hash Tables'],
-        topicNeedsImprovement: ['Graph Traversals (BFS/DFS)'],
-        remarks: s.remarks || 'Active cohort student enrolled in practical laboratory track.',
-        status: avgScore >= 85 ? 'EXCELLENT' : (avgScore >= 65 ? 'GOOD' : 'NEEDS_ATTENTION')
+        streakDays: Number.isFinite(s.streakDays) ? s.streakDays : null,
+        academicSupport: avgScore === null
+          ? null
+          : avgScore < 50 ? 'CRITICAL_SUPPORT'
+          : avgScore < 65 ? 'NEEDS_SUPPORT'
+          : avgScore < 85 ? 'ON_TRACK' : 'HIGH_PERFORMER',
+        totalSubmissions: studentSubs.length,
+        gradedSubmissions: scored.length,
+        remarks: s.remarks || null,
+        status: avgScore === null ? null : avgScore >= 85 ? 'EXCELLENT' : avgScore >= 65 ? 'GOOD' : 'NEEDS_ATTENTION'
       };
     });
 
@@ -10231,6 +10436,20 @@ const numbered = backfillNumbers(dbStore, () => randomBytes(4).toString('hex').t
 dbStore.serverStarts = [...(dbStore.serverStarts || []), new Date(SERVER_STARTED_AT).toISOString()]
   .slice(-200);
 
+// Accounts that only ever had a plaintext password are hashed here, once, and the plaintext
+// column is dropped. Until this runs those credentials sit in the clear in the database.
+const rehashed = await migratePlaintextPasswords(dbStore);
+if (rehashed) console.log(`Boot: ${rehashed} plaintext password${rehashed === 1 ? '' : 's'} hashed and removed.`);
+
+// The stored experimentsCount is dropped from the in-memory records, so nothing can read it
+// by accident from here on. Four of the five labs claimed six experiments and had none; the
+// figure is counted from the experiments table wherever it is shown.
+let staleCounts = 0;
+for (const lab of dbStore.labs || []) {
+  if (lab && 'experimentsCount' in lab) { delete lab.experimentsCount; staleCounts += 1; }
+}
+if (staleCounts) console.log(`Boot: dropped ${staleCounts} stored experiment count${staleCounts === 1 ? '' : 's'} that nothing maintained.`);
+
 const derivedEnrolments = deriveEnrolments(dbStore);
 if (derivedEnrolments.length) {
   dbStore.enrolments.push(...derivedEnrolments);
@@ -10242,10 +10461,26 @@ if (derivedEnrolments.length) {
 const counted = recount(dbStore);
 
 let collectionSyncTimer = null;
+// The same unbounded debounce the state store had: every write cleared the timer and set a
+// new one, so a steady stream of writes deferred the sync indefinitely. Capped the same way.
+const COLLECTION_SYNC_DEBOUNCE_MS = 1000;
+const COLLECTION_SYNC_MAX_WAIT_MS = 5000;
+let collectionSyncOldestPending = null;
+
+function runCollectionSync() {
+  collectionSyncOldestPending = null;
+  return Promise.all(collectionStores.map(cs => cs.sync()));
+}
+
 function scheduleCollectionSync() {
   if (!collectionStores.some(cs => cs.ready)) return;
+  if (collectionSyncOldestPending === null) collectionSyncOldestPending = Date.now();
   clearTimeout(collectionSyncTimer);
-  collectionSyncTimer = setTimeout(() => Promise.all(collectionStores.map(cs => cs.sync())), 1000);
+  if (Date.now() - collectionSyncOldestPending >= COLLECTION_SYNC_MAX_WAIT_MS) {
+    collectionSyncTimer = null;
+    return runCollectionSync();
+  }
+  collectionSyncTimer = setTimeout(runCollectionSync, COLLECTION_SYNC_DEBOUNCE_MS);
 }
 
 // Corrections found at boot are saved straight away rather than waiting for a write. This

@@ -55,7 +55,7 @@ test('a grade the work contradicts is reported with both figures', () => {
   assert.equal(check.asIssued.pct, 94);
   assert.equal(check.fromWork.pct, 40);
   assert.match(check.note, /records 94%/);
-  assert.match(check.note, /come to 40%/);
+  assert.match(check.note, /comes to 40%/, 'one submission takes the singular verb');
 });
 
 test('a certificate on a scale this system does not use is caught even where the figure is close', () => {
@@ -172,7 +172,7 @@ test('a grade in the right band but several points out is a disagreement', () =>
   assert.equal(check.asIssued.bandNow, 'Distinction');
   assert.equal(check.fromWork.grade, 'Distinction');
   assert.equal(check.status, 'differs', 'the same band is not the same result');
-  assert.match(check.note, /come to 91%/);
+  assert.match(check.note, /comes to 91%/, 'one submission takes the singular verb');
 });
 
 test('a point either side of a band boundary is a disagreement, not rounding', () => {
@@ -189,4 +189,23 @@ test('a tenth of a point inside the same band is rounding, and is confirmed', ()
   const s = store([{ userId: 'u1', questionId: 'q1', scorePct: 91 }]);
   const check = substantiate(s, cert({ completionScorePct: 91.4, grade: 'Distinction' }));
   assert.equal(check.status, 'confirmed');
+});
+
+test('the verb agrees with the number of submissions', () => {
+  // "The 1 graded submission on record come to 90%" was on the certificate screen until a
+  // browser walk showed it. The plural was handled on the noun and not on the verb.
+  const one = substantiate(
+    store([{ userId: 'u1', questionId: 'q1', scorePct: 40 }]),
+    cert({ completionScorePct: 94, grade: 'Distinction' })
+  );
+  assert.match(one.note, /1 graded submission on record comes to/);
+
+  const many = substantiate(
+    store([
+      { userId: 'u1', questionId: 'q1', scorePct: 40 },
+      { userId: 'u1', questionId: 'q1', scorePct: 44 }
+    ]),
+    cert({ completionScorePct: 94, grade: 'Distinction' })
+  );
+  assert.match(many.note, /2 graded submissions on record come to/);
 });

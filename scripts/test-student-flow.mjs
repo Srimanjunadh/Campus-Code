@@ -83,7 +83,12 @@ async function runStudentTests() {
     prompt: 'Can you give me a conceptual hint on how to reverse a string in Python without using slicing?',
     context: 'def reverse_str(s):\n    pass'
   }, token);
-  assert('AI Learning Tutor hint (Groq API)', aiChat.status === 200 && aiChat.data.reply && aiChat.data.reply.length > 20, JSON.stringify(aiChat.data));
+  // Either a real hint, or a plain statement that the tutor is unavailable. What it must not
+  // do is return a canned review of code it never saw, which is what it used to do.
+  assert('AI Learning Tutor answers or reports itself unavailable',
+    (aiChat.status === 200 && aiChat.data.reply && aiChat.data.reply.length > 20) ||
+    (aiChat.status === 503 && aiChat.data.tutorUnavailable === true),
+    JSON.stringify(aiChat.data));
 
   // 5. Take Faculty-Assigned Assignments / Scheduled Exams
   console.log('\n5. Faculty-Assigned Assessments & Strict Proctored Mode...');

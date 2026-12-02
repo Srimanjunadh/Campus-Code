@@ -1401,7 +1401,12 @@ async function renderSuperAdminUniversities() {
         <article class="stat">
           <div class="stat-head">Monthly Revenue (MRR)<span class="stat-icon">💵</span></div>
           <div class="stat-number">$${(summary.mrr || 36000).toLocaleString()} <span style="font-size:12px;color:var(--muted)">/mo</span></div>
-          <div class="stat-foot"><span class="positive">ARR: $${((summary.mrr || 36000) * 12).toLocaleString()}</span></div>
+          <!-- This read summary.mrr with a fallback of 36000, so a platform with no revenue
+               recorded reported an annual run rate of $432,000. A backtick cannot appear
+               in this comment: it would close the template literal. -->
+          <div class="stat-foot">${Number.isFinite(summary.mrr)
+            ? `<span class="positive">ARR: $${(summary.mrr * 12).toLocaleString()}</span>`
+            : '<span style="color:var(--muted)">No revenue recorded</span>'}</div>
         </article>
         <article class="stat">
           <div class="stat-head">University Instances<span class="stat-icon">⚡</span></div>
@@ -1411,13 +1416,20 @@ async function renderSuperAdminUniversities() {
           </div>
           <div class="stat-foot"><span>${summary.totalCampuses || tenants.length} Provisioned Campuses</span></div>
         </article>
+        <!-- This card fell back to "134 / 165 Seats" with the bar at 81% whenever the server
+             sent no seat figures. There are five faculty accounts on this platform. A licence
+             quota is a commercial figure somebody is expected to act on, so inventing one is
+             worse than showing nothing. -->
         <article class="stat">
           <div class="stat-head">Faculty License Quota<span class="stat-icon">👨‍🏫</span></div>
-          <div class="stat-number">${summary.facultySeats?.used || 134} <span style="font-size:14px;color:var(--muted)">/ ${summary.facultySeats?.allocated || 165} Seats</span></div>
+          <div class="stat-number">${Number.isFinite(summary.facultySeats?.used) && Number.isFinite(summary.facultySeats?.allocated)
+            ? `${summary.facultySeats.used} <span style="font-size:14px;color:var(--muted)">/ ${summary.facultySeats.allocated} Seats</span>`
+            : '<span style="font-size:15px;color:var(--muted);font-weight:500">No quota recorded</span>'}</div>
           <div class="stat-foot">
+            ${Number.isFinite(summary.facultySeats?.utilizationPct) ? `
             <div class="quota-bar-track" style="margin-top:6px">
-              <div class="quota-bar-fill normal" style="width:${summary.facultySeats?.utilizationPct || 81}%"></div>
-            </div>
+              <div class="quota-bar-fill normal" style="width:${summary.facultySeats.utilizationPct}%"></div>
+            </div>` : ''}
             <span style="font-size:11px;color:var(--muted)">${summary.facultySeats?.utilizationPct || 81}% Global Utilization</span>
           </div>
         </article>
@@ -1512,7 +1524,9 @@ async function renderSuperAdminUniversities() {
                       </div>
                     </td>
                     <td>
-                      <strong style="color:var(--ink)">$${(t.monthlyRevenue || 9500).toLocaleString()}</strong>
+                      <strong style="color:var(--ink)">${Number.isFinite(t.monthlyRevenue)
+                        ? '$' + t.monthlyRevenue.toLocaleString()
+                        : '<span style="color:var(--muted);font-weight:500">Not recorded</span>'}</strong>
                       <div style="font-size:10.5px;color:var(--muted)">Monthly</div>
                     </td>
                     <td>
@@ -2431,7 +2445,7 @@ async function renderSuperAdminUsers() {
                       ${esc(roleLabel(u.role))}
                     </span>
                   </td>
-                  <td>${esc(u.tenantName || 'Platform Core')}</td>
+                  <td>${u.tenantName ? esc(u.tenantName) : (u.role === 'SUPER_ADMIN' ? 'Platform Core' : '<span style="color:var(--muted)">No university on record</span>')}</td>
                   <td>${esc(u.departmentName || '—')}</td>
                   <td>
                     <span class="pill ${u.active ? 'green' : 'red'}">${u.active ? 'Active' : 'Suspended'}</span>
@@ -2509,7 +2523,7 @@ function renderUserRows(users) {
           ${esc(roleLabel(u.role))}
         </span>
       </td>
-      <td>${esc(u.tenantName || 'Platform Core')}</td>
+      <td>${u.tenantName ? esc(u.tenantName) : (u.role === 'SUPER_ADMIN' ? 'Platform Core' : '<span style="color:var(--muted)">No university on record</span>')}</td>
       <td>${esc(u.departmentName || '—')}</td>
       <td><span class="pill ${u.active ? 'green' : 'red'}">${u.active ? 'Active' : 'Suspended'}</span></td>
       <td>${new Date(u.createdAt || Date.now()).toLocaleDateString()}</td>
@@ -5145,18 +5159,24 @@ async function renderHodStudents() {
   try {
     const { users } = await request('/api/users');
     let allStudents = users.filter(u => u.role === 'STUDENT').map(s => {
-      const avg = s.overallAvgScore || (s.progressPct || 68);
-      const sec = (s.className || '').includes('Section C') ? 'Section C' : ((s.className || '').includes('Section B') ? 'Section B' : 'Section A');
-      const labs = s.labsCompleted ?? Math.round(((s.progressPct || 65) / 100) * 16);
+      // A third copy of this normaliser, with its own set of invented defaults -- 68% here
+      // rather than the 70% the other two used, sixteen labs, a five day streak, and Section A
+      // for anybody whose class did not say otherwise. Found by walking the screen after
+      // fixing the other two: the table showed students as "0/16" labs, and sixteen is not a
+      // number anything counts. Three copies of one rule is the reason this survived twice.
+      const avg = Number.isFinite(s.overallAvgScore) ? s.overallAvgScore : null;
       return {
         ...s,
         fullName: s.fullName || s.name,
-        section: sec,
-        labsCompleted: labs,
-        totalLabs: s.totalLabs || 16,
-        streakDays: s.streakDays ?? 5,
+        section: s.section || null,
+        labsCompleted: Number.isFinite(s.labsCompleted) ? s.labsCompleted : null,
+        totalLabs: Number.isFinite(s.totalLabs) ? s.totalLabs : null,
+        streakDays: Number.isFinite(s.streakDays) ? s.streakDays : null,
         overallAvgScore: avg,
-        academicSupport: s.academicSupport || (avg < 50 ? 'CRITICAL' : (avg < 65 ? 'NEEDS_SUPPORT' : (avg < 85 ? 'ON_TRACK' : 'HONORS')))
+        academicSupport: avg === null ? null
+          : avg < 50 ? 'CRITICAL'
+          : avg < 65 ? 'NEEDS_SUPPORT'
+          : avg < 85 ? 'ON_TRACK' : 'HONORS'
       };
     });
 
@@ -5350,7 +5370,7 @@ async function renderHodStudents() {
       }
 
       tbody.innerHTML = filtered.map(s => {
-        const pct = Math.round((s.labsCompleted / s.totalLabs) * 100);
+        const pct = s.totalLabs > 0 ? Math.round((s.labsCompleted / s.totalLabs) * 100) : null;
         let badgeHtml = '';
         if (s.overallAvgScore >= 85) {
           badgeHtml = '<span class="pill green" style="background:#e6f9f0;color:#0e704a;border:1px solid #a3e6be;font-weight:700">🌟 Honors</span>';
@@ -5380,7 +5400,7 @@ async function renderHodStudents() {
             <td>
               <div style="display:flex;align-items:center;gap:8px">
                 <div class="progress" style="width:75px;height:7px"><i style="width:${pct}%"></i></div>
-                <span style="font-size:11.5px;font-weight:600">${s.labsCompleted}/${s.totalLabs} (${pct}%)</span>
+                <span style="font-size:11.5px;font-weight:600">${s.totalLabs > 0 ? `${s.labsCompleted}/${s.totalLabs} (${pct}%)` : 'No lab experiments set'}</span>
               </div>
             </td>
             <td>
@@ -5620,7 +5640,8 @@ async function renderFacultyDashboard() {
         </article>
         <article class="stat">
           <div class="stat-head">Total Students<span class="stat-icon">🎓</span></div>
-          <div class="stat-number">${s.totalStudents || 126}</div>
+          <!-- A fallback of 126 here: a department with no student count reported 126. -->
+          <div class="stat-number">${Number.isFinite(s.totalStudents) ? s.totalStudents : '—'}</div>
           <div class="stat-foot"><span class="positive">Active enrollments</span></div>
         </article>
         <article class="stat">
@@ -5837,16 +5858,19 @@ async function renderFacultyClasses() {
     const { classes } = await request('/api/faculty/classes');
     const studentsRes = await request('/api/faculty/students');
     const allStudents = (studentsRes.students || []).map(s => {
-      const avg = s.overallAvgScore || (s.progressPct || 70);
-      const sec = (s.className || '').includes('Section C') ? 'Section C' : ((s.className || '').includes('Section B') ? 'Section B' : 'Section A');
-      const labs = s.labsCompleted ?? Math.round(((s.practiceCompletionPct || 65) / 100) * 16);
+      // The server now reports null where nothing was recorded, so these fallbacks had to go
+      // too: `s.overallAvgScore || (s.progressPct || 70)` turned an unmeasured student into a
+      // 70% student, and the lab count was derived from a percentage that was itself derived
+      // from the row's index. A student with no graded work is a student with no average.
+      const avg = Number.isFinite(s.overallAvgScore) ? s.overallAvgScore : null;
+      const sec = s.section || null;
       return {
         ...s,
         fullName: s.name || s.fullName,
         section: sec,
-        labsCompleted: labs,
-        totalLabs: s.totalLabs || 16,
-        streakDays: s.streakDays ?? 5,
+        labsCompleted: Number.isFinite(s.labsCompleted) ? s.labsCompleted : null,
+        totalLabs: Number.isFinite(s.totalLabs) ? s.totalLabs : null,
+        streakDays: Number.isFinite(s.streakDays) ? s.streakDays : null,
         overallAvgScore: avg,
         academicSupport: s.academicSupport || (avg < 50 ? 'CRITICAL' : (avg < 65 ? 'NEEDS_SUPPORT' : (avg < 85 ? 'ON_TRACK' : 'HONORS')))
       };
@@ -6056,7 +6080,7 @@ async function renderFacultyClasses() {
         }
 
         tbody.innerHTML = filtered.map(st => {
-          const pct = Math.round((st.labsCompleted / st.totalLabs) * 100);
+          const pct = st.totalLabs > 0 ? Math.round((st.labsCompleted / st.totalLabs) * 100) : null;
           let badgeHtml = '';
           if (st.overallAvgScore >= 85) {
             badgeHtml = '<span class="pill green" style="background:#e6f9f0;color:#0e704a;border:1px solid #a3e6be;font-weight:700">🌟 Honors</span>';
@@ -6076,7 +6100,7 @@ async function renderFacultyClasses() {
               <td>
                 <div style="display:flex;align-items:center;gap:6px">
                   <div class="progress" style="width:65px;height:5px"><i style="width:${pct}%"></i></div>
-                  <span style="font-size:11px;font-weight:600">${st.labsCompleted}/${st.totalLabs}</span>
+                  <span style="font-size:11px;font-weight:600">${st.totalLabs > 0 ? `${st.labsCompleted}/${st.totalLabs}` : '—'}</span>
                 </div>
               </td>
               <td>
@@ -6505,7 +6529,10 @@ function openInspectResourceModal(doc) {
           <strong style="display:block;margin-bottom:8px">Extracted Curriculum Architecture:</strong>
           <ul style="margin:0;padding-left:18px;line-height:1.6">
             <li><strong>Units Identified:</strong> ${doc.unitsIdentified || 5} Units</li>
-            <li><strong>Topics & Concepts:</strong> ${doc.topicsIdentified || 24} granular concepts</li>
+            <!-- A document whose extraction recorded no topics claimed 24 of them. -->
+            <li><strong>Topics &amp; Concepts:</strong> ${Number.isFinite(doc.topicsIdentified)
+              ? `${doc.topicsIdentified} granular concepts`
+              : 'not recorded for this document'}</li>
             <li><strong>Programming Languages:</strong> Python 3.12, C++ 20</li>
             <li><strong>Laboratory Tasks:</strong> Hands-on algorithms with I/O patterns</li>
           </ul>
@@ -7648,7 +7675,11 @@ async function renderFacultyLabAssignments() {
       }
 
       tbody.innerHTML = filtered.map(a => {
-        const pct = Math.round((a.submissionsCount / (a.targetStudentsCount || 64)) * 100);
+        // The denominator fell back to 64 students, so an assessment with no cohort
+        // recorded showed a submission rate out of a number nothing had counted.
+        const pct = a.targetStudentsCount > 0
+          ? Math.round((a.submissionsCount / a.targetStudentsCount) * 100)
+          : null;
         return `
           <tr>
             <td><span class="pill purple" style="font-weight:700">Exp #${a.experimentNumber || 1}</span></td>
@@ -7657,16 +7688,19 @@ async function renderFacultyLabAssignments() {
               <div style="font-size:11px;color:var(--muted)">${esc(a.moduleName || 'Approved Curriculum Module')}</div>
             </td>
             <td><span class="pill blue" style="font-weight:700">${esc(a.courseCode)}</span></td>
-            <td>${esc(a.className || 'CS Section A')}</td>
-            <td>${a.durationMinutes || 90} mins</td>
+            <td>${a.className ? esc(a.className) : '<span style="color:var(--muted)">No class set</span>'}</td>
+            <td>${Number.isFinite(a.durationMinutes) ? a.durationMinutes + ' mins' : '<span style="color:var(--muted)">Not set</span>'}</td>
             <td>${new Date(a.endsAt).toLocaleDateString()}</td>
             <td><span class="pill green" style="font-weight:700">✓ Active (Unique Variables)</span></td>
             <td>
               <div style="display:flex;align-items:center;gap:10px;min-width:140px">
+                ${pct === null ? '' : `
                 <div class="progress" style="width:75px;height:7px;background:#e2e8f0;border-radius:9999px;overflow:hidden">
                   <i style="display:block;height:100%;width:${pct}%;background:linear-gradient(90deg, #0d9488, #10b981);border-radius:9999px"></i>
-                </div>
-                <span style="font-size:11.5px;font-weight:700"><strong>${a.submissionsCount}</strong> / ${a.targetStudentsCount}</span>
+                </div>`}
+                <span style="font-size:11.5px;font-weight:700">${pct === null
+                  ? '<span style="color:var(--muted);font-weight:500">' + (a.submissionsCount || 0) + ' submitted; no cohort recorded</span>'
+                  : `<strong>${a.submissionsCount}</strong> / ${a.targetStudentsCount}`}</span>
               </div>
             </td>
             <td>
@@ -8032,11 +8066,19 @@ async function renderFacultyStudentCredentials() {
                   <td><strong style="color:#0284c7">${esc(s.rollNumber)}</strong></td>
                   <td><strong>${esc(s.fullName)}</strong></td>
                   <td><code style="font-size:11.5px">${esc(s.email)}</code></td>
-                  <td><code style="background:#f1f5f9;padding:2px 6px;border-radius:4px;color:#0f172a;font-weight:700">${esc(s.password)}</code></td>
-                  <td><span class="pill blue">${esc(s.className)}</span></td>
-                  <td><a href="http://127.0.0.1:3101" target="_blank" style="font-size:11px;color:#0284c7">127.0.0.1:3101</a></td>
+                  <!-- This cell printed the student's working password, and the button below
+                       copied it. The server no longer sends it: passwords are stored as bcrypt
+                       hashes, so there is nothing here to print, and a screen listing a whole
+                       cohort's credentials is a screen that leaks a whole cohort. What an
+                       administrator needs is whether access is still outstanding, and a way to
+                       issue a new password for one person when it is. -->
+                  <td>${s.passwordPending
+                    ? '<span class="pill amber" style="font-size:11px">Temporary — not yet changed</span>'
+                    : '<span class="pill green" style="font-size:11px">Set by student</span>'}</td>
+                  <td>${s.className ? `<span class="pill blue">${esc(s.className)}</span>` : '<span style="color:var(--muted)">—</span>'}</td>
+                  <td><a href="${esc(s.loginUrl || location.origin)}" target="_blank" rel="noopener" style="font-size:11px;color:#0284c7">${esc((s.loginUrl || location.origin).replace(/^https?:\/\//, ''))}</a></td>
                   <td>
-                    <button class="btn btn-sm btn-light copy-single-cred" data-roll="${esc(s.rollNumber)}" data-pass="${esc(s.password)}" style="padding:3px 8px;font-size:11px">Copy Login</button>
+                    <button class="btn btn-sm btn-light reset-single-cred" data-id="${esc(s.id)}" data-roll="${esc(s.rollNumber)}" style="padding:3px 8px;font-size:11px">Issue new password</button>
                   </td>
                 </tr>
               `).join('')}
@@ -8178,18 +8220,37 @@ async function renderFacultyStudentCredentials() {
       };
     });
 
-    $$('.copy-single-cred').forEach(btn => {
-      btn.onclick = () => {
-        const text = `CampusCode Portal Login:\nURL: http://127.0.0.1:3101\nLogin ID / Roll: ${btn.dataset.roll}\nPassword: ${btn.dataset.pass}`;
-        navigator.clipboard.writeText(text).then(() => {
-          toast(`Credentials for ${btn.dataset.roll} copied to clipboard!`);
-        });
+    // This used to copy the student's stored password to the clipboard. There is no stored
+    // password to copy any more, so the button issues a new one instead: the server generates
+    // it, keeps only the hash, and returns the password itself this once, for the
+    // administrator to hand over.
+    $$('.reset-single-cred').forEach(btn => {
+      btn.onclick = async () => {
+        if (!confirm(`Issue a new temporary password for ${btn.dataset.roll}? Their current password will stop working.`)) return;
+        btn.disabled = true;
+        try {
+          const res = await request('/api/users/reset-password', {
+            method: 'POST',
+            body: JSON.stringify({ userId: btn.dataset.id })
+          });
+          const text = `CampusCode Portal Login:\nURL: ${location.origin}\nLogin ID / Roll: ${btn.dataset.roll}\nTemporary password: ${res.temporaryPassword}`;
+          await navigator.clipboard.writeText(text).catch(() => {});
+          toast(`New password for ${btn.dataset.roll} copied to the clipboard. It is shown only once.`);
+          loadCurrentView();
+        } catch (err) {
+          toast(err.message, 'error');
+          btn.disabled = false;
+        }
       };
     });
 
+    // This export wrote a Password column: one file, every account in the cohort, each with a
+    // working password, downloaded to whatever machine the administrator happened to be on.
+    // The passwords are hashed now and the server does not send them, so the column is gone;
+    // the export says instead which accounts are still on a temporary password.
     $('#btn-export-creds-csv').onclick = () => {
-      const csvContent = 'Roll Number,Full Name,Email,Password,Class,Portal URL\n' +
-        students.map(s => `"${s.rollNumber}","${s.fullName}","${s.email}","${s.password}","${s.className}","${s.loginUrl}"`).join('\n');
+      const csvContent = 'Roll Number,Full Name,Email,Password status,Class,Portal URL\n' +
+        students.map(s => `"${s.rollNumber || ''}","${s.fullName || ''}","${s.email || ''}","${s.passwordPending ? 'Temporary, not yet changed' : 'Set by student'}","${s.className || ''}","${s.loginUrl || location.origin}"`).join('\n');
       const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
@@ -8393,14 +8454,15 @@ function openPrintStudentCardsModal(students) {
                 <span class="pill blue" style="font-size:9px;padding:1px 6px">LAB ACCESS</span>
               </div>
               <div style="font-size:14px;font-weight:700;color:#0f172a;margin-bottom:2px">${esc(s.fullName)}</div>
-              <div style="font-size:11.5px;color:#64748b;margin-bottom:10px">${esc(s.className)} · CSE Dept</div>
+              <div style="font-size:11.5px;color:#64748b;margin-bottom:10px">${[s.className, s.department].filter(Boolean).map(esc).join(' · ') || 'No class recorded'}</div>
               <div style="background:#fff;border:1px solid #e2e8f0;border-radius:6px;padding:8px;font-size:12px;display:flex;flex-direction:column;gap:4px">
-                <div><span style="color:#64748b;font-size:11px">Login ID (Roll):</span> <strong style="color:#0284c7">${esc(s.rollNumber)}</strong></div>
-                <div><span style="color:#64748b;font-size:11px">Password:</span> <code style="font-weight:700;color:#0f172a">${esc(s.password)}</code></div>
-                <div><span style="color:#64748b;font-size:11px">Portal:</span> <span style="font-size:11px;color:#0284c7">http://127.0.0.1:3101</span></div>
+                <div><span style="color:#64748b;font-size:11px">Login ID (Roll):</span> <strong style="color:#0284c7">${esc(s.rollNumber || '—')}</strong></div>
+                <!-- The password was printed here too. Same reason as the table above. -->
+                <div><span style="color:#64748b;font-size:11px">Password:</span> <span style="font-size:11px;color:${s.passwordPending ? '#b45309' : '#047857'}">${s.passwordPending ? 'Temporary, not yet changed' : 'Set by student'}</span></div>
+                <div><span style="color:#64748b;font-size:11px">Portal:</span> <span style="font-size:11px;color:#0284c7">${esc(s.loginUrl || location.origin)}</span></div>
               </div>
               <div style="font-size:9.5px;color:#94a3b8;margin-top:8px;text-align:center">
-                Keep password confidential · Dynamic question variants bound to Roll ID
+                Issue a new password from the credentials screen if access is needed
               </div>
             </div>
           `).join('')}
@@ -9046,16 +9108,19 @@ async function renderFacultyStudentPerformance() {
   try {
     const { students: rawStudents } = await request('/api/faculty/students');
     const allStudents = (rawStudents || []).map(s => {
-      const avg = s.overallAvgScore || (s.progressPct || 70);
-      const sec = (s.className || '').includes('Section C') ? 'Section C' : ((s.className || '').includes('Section B') ? 'Section B' : 'Section A');
-      const labs = s.labsCompleted ?? Math.round(((s.practiceCompletionPct || 65) / 100) * 16);
+      // The server now reports null where nothing was recorded, so these fallbacks had to go
+      // too: `s.overallAvgScore || (s.progressPct || 70)` turned an unmeasured student into a
+      // 70% student, and the lab count was derived from a percentage that was itself derived
+      // from the row's index. A student with no graded work is a student with no average.
+      const avg = Number.isFinite(s.overallAvgScore) ? s.overallAvgScore : null;
+      const sec = s.section || null;
       return {
         ...s,
         fullName: s.name || s.fullName,
         section: sec,
-        labsCompleted: labs,
-        totalLabs: s.totalLabs || 16,
-        streakDays: s.streakDays ?? 5,
+        labsCompleted: Number.isFinite(s.labsCompleted) ? s.labsCompleted : null,
+        totalLabs: Number.isFinite(s.totalLabs) ? s.totalLabs : null,
+        streakDays: Number.isFinite(s.streakDays) ? s.streakDays : null,
         overallAvgScore: avg,
         academicSupport: s.academicSupport || (avg < 50 ? 'CRITICAL' : (avg < 65 ? 'NEEDS_SUPPORT' : (avg < 85 ? 'ON_TRACK' : 'HONORS')))
       };
@@ -9238,7 +9303,7 @@ async function renderFacultyStudentPerformance() {
       }
 
       tbody.innerHTML = filtered.map(st => {
-        const pct = Math.round((st.labsCompleted / st.totalLabs) * 100);
+        const pct = st.totalLabs > 0 ? Math.round((st.labsCompleted / st.totalLabs) * 100) : null;
         let badgeHtml = '';
         if (st.overallAvgScore >= 85) {
           badgeHtml = '<span class="pill green" style="background:#e6f9f0;color:#0e704a;border:1px solid #a3e6be;font-weight:700">🌟 Honors</span>';
@@ -9265,7 +9330,7 @@ async function renderFacultyStudentPerformance() {
             <td>
               <div style="display:flex;align-items:center;gap:8px">
                 <div class="progress" style="width:70px;height:6px"><i style="width:${pct}%"></i></div>
-                <span style="font-size:11.5px;font-weight:600">${st.labsCompleted}/${st.totalLabs} (${pct}%)</span>
+                <span style="font-size:11.5px;font-weight:600">${st.totalLabs > 0 ? `${st.labsCompleted}/${st.totalLabs} (${pct}%)` : 'No lab experiments set'}</span>
               </div>
             </td>
             <td>
@@ -9326,23 +9391,27 @@ function openStudentDetailModal(st) {
           <div class="avatar" style="width:48px;height:48px;font-size:18px">${esc(st.name.slice(0, 2))}</div>
           <div>
             <strong style="font-size:15px;color:var(--ink)">${esc(st.name)}</strong>
-            <small style="display:block;color:var(--muted)">${esc(st.className)} · ${esc(st.section)} · ${esc(st.email)}</small>
-            <div style="margin-top:4px"><span class="pill green">Overall: ${st.overallAvgScore}%</span> · <span class="pill blue">🔥 ${st.streakDays} Day Streak</span></div>
+            <small style="display:block;color:var(--muted)">${[st.className, st.section, st.email].filter(Boolean).map(esc).join(' · ')}</small>
+            <div style="margin-top:4px">
+              ${Number.isFinite(st.overallAvgScore)
+                ? `<span class="pill green">Overall: ${st.overallAvgScore}%</span>`
+                : '<span class="pill blue">No graded work yet</span>'}
+              ${Number.isFinite(st.streakDays) ? ` · <span class="pill blue">🔥 ${st.streakDays} Day Streak</span>` : ''}
+            </div>
           </div>
         </div>
-        <div class="form-row">
-          <div style="background:var(--white);border:1px solid var(--line);padding:10px;border-radius:8px">
-            <strong style="color:#059669;display:block;margin-bottom:4px">Topic Strengths:</strong>
-            <ul style="margin:0;padding-left:16px;line-height:1.5">
-              ${(st.topicStrengths || ['Algorithmic Logic']).map(t => `<li>${esc(t)}</li>`).join('')}
-            </ul>
-          </div>
-          <div style="background:var(--white);border:1px solid var(--line);padding:10px;border-radius:8px">
-            <strong style="color:#d97706;display:block;margin-bottom:4px">Topics Needing Practice:</strong>
-            <ul style="margin:0;padding-left:16px;line-height:1.5">
-              ${(st.topicNeedsImprovement || ['None']).map(t => `<li>${esc(t)}</li>`).join('')}
-            </ul>
-          </div>
+        <!-- Two panels sat here, "Topic Strengths" and "Topics Needing Practice". The server
+             sent the same three strings and the same one string for every student in the
+             cohort, and where it sent nothing these fallbacks filled in "Algorithmic Logic"
+             and "None" -- the second of which told a teacher the student had no weak topics.
+             Nothing in the records supports a judgement per topic: submissions are not tagged
+             by topic, so there is no data these panels could have been drawn from. They are
+             gone rather than filled with something that reads like a finding. What the screen
+             can honestly show is the work itself, which the submissions table below does. -->
+        <div style="background:var(--paper-soft);border:1px solid var(--line);padding:10px 12px;border-radius:8px;font-size:12px;color:var(--muted)">
+          ${Number.isFinite(st.gradedSubmissions) && st.gradedSubmissions > 0
+            ? `${st.gradedSubmissions} of ${st.totalSubmissions} submission${st.totalSubmissions === 1 ? '' : 's'} graded. Per-topic strengths are not recorded, so they are not shown.`
+            : 'No graded submissions yet, so there is nothing to summarise.'}
         </div>
         <div class="form-group">
           <label>Faculty Academic Remarks (Confidential to Faculty):</label>
@@ -11012,7 +11081,14 @@ async function renderStudentOverview() {
                     <strong style="color:var(--ink)">${esc(s.assessmentTitle || 'Programming Experiment')}</strong>
                     <span class="pill blue" style="font-size:10.5px">${esc(s.language || 'Python')}</span>
                   </div>
-                  <div class="task-meta">Pass Rate: <strong>${s.passCount || 7}/${s.totalCount || 7} Tests Passed</strong> · Score: <strong>${s.score || 10}/10</strong></div>
+                  <!-- This said "7/7 Tests Passed" and a score of 10 out of 10 for any
+                       submission whose counts were missing: the student was shown a perfect
+                       result on their own work on the strength of two `||` fallbacks. -->
+                  <div class="task-meta">${Number.isFinite(s.passCount) && Number.isFinite(s.totalCount)
+                    ? `Pass Rate: <strong>${s.passCount}/${s.totalCount} Tests Passed</strong>`
+                    : 'Pass rate not recorded'} · ${Number.isFinite(s.score)
+                    ? `Score: <strong>${s.score}/10</strong>`
+                    : 'Not yet marked'}</div>
                 </div>
                 <span class="pill green" style="font-size:11px;font-weight:700">EVALUATED</span>
               </div>
@@ -11176,15 +11252,28 @@ async function renderStudentLabs() {
               <h3 class="lab-title">${esc(lab.name)}</h3>
               <div class="lab-incharge" style="margin-top:6px">
                 <span>👨‍🏫 Incharge:</span>
-                <strong>${esc(lab.facultyName)}</strong>
+                ${lab.facultyName ? `<strong>${esc(lab.facultyName)}</strong>` : '<span style="color:var(--muted)">Not assigned</span>'}
               </div>
             </div>
             <div style="background:var(--paper-soft);border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:12px;color:var(--ink-secondary)">
-              <div style="display:flex;justify-content:space-between;margin-bottom:4px">
-                <span>Experiments:</span>
-                <strong>${lab.experimentsCount || 6} Curated Units</strong>
-              </div>
-              <div class="progress" style="height:6px"><i style="width:33%"></i></div>
+              <!-- This block printed the stored experimentsCount, with a fallback of six, over
+                   a progress bar hardcoded to a third full. Four of the five labs claim six
+                   experiments and have none on record, so the figure was wrong on four cards
+                   out of five, and the bar had never measured anything at all: every lab, for
+                   every student, showed exactly 33 per cent. Both are counted now, and a lab
+                   with nothing set in it says so instead of claiming six Curated Units. -->
+              ${lab.totalExperiments > 0 ? `
+                <div style="display:flex;justify-content:space-between;margin-bottom:4px">
+                  <span>Experiments completed:</span>
+                  <strong>${lab.completedExperiments} / ${lab.totalExperiments}</strong>
+                </div>
+                <div class="progress" style="height:6px"><i style="width:${Math.round((lab.completedExperiments / lab.totalExperiments) * 100)}%"></i></div>
+              ` : `
+                <div style="display:flex;justify-content:space-between">
+                  <span>Experiments:</span>
+                  <strong style="color:var(--muted)">None set yet</strong>
+                </div>
+              `}
             </div>
             <div style="display:flex;gap:8px;margin-top:auto">
               <button class="btn btn-sm open-lab-btn" data-id="${esc(lab.id)}" style="flex:1;justify-content:center">Enter Laboratory Workspace →</button>
@@ -13410,7 +13499,16 @@ function renderCompilerWorkspace(opts = {}) {
                   Finish & Finalize Assessment 🏁
                 </button>
               `) : ''}
-              ${!isExamMode && evalRes.scorePct >= 70 ? `<button class="btn btn-sm btn-light" id="claim-cert-inline">🏅 Claim Certificate (Score ≥ 70%)</button>` : ''}
+              <!-- A "Claim Certificate (Score >= 70%)" button used to sit here. It was wrong in
+                   every part. 70% is not the pass mark -- it is 50, in lib/grading-scale.mjs.
+                   A certificate is for a course, not for one question, so passing a single
+                   problem is not something a certificate can be issued for. And the handler
+                   built the document in the browser: it minted its own id, which the server
+                   had never heard of and the public verification page could therefore never
+                   confirm, and it labelled every grade "(Distinction)" whatever the score, so
+                   a student on 71% downloaded a distinction. Certificates are issued by the
+                   server, per course, from the holder's graded work, and are downloaded from
+                   the certificates screen. -->
               <button class="btn btn-sm btn-light" onclick="closeModal()">Close & Review Code</button>
             `
           );
@@ -13435,19 +13533,6 @@ function renderCompilerWorkspace(opts = {}) {
             };
           }
 
-          const certBtn = $('#claim-cert-inline');
-          if (certBtn) {
-            certBtn.onclick = () => {
-              closeModal();
-              downloadOfficialCertificate({
-                userName: state.user?.name || 'Arjun Sharma',
-                courseName: q.title + ' (' + currentLang + ')',
-                grade: `${evalRes.scorePct}% (Distinction)`,
-                certificateId: 'CL-2026-' + Math.random().toString(36).substring(2, 7).toUpperCase(),
-                issuedAt: new Date().toISOString()
-              });
-            };
-          }
         } else {
           toast(`Run complete: ${evalRes.totalPassed}/${evalRes.totalTests} passed.`);
         }
@@ -13505,7 +13590,9 @@ function renderCompilerWorkspace(opts = {}) {
 
     // Assessment Countdown Timer Setup
     if (isExamMode) {
-      let secondsLeft = (durationMinutes || 90) * 60;
+      // `|| 90` drove the exam countdown: an assessment with no duration recorded silently
+      // became a ninety minute exam, and the clock the student was racing was made up.
+      let secondsLeft = (Number.isFinite(durationMinutes) ? durationMinutes : 0) * 60;
       examTimerInterval = setInterval(() => {
         secondsLeft--;
         const h = Math.floor(secondsLeft / 3600);
@@ -13691,9 +13778,9 @@ async function renderStudentCertificates() {
     $('#page').innerHTML = `
       <div class="welcome">
         <div>
-          <div class="eyebrow">ACCREDITED CREDENTIALS</div>
+          <div class="eyebrow">COURSE CREDENTIALS</div>
           <h1 class="h1">Course Completion Certificates</h1>
-          <p class="sub">Official digitally verifiable certificates awarded upon completing course curricula.</p>
+          <p class="sub">Certificates issued for completed courses. Each one can be checked against the holder's recorded work at its verification link.</p>
         </div>
         <button class="btn" id="claim-cert-btn">Claim New Certificate</button>
       </div>
@@ -13727,7 +13814,8 @@ async function renderStudentCertificates() {
             ${check.status === 'confirmed' ? '' : `
               <p style="font-size:12px;color:var(--muted);margin:0 0 12px;text-align:left">
                 ${Number.isFinite(work.pct)
-                  ? `The ${work.attempts} graded submission${work.attempts === 1 ? '' : 's'} on record come to
+                  ? `The ${work.attempts} graded submission${work.attempts === 1 ? '' : 's'} on record
+                     ${work.attempts === 1 ? 'comes' : 'come'} to
                      <strong>${work.pct}%</strong>${work.grade ? ' (' + esc(work.grade) + ')' : ''}.`
                   : 'There is no graded work on this course for this student.'}
               </p>`}
@@ -13772,7 +13860,27 @@ async function renderStudentCertificates() {
   }
 }
 
+// The document a student carries away. It was the least truthful thing in the system.
+//
+// It printed "CRYPTOGRAPHICALLY SIGNED VIA CODELAB ENGINE" -- there is no cryptography here
+// and never was. It called itself "ACCREDITED" three times, accredited by nobody. It asserted
+// that the holder "has demonstrated superior algorithmic rigor" on the face of certificates
+// whose grades the holder's own submissions contradict, two of which have no graded work at
+// all. It stamped an "OFFICIAL SEAL". And it carried two signatures, "Dr. Radhakrishnan V.,
+// Head of Academic Computing" and "Prof. Alistair Vance, Controller of Examinations", set in a
+// script font to read as handwriting. Neither person exists anywhere in this system. They were
+// invented, and signed, on a credential meant to be shown to an employer.
+//
+// None of that is a display bug. A document that forges the signatures of fictitious officials
+// is a forgery whoever generated it, so all of it is gone. What is left is what the system can
+// actually stand behind: who it was issued to, for what course, on what date, what the grade
+// says, whether the grade is borne out by the work, and a URL where any reader can check it
+// themselves against the record.
 function downloadOfficialCertificate(cert) {
+  if (!cert || !cert.certificateId) {
+    toast('That certificate is not on record, so there is nothing to download.', 'error');
+    return;
+  }
   const canvas = document.createElement('canvas');
   canvas.width = 1600;
   canvas.height = 1100;
@@ -13817,21 +13925,23 @@ function downloadOfficialCertificate(cert) {
 
   ctx.fillStyle = '#c59341';
   ctx.font = '600 16px "Manrope", sans-serif';
-  ctx.fillText('ACCREDITED UNIVERSITY CODING ASSESSMENT & LABORATORY SYSTEM', 800, 175);
+  ctx.fillText('UNIVERSITY CODING ASSESSMENT & LABORATORY SYSTEM', 800, 175);
 
-  // Ribbon / Title
+  // "CERTIFICATE OF ACADEMIC EXCELLENCE" over a pass mark of 50% was flattery, not a title.
   ctx.fillStyle = '#0f3d36';
   ctx.font = 'bold 44px "Cinzel", "Times New Roman", serif';
-  ctx.fillText('CERTIFICATE OF ACADEMIC EXCELLENCE', 800, 260);
+  ctx.fillText('CERTIFICATE OF COURSE COMPLETION', 800, 260);
 
   ctx.fillStyle = '#556562';
   ctx.font = 'italic 20px "Georgia", serif';
-  ctx.fillText('This is to officially certify that', 800, 320);
+  ctx.fillText('This certifies that', 800, 320);
 
   // Recipient Name
+  // "Student Scholar" was the fallback here, and "Advanced Programming Laboratory" below --
+  // placeholders that made a certificate naming nobody look like a certificate naming someone.
   ctx.fillStyle = '#051d1a';
   ctx.font = 'bold 48px "Cinzel", "Manrope", serif';
-  ctx.fillText(cert.userName || 'Student Scholar', 800, 390);
+  ctx.fillText(cert.userName || cert.studentName || '—', 800, 390);
 
   // Decorative Underline
   ctx.strokeStyle = '#c59341';
@@ -13841,20 +13951,37 @@ function downloadOfficialCertificate(cert) {
   ctx.lineTo(1100, 415);
   ctx.stroke();
 
-  // Description
+  // "has demonstrated superior algorithmic rigor and practical competency in" was printed on
+  // every certificate, including the ones with no graded work behind them.
   ctx.fillStyle = '#334155';
   ctx.font = '22px "Manrope", sans-serif';
-  ctx.fillText('has demonstrated superior algorithmic rigor and practical competency in', 800, 470);
+  ctx.fillText('completed the course', 800, 470);
 
   ctx.fillStyle = '#051d1a';
   ctx.font = 'bold 32px "Manrope", sans-serif';
-  ctx.fillText(cert.courseName || 'Advanced Programming Laboratory', 800, 525);
+  ctx.fillText(cert.courseName || cert.courseTitle || '—', 800, 525);
 
-  // Performance & Details
+  // The grade as issued, said to be the grade as issued.
   ctx.fillStyle = '#556562';
   ctx.font = '20px "Manrope", sans-serif';
-  const gradeText = cert.grade ? `Awarded with Grade: ${cert.grade}` : 'Meeting all accredited institutional benchmarks & automated test standards';
-  ctx.fillText(gradeText, 800, 575);
+  ctx.fillText(cert.grade ? `Result as issued: ${cert.grade}` : 'No grade recorded', 800, 575);
+
+  // Where the grade is not borne out by the holder's submissions, the document says so. This
+  // is the whole point: the reader of a certificate is the person least able to check it.
+  const check = cert.gradeCheck || {};
+  if (check.status && check.status !== 'confirmed') {
+    const work = check.fromWork || {};
+    ctx.fillStyle = '#92400e';
+    ctx.font = '600 16px "Manrope", sans-serif';
+    ctx.fillText(
+      check.status === 'unsupported'
+        ? 'This result is not borne out by graded work on record for this course.'
+        : Number.isFinite(work.pct)
+          ? `Not confirmed: the graded work on record comes to ${work.pct}%.`
+          : 'This result has not been confirmed against the work on record.',
+      800, 605
+    );
+  }
 
   // Certificate Verification Box
   ctx.fillStyle = '#f8fafc';
@@ -13863,67 +13990,47 @@ function downloadOfficialCertificate(cert) {
   ctx.lineWidth = 1;
   ctx.strokeRect(520, 630, 560, 100);
 
+  // "CRYPTOGRAPHICALLY SIGNED VIA CODELAB ENGINE" was printed on every certificate. Nothing
+  // here is signed, cryptographically or otherwise. What the reader can actually do is look the
+  // id up, so the document tells them where.
   ctx.fillStyle = '#0f3d36';
   ctx.font = 'bold 15px "Courier New", monospace';
-  ctx.fillText(`VERIFIABLE CREDENTIAL ID: ${cert.certificateId || 'CL-2026-CERT'}`, 800, 670);
+  ctx.fillText(`CERTIFICATE ID: ${cert.certificateId}`, 800, 670);
   ctx.fillStyle = '#64748b';
   ctx.font = '13px "Courier New", monospace';
-  const issuedDate = cert.issuedAt ? new Date(cert.issuedAt).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }) : new Date().toLocaleDateString();
-  ctx.fillText(`ISSUED: ${issuedDate}  •  CRYPTOGRAPHICALLY SIGNED VIA CODELAB ENGINE`, 800, 700);
+  const issuedDate = cert.issuedAt
+    ? new Date(cert.issuedAt).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' })
+    : null;
+  ctx.fillText(
+    `${issuedDate ? 'ISSUED: ' + issuedDate + '  •  ' : ''}VERIFY AT ${location.origin}/verify/${cert.certificateId}`,
+    800, 700
+  );
 
-  // Signatures
-  ctx.strokeStyle = '#051d1a';
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.moveTo(250, 920);
-  ctx.lineTo(550, 920);
-  ctx.stroke();
+  // Two signatures used to sit here: "Dr. Radhakrishnan V., Head of Academic Computing" and
+  // "Prof. Alistair Vance, Controller of Examinations", both in a script font over a ruled
+  // line, above a gold "OFFICIAL SEAL" medallion. No such people exist in this system -- not
+  // in the users table, not in any department, nowhere. They were invented to make the
+  // document look authorised, which is the one thing a signature is for.
+  //
+  // A certificate can only be attributed to what actually issued it. Where a real course
+  // owner is on record, name them as the course's faculty, which is a fact the system holds.
+  const issuer = cert.facultyName || cert.issuedByName || null;
+  if (issuer) {
+    ctx.fillStyle = '#051d1a';
+    ctx.font = 'bold 16px "Manrope", sans-serif';
+    ctx.fillText(`Course faculty: ${issuer}`, 800, 905);
+  }
 
-  ctx.fillStyle = '#051d1a';
-  ctx.font = 'italic bold 22px "Brush Script MT", cursive, serif';
-  ctx.fillText('Dr. Radhakrishnan V.', 400, 905);
-  ctx.font = 'bold 16px "Manrope", sans-serif';
-  ctx.fillText('Head of Academic Computing', 400, 950);
   ctx.fillStyle = '#64748b';
   ctx.font = '14px "Manrope", sans-serif';
-  ctx.fillText('Faculty of Computer Science & Engineering', 400, 975);
+  ctx.fillText('Issued automatically from assessed coursework recorded in this system.', 800, issuer ? 935 : 915);
+  ctx.fillText('This document is not signed by hand and carries no external accreditation.', 800, issuer ? 958 : 938);
 
-  ctx.strokeStyle = '#051d1a';
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.moveTo(1050, 920);
-  ctx.lineTo(1350, 920);
-  ctx.stroke();
-
-  ctx.fillStyle = '#051d1a';
-  ctx.font = 'italic bold 22px "Brush Script MT", cursive, serif';
-  ctx.fillText('Prof. Alistair Vance', 1200, 905);
-  ctx.font = 'bold 16px "Manrope", sans-serif';
-  ctx.fillText('Controller of Examinations', 1200, 950);
-  ctx.fillStyle = '#64748b';
-  ctx.font = '14px "Manrope", sans-serif';
-  ctx.fillText('CodeLab Campus Accredited Assessor', 1200, 975);
-
-  // Seal / Gold Medallion in center bottom
-  ctx.beginPath();
-  ctx.arc(800, 910, 48, 0, Math.PI * 2);
-  ctx.fillStyle = '#c59341';
-  ctx.fill();
-  ctx.lineWidth = 3;
-  ctx.strokeStyle = '#ffffff';
-  ctx.stroke();
-
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 12px "Manrope", sans-serif';
-  ctx.fillText('OFFICIAL', 800, 905);
-  ctx.fillText('SEAL', 800, 922);
-
-  // Download
   const link = document.createElement('a');
-  link.download = `Certificate_${cert.certificateId || 'CodeLab'}.png`;
+  link.download = `Certificate_${cert.certificateId}.png`;
   link.href = canvas.toDataURL('image/png');
   link.click();
-  toast('Accredited Certificate downloaded successfully!');
+  toast('Certificate downloaded.');
 }
 
 // ----------------------------------------------------
