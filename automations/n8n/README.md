@@ -8,7 +8,7 @@ Seven importable workflows that connect n8n to the Campus Code API. Import each 
 | `02-health-monitor.json` | Every 5 minutes | Alerts on Telegram when `/api/health` fails or is not `ok` | `GET /api/health` |
 | `03-weekly-platform-report.json` | Mondays 8 AM | Emails the platform CSV report as an attachment | `POST /api/auth/login`, `GET /api/reports/export/csv` |
 | `04-security-alert-digest.json` | Hourly | Sends the last hour's blocked logins, failed access and exam activity events to Telegram | `POST /api/auth/login`, `GET /api/audit-logs` |
-| `05-pending-questions-reminder.json` | Weekdays 9 AM | Emails faculty a count, by topic, of AI-drafted questions waiting for approval | `POST /api/auth/login`, `GET /api/questions` |
+| `05-pending-questions-reminder.json` | Weekdays 9 AM | Emails faculty a count, by topic, of questions waiting for approval | `POST /api/auth/login`, `GET /api/questions` |
 | `06-student-csv-import.json` | n8n form | Upload a CSV of students and import them into a university | `POST /api/auth/login`, `POST /api/users/import-csv` |
 | `07-at-risk-student-alerts.json` | Mondays 8 AM | E-mails each department the students who have gone quiet or are falling behind, with the figures behind each one | `POST /api/auth/login`, `GET /api/engagement/at-risk` |
 
@@ -67,6 +67,10 @@ All times use the Asia/Kolkata time zone (set in each workflow's settings).
   and delivers the list.
 - Not verified, because they need your own secrets: the Telegram sends (a bot token) and
   delivery to a real mailbox (the runs above used a local SMTP sink).
-- The pending-approvals reminder runs, but Campus Code has no approval status on a question
-  yet, so it always finds nothing. It will start reporting once questions carry one.
+- The pending-approvals reminder was first written up here as unable to fire, on the
+  grounds that Campus Code had no approval status on a question. That was wrong: a question
+  written by faculty is created PENDING and there is an approve route already. It found
+  nothing only because every seeded question is already APPROVED. Verified since by writing
+  one as faculty and running the workflow, which emailed `1 Campus Code question is waiting
+  for approval`, grouped by topic.
 - Reference templates from the n8n-workflows repo are in `../n8n-templates/` for patterns only.

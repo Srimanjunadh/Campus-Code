@@ -99,9 +99,9 @@
       "parameters": {
         "fromEmail": "={{ $env.ALERT_FROM_EMAIL }}",
         "toEmail": "={{ $env.ALERT_EMAIL }}",
-        "subject": "={{ $json.count }} Campus Code questions are waiting for approval",
+        "subject": "={{ $json.count }} Campus Code question{{ $json.count === 1 ? '' : 's' }} {{ $json.count === 1 ? 'is' : 'are' }} waiting for approval",
         "emailFormat": "text",
-        "text": "=These AI-drafted questions need a faculty review before students can see them:\n\n{{ $json.lines }}\n\nReview them under Faculty > Question bank: {{ $env.CAMPUS_BASE_URL }}",
+        "text": "=These questions need a review before students can see them:\n\n{{ $json.lines }}\n\nReview them under Faculty > Question bank: {{ $env.CAMPUS_BASE_URL }}",
         "options": {}
       },
       "credentials": {
