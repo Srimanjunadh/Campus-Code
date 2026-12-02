@@ -21,6 +21,7 @@ import { similarPairs, similarity, fingerprint, aiSignals } from './lib/similari
 import { createRunner, canonicalLanguage, LANGUAGES } from './lib/runner.mjs';
 import { stateOf, isOpen, clockOf, standings, standingsVersion, myProgress, validateContest, visibleContests } from './lib/contests.mjs';
 import { practicePath, topicStanding, nextSteps } from './lib/practice.mjs';
+import { TRACKS, findTrack, readiness, allTracks, mockPaper, DISCLAIMER as DISCLAIMER_TEXT } from './lib/placement.mjs';
 import QRCode from 'qrcode';
 
 const { Pool } = pg;
@@ -5561,6 +5562,57 @@ const routes = {
       student: { id: target.id, name: target.fullName || target.name, rollNumber: target.rollNumber },
       ...practicePath(dbStore, targetId, { count })
     });
+  },
+
+  // 15.45 Placement preparation
+  //
+  // Coverage of a named syllabus, and a mock paper to match. The figure is how much of the
+  // syllabus the student has actually solved; it is never a prediction about being hired,
+  // and every response carries the sentence that says so, so that no screen can show the
+  // number on its own.
+  'GET /api/placement/tracks': async (req, res, { query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const wanted = query?.get('userId');
+    const staff = ['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role);
+    if (wanted && wanted !== user.id && !staff) {
+      return json(res, 403, { error: 'You can only see your own preparation.' });
+    }
+    const targetId = (staff && wanted) || user.id;
+    if (!dbStore.users.some(u => u.id === targetId)) return json(res, 404, { error: 'No such student.' });
+
+    return json(res, 200, { tracks: allTracks(dbStore, targetId), meaning: DISCLAIMER_TEXT });
+  },
+
+  'GET /api/placement/tracks/:id': async (req, res, { params, query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!findTrack(params.id)) {
+      return json(res, 404, { error: 'No such track.', tracks: TRACKS.map(t => t.id) });
+    }
+
+    const wanted = query?.get('userId');
+    const staff = ['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role);
+    if (wanted && wanted !== user.id && !staff) {
+      return json(res, 403, { error: 'You can only see your own preparation.' });
+    }
+    const targetId = (staff && wanted) || user.id;
+    if (!dbStore.users.some(u => u.id === targetId)) return json(res, 404, { error: 'No such student.' });
+
+    return json(res, 200, readiness(dbStore, targetId, params.id));
+  },
+
+  'GET /api/placement/tracks/:id/mock': async (req, res, { params, query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!findTrack(params.id)) return json(res, 404, { error: 'No such track.' });
+
+    const count = Math.min(Math.max(Number(query?.get('count')) || 6, 1), 20);
+    // A seed given by a teacher is how a whole class sits the same paper.
+    const seed = query?.get('seed') || null;
+    const paper = mockPaper(dbStore, user.id, params.id, { count, seed });
+    return json(res, 200, { ...paper, meaning: DISCLAIMER_TEXT });
   },
 
   // 15.5 Coding contests

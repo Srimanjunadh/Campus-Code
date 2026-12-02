@@ -3,7 +3,7 @@
 // Run: node --test scripts/test-practice.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { topicStanding, nextSteps, practicePath, SOLID_SOLVES, REVISION_DAYS } from '../lib/practice.mjs';
+import { topicStanding, nextSteps, practicePath, normaliseLevel, LEVELS, SOLID_SOLVES, REVISION_DAYS } from '../lib/practice.mjs';
 
 const DAY = 86400000;
 const NOW = Date.parse('2026-12-02T09:00:00.000Z');
@@ -13,12 +13,12 @@ const daysAgo = n => new Date(NOW - n * DAY).toISOString();
 const QUESTIONS = [
   { id: 'a1', topic: 'Arrays', difficulty: 'EASY', title: 'First element', marks: 10 },
   { id: 'a2', topic: 'Arrays', difficulty: 'EASY', title: 'Sum an array', marks: 10 },
-  { id: 'a3', topic: 'Arrays', difficulty: 'MEDIUM', title: 'Rotate an array', marks: 15 },
+  { id: 'a3', topic: 'Arrays', difficulty: 'MODERATE', title: 'Rotate an array', marks: 15 },
   { id: 'a4', topic: 'Arrays', difficulty: 'HARD', title: 'Median of two', marks: 25 },
   { id: 's1', topic: 'Strings', difficulty: 'EASY', title: 'Reverse a string', marks: 10 },
-  { id: 's2', topic: 'Strings', difficulty: 'MEDIUM', title: 'Longest word', marks: 15 },
+  { id: 's2', topic: 'Strings', difficulty: 'MODERATE', title: 'Longest word', marks: 15 },
   { id: 't1', topic: 'Trees', difficulty: 'EASY', title: 'Count the leaves', marks: 10 },
-  { id: 't2', topic: 'Trees', difficulty: 'MEDIUM', title: 'Is it balanced', marks: 15 }
+  { id: 't2', topic: 'Trees', difficulty: 'MODERATE', title: 'Is it balanced', marks: 15 }
 ];
 
 const sub = (questionId, scorePct, days, status) => ({
@@ -51,7 +51,7 @@ test('a topic tried and not solved is "started", not "shaky"', () => {
 test('one solve is shaky; several is solid', () => {
   const one = topicStanding(store([sub('a1', 100, 2)]), 'u1', { now: NOW });
   assert.equal(topic(one, 'Arrays').state, 'shaky');
-  assert.equal(topic(one, 'Arrays').readyFor, 'MEDIUM', 'but it did earn the next level');
+  assert.equal(topic(one, 'Arrays').readyFor, 'MODERATE', 'but it did earn the next level');
 
   const several = topicStanding(store([sub('a1', 100, 2), sub('a2', 100, 1)]), 'u1', { now: NOW });
   assert.equal(topic(several, 'Arrays').state, 'solid');
@@ -90,7 +90,7 @@ test('the step up is one level, never two', () => {
   const arrays = steps.filter(s => s.topic === 'Arrays');
   assert.ok(arrays.length, 'there is something to do in Arrays');
   assert.ok(arrays.every(s => s.difficulty !== 'HARD'), 'the hard one has not been earned');
-  assert.ok(arrays.some(s => s.difficulty === 'MEDIUM'));
+  assert.ok(arrays.some(s => s.difficulty === 'MODERATE'));
 });
 
 test('an attempt that never landed comes before anything else', () => {
@@ -156,4 +156,27 @@ test('the weakest topics are listed first, so the page opens on what matters', (
     sub('t1', 100, 1)                        // Trees shaky
   ]), 'u1', { now: NOW });
   assert.deepEqual(path.topics.map(t => t.topic), ['Strings', 'Trees', 'Arrays']);
+});
+
+test('the three levels are the words the app itself puts on a question', () => {
+  assert.deepEqual(LEVELS, ['EASY', 'MODERATE', 'HARD'],
+    'the bank says MODERATE; calling it MEDIUM reads every moderate question as easy');
+
+  // And a question that says it another way still lands at the right level.
+  for (const [said, meant] of [['medium', 'MODERATE'], ['Intermediate', 'MODERATE'],
+                               ['ADVANCED', 'HARD'], ['beginner', 'EASY'], ['Hard', 'HARD']]) {
+    assert.equal(normaliseLevel(said), meant, said);
+  }
+  assert.equal(normaliseLevel(undefined), 'EASY', 'and anything unrecognised is the easy end');
+  assert.equal(normaliseLevel('fiendish'), 'EASY');
+});
+
+test('a moderate question is not offered to someone who has solved nothing', () => {
+  const bank = [
+    { id: 'm1', topic: 'Arrays', difficulty: 'MODERATE', title: 'Rotate by k' },
+    { id: 'e1', topic: 'Arrays', difficulty: 'EASY', title: 'First element' }
+  ];
+  const steps = nextSteps({ questions: bank, submissions: [] }, 'u1', { count: 5, now: NOW });
+  assert.deepEqual(steps.map(s => s.questionId), ['e1'],
+    'before this was fixed, MODERATE read as EASY and the harder one came first');
 });
