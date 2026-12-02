@@ -107,3 +107,55 @@ test('demo mode: faculty only see students from their own university', async () 
   assert.ok(own.data.students.length <= all.data.students.length);
   assert.ok(own.data.students.every(s => s.password !== 'CampusCode2026!'), 'no fabricated default passwords');
 });
+
+test('seeded accounts can be given a password of their own, and must change it once', async () => {
+  // Demo login is on only so the super administrator can sign in without a password here.
+  const base = await startServer(3198, DEMO);
+  const admin = await login(base, 'smn@gmail.com', '1122');
+  assert.equal(admin.status, 200);
+
+  const issued = await call(base, '/api/users/reset-passwords-bulk', { method: 'POST', body: {}, token: admin.data.token });
+  assert.equal(issued.status, 200);
+  assert.ok(issued.data.count > 0, 'seeded accounts have no password of their own, so some are issued');
+  const one = issued.data.issued.find(u => u.role === 'STUDENT');
+  assert.ok(one, 'at least one student is covered');
+
+  // A second run finds nothing left to do.
+  const again = await call(base, '/api/users/reset-passwords-bulk', { method: 'POST', body: {}, token: admin.data.token });
+  assert.equal(again.data.count, 0);
+
+  // The temporary password signs in and says a change is owed.
+  const first = await login(base, one.email, one.temporaryPassword);
+  assert.equal(first.status, 200);
+  assert.equal(first.data.user.mustChangePassword, true);
+
+  // While a change is owed, no current password is asked for; a short one is still refused.
+  const short = await call(base, '/api/auth/change-password', { method: 'POST', body: { newPassword: 'short' }, token: first.data.token });
+  assert.equal(short.status, 400);
+  const changed = await call(base, '/api/auth/change-password', { method: 'POST', body: { newPassword: 'ChosenByTheStudent2026!' }, token: first.data.token });
+  assert.equal(changed.status, 200);
+
+  // The temporary password is spent, the chosen one works, and the flag is gone.
+  assert.equal((await login(base, one.email, one.temporaryPassword)).status, 401);
+  const second = await login(base, one.email, 'ChosenByTheStudent2026!');
+  assert.equal(second.status, 200);
+  assert.equal(second.data.user.mustChangePassword, false);
+
+  // Once a password is set, changing it needs the current one.
+  const noProof = await call(base, '/api/auth/change-password', { method: 'POST', body: { currentPassword: 'wrong-one', newPassword: 'AnotherChoice2026!' }, token: second.data.token });
+  assert.equal(noProof.status, 401);
+});
+
+test('only a super administrator can issue passwords in bulk', async () => {
+  const base = await startServer(3199, DEMO);
+  const student = await login(base, 'student@gmail.com', '1122');
+  assert.equal(student.status, 200);
+  const r = await call(base, '/api/users/reset-passwords-bulk', { method: 'POST', body: {}, token: student.data.token });
+  assert.ok(r.status === 401 || r.status === 403, `a student should not be able to issue passwords, got ${r.status}`);
+});
+
+test('changing a password needs a session', async () => {
+  const base = await startServer(3200, DEMO);
+  const r = await call(base, '/api/auth/change-password', { method: 'POST', body: { newPassword: 'NoSessionHere2026!' } });
+  assert.equal(r.status, 401);
+});

@@ -2633,7 +2633,8 @@ const routes = {
             role: u.role,
             tenantId: u.tenantId,
             departmentId: u.departmentId,
-            tenantName: tenant ? tenant.name : 'CodeLab Campus System'
+            tenantName: tenant ? tenant.name : 'CodeLab Campus System',
+            mustChangePassword: !!u.mustChangePassword
           }
         });
       }
@@ -3811,6 +3812,93 @@ const routes = {
     return json(res, 201, { user: newUser });
   },
 
+  // A signed-in user sets their own password. This is what clears mustChangePassword
+  // after an administrator has issued a temporary one.
+  'POST /api/auth/change-password': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const { currentPassword, newPassword } = await readBody(req);
+    const target = dbStore.users.find(u => u.id === user.id);
+    if (!target) return json(res, 404, { error: 'User not found.' });
+
+    const next = String(newPassword || '');
+    if (next.length < 8) return json(res, 400, { error: 'New password must be at least 8 characters long.' });
+    if (rateLimited(`change-pw:${target.id}`, 5, 15 * 60_000)) {
+      return json(res, 429, { error: 'Too many attempts. Please wait a few minutes and try again.' });
+    }
+
+    // The current password proves ownership. It is only skipped straight after an admin
+    // issued a temporary one, because signing in with that temporary password is the proof.
+    if (!target.mustChangePassword) {
+      const given = String(currentPassword || '');
+      const ok =
+        (target.passwordHash && await bcrypt.compare(given, target.passwordHash).catch(() => false)) ||
+        (target.password && given === target.password);
+      if (!ok) return json(res, 401, { error: 'Current password is incorrect.' });
+    }
+
+    target.passwordHash = await bcrypt.hash(next, 10);
+    delete target.password;
+    delete target.mustChangePassword;
+
+    recordAuditLog({
+      actorId: target.id,
+      actorEmail: target.email,
+      actorRole: target.role,
+      action: 'PASSWORD_CHANGED',
+      entityType: 'SECURITY',
+      entityId: target.email,
+      details: `${target.email} set a new password.`
+    });
+
+    return json(res, 200, { success: true, message: 'Password updated.' });
+  },
+
+  // Issues a one-off temporary password for every account that has none of its own, which
+  // is how seeded accounts are made usable once the demo password is switched off.
+  // The passwords are returned once and are not stored in plain text.
+  'POST /api/users/reset-passwords-bulk': async (req, res) => {
+    const user = await requireSuperAdmin(req, res);
+    if (!user) return;
+
+    const body = await readBody(req);
+    const tenantId = body?.tenantId;
+    const everyone = body?.everyone === true;
+
+    let targets = dbStore.users.filter(u => u.active);
+    if (tenantId && tenantId !== 'ALL') targets = targets.filter(u => u.tenantId === tenantId);
+    if (!everyone) targets = targets.filter(u => !u.passwordHash && !u.password);
+    if (!targets.length) {
+      return json(res, 200, { success: true, count: 0, issued: [], message: 'Every account already has a password of its own.' });
+    }
+
+    const issued = targets.map(t => {
+      const temporaryPassword = randomBytes(9).toString('base64url');
+      t.password = temporaryPassword;
+      delete t.passwordHash;
+      t.mustChangePassword = true;
+      return { id: t.id, email: t.email, rollNumber: t.rollNumber || null, role: t.role, tenantId: t.tenantId || null, temporaryPassword };
+    });
+
+    recordAuditLog({
+      actorId: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'PASSWORDS_ISSUED_BULK',
+      entityType: 'SECURITY',
+      entityId: tenantId || 'ALL',
+      details: `Temporary passwords issued for ${issued.length} accounts${tenantId ? ' in ' + tenantId : ''}.`
+    });
+
+    return json(res, 200, {
+      success: true,
+      count: issued.length,
+      issued,
+      message: `Temporary passwords issued for ${issued.length} accounts. They are shown once and must be changed at first sign-in.`
+    });
+  },
+
   'POST /api/users/update-role': async (req, res) => {
     const user = await requireSuperAdmin(req, res);
     if (!user) return;
@@ -3949,6 +4037,7 @@ const routes = {
     const temporaryPassword = randomBytes(9).toString('base64url');
     target.password = temporaryPassword;
     delete target.passwordHash;
+    target.mustChangePassword = true;
 
     recordAuditLog({
       actorId: user.id,
