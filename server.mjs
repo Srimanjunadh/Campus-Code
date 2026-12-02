@@ -52,6 +52,7 @@ import {
   participation, responseTimes, uptimeSince
 } from './lib/admin-metrics.mjs';
 import { departmentReport, scoreSummary, PASS_MARK } from './lib/department-report.mjs';
+import { isActive, isDeactivated } from './lib/people.mjs';
 import { studentSnapshot } from './lib/student-progress.mjs';
 
 // When this process came up, and how long its recent requests took. Both are needed because
@@ -3011,7 +3012,7 @@ const routes = {
 
     // Quota check
     const maxStudents = targetTenant.maxStudents || 1000;
-    const currentStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && u.active).length;
+    const currentStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && isActive(u)).length;
     if (currentStudents >= maxStudents) {
       return json(res, 403, {
         error: `Student registration closed: University license capacity of ${maxStudents} seats has been reached. Please contact your department faculty coordinator.`
@@ -3198,7 +3199,7 @@ const routes = {
     const experiments = (dbStore.experiments || []).filter(e => e.labId === lab.id);
     const classes = lab.enrolledClasses || [];
     const students = dbStore.users.filter(u =>
-      u.active && u.role === 'STUDENT' && classes.includes(u.classId));
+      isActive(u) && u.role === 'STUDENT' && classes.includes(u.classId));
 
     return json(res, 200, readLabRoom({
       lab, students, experiments,
@@ -3783,7 +3784,7 @@ const routes = {
     const found = ssoUserFor(identity, provider);
     if (found.error) return ssoRefusal(res, found.error);
     const user = found.user;
-    if (!user.active) return ssoRefusal(res, 'This Campus Code account has been deactivated.');
+    if (isDeactivated(user)) return ssoRefusal(res, 'This Campus Code account has been deactivated.');
 
     const token = await new SignJWT({ sub: user.id, role: user.role, via: 'sso' })
       .setProtectedHeader({ alg: 'HS256' })
@@ -3987,7 +3988,7 @@ const routes = {
     if (found.error) return ltiRefusal(res, found.error);
     const user = found.user;
 
-    if (!user.active) return ltiRefusal(res, 'This Campus Code account has been deactivated.');
+    if (isDeactivated(user)) return ltiRefusal(res, 'This Campus Code account has been deactivated.');
 
     const token = await new SignJWT({ sub: user.id, role: user.role, via: 'lti' })
       .setProtectedHeader({ alg: 'HS256' })
@@ -4118,7 +4119,7 @@ const routes = {
 
     // 1. Check in-memory users & demo accounts first (by email or rollNumber)
     const u = dbStore.users.find(x => 
-      x.active && (
+      isActive(x) && (
         (x.email && x.email.toLowerCase().trim() === cleanInput) ||
         (x.rollNumber && x.rollNumber.toLowerCase().trim() === cleanInput)
       )
@@ -4452,8 +4453,8 @@ const routes = {
     }
 
     const enrichedList = list.map(t => {
-      const liveFaculty = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'FACULTY' && u.active).length;
-      const liveStudents = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'STUDENT' && u.active).length;
+      const liveFaculty = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'FACULTY' && isActive(u)).length;
+      const liveStudents = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'STUDENT' && isActive(u)).length;
       const depts = dbStore.departments.filter(d => d.tenantId === t.id);
       return {
         ...t,
@@ -4867,8 +4868,8 @@ const routes = {
     let stoppedInstances = 0;
 
     const breakdown = dbStore.tenants.map(t => {
-      const liveFaculty = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'FACULTY' && u.active).length;
-      const liveStudents = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'STUDENT' && u.active).length;
+      const liveFaculty = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'FACULTY' && isActive(u)).length;
+      const liveStudents = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'STUDENT' && isActive(u)).length;
       const maxF = t.maxFaculty || 50;
       const maxS = t.maxStudents || 1000;
       const mRev = t.monthlyRevenue || 9500;
@@ -4933,10 +4934,10 @@ const routes = {
     const tenant = dbStore.tenants.find(t => t.id === tenantId);
     const dept = dbStore.departments.find(d => d.id === deptId) || dbStore.departments.find(d => d.tenantId === tenantId);
 
-    const faculty = dbStore.users.filter(u => u.tenantId === tenantId && u.departmentId === deptId && u.role === 'FACULTY' && u.active);
-    const allTenantFaculty = dbStore.users.filter(u => u.tenantId === tenantId && u.role === 'FACULTY' && u.active);
-    const students = dbStore.users.filter(u => u.tenantId === tenantId && u.departmentId === deptId && u.role === 'STUDENT' && u.active);
-    const allTenantStudents = dbStore.users.filter(u => u.tenantId === tenantId && u.role === 'STUDENT' && u.active);
+    const faculty = dbStore.users.filter(u => u.tenantId === tenantId && u.departmentId === deptId && u.role === 'FACULTY' && isActive(u));
+    const allTenantFaculty = dbStore.users.filter(u => u.tenantId === tenantId && u.role === 'FACULTY' && isActive(u));
+    const students = dbStore.users.filter(u => u.tenantId === tenantId && u.departmentId === deptId && u.role === 'STUDENT' && isActive(u));
+    const allTenantStudents = dbStore.users.filter(u => u.tenantId === tenantId && u.role === 'STUDENT' && isActive(u));
     const courses = dbStore.courses.filter(c => c.tenantId === tenantId && c.departmentId === deptId);
     const classes = dbStore.classes.filter(c => c.tenantId === tenantId && c.departmentId === deptId);
 
@@ -5354,7 +5355,7 @@ const routes = {
     if (role === 'FACULTY' && targetTenantId) {
       const targetTenant = dbStore.tenants.find(t => t.id === targetTenantId);
       const maxFaculty = targetTenant ? (targetTenant.maxFaculty || 50) : 50;
-      const currentFaculty = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'FACULTY' && u.active).length;
+      const currentFaculty = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'FACULTY' && isActive(u)).length;
       if (currentFaculty >= maxFaculty) {
         return json(res, 403, {
           error: `Faculty seat quota reached: This university has reached its licensed faculty capacity of ${maxFaculty} seats. The HOD cannot provision additional faculty accounts until the Super Administrator increases the university quota.`
@@ -5365,7 +5366,7 @@ const routes = {
     if (role === 'STUDENT' && targetTenantId) {
       const targetTenant = dbStore.tenants.find(t => t.id === targetTenantId);
       const maxStudents = targetTenant ? (targetTenant.maxStudents || 1000) : 1000;
-      const currentStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && u.active).length;
+      const currentStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && isActive(u)).length;
       if (currentStudents >= maxStudents) {
         return json(res, 403, {
           error: `Student seat quota reached: This university has reached its licensed student capacity of ${maxStudents} seats. You cannot onboard additional students until the Super Administrator increases the university quota.`
@@ -5455,7 +5456,7 @@ const routes = {
     const tenantId = body?.tenantId;
     const everyone = body?.everyone === true;
 
-    let targets = dbStore.users.filter(u => u.active);
+    let targets = dbStore.users.filter(isActive);
     if (tenantId && tenantId !== 'ALL') targets = targets.filter(u => u.tenantId === tenantId);
     if (!everyone) targets = targets.filter(u => !u.passwordHash && !u.password);
     if (!targets.length) {
@@ -5535,7 +5536,7 @@ const routes = {
       return json(res, 400, { error: 'Cannot deactivate your own administrator account.' });
     }
 
-    targetUser.active = !targetUser.active;
+    targetUser.active = !isActive(targetUser);
 
     recordAuditLog({
       actorId: user.id,
@@ -5677,7 +5678,7 @@ const routes = {
       const qIds = new Set(dbStore.questions.filter(q => q.courseId === c.id).map(q => q.id));
       const aIds = new Set(dbStore.assessments.filter(a => a.courseId === c.id).map(a => a.id));
       const subs = dbStore.submissions.filter(sub => aIds.has(sub.assessmentId) || qIds.has(sub.questionId));
-      const cohort = dbStore.users.filter(u => u.role === 'STUDENT' && u.active !== false
+      const cohort = dbStore.users.filter(u => u.role === 'STUDENT' && isActive(u)
         && (u.departmentId ?? u.department_id) === c.departmentId);
       const whoSubmitted = new Set(subs.map(sub => sub.userId)).size;
       const score = scoreSummary(subs);
@@ -7084,7 +7085,7 @@ const routes = {
 
     const scope = (query?.get('scope') || (user.role === 'STUDENT' ? 'class' : 'department')).toLowerCase();
     const limit = Math.min(Math.max(Number(query?.get('limit')) || 20, 1), 100);
-    const sameCampus = u => u.role === 'STUDENT' && u.active !== false &&
+    const sameCampus = u => u.role === 'STUDENT' && isActive(u) &&
       (user.role === 'SUPER_ADMIN' || u.tenantId === user.tenant_id);
 
     let students = dbStore.users.filter(sameCampus);
@@ -7112,7 +7113,7 @@ const routes = {
 
     const { facts, badges } = badgesOf(dbStore, user.id);
     const classmates = dbStore.users.filter(u =>
-      u.role === 'STUDENT' && u.active !== false && u.classId && u.classId === user.classId);
+      u.role === 'STUDENT' && isActive(u) && u.classId && u.classId === user.classId);
     const board = leaderboard(dbStore, { students: classmates, limit: classmates.length });
     const mine = board.find(r => r.userId === user.id) || null;
 
@@ -7141,7 +7142,7 @@ const routes = {
 
     const departmentId = query?.get('departmentId')
       || (user.role === 'SUPER_ADMIN' ? null : user.department_id);
-    let students = dbStore.users.filter(u => u.role === 'STUDENT' && u.active !== false &&
+    let students = dbStore.users.filter(u => u.role === 'STUDENT' && isActive(u) &&
       (user.role === 'SUPER_ADMIN' || u.tenantId === user.tenant_id));
     if (departmentId) students = students.filter(u => u.departmentId === departmentId);
     const classId = query?.get('classId');
@@ -9015,7 +9016,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const targetTenantId = user.tenant_id || 'ten-1';
     const targetTenant = dbStore.tenants.find(t => t.id === targetTenantId);
     const maxStudents = targetTenant ? (targetTenant.maxStudents || 1000) : 1000;
-    const allTenantStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && u.active);
+    const allTenantStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && isActive(u));
 
     const students = dbStore.users.filter(u => u.role === 'STUDENT' && (user.role === 'SUPER_ADMIN' || u.tenantId === targetTenantId)).map(s => {
       const cls = dbStore.classes.find(c => c.id === s.classId);
@@ -9052,7 +9053,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const targetTenantId = user.tenant_id || 'ten-1';
     const targetTenant = dbStore.tenants.find(t => t.id === targetTenantId);
     const maxStudents = targetTenant ? (targetTenant.maxStudents || 1000) : 1000;
-    const currentStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && u.active).length;
+    const currentStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && isActive(u)).length;
     if (currentStudents >= maxStudents) {
       return json(res, 403, {
         error: `Student seat quota reached: Your university has reached its licensed student capacity of ${maxStudents} seats. Faculty cannot register additional students until the Super Administrator increases the limit.`
@@ -9111,7 +9112,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const targetTenantId = user.tenant_id || 'ten-1';
     const targetTenant = dbStore.tenants.find(t => t.id === targetTenantId);
     const maxStudents = targetTenant ? (targetTenant.maxStudents || 1000) : 1000;
-    const currentStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && u.active).length;
+    const currentStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && isActive(u)).length;
     if (currentStudents >= maxStudents) {
       return json(res, 403, {
         error: `Student seat quota reached: Your university has reached its licensed student capacity of ${maxStudents} seats. Bulk import blocked until the Super Administrator increases the quota.`
@@ -9226,7 +9227,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const targetTenantId = user.tenant_id || 'ten-1';
     const targetTenant = dbStore.tenants.find(t => t.id === targetTenantId);
     const maxStudents = targetTenant ? (targetTenant.maxStudents || 1000) : 1000;
-    const currentStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && u.active).length;
+    const currentStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && isActive(u)).length;
     if (currentStudents >= maxStudents) {
       return json(res, 403, {
         error: `Student seat quota reached: Your university has reached its licensed student capacity of ${maxStudents} seats. Onboarding blocked until the Super Administrator increases the quota.`
