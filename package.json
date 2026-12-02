@@ -16,7 +16,8 @@
     "test:exam": "node --test scripts/test-exam-rules.mjs",
     "test:certs": "node --test scripts/test-certificates.mjs",
     "test:import": "node --test scripts/test-user-import.mjs",
-    "test:engagement": "node --test scripts/test-engagement.mjs"
+    "test:engagement": "node --test scripts/test-engagement.mjs",
+    "test:similarity": "node --test scripts/test-similarity.mjs"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

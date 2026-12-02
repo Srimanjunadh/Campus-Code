@@ -17,6 +17,7 @@ import { outputMatches, checkAttempt, clampScore, certificateStanding, attemptDe
 import { findCertificate, publicView, verifyUrl, verifyPage, normaliseNumber, backfillNumbers } from './lib/certificates.mjs';
 import { planImport } from './lib/user-import.mjs';
 import { badgesOf, leaderboard, atRiskStudents, riskOf, streaks, submissionsOf } from './lib/engagement.mjs';
+import { similarPairs, similarity, fingerprint, aiSignals } from './lib/similarity.mjs';
 import QRCode from 'qrcode';
 
 const { Pool } = pg;
@@ -5350,6 +5351,99 @@ const routes = {
       details: `Score ${was ?? 'none'} -> ${sub.score} for ${sub.rollNumber || sub.userId}.`
     });
     return json(res, 200, { submission: sub });
+  },
+
+  // 15c. Academic integrity.
+  //
+  // Two different things, kept apart on purpose. Similarity between submissions is a
+  // measurement: it survives renaming and reformatting, because it compares structure.
+  // The signals on a single submission are not a measurement and not evidence; they are
+  // reasons for a human to read the code, and every response says so.
+
+  // Which submissions on one question look like the same work.
+  'GET /api/integrity/similar': async (req, res, { query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (user.role === 'STUDENT') return json(res, 403, { error: 'Access denied.' });
+
+    const threshold = Math.min(Math.max(Number(query?.get('threshold')) || 70, 10), 100);
+    const limit = Math.min(Math.max(Number(query?.get('limit')) || 50, 1), 200);
+    const questionId = query?.get('questionId');
+    const assessmentId = query?.get('assessmentId');
+    if (!questionId && !assessmentId) {
+      return json(res, 400, { error: 'Give a questionId or an assessmentId to compare within.' });
+    }
+
+    // Work is only ever compared with work set on the same question, and only inside the
+    // caller's own campus.
+    const inCampus = new Set(dbStore.users
+      .filter(u => user.role === 'SUPER_ADMIN' || u.tenantId === user.tenant_id)
+      .map(u => u.id));
+    let pool = dbStore.submissions.filter(sub => inCampus.has(sub.userId));
+    if (questionId) pool = pool.filter(sub => sub.questionId === questionId);
+    if (assessmentId) pool = pool.filter(sub => sub.assessmentId === assessmentId);
+
+    // Grouped by question even when an assessment was asked for: comparing answers to
+    // different questions would report every pair as unlike and hide the real ones.
+    const byQuestion = new Map();
+    for (const sub of pool) {
+      const key = sub.questionId || '-';
+      if (!byQuestion.has(key)) byQuestion.set(key, []);
+      byQuestion.get(key).push(sub);
+    }
+
+    const pairs = [];
+    for (const group of byQuestion.values()) pairs.push(...similarPairs(group, { threshold, limit }));
+    pairs.sort((x, y) => y.similarityPct - x.similarityPct);
+
+    return json(res, 200, {
+      threshold,
+      compared: pool.length,
+      questions: byQuestion.size,
+      pairs: pairs.slice(0, limit),
+      note: 'Similarity compares structure, so renaming variables and reformatting do not '
+        + 'reduce it. A high figure means the work is the same shape, not that anyone copied; '
+        + 'a question with one obvious answer will produce high figures honestly.'
+    });
+  },
+
+  // One submission, read closely: what a marker might want to look at, and the submissions
+  // most like it.
+  'GET /api/integrity/submission/:id': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (user.role === 'STUDENT') return json(res, 403, { error: 'Access denied.' });
+
+    const sub = dbStore.submissions.find(x => x.id === params.id);
+    if (!sub) return json(res, 404, { error: 'Submission not found.' });
+    const author = dbStore.users.find(u => u.id === sub.userId);
+    if (user.role !== 'SUPER_ADMIN' && author && author.tenantId !== user.tenant_id) {
+      return json(res, 403, { error: 'That submission belongs to another campus.' });
+    }
+
+    const own = fingerprint(sub.sourceCode || '');
+    const peers = dbStore.submissions
+      .filter(x => x.id !== sub.id && x.questionId === sub.questionId && x.userId !== sub.userId
+        && String(x.sourceCode || '').trim())
+      .map(x => ({
+        submissionId: x.id,
+        userId: x.userId,
+        name: x.studentName || null,
+        rollNumber: x.rollNumber || null,
+        similarityPct: similarity(own, fingerprint(x.sourceCode))
+      }))
+      .filter(x => x.similarityPct >= 40)
+      .sort((x, y) => y.similarityPct - x.similarityPct)
+      .slice(0, 10);
+
+    return json(res, 200, {
+      submissionId: sub.id,
+      student: { userId: sub.userId, name: sub.studentName || null, rollNumber: sub.rollNumber || null },
+      questionId: sub.questionId || null,
+      language: sub.language || null,
+      ...aiSignals(sub.sourceCode || ''),
+      mostSimilar: peers
+    });
   },
 
   // 15b. Badges, streaks, leaderboards and at-risk students.
