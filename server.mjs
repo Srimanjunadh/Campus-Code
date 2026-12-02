@@ -10,7 +10,8 @@ import pg from 'pg';
 import { SignJWT, jwtVerify } from 'jose';
 import bcrypt from 'bcryptjs';
 import { createStateStore } from './lib/state-store.mjs';
-import { createUsersStore } from './lib/users-store.mjs';
+import { createCollectionStore } from './lib/collection-store.mjs';
+import { COLLECTIONS } from './lib/collections.mjs';
 
 const { Pool } = pg;
 const connectionString = process.env.DATABASE_URL;
@@ -7586,7 +7587,7 @@ const server = http.createServer(async (req, res) => {
       }
       req.params = routeParams || {};
       const result = await routeHandler(req, res, { params: routeParams || {}, query: parsedUrl.searchParams });
-      if (req.method !== 'GET') { stateStore.scheduleSave(); scheduleUsersSync(); }
+      if (req.method !== 'GET') { stateStore.scheduleSave(); scheduleCollectionSync(); }
       return result;
     }
 
@@ -7618,23 +7619,24 @@ const HOST = process.env.HOST || '0.0.0.0';
 const stateStore = createStateStore(pool, dbStore);
 const persisted = await stateStore.init();
 
-// Users have their own table now, and it is the source of truth for them. The app_state
-// document still holds everything else; collections move across one at a time.
-const usersStore = createUsersStore(pool, dbStore);
-const usersPersisted = await usersStore.init();
+// These collections have tables of their own, and the tables are the source of truth for
+// them. The app_state document still holds everything else; see lib/collections.mjs.
+const collectionStores = COLLECTIONS.map(spec => createCollectionStore(pool, dbStore, spec));
+const collectionStatus = [];
+for (const cs of collectionStores) collectionStatus.push([cs, await cs.init()]);
 
-let usersSyncTimer = null;
-function scheduleUsersSync() {
-  if (!usersStore.ready) return;
-  clearTimeout(usersSyncTimer);
-  usersSyncTimer = setTimeout(() => usersStore.sync(), 1000);
+let collectionSyncTimer = null;
+function scheduleCollectionSync() {
+  if (!collectionStores.some(cs => cs.ready)) return;
+  clearTimeout(collectionSyncTimer);
+  collectionSyncTimer = setTimeout(() => Promise.all(collectionStores.map(cs => cs.sync())), 1000);
 }
 
-setInterval(() => { stateStore.scheduleSave(); scheduleUsersSync(); }, 60_000).unref();
+setInterval(() => { stateStore.scheduleSave(); scheduleCollectionSync(); }, 60_000).unref();
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, async () => {
-    clearTimeout(usersSyncTimer);
-    await Promise.all([stateStore.flush(), usersStore.sync()]);
+    clearTimeout(collectionSyncTimer);
+    await Promise.all([stateStore.flush(), ...collectionStores.map(cs => cs.sync())]);
     process.exit(0);
   });
 }
@@ -7643,5 +7645,8 @@ server.listen(PORT, HOST, () => {
   console.log(`🚀 CodeLab Campus Server running on http://${HOST}:${PORT}`);
   console.log(`✨ Environment: ${process.env.NODE_ENV || 'development'}`);
   console.log(`🔐 Database: ${persisted ? 'PostgreSQL (data is saved)' : 'NOT connected - data is in memory only and is lost on restart'}`);
-  console.log(`👥 Users: ${usersPersisted === 'loaded' ? `${dbStore.users.length} loaded from the users table` : usersPersisted === 'seeded' ? `${dbStore.users.length} written into the new users table` : 'in the app_state document only'}`);
+  for (const [cs, state] of collectionStatus) {
+    const what = state === 'loaded' ? 'loaded from the table' : state === 'seeded' ? 'written into the new table' : 'in the app_state document only';
+    console.log(`🗄️  ${cs.table}: ${state ? (dbStore[cs.key] || []).length + ' ' + what : what}`);
+  }
 });
