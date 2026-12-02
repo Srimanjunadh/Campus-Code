@@ -13,7 +13,7 @@ import { createStateStore } from './lib/state-store.mjs';
 import { createCollectionStore } from './lib/collection-store.mjs';
 import { COLLECTIONS } from './lib/collections.mjs';
 import { recount } from './lib/derived-counts.mjs';
-import { outputMatches, checkAttempt, clampScore, certificateStanding } from './lib/exam-rules.mjs';
+import { outputMatches, checkAttempt, clampScore, certificateStanding, attemptDeadline, remainingSeconds, checkClock } from './lib/exam-rules.mjs';
 
 const { Pool } = pg;
 const connectionString = process.env.DATABASE_URL;
@@ -169,6 +169,7 @@ const dbStore = {
     { id: 'dept-rmu-cs', tenantId: 'ten-3', name: 'School of Computing', code: 'SOC', active: true, hodId: null, hodName: 'Dr. Helen Vance', hodEmail: 'provost@rivermount.edu', facultyCount: 18, studentCount: 420, coursesCount: 2 },
     { id: 'dept-rmu-ai', tenantId: 'ten-3', name: 'AI & Robotics', code: 'AIR', active: true, hodId: null, hodName: 'Unassigned', hodEmail: '', facultyCount: 10, studentCount: 230, coursesCount: 1 }
   ],
+  attempts: [],
   users: [
     { id: 'usr-admin', email: 'smn@gmail.com', fullName: 'Super Admin', role: 'SUPER_ADMIN', tenantId: null, departmentId: null, active: true, createdAt: '2026-01-01T00:00:00Z', phone: '+1 (555) 001-0000', employeeId: 'SA-001' },
     { id: 'usr-hod', email: 'hod@gmail.com', fullName: 'Dr. Ravi Kumar', role: 'HOD', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-01-15T00:00:00Z', phone: '+1 (555) 002-1001', employeeId: 'EMP-HOD-01' },
@@ -1783,6 +1784,25 @@ function recordAuditLog({ actorId, actorEmail, actorRole, action, entityType, en
   dbStore.auditLogs.unshift(logEntry);
   if (dbStore.auditLogs.length > 500) dbStore.auditLogs.pop();
   return logEntry;
+}
+
+// Returns the student's open attempt at an assessment, starting one if there is none.
+// The deadline is the sooner of the assessment's duration and its closing time.
+function openAttempt(userId, assessment) {
+  const held = dbStore.attempts.find(a => a.userId === userId && a.assessmentId === assessment.id);
+  if (held) return held;
+  const startedAt = new Date().toISOString();
+  const attempt = {
+    id: 'att-' + Date.now() + '-' + randomBytes(3).toString('hex'),
+    userId,
+    assessmentId: assessment.id,
+    status: 'IN_PROGRESS',
+    startedAt,
+    expiresAt: attemptDeadline(assessment, startedAt),
+    submittedAt: null
+  };
+  dbStore.attempts.unshift(attempt);
+  return attempt;
 }
 
 async function profile(req) {
@@ -5158,6 +5178,65 @@ const routes = {
     return json(res, 200, { submissions: list });
   },
 
+  // Finds the attempt a student has open on an assessment, or starts one. The deadline is
+  // worked out here and never taken from the request.
+  'POST /api/assessments/start': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    const { assessmentId } = await readBody(req);
+    const asm = dbStore.assessments.find(x => x.id === assessmentId);
+    const first = (asm && asm.questionIds && asm.questionIds.length)
+      ? dbStore.questions.find(q => q.id === asm.questionIds[0])
+      : dbStore.questions.find(q => q.courseId === (asm || {}).courseId);
+    const allowed = checkAttempt(dbStore, { user, assessment: asm, question: first || { id: '-' } });
+    if (!allowed.ok) return json(res, allowed.status, { error: allowed.error });
+
+    const attempt = openAttempt(user.id, asm);
+    const clock = checkClock(attempt);
+    if (!clock.ok) return json(res, clock.status, { error: clock.error, remainingSeconds: 0 });
+
+    return json(res, 200, {
+      attempt: { id: attempt.id, assessmentId: attempt.assessmentId, startedAt: attempt.startedAt, expiresAt: attempt.expiresAt, status: attempt.status },
+      remainingSeconds: remainingSeconds(attempt)
+    });
+  },
+
+  // How long is left, as the server sees it.
+  'GET /api/assessments/attempt': async (req, res, { query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    const assessmentId = query?.get('assessmentId');
+    const attempt = dbStore.attempts.find(a => a.userId === user.id && a.assessmentId === assessmentId);
+    if (!attempt) return json(res, 404, { error: 'You have not started this assessment.' });
+    return json(res, 200, {
+      attempt: { id: attempt.id, assessmentId: attempt.assessmentId, startedAt: attempt.startedAt, expiresAt: attempt.expiresAt, status: attempt.status },
+      remainingSeconds: remainingSeconds(attempt)
+    });
+  },
+
+  // Hands the assessment in, so the attempt is closed even with time left.
+  'POST /api/assessments/hand-in': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    const { assessmentId } = await readBody(req);
+    const attempt = dbStore.attempts.find(a => a.userId === user.id && a.assessmentId === assessmentId);
+    if (!attempt) return json(res, 404, { error: 'You have not started this assessment.' });
+    if (attempt.status !== 'SUBMITTED') {
+      attempt.status = 'SUBMITTED';
+      attempt.submittedAt = new Date().toISOString();
+      recordAuditLog({
+        actorId: user.id,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: 'ASSESSMENT_HANDED_IN',
+        entityType: 'ATTEMPT',
+        entityId: attempt.id,
+        details: `Handed in with ${remainingSeconds(attempt)} seconds left.`
+      });
+    }
+    return json(res, 200, { attempt, remainingSeconds: 0 });
+  },
+
   'POST /api/assessments/submit': async (req, res) => {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });
@@ -5170,6 +5249,14 @@ const routes = {
     const asm = dbStore.assessments.find(x => x.id === assessmentId);
     const allowed = checkAttempt(dbStore, { user, assessment: asm, question: q });
     if (!allowed.ok) return json(res, allowed.status, { error: allowed.error });
+
+    // The clock is the server's. A student who never called start gets an attempt opened
+    // here, so the deadline is set the first time they submit rather than not at all.
+    if (user.role === 'STUDENT') {
+      const attempt = openAttempt(user.id, asm);
+      const clock = checkClock(attempt);
+      if (!clock.ok) return json(res, clock.status, { error: clock.error, remainingSeconds: 0 });
+    }
 
     let passed = 0;
     const testCases = q.testCases || [];
@@ -5349,6 +5436,12 @@ const routes = {
       const assessment = dbStore.assessments.find(x => x.id === assessmentId);
       const allowed = checkAttempt(dbStore, { user, assessment, question: q });
       if (!allowed.ok) return json(res, allowed.status, { error: allowed.error });
+
+      if (assessment && user.role === 'STUDENT') {
+        const attempt = openAttempt(user.id, assessment);
+        const clock = checkClock(attempt);
+        if (!clock.ok) return json(res, clock.status, { error: clock.error, remainingSeconds: 0 });
+      }
     }
 
     // Anti-Cheating Integrity: If student, evaluate against their specific unique variant

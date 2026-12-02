@@ -2,7 +2,7 @@
 // Run: node --test scripts/test-exam-rules.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { normaliseOutput, outputMatches, checkAttempt, clampScore, certificateStanding } from '../lib/exam-rules.mjs';
+import { normaliseOutput, outputMatches, checkAttempt, clampScore, certificateStanding, attemptDeadline, remainingSeconds, checkClock } from '../lib/exam-rules.mjs';
 
 test('output is compared the way a person marking it would', () => {
   assert.ok(outputMatches('42\n', '42'), 'a trailing newline is not a mistake');
@@ -140,4 +140,39 @@ test('tests passed out of total counts when there is no percentage', () => {
   const s = courseStore();
   s.submissions = [{ userId: 'u1', assessmentId: 'a1', questionId: 'q1', score: 8, passCount: 4, totalCount: 5 }];
   assert.equal(certificateStanding(s, { userId: 'u1', courseId: 'crs1' }).pct, 80);
+});
+
+test('the deadline is the sooner of the duration and the closing time', () => {
+  const started = '2026-06-01T10:00:00.000Z';
+  assert.equal(attemptDeadline({ durationMinutes: 60, endsAt: '2026-12-31T00:00:00Z' }, started), '2026-06-01T11:00:00.000Z');
+  assert.equal(attemptDeadline({ durationMinutes: 600, endsAt: '2026-06-01T10:30:00.000Z' }, started), '2026-06-01T10:30:00.000Z',
+    'an exam that closes first closes the attempt');
+  assert.equal(attemptDeadline({ endsAt: '2026-06-01T12:00:00.000Z' }, started), '2026-06-01T12:00:00.000Z',
+    'with no duration, the closing time stands');
+  assert.equal(attemptDeadline({ durationMinutes: 45 }, started), '2026-06-01T10:45:00.000Z',
+    'with no closing time, the duration stands');
+  assert.equal(attemptDeadline({}, started), null, 'an assessment with neither has no deadline');
+  assert.equal(attemptDeadline({ durationMinutes: 60 }, 'not a date'), null);
+});
+
+test('the time left counts down and never goes negative', () => {
+  const attempt = { expiresAt: '2026-06-01T11:00:00.000Z' };
+  assert.equal(remainingSeconds(attempt, new Date('2026-06-01T10:30:00Z')), 1800);
+  assert.equal(remainingSeconds(attempt, new Date('2026-06-01T11:30:00Z')), 0);
+  assert.equal(remainingSeconds({ expiresAt: null }), null);
+});
+
+test('an expired or handed-in attempt is refused', () => {
+  const attempt = { status: 'IN_PROGRESS', expiresAt: '2026-06-01T11:00:00.000Z' };
+  assert.equal(checkClock(attempt, new Date('2026-06-01T10:59:00Z')).ok, true);
+
+  const late = checkClock(attempt, new Date('2026-06-01T11:00:01Z'));
+  assert.equal(late.status, 403);
+  assert.match(late.error, /time for this assessment has run out/);
+
+  const done = checkClock({ status: 'SUBMITTED', expiresAt: '2026-12-31T00:00:00Z' }, new Date('2026-06-01T10:00:00Z'));
+  assert.equal(done.status, 403);
+  assert.match(done.error, /already handed this assessment in/);
+
+  assert.equal(checkClock(null).ok, true, 'practice work has no clock');
 });
