@@ -2346,13 +2346,23 @@ async function renderSuperAdminOverview() {
           <div class="perf-grid">
             <div class="perf-tile">
               <div class="perf-icon">\u2197</div>
-              <div class="perf-val" style="font-size:19px">${esc2(performance.uptime.text)}</div>
-              <div class="perf-lbl">This server has been up</div>
+              <div class="perf-val" style="font-size:19px">${esc2(performance.uptime.for || performance.uptime.text)}</div>
+              <!-- "Up 6 minutes" cannot tell a server just deployed from one crash-looping.
+                   The restarts behind it can, and unlike an uptime percentage it is
+                   something this system genuinely records. -->
+              <div class="perf-lbl">This server has been up${performance.uptime.restarts === null ? "" : performance.uptime.restarts === 0 ? ", with no restarts in " + performance.uptime.restartsOver + " days" : ", after " + performance.uptime.restarts + " restart" + (performance.uptime.restarts === 1 ? "" : "s") + " in " + performance.uptime.restartsOver + " days"}</div>
             </div>
             <div class="perf-tile">
               <div class="perf-icon">\u26A1</div>
               <div class="perf-val" style="font-size:19px">${performance.response.hasData ? performance.response.medianMs + " ms" : "\u2014"}</div>
-              <div class="perf-lbl">${performance.response.hasData ? "Median response (" + performance.response.p95Ms + " ms at the 95th)" : "Response time not measured yet"}</div>
+              <!-- This was a median over every routed request, and health polling dominated
+                   it: a fixed object, no data touched, answered in under a millisecond. The
+                   2 ms it reported was how fast the process answers a question about itself. -->
+              <div class="perf-lbl">${performance.response.hasData ? "Median response (" + performance.response.p95Ms + " ms at the 95th)" + (performance.response.excluded ? ", health checks excluded" : "") : "Response time not measured yet"}</div>
+              ${(performance.response.slowest || []).length ? `
+                <p style="font-size:11px;color:var(--muted);margin:6px 0 0;text-align:left">
+                  Slowest: ${performance.response.slowest.slice(0, 3).map((r) => `${esc2(r.route)} <strong>${r.medianMs} ms</strong>`).join(" \xB7 ")}
+                </p>` : ""}
             </div>
             <div class="perf-tile">
               <div class="perf-icon">\u{1F4E5}</div>

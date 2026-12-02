@@ -63,9 +63,14 @@ import { studentSnapshot } from './lib/student-progress.mjs';
 const SERVER_STARTED_AT = Date.now();
 const RESPONSE_SAMPLES = [];
 const RESPONSE_SAMPLE_LIMIT = 500;
-function recordResponseTime(ms) {
+// Each sample carries the route it came from. Without that, the median was dominated by
+// health-check polling -- a fixed object, no data touched, answered in under a millisecond --
+// so "2 ms median" was a measurement of how fast this process can answer a question about
+// itself rather than of how the application performs. The route also lets the panel say
+// which part is slow instead of only that something is.
+function recordResponseTime(ms, route = null, method = null) {
   if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return;
-  RESPONSE_SAMPLES.push(ms);
+  RESPONSE_SAMPLES.push({ ms, route, method });
   if (RESPONSE_SAMPLES.length > RESPONSE_SAMPLE_LIMIT) RESPONSE_SAMPLES.shift();
 }
 import { generateKeyPair, exportJWK, importPKCS8, createRemoteJWKSet, calculateJwkThumbprint } from 'jose';
@@ -856,6 +861,10 @@ const dbStore = {
   // Who is on which course. Seeded empty and derived at boot from the classes each
   // course's assessments were set to, so the figures do not jump when it fills.
   enrolments: [],
+  // When this process has started. "Up 6 minutes" on its own cannot distinguish a server
+  // just deployed from one crash-looping; the restarts behind it can, and unlike an uptime
+  // percentage it is something the system genuinely knows.
+  serverStarts: [],
   experiments: [
     {
       id: 'exp-1',
@@ -4334,7 +4343,7 @@ const routes = {
     // its own recent requests took, and how many students have submitted anything at all.
     const activeStudentIds = new Set((dbStore.submissions || []).map(sub => sub.userId).filter(Boolean));
     const performance = {
-      uptime: uptimeSince(SERVER_STARTED_AT),
+      uptime: uptimeSince(SERVER_STARTED_AT, Date.now(), { starts: dbStore.serverStarts || [] }),
       response: responseTimes(RESPONSE_SAMPLES),
       studentsWhoSubmitted: participation({
         eligible: totalStudents,
@@ -4439,7 +4448,11 @@ const routes = {
       trends: trendsFor({
         universities: dbStore.tenants || [],
         users: dbStore.users || [],
-        assessments: dbStore.assessments || [],
+        // The fifteen seeded assessments carry no createdAt, so this card could only say
+        // "No dates recorded", and would have gone on saying it for as long as they existed.
+        // A start date is not a creation date, but it is a real date on a real record, and
+        // the trend names which field dated what so the screen can say so.
+        assessments: { items: dbStore.assessments || [], dateField: ['createdAt', 'startsAt'] },
         submissions: { items: dbStore.submissions || [], dateField: 'submittedAt' }
       }),
       activityChart: { series: activitySeries, path: activityPath },
@@ -10167,7 +10180,7 @@ const server = http.createServer(async (req, res) => {
       } finally {
         // In a finally so a thrown request is still timed. A performance figure that only
         // counts the requests that succeeded is the flattering half of the measurement.
-        recordResponseTime(Date.now() - handlerStart);
+        recordResponseTime(Date.now() - handlerStart, pathname, req.method);
       }
     }
 
@@ -10214,6 +10227,9 @@ const numbered = backfillNumbers(dbStore, () => randomBytes(4).toString('hex').t
 // same cohort the fallback was already reporting, so no figure moves, but from now on it is
 // a record somebody can correct rather than an inference. A course whose assessments name no
 // class derives nobody and stays honestly empty.
+dbStore.serverStarts = [...(dbStore.serverStarts || []), new Date(SERVER_STARTED_AT).toISOString()]
+  .slice(-200);
+
 const derivedEnrolments = deriveEnrolments(dbStore);
 if (derivedEnrolments.length) {
   dbStore.enrolments.push(...derivedEnrolments);
@@ -10231,8 +10247,14 @@ function scheduleCollectionSync() {
   collectionSyncTimer = setTimeout(() => Promise.all(collectionStores.map(cs => cs.sync())), 1000);
 }
 
-// Corrections found at boot are saved straight away rather than waiting for a write.
-if (counted.changed || numbered || derivedEnrolments.length) { stateStore.scheduleSave(); scheduleCollectionSync(); }
+// Corrections found at boot are saved straight away rather than waiting for a write. This
+// runs unconditionally now, because the restart recorded above is itself a change worth
+// keeping: the whole point of the record is that it survives the process that made it.
+stateStore.scheduleSave();
+scheduleCollectionSync();
+if (counted.changed || numbered || derivedEnrolments.length) {
+  console.log('Boot: corrections and derived records written.');
+}
 
 setInterval(() => { stateStore.scheduleSave(); scheduleCollectionSync(); }, 60_000).unref();
 for (const signal of ['SIGINT', 'SIGTERM']) {

@@ -285,3 +285,141 @@ test('no figure is produced from an empty platform', () => {
   assert.equal(participation({ eligible: 0 }).pct, null);
   assert.equal(responseTimes([]).medianMs, null);
 });
+
+// ---------------------------------------------------------------------------
+// Response times that are about the application, not about the health check
+// ---------------------------------------------------------------------------
+
+test('health polling is left out of the headline figure', () => {
+  // Sixty health checks at 1ms and four real requests at 100ms. Counting the health checks
+  // gives a 1ms median, which is a measurement of how fast this process can answer a
+  // question about itself.
+  const samples = [
+    ...Array.from({ length: 60 }, () => ({ ms: 1, route: '/api/health' })),
+    ...Array.from({ length: 4 }, () => ({ ms: 100, route: '/api/courses' }))
+  ];
+  const r = responseTimes(samples);
+  assert.equal(r.medianMs, 100);
+  assert.equal(r.count, 4);
+  assert.equal(r.excluded, 60);
+  assert.match(r.text, /not counting 60 health checks/);
+});
+
+test('one excluded health check is reported in the singular', () => {
+  const r = responseTimes([{ ms: 1, route: '/api/health' }, { ms: 40, route: '/api/users' }]);
+  assert.match(r.text, /not counting 1 health check$/);
+});
+
+test('the live health probe is excluded too, since it is polled the same way', () => {
+  const r = responseTimes([
+    { ms: 1, route: '/api/platform/health-live' },
+    { ms: 50, route: '/api/users' }
+  ]);
+  assert.equal(r.medianMs, 50);
+  assert.equal(r.excluded, 1);
+});
+
+test('a route that merely starts with health is not excluded', () => {
+  const r = responseTimes([{ ms: 80, route: '/api/health-report' }]);
+  assert.equal(r.excluded, 0);
+  assert.equal(r.medianMs, 80);
+});
+
+test('with nothing but health checks, they are reported rather than nothing being', () => {
+  // Better to say "1 ms over 3 health checks" than to claim no measurement exists.
+  const r = responseTimes([
+    { ms: 1, route: '/api/health' }, { ms: 2, route: '/api/health' }, { ms: 3, route: '/api/health' }
+  ]);
+  assert.equal(r.hasData, true);
+  assert.equal(r.count, 3);
+  assert.equal(r.medianMs, 2);
+});
+
+test('plain numbers still work, for a caller that records no route', () => {
+  const r = responseTimes([10, 20, 30]);
+  assert.equal(r.medianMs, 20);
+  assert.equal(r.excluded, 0);
+});
+
+test('an unreadable timing is not a request that took no time', () => {
+  const r = responseTimes([{ ms: null, route: '/api/a' }, { ms: '5', route: '/api/a' }, { ms: 100, route: '/api/a' }]);
+  assert.equal(r.count, 1);
+  assert.equal(r.medianMs, 100, 'a null and a string must not drag the median to zero');
+});
+
+test('the slowest routes are named, so a slow platform can be acted on', () => {
+  const r = responseTimes([
+    { ms: 500, route: '/api/reports/platform' }, { ms: 700, route: '/api/reports/platform' },
+    { ms: 20, route: '/api/courses' }, { ms: 30, route: '/api/courses' },
+    { ms: 5, route: '/api/health' }
+  ]);
+  assert.equal(r.slowest[0].route, '/api/reports/platform');
+  assert.equal(r.slowest[0].requests, 2);
+  assert.equal(r.slowest[0].worstMs, 700);
+  assert.ok(!r.slowest.some(x => x.route === '/api/health'), 'health is not ranked');
+});
+
+test('no samples at all is stated, not shown as nought milliseconds', () => {
+  const r = responseTimes([]);
+  assert.equal(r.hasData, false);
+  assert.equal(r.medianMs, null);
+  assert.deepEqual(r.slowest, []);
+});
+
+// ---------------------------------------------------------------------------
+// Uptime that distinguishes a fresh deploy from a crash loop
+// ---------------------------------------------------------------------------
+
+const AT = Date.parse('2026-12-02T12:00:00Z');
+const ago = mins => new Date(AT - mins * 60_000).toISOString();
+
+test('uptime counts the restarts behind it', () => {
+  const u = uptimeSince(AT - 6 * 60_000, AT, { starts: [ago(600), ago(300), ago(6)] });
+  assert.equal(u.restarts, 2, 'three starts is two restarts');
+  assert.match(u.text, /6 minutes, after 2 restarts in 30 days/);
+});
+
+test('a long-running server says so rather than listing restarts it has not had', () => {
+  const u = uptimeSince(AT - 3 * 86400_000, AT, { starts: [new Date(AT - 3 * 86400_000).toISOString()] });
+  assert.equal(u.restarts, 0);
+  assert.match(u.text, /no restarts in 30 days/);
+});
+
+test('a crash loop is visible in the figure', () => {
+  const starts = Array.from({ length: 20 }, (_, i) => ago(20 - i));
+  const u = uptimeSince(AT - 60_000, AT, { starts });
+  assert.equal(u.restarts, 19);
+  assert.match(u.text, /after 19 restarts/);
+});
+
+test('restarts outside the window are not counted', () => {
+  const u = uptimeSince(AT - 60_000, AT, {
+    starts: [new Date(AT - 90 * 86400_000).toISOString(), ago(1)]
+  });
+  assert.equal(u.restarts, 0);
+});
+
+test('a start recorded in the future is not a restart', () => {
+  const u = uptimeSince(AT - 60_000, AT, { starts: [ago(1), new Date(AT + 86400_000).toISOString()] });
+  assert.equal(u.restarts, 0);
+});
+
+test('with no record of starts, no restart figure is claimed', () => {
+  const u = uptimeSince(AT - 60_000, AT);
+  assert.equal(u.restarts, null);
+  assert.equal(u.text, '1 minute', 'the duration alone, with nothing claimed about restarts');
+  assert.doesNotMatch(u.text, /restart/);
+});
+
+test('uptime still reports the duration it always did', () => {
+  assert.equal(uptimeSince(AT - 90 * 60_000, AT).for, '1h 30m');
+  assert.equal(uptimeSince(AT - 2 * 86400_000, AT).for, '2d 0h');
+  assert.equal(uptimeSince(AT, AT).for, 'Under a minute');
+});
+
+test('an unreadable start time is unknown rather than nought', () => {
+  const u = uptimeSince('not a date', AT);
+  assert.equal(u.hasData, false);
+  assert.equal(u.text, 'Unknown');
+  assert.equal(u.restarts, null);
+});
