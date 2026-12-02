@@ -1,18 +1,20 @@
-// One-off cleanup: removes what proving LTI 1.3 against a pretend Moodle left behind.
+// One-off cleanup: removes what proving LTI 1.3 and single sign-on left behind.
 //
-// A genuine launch creates a Campus Code account, which is the whole point — but this one
-// belongs to nobody, and it would show up in the student lists, the counts and the admin
-// screens as a real person. The pretend college's registration goes too.
+// A genuine launch or sign-in creates a Campus Code account, which is the whole point — but
+// these belong to nobody, and they would show up in the student lists, the counts and the
+// admin screens as real people. The pretend college's registration and provider go too.
 //
-// Matched on the exact addresses and issuer the proof used, so nothing real can be caught by
-// mistake. Run with the server stopped, or it will write its in-memory copy back.
+// Matched on the exact addresses, domains and issuers the proofs used, so nothing real can
+// be caught by mistake. Run with the server stopped, or it will write its copy back.
 import dotenv from 'dotenv';
 dotenv.config({ path: '.env.local' });
 dotenv.config();
 import pg from 'pg';
 
 const EMAILS = ['lti.test.student@vignan.test', 'lti.test.boss@vignan.test'];
-const ISSUER = 'http://localhost:3188';          // the pretend Moodle in the proof script
+const DOMAIN = 'sso.test';                       // the pretend identity provider's domain
+const ISSUER = 'http://localhost:3188';          // the pretend Moodle
+const IDP = 'http://localhost:3189';             // the pretend identity provider
 
 const cs = process.env.DATABASE_URL;
 if (!cs) { console.error('DATABASE_URL is not set.'); process.exit(1); }
@@ -21,7 +23,8 @@ const pool = new pg.Pool({
   ssl: { rejectUnauthorized: false }, max: 2
 });
 
-const users = await pool.query('DELETE FROM users WHERE email = ANY($1::text[])', [EMAILS]);
+const users = await pool.query(
+  'DELETE FROM users WHERE email = ANY($1::text[]) OR email LIKE $2', [EMAILS, '%@' + DOMAIN]);
 console.log(`Removed ${users.rowCount} account(s) from the users table.`);
 
 try {
@@ -29,6 +32,13 @@ try {
   console.log(`Removed ${regs.rowCount} VLE registration(s).`);
 } catch (err) {
   console.log(`No lti_registrations table yet (${err.code || err.message}).`);
+}
+
+try {
+  const providers = await pool.query('DELETE FROM sso_providers WHERE issuer = $1', [IDP]);
+  console.log(`Removed ${providers.rowCount} sign-in provider(s).`);
+} catch (err) {
+  console.log(`No sso_providers table yet (${err.code || err.message}).`);
 }
 
 // The in-memory document the server writes back on every change holds its own copy.
@@ -40,13 +50,21 @@ for (const row of rows) {
 
   if (Array.isArray(doc.users)) {
     const before = doc.users.length;
-    doc.users = doc.users.filter(u => !EMAILS.includes((u.email || '').toLowerCase()));
+    doc.users = doc.users.filter(u => {
+      const email = (u.email || '').toLowerCase();
+      return !EMAILS.includes(email) && !email.endsWith('@' + DOMAIN);
+    });
     touched += before - doc.users.length;
   }
   if (Array.isArray(doc.ltiRegistrations)) {
     const before = doc.ltiRegistrations.length;
     doc.ltiRegistrations = doc.ltiRegistrations.filter(r => r.issuer !== ISSUER);
     touched += before - doc.ltiRegistrations.length;
+  }
+  if (Array.isArray(doc.ssoProviders)) {
+    const before = doc.ssoProviders.length;
+    doc.ssoProviders = doc.ssoProviders.filter(p => p.issuer !== IDP);
+    touched += before - doc.ssoProviders.length;
   }
 
   if (touched) {

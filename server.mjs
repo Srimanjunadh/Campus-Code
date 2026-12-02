@@ -26,6 +26,11 @@ import {
   beginLogin, validateLaunch, validateRegistration, findRegistration, toolConfiguration,
   LOGIN_TTL_SECONDS as LTI_LOGIN_TTL
 } from './lib/lti.mjs';
+import {
+  validateProvider, findProvider, providerForEmail, beginSignIn, validateIdentity,
+  safeReturnTo, roleForNewUser, auditLine, PROVIDER_KINDS, SIGN_IN_TTL_SECONDS
+} from './lib/sso.mjs';
+import { createHash } from 'node:crypto';
 import { generateKeyPair, exportJWK, importPKCS8, createRemoteJWKSet, calculateJwkThumbprint } from 'jose';
 import QRCode from 'qrcode';
 
@@ -1757,7 +1762,10 @@ const dbStore = {
   contests: [],
   // Colleges whose Moodle or Canvas may launch Campus Code. Empty until an administrator
   // sets one up: a seeded registration would be a door into a real campus.
-  ltiRegistrations: []
+  ltiRegistrations: [],
+  // Each university's own identity provider, for "Sign in with your college account".
+  // Empty for the same reason.
+  ssoProviders: []
 };
 
 // ===========================================================================
@@ -1913,6 +1921,76 @@ async function ltiUserFor(launch, registration) {
   return { user, created: true };
 }
 
+// ===========================================================================
+// Single sign-on — signing in with the college's own account
+//
+// lib/sso.mjs holds the rules. Here are the parts that need a browser, a network and a
+// clock: the cookie that ties a sign-in to the browser that started it, the exchange of the
+// authorization code for an identity, and turning that identity into a Campus Code session.
+// ===========================================================================
+
+const ssoPending = new Map();          // state -> pending
+
+function ssoSweep(now = Date.now()) {
+  for (const [state, pending] of ssoPending) {
+    if (Date.parse(pending.expiresAt) <= now) ssoPending.delete(state);
+  }
+}
+setInterval(() => ssoSweep(), 60_000).unref?.();
+
+const ssoKeySets = new Map();
+function ssoKeysFor(provider) {
+  if (!ssoKeySets.has(provider.jwksUri)) {
+    ssoKeySets.set(provider.jwksUri, createRemoteJWKSet(new URL(provider.jwksUri), {
+      cooldownDuration: 30_000, timeoutDuration: 8_000
+    }));
+  }
+  return ssoKeySets.get(provider.jwksUri);
+}
+
+/** The PKCE challenge for a verifier: S256, which is the only method worth offering. */
+const ssoChallenge = verifier =>
+  createHash('sha256').update(verifier).digest('base64url');
+
+/**
+ * The cookie that ties a sign-in to one browser.
+ *
+ * state alone is only half the check: it proves the response matches a sign-in we started,
+ * not that it came back to the same browser. The cookie is the other half, and it is why
+ * SameSite is Lax rather than Strict — the browser is arriving from the provider's site, and
+ * Strict would drop it exactly when it is needed.
+ */
+function ssoCookie(state, { clear = false } = {}) {
+  const parts = [
+    `campus_sso=${clear ? '' : encodeURIComponent(state)}`,
+    'Path=/api/sso',
+    'HttpOnly',
+    'SameSite=Lax',
+    clear ? 'Max-Age=0' : `Max-Age=${SIGN_IN_TTL_SECONDS}`
+  ];
+  if (process.env.NODE_ENV === 'production') parts.push('Secure');
+  return parts.join('; ');
+}
+
+function ssoCookieFrom(req) {
+  const header = req.headers.cookie || '';
+  const match = /(?:^|;\s*)campus_sso=([^;]*)/.exec(header);
+  return match ? decodeURIComponent(match[1]) : null;
+}
+
+/** What someone sees when a sign-in cannot be completed. */
+function ssoRefusal(res, message) {
+  const safe = String(message).replace(/[<>&"]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c]));
+  res.setHeader('Set-Cookie', ssoCookie('', { clear: true }));
+  return htmlPage(res, 400, `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>Could not sign in</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;margin:0;padding:40px 24px;color:#102c28;background:#f6f8f7}
+main{max-width:34rem;margin:0 auto}h1{font-size:19px;margin:0 0 12px}p{margin:0 0 10px;color:#3c4f4b}
+a{color:#0d3832}</style></head>
+<body><main><h1>Could not sign in</h1><p>${safe}</p>
+<p><a href="/">Back to Campus Code</a></p></main></body></html>`);
+}
+
 async function ltiLogin(req, res, params) {
   ltiSweep();
   const registration = findRegistration(dbStore.ltiRegistrations, params.iss, params.client_id);
@@ -1928,6 +2006,49 @@ async function ltiLogin(req, res, params) {
   if (ltiPendingLogins.size > 5000) ltiSweep(Date.now());
   ltiPendingLogins.set(started.pending.state, started.pending);
   return redirect(res, started.redirectTo);
+}
+
+/**
+ * Finds or creates the Campus Code user an SSO identity is for.
+ *
+ * Same shape as ltiUserFor and the same reasoning: matched on the provider's own subject,
+ * which is stable, then linked by email within that university only.
+ *
+ * The difference is that SSO may create any account, including staff, because the identity
+ * provider IS the college's own directory — that is the whole point of connecting it. What
+ * it may not do is decide the role: that comes from a list a Campus Code administrator
+ * wrote, and never from a claim.
+ */
+function ssoUserFor(identity, provider) {
+  const key = `${identity.issuer}|${identity.subject}`;
+  let user = dbStore.users.find(u => u.ssoIdentity === key);
+  if (user) return { user, created: false };
+
+  const match = dbStore.users.find(u =>
+    (u.email || '').toLowerCase() === identity.email && u.tenantId === provider.tenantId);
+  if (match) {
+    match.ssoIdentity = key;
+    // Their existing role stands. Someone who is a student here does not become faculty
+    // because they signed in a different way.
+    return { user: match, created: false, linked: true };
+  }
+
+  user = {
+    id: 'usr-sso-' + randomBytes(8).toString('hex'),
+    email: identity.email,
+    fullName: identity.name || identity.email.split('@')[0],
+    role: roleForNewUser(identity.email, provider),
+    tenantId: provider.tenantId,
+    departmentId: provider.defaultDepartmentId || null,
+    active: true,
+    createdAt: new Date().toISOString(),
+    ssoIdentity: key,
+    // No password, deliberately: this account exists because the college's directory
+    // vouches for it, and a second way in would be a second thing to get wrong.
+    createdVia: 'SSO'
+  };
+  dbStore.users.push(user);
+  return { user, created: true };
 }
 
 function json(res, status, value) {
@@ -2830,6 +2951,256 @@ const routes = {
       },
       message: 'Student account registered successfully!'
     });
+  },
+
+  // -------------------------------------------------------------------------
+  // Single sign-on
+  // -------------------------------------------------------------------------
+
+  // Which universities offer "Sign in with your college account", for the sign-in screen.
+  // Public, and deliberately thin: a name and a button, nothing about how it is configured.
+  'GET /api/sso/options': async (_req, res) => {
+    const options = dbStore.ssoProviders
+      .filter(p => p.active !== false)
+      .map(p => {
+        const tenant = dbStore.tenants.find(t => t.id === p.tenantId);
+        return {
+          tenantId: p.tenantId,
+          tenantName: tenant?.name || 'University',
+          label: p.buttonLabel || `Sign in with your ${PROVIDER_KINDS[p.kind]?.label || 'college'} account`,
+          domains: p.allowedDomains || []
+        };
+      });
+    return json(res, 200, { options });
+  },
+
+  // Someone pressed the button. Two ways in: a university chosen on the screen, or an email
+  // address typed, which finds the right university by its domain.
+  'GET /api/sso/start': async (req, res, { query }) => {
+    ssoSweep();
+    const tenantId = query?.get('tenantId');
+    const email = query?.get('email');
+
+    const provider = tenantId
+      ? findProvider(dbStore.ssoProviders, tenantId)
+      : providerForEmail(dbStore.ssoProviders, email);
+
+    const started = beginSignIn(provider, {
+      returnTo: query?.get('returnTo'),
+      challengeFor: ssoChallenge
+    });
+    if (started.error) {
+      recordAuditLog({
+        action: 'SSO_START_REFUSED', entityType: 'SECURITY', status: 'BLOCKED',
+        details: auditLine('refused', { email, provider, reason: started.error })
+      });
+      return ssoRefusal(res, started.error);
+    }
+
+    if (ssoPending.size > 5000) ssoSweep(Date.now());
+    ssoPending.set(started.pending.state, started.pending);
+    res.setHeader('Set-Cookie', ssoCookie(started.pending.state));
+    return redirect(res, started.redirectTo);
+  },
+
+  // The provider sends them back here with a code.
+  'GET /api/sso/callback': async (req, res, { query }) => {
+    ssoSweep();
+
+    if (query?.get('error')) {
+      return ssoRefusal(res, 'Your college\'s sign-in did not complete. Please try again.');
+    }
+
+    const state = query?.get('state');
+    const code = query?.get('code');
+    if (!state || !code) return ssoRefusal(res, 'That sign-in came back incomplete. Please try again.');
+
+    // The browser that finishes must be the browser that started. state says the response
+    // matches a sign-in we began; the cookie says it came back to the same place.
+    if (ssoCookieFrom(req) !== state) {
+      recordAuditLog({
+        action: 'SSO_REFUSED', entityType: 'SECURITY', status: 'BLOCKED',
+        details: 'A sign-in came back to a different browser than started it.'
+      });
+      return ssoRefusal(res, 'That sign-in did not start in this browser. Please try again.');
+    }
+
+    const pending = ssoPending.get(state) || null;
+    ssoPending.delete(state);           // one state, one sign-in
+    if (!pending) return ssoRefusal(res, 'That sign-in did not start here, or it has already been used.');
+
+    const provider = dbStore.ssoProviders.find(p => p.id === pending.providerId) || null;
+    if (!provider) return ssoRefusal(res, 'Your university\'s sign-in is no longer set up.');
+
+    // Exchange the code for an identity, at the provider's own token endpoint.
+    let claims;
+    try {
+      const body = new URLSearchParams({
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri: provider.redirectUri,
+        client_id: provider.clientId,
+        code_verifier: pending.verifier
+      });
+      if (provider.clientSecret) body.set('client_secret', provider.clientSecret);
+
+      const exchanged = await fetch(provider.tokenEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+        body,
+        signal: AbortSignal.timeout(10_000)
+      });
+      const payload = await exchanged.json();
+      if (!exchanged.ok || !payload.id_token) {
+        throw new Error(payload.error_description || payload.error || `the provider answered ${exchanged.status}`);
+      }
+
+      const verified = await jwtVerify(payload.id_token, ssoKeysFor(provider), {
+        algorithms: ['RS256', 'RS384', 'RS512', 'ES256', 'ES384', 'ES512'],
+        issuer: provider.issuer,
+        audience: provider.clientId,
+        clockTolerance: 120
+      });
+      claims = verified.payload;
+    } catch (err) {
+      recordAuditLog({
+        action: 'SSO_REFUSED', entityType: 'SECURITY', status: 'BLOCKED',
+        details: auditLine('refused', { provider, reason: `exchange failed: ${err.message}` })
+      });
+      return ssoRefusal(res, 'Campus Code could not complete that sign-in. Please try again.');
+    }
+
+    const checked = validateIdentity(claims, { provider, pending, state });
+    if (!checked.ok) {
+      recordAuditLog({
+        action: 'SSO_REFUSED', entityType: 'SECURITY', status: 'BLOCKED',
+        details: auditLine('refused', { email: claims.email, provider, reason: checked.reason })
+      });
+      return ssoRefusal(res, checked.error);
+    }
+
+    const identity = checked.identity;
+    const found = ssoUserFor(identity, provider);
+    if (found.error) return ssoRefusal(res, found.error);
+    const user = found.user;
+    if (!user.active) return ssoRefusal(res, 'This Campus Code account has been deactivated.');
+
+    const token = await new SignJWT({ sub: user.id, role: user.role, via: 'sso' })
+      .setProtectedHeader({ alg: 'HS256' })
+      .setIssuedAt()
+      .setExpirationTime('7d')
+      .sign(JWT_SECRET);
+
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: found.created ? 'SSO_ACCOUNT_CREATED' : 'SSO_LOGIN',
+      entityType: 'AUTH',
+      details: auditLine('ok', { email: user.email, provider }) +
+        (found.created ? ' A Campus Code account was created for them.' : '')
+    });
+
+    res.setHeader('Set-Cookie', ssoCookie('', { clear: true }));
+    return ltiHandOver(res, token, publicBase(req) + safeReturnTo(identity.returnTo));
+  },
+
+  // An administrator connecting their university's identity provider.
+  'GET /api/sso/providers': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!['HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 403, { error: 'Only an administrator can see how sign-in is set up.' });
+    }
+    const mine = dbStore.ssoProviders.filter(p =>
+      user.role === 'SUPER_ADMIN' || p.tenantId === user.tenant_id);
+    // The client secret never leaves the server, not even to the administrator who set it.
+    const safe = mine.map(({ clientSecret, ...rest }) => ({ ...rest, hasClientSecret: !!clientSecret }));
+    return json(res, 200, { providers: safe, kinds: PROVIDER_KINDS });
+  },
+
+  'POST /api/sso/providers': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!['HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 403, { error: 'Only an administrator can connect a sign-in provider.' });
+    }
+
+    const body = await readBody(req);
+    if (user.role === 'SUPER_ADMIN' && !body.tenantId) {
+      return json(res, 400, { error: 'Please say which university this sign-in belongs to.' });
+    }
+
+    const tenantId = user.role === 'SUPER_ADMIN' ? body.tenantId : user.tenant_id;
+    const provider = {
+      id: 'sso-' + randomBytes(6).toString('hex'),
+      tenantId,
+      kind: body.kind || 'custom',
+      buttonLabel: body.buttonLabel || null,
+      clientId: body.clientId,
+      // Kept, never returned. Some providers (a public client with PKCE) have none at all.
+      clientSecret: body.clientSecret || null,
+      issuer: body.issuer,
+      authorizationEndpoint: body.authorizationEndpoint,
+      tokenEndpoint: body.tokenEndpoint,
+      jwksUri: body.jwksUri,
+      scopes: Array.isArray(body.scopes) ? body.scopes : undefined,
+      allowedDomains: (Array.isArray(body.allowedDomains) ? body.allowedDomains : [])
+        .map(d => String(d).trim().toLowerCase()).filter(Boolean),
+      staffDomains: (Array.isArray(body.staffDomains) ? body.staffDomains : [])
+        .map(d => String(d).trim().toLowerCase()).filter(Boolean),
+      staffAddresses: (Array.isArray(body.staffAddresses) ? body.staffAddresses : [])
+        .map(a => String(a).trim().toLowerCase()).filter(Boolean),
+      redirectUri: `${publicBase(req)}/api/sso/callback`,
+      active: true,
+      createdBy: user.id,
+      createdAt: new Date().toISOString()
+    };
+
+    const checked = validateProvider(provider);
+    if (!checked.ok) return json(res, 400, { error: checked.problems.join(' '), problems: checked.problems });
+
+    const clash = dbStore.ssoProviders.find(p => p.tenantId === tenantId);
+    if (clash) return json(res, 409, { error: 'That university already has a sign-in provider.' });
+
+    // Two universities claiming one email domain means nobody can sign in with it, because
+    // Campus Code will not guess which campus someone belongs to.
+    const taken = provider.allowedDomains.filter(d =>
+      dbStore.ssoProviders.some(p => (p.allowedDomains || []).includes(d)));
+    if (taken.length) {
+      return json(res, 409, { error: `${taken.join(', ')} is already used by another university's sign-in.` });
+    }
+
+    dbStore.ssoProviders.push(provider);
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: 'SSO_PROVIDER_CREATED', entityType: 'SECURITY', entityId: provider.id,
+      details: `Connected ${provider.issuer} for ${provider.allowedDomains.join(', ')}.`
+    });
+    const { clientSecret, ...safe } = provider;
+    return json(res, 201, { provider: safe });
+  },
+
+  'DELETE /api/sso/providers/:id': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!['HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 403, { error: 'Only an administrator can disconnect a sign-in provider.' });
+    }
+    const found = dbStore.ssoProviders.find(p => p.id === params.id);
+    if (!found) return json(res, 404, { error: 'That sign-in provider does not exist.' });
+    if (user.role !== 'SUPER_ADMIN' && found.tenantId !== user.tenant_id) {
+      return json(res, 403, { error: 'That belongs to another university.' });
+    }
+
+    // Anyone whose only way in was this provider would be locked out, so say so rather than
+    // finding out on Monday morning.
+    const stranded = dbStore.users.filter(u => u.ssoIdentity && u.tenantId === found.tenantId && !u.passwordHash).length;
+    dbStore.ssoProviders = dbStore.ssoProviders.filter(p => p.id !== params.id);
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: 'SSO_PROVIDER_REMOVED', entityType: 'SECURITY', entityId: params.id,
+      details: `Disconnected ${found.issuer}.` + (stranded ? ` ${stranded} account(s) had no other way to sign in.` : '')
+    });
+    return json(res, 200, { removed: params.id, accountsWithNoOtherWayIn: stranded });
   },
 
   // -------------------------------------------------------------------------
