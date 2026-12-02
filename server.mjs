@@ -37,6 +37,10 @@ import {
   LINK_STATES, CHANNELS as GUARDIAN_CHANNELS, LANGUAGES as GUARDIAN_LANGUAGES
 } from './lib/guardians.mjs';
 import {
+  readRoom as readLabRoom, readOwnRow as readOwnLabRow, mayWatch as mayWatchLab,
+  observationNotice as labObservationNotice, STATES as LAB_STATES
+} from './lib/lab-view.mjs';
+import {
   readCode as readVivaCode, questionsFor as vivaQuestionsFor, readAnswer as readVivaAnswer,
   summarise as summariseViva, confirmOutcome as confirmVivaOutcome,
   LANGUAGES as VIVA_LANGUAGES, OUTCOMES as VIVA_OUTCOMES, QUESTION_COUNT as VIVA_QUESTION_COUNT,
@@ -3122,6 +3126,66 @@ const routes = {
   },
 
   // Adding a guardian. Invited, not active: nothing is sent until they confirm.
+  // =========================================================================
+  // The live lab view — who in this room needs me
+  //
+  // lib/lab-view.mjs holds the rules. The useful fact about a two-hour lab is that by the
+  // time a student puts their hand up they have usually been stuck for twenty minutes, and
+  // the ones who never put their hand up need it most. So this answers one question, in one
+  // ordered list: who should I walk over to next.
+  //
+  // It is not a screen-watching tool. A lecturer sees each student's state and how their
+  // tests are going. No code travels — not here, and the room view is tested for it.
+  // Students are told, in their own language, whenever this is available.
+  // =========================================================================
+
+  'GET /api/labs/:id/live': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab) return json(res, 404, { error: 'That lab could not be found.' });
+
+    const department = (dbStore.departments || []).find(d => d.id === lab.departmentId);
+    const allowed = mayWatchLab(user, { ...lab, tenantId: lab.tenantId ?? department?.tenantId ?? null });
+    if (!allowed.ok) return json(res, 403, { error: allowed.error });
+
+    const experiments = (dbStore.experiments || []).filter(e => e.labId === lab.id);
+    const classes = lab.enrolledClasses || [];
+    const students = dbStore.users.filter(u =>
+      u.active && u.role === 'STUDENT' && classes.includes(u.classId));
+
+    return json(res, 200, readLabRoom({
+      lab, students, experiments,
+      runs: dbStore.submissions
+    }));
+  },
+
+  // A student's own row, and the notice. Here so that "the student can see what the lecturer
+  // sees about them" is something they can actually open, not a promise in a commit message.
+  'GET /api/labs/:id/live/me': async (req, res, { params, query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab) return json(res, 404, { error: 'That lab could not be found.' });
+
+    const experiments = (dbStore.experiments || []).filter(e => e.labId === lab.id);
+    const language = query?.get('language') || user.preferredLanguage || 'en';
+
+    // The same window the lecturer's view uses, or "you see the same row" is not true.
+    const since = lab.startsAt || null;
+
+    return json(res, 200, {
+      row: readOwnLabRow(user, { runs: dbStore.submissions, experiments, since, language }),
+      // Whether anyone can actually see it right now, so the screen can say "your lecturer
+      // is watching this lab" rather than implying it is always on.
+      beingWatched: !!lab.facultyId
+        && mayWatchLab({ id: lab.facultyId, role: 'FACULTY', tenant_id: lab.tenantId }, lab).ok,
+      notice: labObservationNotice(language)
+    });
+  },
+
   // =========================================================================
   // The spoken viva — a short conversation about code the student actually wrote
   //
