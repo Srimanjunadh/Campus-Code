@@ -1,3 +1,159 @@
+// public/editor.mjs
+var VERSION = "0.52.2";
+var BASE = `https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/${VERSION}/min/vs`;
+var LANGUAGE_IDS = {
+  python: "python",
+  py: "python",
+  java: "java",
+  c: "c",
+  "c++": "cpp",
+  cpp: "cpp",
+  javascript: "javascript",
+  js: "javascript",
+  typescript: "typescript",
+  ts: "typescript"
+};
+function monacoLanguage(name) {
+  return LANGUAGE_IDS[String(name || "").trim().toLowerCase()] || "plaintext";
+}
+var loading = null;
+function loadMonaco() {
+  if (window.monaco?.editor) return Promise.resolve(window.monaco);
+  if (loading) return loading;
+  loading = new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = `${BASE}/loader.min.js`;
+    script.onerror = () => reject(new Error("The editor could not be fetched."));
+    script.onload = () => {
+      try {
+        window.require.config({ paths: { vs: BASE } });
+        window.require(["vs/editor/editor.main"], () => resolve(window.monaco), reject);
+      } catch (err) {
+        reject(err);
+      }
+    };
+    document.head.appendChild(script);
+  });
+  loading.catch(() => {
+    loading = null;
+  });
+  return loading;
+}
+var mounted = /* @__PURE__ */ new WeakMap();
+function proxyValue(textarea, editor) {
+  Object.defineProperty(textarea, "value", {
+    configurable: true,
+    get: () => editor.getValue(),
+    set: (next) => {
+      const text = String(next ?? "");
+      if (editor.getValue() !== text) editor.setValue(text);
+    }
+  });
+}
+function forwardKeys(textarea, container, signal) {
+  const inner = container.querySelector("textarea.inputarea");
+  if (!inner) return;
+  for (const type of ["keydown", "keyup"]) {
+    inner.addEventListener(type, (event) => {
+      const replay = new KeyboardEvent(type, {
+        key: event.key,
+        code: event.code,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+        shiftKey: event.shiftKey,
+        altKey: event.altKey,
+        bubbles: false,
+        cancelable: true
+      });
+      const allowed = textarea.dispatchEvent(replay);
+      if (!allowed && event.key !== "Tab") event.preventDefault();
+    }, { capture: true, signal });
+  }
+  blockInsertions(textarea, container, signal);
+}
+function blockInsertions(textarea, container, signal) {
+  for (const type of ["paste", "drop", "dragover"]) {
+    window.addEventListener(type, (event) => {
+      if (!container.contains(event.target)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (type === "paste") {
+        textarea.dispatchEvent(new ClipboardEvent("paste", { bubbles: false, cancelable: true }));
+      }
+    }, { capture: true, signal });
+  }
+}
+async function mountEditor(textarea, { language = "python", readOnly = false } = {}) {
+  if (!textarea) return null;
+  const previous = mounted.get(textarea);
+  if (previous) {
+    previous.listeners.abort();
+    previous.editor.dispose();
+    previous.container.remove();
+    delete textarea.value;
+    mounted.delete(textarea);
+    textarea.style.removeProperty("display");
+  }
+  let monaco;
+  try {
+    monaco = await loadMonaco();
+  } catch {
+    return null;
+  }
+  if (!textarea.isConnected) return null;
+  const container = document.createElement("div");
+  container.className = "monaco-host";
+  container.style.cssText = "position:absolute;inset:0;";
+  const parent = textarea.parentElement;
+  parent.style.position = parent.style.position || "relative";
+  parent.appendChild(container);
+  const editor = monaco.editor.create(container, {
+    value: textarea.value,
+    language: monacoLanguage(language),
+    theme: "vs-dark",
+    automaticLayout: true,
+    fontSize: 13.5,
+    fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+    minimap: { enabled: false },
+    scrollBeyondLastLine: false,
+    renderWhitespace: "selection",
+    tabSize: 4,
+    insertSpaces: true,
+    readOnly,
+    // The things a student actually wants from a real editor.
+    quickSuggestions: { other: true, comments: false, strings: false },
+    suggestOnTriggerCharacters: true,
+    wordBasedSuggestions: "currentDocument",
+    bracketPairColorization: { enabled: true },
+    autoClosingBrackets: "languageDefined",
+    formatOnType: true,
+    // Nothing that would carry code in or out of the page.
+    contextmenu: false,
+    dragAndDrop: false,
+    links: false
+  });
+  for (const chord of [
+    monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyV,
+    monaco.KeyMod.Shift | monaco.KeyCode.Insert
+  ]) {
+    editor.addCommand(chord, () => {
+    });
+  }
+  proxyValue(textarea, editor);
+  textarea.style.display = "none";
+  textarea.dataset.monaco = "on";
+  const gutter = parent.querySelector(".editor-line-numbers");
+  if (gutter) gutter.style.display = "none";
+  editor.onDidChangeModelContent(() => {
+    textarea.dispatchEvent(new Event("input", { bubbles: false }));
+  });
+  const listeners = new AbortController();
+  forwardKeys(textarea, container, listeners.signal);
+  mounted.set(textarea, { editor, container, listeners });
+  editor.focus();
+  return editor;
+}
+
 // public/app.js
 var state = {
   user: null,
@@ -1550,7 +1706,7 @@ function openOnboardUniversityWizard() {
     initialDepartments: ["Computer Science & Engineering", "Data Science & AI"],
     studentCapacity: 1e3
   };
-  function renderWizard2() {
+  function renderWizard() {
     let body = "";
     if (step === 1) {
       body = `
@@ -1668,7 +1824,7 @@ function openOnboardUniversityWizard() {
     if ($("#wz-back")) {
       $("#wz-back").onclick = () => {
         step--;
-        renderWizard2();
+        renderWizard();
       };
     }
     if ($("#wz-next")) {
@@ -1690,7 +1846,7 @@ function openOnboardUniversityWizard() {
           formData.studentCapacity = Number($("#wz-capacity").value) || 1e3;
         }
         step++;
-        renderWizard2();
+        renderWizard();
       };
     }
     if ($("#wz-submit")) {
@@ -1709,7 +1865,7 @@ function openOnboardUniversityWizard() {
       };
     }
   }
-  renderWizard2();
+  renderWizard();
 }
 async function viewUniversityProfile(tenantId) {
   try {
@@ -5648,7 +5804,7 @@ async function renderFacultySubjects() {
 }
 async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
   try {
-    let renderTabContent2 = function() {
+    let renderTabContent = function() {
       if (activeTab === "Overview") {
         return `
           <div style="display:grid;grid-template-columns:2fr 1fr;gap:18px">
@@ -5745,7 +5901,7 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
           <button class="btn btn-sm btn-light" onclick="closeModal();state.view='${activeTab === "Assignments" ? "Assignments" : activeTab === "Examinations" ? "Examinations" : "Reports & Analytics"}';shell();">Open Dedicated Page</button>
         </div>
       `;
-    }, renderModalBody2 = function() {
+    }, renderModalBody = function() {
       return `
         <div style="display:flex;gap:6px;border-bottom:1px solid var(--line);margin-bottom:16px;overflow-x:auto">
           ${tabs.map((t) => `
@@ -5755,7 +5911,7 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
           `).join("")}
         </div>
         <div id="sub-workspace-tab-content">
-          ${renderTabContent2()}
+          ${renderTabContent()}
         </div>
       `;
     };
@@ -5766,11 +5922,11 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
     const asms = data.assessments || [];
     const tabs = ["Overview", "Syllabus", "Lab Manuals", "Units & Topics", "Question Bank", "Practice Sessions", "Assignments", "Examinations", "Student Performance", "Resources"];
     let activeTab = initialTab;
-    showModal(`Subject Workspace: ${sub.name} (${sub.code})`, renderModalBody2(), `<button class="btn" onclick="closeModal()">Close Workspace</button>`);
+    showModal(`Subject Workspace: ${sub.name} (${sub.code})`, renderModalBody(), `<button class="btn" onclick="closeModal()">Close Workspace</button>`);
     $$(".tab-btn").forEach((btn) => {
       btn.onclick = () => {
         activeTab = btn.dataset.tab;
-        $("#sub-workspace-tab-content").innerHTML = renderTabContent2();
+        $("#sub-workspace-tab-content").innerHTML = renderTabContent();
         $$(".tab-btn").forEach((b) => {
           b.style.fontWeight = b.dataset.tab === activeTab ? "700" : "500";
           b.style.color = b.dataset.tab === activeTab ? "var(--teal-primary)" : "var(--muted)";
@@ -6445,7 +6601,7 @@ function openCreatePracticeWizard() {
     aiMentorEnabled: true,
     kind: "PRACTICE"
   };
-  function renderWizardStep2() {
+  function renderWizardStep() {
     let bodyHtml = "";
     if (step === 1) {
       bodyHtml = `
@@ -6595,7 +6751,7 @@ function openCreatePracticeWizard() {
     if (step > 1) {
       $("#wiz-prev-btn").onclick = () => {
         step--;
-        renderWizardStep2();
+        renderWizardStep();
       };
     }
     if (step < 5) {
@@ -6607,7 +6763,7 @@ function openCreatePracticeWizard() {
           formData.description = $("#wiz-desc").value.trim();
         }
         step++;
-        renderWizardStep2();
+        renderWizardStep();
       };
     } else {
       $("#wiz-pub-btn").onclick = async () => {
@@ -6634,7 +6790,7 @@ function openCreatePracticeWizard() {
       };
     }
   }
-  renderWizardStep2();
+  renderWizardStep();
 }
 async function renderFacultyAssignments() {
   try {
@@ -10628,14 +10784,14 @@ if (typeof window !== "undefined") {
 }
 async function renderPracticeTopics() {
   try {
-    let filterTopics2 = function() {
+    let filterTopics = function() {
       return topics.filter((t) => {
         const matchesDiff = activeFilter === "ALL" || t.difficulty === activeFilter;
         const matchesSearch = !searchQuery || t.name.toLowerCase().includes(searchQuery) || t.description && t.description.toLowerCase().includes(searchQuery) || t.tags && t.tags.some((tag) => tag.toLowerCase().includes(searchQuery)) || t.questions && t.questions.some((q) => q.title.toLowerCase().includes(searchQuery));
         return matchesDiff && matchesSearch;
       });
-    }, renderUI2 = function() {
-      const filtered = filterTopics2();
+    }, renderUI = function() {
+      const filtered = filterTopics();
       $("#page").innerHTML = `
         <!-- BREADCRUMB -->
         <div style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--ink-secondary);margin-bottom:14px">
@@ -10765,13 +10921,13 @@ async function renderPracticeTopics() {
       $("#btn-reset-filters")?.addEventListener("click", () => {
         activeFilter = "ALL";
         searchQuery = "";
-        renderUI2();
+        renderUI();
       });
       const sInput = $("#practice-search-input");
       if (sInput) {
         sInput.addEventListener("input", (e) => {
           searchQuery = e.target.value.toLowerCase().trim();
-          renderUI2();
+          renderUI();
           const inp = $("#practice-search-input");
           if (inp) {
             inp.focus();
@@ -10781,12 +10937,12 @@ async function renderPracticeTopics() {
       }
       $("#practice-search-clear")?.addEventListener("click", () => {
         searchQuery = "";
-        renderUI2();
+        renderUI();
       });
       $$(".filter-pill").forEach((btn) => {
         btn.addEventListener("click", () => {
           activeFilter = btn.dataset.filter;
-          renderUI2();
+          renderUI();
         });
       });
       $$(".start-topic-btn").forEach((btn) => {
@@ -10852,7 +11008,7 @@ async function renderPracticeTopics() {
     const totalProblems = allQuestions.length || topics.reduce((acc, t) => acc + (t.questions?.length || 0), 0);
     let activeFilter = "ALL";
     let searchQuery = "";
-    renderUI2();
+    renderUI();
   } catch (err) {
     toast(err.message, "error");
   }
@@ -11337,6 +11493,11 @@ function renderCompilerWorkspace(opts = {}) {
         lineNumbers.scrollTop = textarea.scrollTop;
       };
     }
+    if (textarea) {
+      mountEditor(textarea, { language: currentLang }).then((editor) => {
+        if (editor) updateLines();
+      });
+    }
     const reviewHelpBtn = $("#btn-review-help");
     const continuousToggle = $("#continuous-monitoring-toggle");
     const inlineHintBox = $("#editor-inline-line-hint");
@@ -11453,7 +11614,7 @@ function renderCompilerWorkspace(opts = {}) {
             isError: resp.status === "ERROR"
           });
           if (resp.speechText) {
-            speakAiMessage2(resp.speechText);
+            speakAiMessage(resp.speechText);
           } else {
             onAiSpeechEnd();
           }
@@ -11526,7 +11687,7 @@ function renderCompilerWorkspace(opts = {}) {
         lintDebounce = setTimeout(runContinuousLineLint, 400);
       });
     }
-    function cleanupAndExitAssessment2() {
+    function cleanupAndExitAssessment() {
       isCurrentlyInPracticeSession = false;
       activePracticeSessionId++;
       stopAllVoice();
@@ -11576,10 +11737,10 @@ function renderCompilerWorkspace(opts = {}) {
           );
           $("#confirm-finish-assessment-btn").onclick = () => {
             closeModal();
-            cleanupAndExitAssessment2();
+            cleanupAndExitAssessment();
           };
         } else {
-          cleanupAndExitAssessment2();
+          cleanupAndExitAssessment();
         }
       };
     }
@@ -11666,7 +11827,7 @@ function renderCompilerWorkspace(opts = {}) {
         if (chip) chip.className = i === 1 ? "step-chip active" : "step-chip";
       }
       toast(`Switched to ${currentLang}. Editor reset.`);
-      speakAiMessage2(`Switched to ${currentLang}. Step 1: Read the two space-separated numbers.`);
+      speakAiMessage(`Switched to ${currentLang}. Step 1: Read the two space-separated numbers.`);
     };
     $("#btn-editor-reset").onclick = () => {
       state.mentorStep = 1;
@@ -11699,8 +11860,8 @@ function renderCompilerWorkspace(opts = {}) {
         $("#metric-typing-status").textContent = "Paused / Idle (10s+)";
         $("#metric-typing-status").style.color = "#f59e0b";
         if (!isExamMode && idleTimerSeconds === 10 && !isSpeaking) {
-          triggerAiAvatarState2("thinking", "Analyzing progress...");
-          requestAiHint2("inactivity", "Student has been inactive for 10 seconds. Give one short, friendly encouraging suggestion.");
+          triggerAiAvatarState("thinking", "Analyzing progress...");
+          requestAiHint("inactivity", "Student has been inactive for 10 seconds. Give one short, friendly encouraging suggestion.");
         }
       }
     }, 1e3);
@@ -11708,7 +11869,7 @@ function renderCompilerWorkspace(opts = {}) {
       idleTimerSeconds = 0;
       totalKeystrokes++;
       $("#metric-keystrokes").textContent = totalKeystrokes;
-      if (e.key === "Tab") {
+      if (e.key === "Tab" && !textarea.dataset.monaco) {
         e.preventDefault();
         const start = textarea.selectionStart;
         const end = textarea.selectionEnd;
@@ -11732,7 +11893,7 @@ function renderCompilerWorkspace(opts = {}) {
     textarea.onkeyup = (e) => {
       if (isExamMode) return;
       if (e.key === "Enter") {
-        autoCheckStep2(true);
+        autoCheckStep(true);
       }
     };
     textarea.oninput = () => {
@@ -11745,7 +11906,7 @@ function renderCompilerWorkspace(opts = {}) {
       toast("Paste operation is blocked.", "error");
     };
     let lastViolationTime = 0;
-    function handleTabViolation2(triggerSource) {
+    function handleTabViolation(triggerSource) {
       if (!isExamMode) return;
       const now = Date.now();
       if (now - lastViolationTime < 1800) return;
@@ -11833,9 +11994,9 @@ function renderCompilerWorkspace(opts = {}) {
         );
         $("#btn-lockout-exit").onclick = () => {
           closeModal();
-          cleanupAndExitAssessment2();
+          cleanupAndExitAssessment();
         };
-        executeAndEvaluate2(true);
+        executeAndEvaluate(true);
       }
     }
     if (compilerVisibilityHandler) {
@@ -11853,16 +12014,16 @@ function renderCompilerWorkspace(opts = {}) {
     compilerVisibilityHandler = () => {
       stopAllVoice();
       if (document.hidden) {
-        handleTabViolation2("Tab switched / document hidden");
+        handleTabViolation("Tab switched / document hidden");
       }
     };
     document.addEventListener("visibilitychange", compilerVisibilityHandler);
     compilerBlurHandler = () => {
       stopAllVoice();
-      handleTabViolation2("Window lost focus");
+      handleTabViolation("Window lost focus");
     };
     window.addEventListener("blur", compilerBlurHandler);
-    function triggerAiAvatarState2(stateClass, text) {
+    function triggerAiAvatarState(stateClass, text) {
       if (isExamMode) return;
       const orb = $("#ai-help-orb");
       const speechText = $("#ai-help-speech-text");
@@ -11881,7 +12042,7 @@ function renderCompilerWorkspace(opts = {}) {
       }
     }
     state.mentorStep = 1;
-    async function speakAiMessage2(text) {
+    async function speakAiMessage(text) {
       if (!text || isExamMode || state.voiceMuted) {
         stopAllVoice();
         onAiSpeechEnd();
@@ -11897,7 +12058,7 @@ function renderCompilerWorkspace(opts = {}) {
       const speechToken = ++currentSpeechToken;
       voiceAbortController = new AbortController();
       isSpeaking = true;
-      triggerAiAvatarState2("speaking", text);
+      triggerAiAvatarState("speaking", text);
       try {
         const ttsRes = await request("/api/ai/tts", {
           method: "POST",
@@ -11930,7 +12091,7 @@ function renderCompilerWorkspace(opts = {}) {
           audio.onended = () => {
             if (speechToken === currentSpeechToken) {
               isSpeaking = false;
-              triggerAiAvatarState2("idle", text);
+              triggerAiAvatarState("idle", text);
               currentVoiceAudio = null;
               onAiSpeechEnd();
             }
@@ -11961,7 +12122,7 @@ function renderCompilerWorkspace(opts = {}) {
     function speakNativeFallback(text, speechToken) {
       if (!("speechSynthesis" in window) || isExamMode || state.voiceMuted) {
         isSpeaking = false;
-        triggerAiAvatarState2("idle", text);
+        triggerAiAvatarState("idle", text);
         onAiSpeechEnd();
         return;
       }
@@ -11978,14 +12139,14 @@ function renderCompilerWorkspace(opts = {}) {
       utter.onend = () => {
         if (speechToken === currentSpeechToken) {
           isSpeaking = false;
-          triggerAiAvatarState2("idle", text);
+          triggerAiAvatarState("idle", text);
           onAiSpeechEnd();
         }
       };
       utter.onerror = () => {
         if (speechToken === currentSpeechToken) {
           isSpeaking = false;
-          triggerAiAvatarState2("idle", text);
+          triggerAiAvatarState("idle", text);
           onAiSpeechEnd();
         }
       };
@@ -11995,7 +12156,7 @@ function renderCompilerWorkspace(opts = {}) {
         onAiSpeechEnd();
       }
     }
-    async function autoCheckStep2(isImmediate = false) {
+    async function autoCheckStep(isImmediate = false) {
       if (isExamMode || isEvaluatingStep || !isCurrentlyInPracticeSession || thisSessionId !== activePracticeSessionId) return;
       const currentCode = textarea.value.trim();
       const inlineBar = $("#editor-inline-line-hint");
@@ -12015,7 +12176,7 @@ function renderCompilerWorkspace(opts = {}) {
       }
       if (currentCode === lastEvaluatedCode && !isImmediate) return;
       isEvaluatingStep = true;
-      triggerAiAvatarState2("thinking", "Checking your code line...");
+      triggerAiAvatarState("thinking", "Checking your code line...");
       try {
         const res2 = await request("/api/compiler/check-step", {
           method: "POST",
@@ -12079,8 +12240,8 @@ function renderCompilerWorkspace(opts = {}) {
             }
           }
           state.mentorStep = res2.nextStep;
-          triggerAiAvatarState2("encouraging", res2.feedback);
-          speakAiMessage2(res2.voiceMessage);
+          triggerAiAvatarState("encouraging", res2.feedback);
+          speakAiMessage(res2.voiceMessage);
         } else {
           if (inlineBar) {
             inlineBar.className = "editor-inline-line-hint error";
@@ -12099,19 +12260,19 @@ function renderCompilerWorkspace(opts = {}) {
           if (contentText) {
             contentText.textContent = `"${res2.voiceMessage}"`;
           }
-          triggerAiAvatarState2("error-help", res2.feedback);
-          speakAiMessage2(res2.voiceMessage);
+          triggerAiAvatarState("error-help", res2.feedback);
+          speakAiMessage(res2.voiceMessage);
         }
       } catch (err) {
         console.warn("Auto step check error:", err.message);
-        triggerAiAvatarState2("idle", err.message);
+        triggerAiAvatarState("idle", err.message);
       } finally {
         isEvaluatingStep = false;
       }
     }
-    async function requestAiHint2(stage, studentQuery = "") {
+    async function requestAiHint(stage, studentQuery = "") {
       if (isExamMode) return;
-      triggerAiAvatarState2("thinking", "Consulting AI mentor...");
+      triggerAiAvatarState("thinking", "Consulting AI mentor...");
       try {
         const res2 = await request("/api/compiler/ai-hint", {
           method: "POST",
@@ -12125,10 +12286,10 @@ function renderCompilerWorkspace(opts = {}) {
           })
         });
         const hint = res2.hint || "Keep going! Check your inputs and variable declarations.";
-        triggerAiAvatarState2("speaking", hint);
-        speakAiMessage2(hint);
+        triggerAiAvatarState("speaking", hint);
+        speakAiMessage(hint);
       } catch (err) {
-        triggerAiAvatarState2("idle", err.message);
+        triggerAiAvatarState("idle", err.message);
       }
     }
     if (!isExamMode) {
@@ -12163,32 +12324,29 @@ function renderCompilerWorkspace(opts = {}) {
       if (insertBtn) {
         insertBtn.onclick = handleInsertInlineHint;
       }
-      if (checkBtn) {
-        checkBtn.onclick = () => autoCheckStep2(true);
-      }
       const siriAvatar = $("#siri-avatar");
-      if (siriAvatar) siriAvatar.onclick = () => autoCheckStep2(true);
+      if (siriAvatar) siriAvatar.onclick = () => autoCheckStep(true);
       const siriAsk = $("#siri-ask-btn");
-      if (siriAsk) siriAsk.onclick = () => requestAiHint2("next-step");
+      if (siriAsk) siriAsk.onclick = () => requestAiHint("next-step");
       const siriStop = $("#siri-stop-btn");
       if (siriStop) siriStop.onclick = () => {
         stopAllVoice();
-        triggerAiAvatarState2("idle", "Speech stopped.");
+        triggerAiAvatarState("idle", "Speech stopped.");
       };
       const siriMute = $("#siri-mute-btn");
       if (siriMute) siriMute.onclick = () => {
         state.voiceMuted = !state.voiceMuted;
         if (state.voiceMuted) {
           stopAllVoice();
-          triggerAiAvatarState2("muted", "Voice muted. Text hints remain available.");
+          triggerAiAvatarState("muted", "Voice muted. Text hints remain available.");
           siriMute.textContent = "\u{1F507} Muted";
         } else {
-          triggerAiAvatarState2("idle", "Voice unmuted.");
+          triggerAiAvatarState("idle", "Voice unmuted.");
           siriMute.textContent = "\u{1F50A} Voice On";
         }
       };
     }
-    async function executeAndEvaluate2(isFullSubmit = false) {
+    async function executeAndEvaluate(isFullSubmit = false) {
       const code = textarea.value.trim();
       if (!code) {
         toast("Please write code in the editor before executing.", "error");
@@ -12197,7 +12355,7 @@ function renderCompilerWorkspace(opts = {}) {
       $("#eval-status-pill").textContent = "Evaluating sandbox...";
       $("#eval-status-pill").className = "pill orange";
       $("#raw-console-output").textContent = "Sending payload to isolated compiler sandbox...";
-      if (!isExamMode) triggerAiAvatarState2("thinking", "Compiling and verifying test cases...");
+      if (!isExamMode) triggerAiAvatarState("thinking", "Compiling and verifying test cases...");
       try {
         const evalRes = await request("/api/compiler/evaluate", {
           method: "POST",
@@ -12247,14 +12405,14 @@ Verdict: ${evalRes.status}`;
         if (evalRes.compileError) {
           $("#compiler-diag-box").innerHTML = `<div class="error" style="margin:0">${esc(evalRes.compileError)}</div>`;
           if (!isExamMode) {
-            triggerAiAvatarState2("error-help", "Compilation error detected.");
-            requestAiHint2("compiler-error", evalRes.compileError);
+            triggerAiAvatarState("error-help", "Compilation error detected.");
+            requestAiHint("compiler-error", evalRes.compileError);
           }
         } else {
           $("#compiler-diag-box").textContent = `Compilation successful. Clean exit with 0 errors. Memory usage within bounds.`;
           if (!isExamMode && evalRes.status === "Accepted") {
-            triggerAiAvatarState2("encouraging", "Brilliant job! All test cases passed cleanly!");
-            speakAiMessage2("Brilliant job! All test cases passed cleanly! You are ready for submission.");
+            triggerAiAvatarState("encouraging", "Brilliant job! All test cases passed cleanly!");
+            speakAiMessage("Brilliant job! All test cases passed cleanly! You are ready for submission.");
           }
         }
         if (isFullSubmit) {
@@ -12312,7 +12470,7 @@ Verdict: ${evalRes.status}`;
           if (modalFinishBtn) {
             modalFinishBtn.onclick = () => {
               closeModal();
-              cleanupAndExitAssessment2();
+              cleanupAndExitAssessment();
               toast("Assessment submitted successfully! Final results recorded.");
             };
           }
@@ -12337,10 +12495,10 @@ Verdict: ${evalRes.status}`;
         $("#raw-console-output").textContent = `Execution error: ${err.message}`;
       }
     }
-    $("#btn-compiler-run").onclick = () => executeAndEvaluate2(false);
-    $("#btn-compiler-submit").onclick = () => executeAndEvaluate2(true);
-    if ($("#btn-strip-run")) $("#btn-strip-run").onclick = () => executeAndEvaluate2(false);
-    if ($("#btn-strip-submit")) $("#btn-strip-submit").onclick = () => executeAndEvaluate2(true);
+    $("#btn-compiler-run").onclick = () => executeAndEvaluate(false);
+    $("#btn-compiler-submit").onclick = () => executeAndEvaluate(true);
+    if ($("#btn-strip-run")) $("#btn-strip-run").onclick = () => executeAndEvaluate(false);
+    if ($("#btn-strip-submit")) $("#btn-strip-submit").onclick = () => executeAndEvaluate(true);
     $("#tab-tc-btn").onclick = () => {
       $$(".terminal-tab-btn").forEach((b) => b.classList.remove("active"));
       $("#tab-tc-btn").classList.add("active");
@@ -12380,7 +12538,7 @@ Verdict: ${evalRes.status}`;
         if (secondsLeft <= 0) {
           clearInterval(examTimerInterval);
           toast("Assessment duration expired! Automatically submitting solutions.", "error");
-          executeAndEvaluate2(true);
+          executeAndEvaluate(true);
         }
       }, 1e3);
     }
@@ -13150,7 +13308,6 @@ if (typeof window !== "undefined") {
   window.openProvisionHodModal = openProvisionHodModal;
   window.showHodCredentialSlipModal = showHodCredentialSlipModal;
   window.openOnboardUniversityWizard = openOnboardUniversityWizard;
-  window.renderWizard = renderWizard;
   window.viewUniversityProfile = viewUniversityProfile;
   window.editUniversityModal = editUniversityModal;
   window.renderSuperAdminDepartments = renderSuperAdminDepartments;
@@ -13195,8 +13352,6 @@ if (typeof window !== "undefined") {
   window.renderFacultyClasses = renderFacultyClasses;
   window.renderFacultySubjects = renderFacultySubjects;
   window.openSubjectWorkspaceModal = openSubjectWorkspaceModal;
-  window.renderTabContent = renderTabContent;
-  window.renderModalBody = renderModalBody;
   window.renderFacultyAcademicResources = renderFacultyAcademicResources;
   window.openUploadResourceModal = openUploadResourceModal;
   window.openInspectResourceModal = openInspectResourceModal;
@@ -13204,7 +13359,6 @@ if (typeof window !== "undefined") {
   window.openAiQuestionGenModal = openAiQuestionGenModal;
   window.renderFacultyPracticeSessions = renderFacultyPracticeSessions;
   window.openCreatePracticeWizard = openCreatePracticeWizard;
-  window.renderWizardStep = renderWizardStep;
   window.renderFacultyAssignments = renderFacultyAssignments;
   window.renderFacultyLabAssignments = renderFacultyLabAssignments;
   window.openCreateLabAssignmentModal = openCreateLabAssignmentModal;
@@ -13241,17 +13395,8 @@ if (typeof window !== "undefined") {
   window.starterCodeFor = starterCodeFor;
   window.stopAllVoice = stopAllVoice;
   window.renderPracticeTopics = renderPracticeTopics;
-  window.filterTopics = filterTopics;
-  window.renderUI = renderUI;
   window.renderStudentPlayground = renderStudentPlayground;
   window.renderCompilerWorkspace = renderCompilerWorkspace;
-  window.cleanupAndExitAssessment = cleanupAndExitAssessment;
-  window.handleTabViolation = handleTabViolation;
-  window.triggerAiAvatarState = triggerAiAvatarState;
-  window.speakAiMessage = speakAiMessage;
-  window.autoCheckStep = autoCheckStep;
-  window.requestAiHint = requestAiHint;
-  window.executeAndEvaluate = executeAndEvaluate;
   window.renderStudentAssessments = renderStudentAssessments;
   window.startAssessmentFlow = startAssessmentFlow;
   window.renderStudentResults = renderStudentResults;

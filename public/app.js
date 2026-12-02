@@ -1,5 +1,7 @@
 // CodeLab Campus — Multi-Tenant University Learning & Assessment Platform
 // Shared State & Configuration
+import { mountEditor } from './editor.mjs';
+
 const state = {
   user: null,
   authToken: localStorage.getItem('auth_token'),
@@ -202,6 +204,11 @@ window.closeModal = closeModal;
 
 // Keyboard Escape closes modal
 if (typeof window !== 'undefined' && !window.__escapeKeyBound) {
+  // Thirteen names were exported here that are declared inside another function and so
+  // were never in scope: reading the first one threw, and because these are plain
+  // statements the 110 exports below it never ran at all. Every window.* handler from
+  // renderWizard onwards was simply missing. They are gone; nothing calls them by name
+  // from markup.
   window.__escapeKeyBound = true;
   window.addEventListener('keydown', e => {
     if (e.key === 'Escape') closeModal();
@@ -12033,6 +12040,16 @@ function renderCompilerWorkspace(opts = {}) {
       textarea.onscroll = () => { lineNumbers.scrollTop = textarea.scrollTop; };
     }
 
+    // A real editor over that textarea: syntax colour, bracket matching, proper
+    // indentation and a usable gutter, with everything below this still talking to the
+    // textarea. If it cannot be fetched the textarea stays exactly as it is, so a lab
+    // with no internet loses nothing. Paste stays blocked either way.
+    if (textarea) {
+      mountEditor(textarea, { language: currentLang }).then(editor => {
+        if (editor) updateLines();
+      });
+    }
+
     // AI REVIEW & HELP VOICE ASSISTANT & CONTINUOUS MONITORING
     const reviewHelpBtn = $('#btn-review-help');
     const continuousToggle = $('#continuous-monitoring-toggle');
@@ -12437,7 +12454,8 @@ function renderCompilerWorkspace(opts = {}) {
       totalKeystrokes++;
       $('#metric-keystrokes').textContent = totalKeystrokes;
 
-      if (e.key === 'Tab') {
+      // The editor indents by itself, and its cursor is not this element's.
+      if (e.key === 'Tab' && !textarea.dataset.monaco) {
         e.preventDefault();
         const start = textarea.selectionStart;
         const end = textarea.selectionEnd;
@@ -12948,9 +12966,11 @@ function renderCompilerWorkspace(opts = {}) {
         insertBtn.onclick = handleInsertInlineHint;
       }
 
-if (checkBtn) {
-        checkBtn.onclick = () => autoCheckStep(true);
-      }
+      // There was a "check my step" button here once. It was taken out of the markup but
+      // this was left behind, and `checkBtn` is declared nowhere: reading it threw a
+      // ReferenceError every time the compiler opened, which stopped everything below it
+      // from being wired up at all. Stepwise checking still happens on Enter, in the keyup
+      // handler above.
       const siriAvatar = $('#siri-avatar');
       if (siriAvatar) siriAvatar.onclick = () => autoCheckStep(true);
       const siriAsk = $('#siri-ask-btn');
@@ -14060,7 +14080,6 @@ if (typeof window !== 'undefined') {
   window.openProvisionHodModal = openProvisionHodModal;
   window.showHodCredentialSlipModal = showHodCredentialSlipModal;
   window.openOnboardUniversityWizard = openOnboardUniversityWizard;
-  window.renderWizard = renderWizard;
   window.viewUniversityProfile = viewUniversityProfile;
   window.editUniversityModal = editUniversityModal;
   window.renderSuperAdminDepartments = renderSuperAdminDepartments;
@@ -14105,8 +14124,6 @@ if (typeof window !== 'undefined') {
   window.renderFacultyClasses = renderFacultyClasses;
   window.renderFacultySubjects = renderFacultySubjects;
   window.openSubjectWorkspaceModal = openSubjectWorkspaceModal;
-  window.renderTabContent = renderTabContent;
-  window.renderModalBody = renderModalBody;
   window.renderFacultyAcademicResources = renderFacultyAcademicResources;
   window.openUploadResourceModal = openUploadResourceModal;
   window.openInspectResourceModal = openInspectResourceModal;
@@ -14114,7 +14131,6 @@ if (typeof window !== 'undefined') {
   window.openAiQuestionGenModal = openAiQuestionGenModal;
   window.renderFacultyPracticeSessions = renderFacultyPracticeSessions;
   window.openCreatePracticeWizard = openCreatePracticeWizard;
-  window.renderWizardStep = renderWizardStep;
   window.renderFacultyAssignments = renderFacultyAssignments;
   window.renderFacultyLabAssignments = renderFacultyLabAssignments;
   window.openCreateLabAssignmentModal = openCreateLabAssignmentModal;
@@ -14151,17 +14167,8 @@ if (typeof window !== 'undefined') {
   window.starterCodeFor = starterCodeFor;
   window.stopAllVoice = stopAllVoice;
   window.renderPracticeTopics = renderPracticeTopics;
-  window.filterTopics = filterTopics;
-  window.renderUI = renderUI;
   window.renderStudentPlayground = renderStudentPlayground;
   window.renderCompilerWorkspace = renderCompilerWorkspace;
-  window.cleanupAndExitAssessment = cleanupAndExitAssessment;
-  window.handleTabViolation = handleTabViolation;
-  window.triggerAiAvatarState = triggerAiAvatarState;
-  window.speakAiMessage = speakAiMessage;
-  window.autoCheckStep = autoCheckStep;
-  window.requestAiHint = requestAiHint;
-  window.executeAndEvaluate = executeAndEvaluate;
   window.renderStudentAssessments = renderStudentAssessments;
   window.startAssessmentFlow = startAssessmentFlow;
   window.renderStudentResults = renderStudentResults;
