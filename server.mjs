@@ -18,6 +18,7 @@ import { findCertificate, publicView, verifyUrl, verifyPage, normaliseNumber, ba
 import { planImport } from './lib/user-import.mjs';
 import { badgesOf, leaderboard, atRiskStudents, riskOf, streaks, submissionsOf } from './lib/engagement.mjs';
 import { similarPairs, similarity, fingerprint, aiSignals } from './lib/similarity.mjs';
+import { createRunner, canonicalLanguage, LANGUAGES } from './lib/runner.mjs';
 import QRCode from 'qrcode';
 
 const { Pool } = pg;
@@ -1877,11 +1878,10 @@ async function requireSuperAdmin(req, res) {
   return user;
 }
 
-// Python runner used by grading and probes. Runs on this host only when
-// ALLOW_LOCAL_CODE_EXECUTION=true (development); otherwise it goes to the Judge0 sandbox.
+// Python runner used by the health probes. It goes through the same runner as everything
+// else, so a probe reports the sandbox the students are actually using.
 async function runLocalPython(code, stdin = '') {
-  if (LOCAL_EXEC_ENABLED) return runPythonOnHost(code, stdin);
-  const result = await runJudge0('python', code, stdin, Date.now());
+  const result = await executeMultiLanguage('python', code, stdin);
   const failed = result.statusId !== 3;
   return {
     stdout: (result.stdout || '').trim(),
@@ -1927,78 +1927,39 @@ function runPythonOnHost(code, stdin = '') {
   });
 }
 
-// Multi-Language Compiler Runner (Python, C, C++, Java via Judge0 CE / Local Sandbox)
+// Where student code runs. lib/runner.mjs decides which sandbox: one this institution
+// runs itself first, then one it pays for, then the free shared service, and only with
+// ALLOW_LOCAL_CODE_EXECUTION=true the unsafe path that runs code on this web server.
+//
+// Before this, Python ran as a child process here with no isolation at all, and every other
+// language went to the public ce.judge0.com, a free shared service with no agreement behind
+// it: when it is slow or down, a C or Java exam simply stops. Set PISTON_URL and it runs on
+// a sandbox of your own instead (see sandbox/docker-compose.yml).
+const codeRunner = createRunner({
+  env: {
+    ...process.env,
+    // With no sandbox of its own, the public service is still used, as it was before, so
+    // nothing breaks on an existing install. /api/health says plainly that it is in use.
+    JUDGE0_URL: process.env.JUDGE0_URL || (process.env.PISTON_URL ? '' : 'https://ce.judge0.com')
+  },
+  runOnHost: (code, stdin) => runPythonOnHost(code, stdin)
+});
+
+// The result shape the grading paths already expect, plus which sandbox ran the code.
 async function executeMultiLanguage(language, code, stdin = '') {
-  const langLower = (language || 'python').toLowerCase();
-  const start = Date.now();
-
-  // Fast Native Local Runner for Python (development only, see LOCAL_EXEC_ENABLED)
-  if (LOCAL_EXEC_ENABLED && langLower.includes('python')) {
-    try {
-      const localRes = await runPythonOnHost(code, stdin);
-      return {
-        stdout: localRes.stdout || '',
-        stderr: localRes.stderr || '',
-        compile_output: localRes.exception || '',
-        status: localRes.exception ? 'Runtime Error' : 'Accepted',
-        statusId: localRes.exception ? 11 : 3,
-        executionTime: localRes.executionTime || (Date.now() - start),
-        memory: 1240
-      };
-    } catch (err) {
-      // Fall through to Judge0
-    }
-  }
-
-  return runJudge0(langLower, code, stdin, start);
-}
-
-async function runJudge0(langLower, code, stdin, start) {
-  // Judge0 Community Edition Language IDs
-  const langMap = {
-    'c': 50,       // C (GCC 9.2.0)
-    'c++': 54,     // C++ (GCC 9.2.0)
-    'cpp': 54,     // C++ (GCC 9.2.0)
-    'java': 62,    // Java (OpenJDK 13.0.1)
-    'python': 71,  // Python (3.8.1)
-    'javascript': 63,
-    'js': 63
+  const result = await codeRunner.run({ language, code, stdin });
+  return {
+    stdout: result.stdout,
+    stderr: result.stderr,
+    compile_output: result.compileOutput,
+    status: result.status,
+    statusId: result.status === 'Accepted' ? 3 : result.status === 'Timed out' ? 5 : 11,
+    executionTime: result.timeMs,
+    memory: 0,
+    backend: result.backend,
+    sandboxed: result.sandboxed,
+    language: result.language
   };
-
-  const langId = langMap[langLower] || 71;
-
-  try {
-    const res = await fetch('https://ce.judge0.com/submissions?base64_encoded=false&wait=true', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        source_code: code,
-        language_id: langId,
-        stdin: stdin || ''
-      })
-    });
-    const data = await res.json();
-    return {
-      stdout: data.stdout || '',
-      stderr: data.stderr || '',
-      compile_output: data.compile_output || data.message || '',
-      status: data.status ? data.status.description : 'Accepted',
-      statusId: data.status ? data.status.id : 3,
-      executionTime: data.time ? Math.round(parseFloat(data.time) * 1000) : (Date.now() - start),
-      memory: data.memory || 0
-    };
-  } catch (err) {
-    console.error('Judge0 Execution Fallback:', err.message);
-    return {
-      stdout: '',
-      stderr: `Sandbox execution notice: ${err.message}`,
-      compile_output: '',
-      status: 'Execution Notice',
-      statusId: 13,
-      executionTime: Date.now() - start,
-      memory: 0
-    };
-  }
 }
 
 // =========================================================================
@@ -2476,7 +2437,41 @@ const routes = {
       database: 'connected',
       engine: pool ? 'postgresql' : 'in-memory-relational',
       nodeVersion: process.version,
+      // Where student code runs, and whether that place is actually a sandbox. An
+      // institution should not have to find this out during an exam.
+      sandbox: codeRunner.posture,
+      languages: LANGUAGES,
       timestamp: new Date().toISOString()
+    });
+  },
+
+  // What the sandbox can really do: which runners are configured, and which languages the
+  // self-hosted one has installed. Administrators only, because it describes the plumbing.
+  'GET /api/sandbox/status': async (req, res) => {
+    const user = await profile(req);
+    if (!user || !['SUPER_ADMIN', 'HOD'].includes(user.role)) {
+      return json(res, 403, { error: 'Access denied.' });
+    }
+
+    let runtimes = null;
+    let reachable = null;
+    if (process.env.PISTON_URL) {
+      try {
+        const res2 = await fetch(`${String(process.env.PISTON_URL).replace(/\/+$/, '')}/api/v2/runtimes`,
+          { signal: AbortSignal.timeout(5_000) });
+        runtimes = await res2.json();
+        reachable = res2.ok;
+      } catch (err) {
+        reachable = false;
+        runtimes = { error: err.message };
+      }
+    }
+
+    return json(res, 200, {
+      ...codeRunner.posture,
+      backends: codeRunner.backends,
+      languages: LANGUAGES,
+      selfHosted: process.env.PISTON_URL ? { url: process.env.PISTON_URL, reachable, runtimes } : null
     });
   },
 
