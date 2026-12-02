@@ -154,6 +154,254 @@ async function mountEditor(textarea, { language = "python", readOnly = false } =
   return editor;
 }
 
+// lib/offline-queue.mjs
+var MAX_QUEUED = 50;
+var MAX_ATTEMPTS = 5;
+function keyOf(item) {
+  return `${item.questionId}::${item.language || ""}::${item.code || ""}`;
+}
+function enqueue(queue2, answer, { now = Date.now(), max = MAX_QUEUED } = {}) {
+  const item = {
+    id: `q-${now}-${Math.random().toString(36).slice(2, 8)}`,
+    questionId: answer.questionId,
+    language: answer.language || "python",
+    code: answer.code || "",
+    mode: answer.mode || "PRACTICE",
+    assessmentId: answer.assessmentId ?? null,
+    contestId: answer.contestId ?? null,
+    queuedAt: new Date(now).toISOString(),
+    attempts: 0,
+    lastError: null
+  };
+  if (!item.questionId) return { queue: queue2, added: null, error: "That answer has no question." };
+  if (!item.code.trim()) return { queue: queue2, added: null, error: "There is nothing to send." };
+  const key = keyOf(item);
+  const without = queue2.filter((q) => keyOf(q) !== key);
+  const replaced = without.length !== queue2.length;
+  let next = [...without, item];
+  let dropped = [];
+  if (next.length > max) {
+    dropped = next.slice(0, next.length - max);
+    next = next.slice(next.length - max);
+  }
+  return {
+    queue: next,
+    added: item,
+    replaced,
+    dropped,
+    error: dropped.length ? `The offline queue was full, so ${dropped.length} older answer${dropped.length === 1 ? "" : "s"} had to go.` : null
+  };
+}
+function nextBatch(queue2, { limit = 5 } = {}) {
+  return queue2.filter((q) => q.attempts < MAX_ATTEMPTS).sort((a, b) => Date.parse(a.queuedAt) - Date.parse(b.queuedAt)).slice(0, limit);
+}
+function applyResult(queue2, id, result, { now = Date.now() } = {}) {
+  const item = queue2.find((q) => q.id === id);
+  if (!item) return { queue: queue2, done: null, giveUp: null };
+  if (result.ok) {
+    return { queue: queue2.filter((q) => q.id !== id), done: { ...item, result: result.data }, giveUp: null };
+  }
+  const permanent = Number.isFinite(result.status) && result.status >= 400 && result.status < 500;
+  if (permanent) {
+    return {
+      queue: queue2.filter((q) => q.id !== id),
+      done: null,
+      giveUp: { ...item, reason: result.error || "The server would not take it." }
+    };
+  }
+  const attempts = item.attempts + 1;
+  const updated = {
+    ...item,
+    attempts,
+    lastTriedAt: new Date(now).toISOString(),
+    lastError: result.error || "Could not reach the server."
+  };
+  return {
+    queue: queue2.map((q) => q.id === id ? updated : q),
+    done: null,
+    // Still in the queue and still readable, but no longer tried on its own.
+    giveUp: attempts >= MAX_ATTEMPTS ? { ...updated, reason: "Tried several times and could not send it." } : null
+  };
+}
+async function flush(queue2, send2, { now = () => Date.now(), limit = MAX_QUEUED } = {}) {
+  let working = [...queue2];
+  const sent = [];
+  const abandoned = [];
+  for (const item of nextBatch(working, { limit })) {
+    let result;
+    try {
+      result = await send2(item);
+    } catch (err) {
+      result = { ok: false, error: err?.message || "Could not reach the server." };
+    }
+    const applied = applyResult(working, item.id, result, { now: now() });
+    working = applied.queue;
+    if (applied.done) sent.push(applied.done);
+    if (applied.giveUp) abandoned.push(applied.giveUp);
+    if (!result.ok && !(Number.isFinite(result.status) && result.status >= 400 && result.status < 500)) break;
+  }
+  return { queue: working, sent, abandoned };
+}
+function summarise(queue2, { online = true } = {}) {
+  if (!queue2.length) return null;
+  const stuck = queue2.filter((q) => q.attempts >= MAX_ATTEMPTS);
+  const n = queue2.length;
+  const answers = `${n} answer${n === 1 ? "" : "s"}`;
+  if (stuck.length === n) {
+    return `${answers} could not be sent. ${n === 1 ? "It is" : "They are"} still here, and you can try sending ${n === 1 ? "it" : "them"} again.`;
+  }
+  if (!online) {
+    return `${answers} saved. ${n === 1 ? "It will run" : "They will run"} as soon as you are back online \u2014 nothing has been marked yet.`;
+  }
+  return `${answers} waiting to be sent.`;
+}
+
+// public/offline.mjs
+var STORAGE_KEY = "offline_submissions";
+var queue = load();
+var flushing = false;
+var send = null;
+var watchers = /* @__PURE__ */ new Set();
+var reachable = true;
+function offlineNow() {
+  return !navigator.onLine || !reachable;
+}
+function noteReachability(got) {
+  if (got === reachable) return;
+  reachable = got;
+  render();
+  if (got) flushQueue();
+}
+function load() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+    return Array.isArray(raw) ? raw : [];
+  } catch {
+    return [];
+  }
+}
+function save() {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(queue));
+  } catch {
+  }
+}
+function changed() {
+  save();
+  render();
+  for (const watcher of watchers) {
+    try {
+      watcher(snapshot());
+    } catch {
+    }
+  }
+}
+function snapshot() {
+  return {
+    online: !offlineNow(),
+    waiting: queue.length,
+    sendable: nextBatch(queue).length,
+    message: summarise(queue, { online: !offlineNow() }),
+    items: queue.map(({ id, questionId, language, queuedAt, attempts, lastError }) => ({ id, questionId, language, queuedAt, attempts, lastError }))
+  };
+}
+function queueAnswer(answer) {
+  const result = enqueue(queue, answer);
+  queue = result.queue;
+  changed();
+  if (result.error && !result.added) return { queued: false, message: result.error };
+  return {
+    queued: true,
+    replaced: result.replaced,
+    message: result.error ? result.error : result.replaced ? "Saved \u2014 this replaces the answer you had waiting for this question. It will be marked once you are back online." : "No network. Your answer is saved and will run as soon as you are back online. Nothing has been marked yet."
+  };
+}
+async function retryStuck() {
+  queue = queue.map((item) => item.attempts >= MAX_ATTEMPTS ? { ...item, attempts: 0, lastError: null } : item);
+  changed();
+  return flushQueue();
+}
+async function flushQueue() {
+  if (flushing || !send || !queue.length || offlineNow()) return null;
+  flushing = true;
+  try {
+    const out = await flush(queue, send);
+    queue = out.queue;
+    changed();
+    return out;
+  } finally {
+    flushing = false;
+  }
+}
+function strip() {
+  let el = document.getElementById("offline-strip");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "offline-strip";
+    el.className = "offline-strip";
+    el.setAttribute("role", "status");
+    el.setAttribute("aria-live", "polite");
+    document.body.prepend(el);
+  }
+  return el;
+}
+function render() {
+  if (typeof document === "undefined" || !document.body) return;
+  const el = strip();
+  const offline = offlineNow();
+  const waiting = summarise(queue, { online: !offline });
+  if (!offline && !waiting) {
+    el.hidden = true;
+    el.textContent = "";
+    document.body.classList.remove("is-offline");
+    return;
+  }
+  el.hidden = false;
+  document.body.classList.toggle("is-offline", offline);
+  el.dataset.state = offline ? "offline" : "syncing";
+  const lead = offline ? navigator.onLine ? "Campus Code cannot be reached just now. Questions you have already opened can still be read; code cannot run until it is back." : "You are offline. Questions you have already opened can still be read; code cannot run until you are back." : "Back online.";
+  el.textContent = waiting ? `${lead} ${waiting}` : lead;
+  const stuck = queue.some((item) => item.attempts >= MAX_ATTEMPTS);
+  if (stuck && !offline) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "offline-strip-retry";
+    button.textContent = "Send it now";
+    button.onclick = () => {
+      button.disabled = true;
+      button.textContent = "Sending\u2026";
+      retryStuck();
+    };
+    el.append(" ", button);
+  }
+}
+async function probe() {
+  try {
+    const r = await fetch("/api/health", { cache: "no-store" });
+    noteReachability(r.ok);
+  } catch {
+    noteReachability(false);
+  }
+}
+function initOffline({ sender } = {}) {
+  send = sender || null;
+  window.addEventListener("online", () => {
+    reachable = true;
+    render();
+    flushQueue();
+  });
+  window.addEventListener("offline", render);
+  render();
+  flushQueue();
+  probe();
+  if ("serviceWorker" in navigator && location.protocol !== "file:") {
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("/sw.js").catch(() => {
+      });
+    });
+  }
+}
+
 // public/app.js
 var state = {
   user: null,
@@ -314,13 +562,26 @@ async function request(path, opt = {}) {
     ...state.authToken ? { Authorization: `Bearer ${state.authToken}` } : {},
     ...opt.headers || {}
   };
-  const r = await fetch(path, { ...opt, headers });
+  let r;
+  try {
+    r = await fetch(path, { ...opt, headers });
+  } catch (err) {
+    noteReachability(false);
+    const offline = Error("No network. " + (err?.message || "Could not reach the server."));
+    offline.offline = true;
+    throw offline;
+  }
+  noteReachability(true);
   let d = {};
   try {
     d = await r.json();
   } catch {
   }
-  if (!r.ok) throw Error(d.error || "Request failed");
+  if (!r.ok) {
+    const failed = Error(d.error || "Request failed");
+    failed.status = r.status;
+    throw failed;
+  }
   return d;
 }
 function toast(msg, type = "info") {
@@ -394,7 +655,7 @@ function logout() {
   state.view = "Overview";
   if (state.examTimer) clearInterval(state.examTimer);
   localStorage.removeItem("auth_token");
-  render();
+  render2();
 }
 function speakText(text) {
   if (!("speechSynthesis" in window)) {
@@ -563,7 +824,7 @@ async function login(error = "", mode = "signin") {
         state.authToken = result.token;
         state.user = result.user;
         localStorage.setItem("auth_token", result.token);
-        render();
+        render2();
       } catch (err) {
         login(err.message, "signin");
       }
@@ -593,7 +854,7 @@ async function login(error = "", mode = "signin") {
         state.user = result.user;
         localStorage.setItem("auth_token", result.token);
         toast("\u{1F389} Welcome to CodeLab Campus! Registration successful.");
-        render();
+        render2();
       } catch (err) {
         login(err.message, "register");
       }
@@ -12491,6 +12752,23 @@ Verdict: ${evalRes.status}`;
           toast(`Run complete: ${evalRes.totalPassed}/${evalRes.totalTests} passed.`);
         }
       } catch (err) {
+        if (err.offline) {
+          const kept = queueAnswer({
+            questionId: q.id,
+            language: currentLang,
+            code,
+            mode,
+            assessmentId: assessmentId || null
+          });
+          const pill = $("#eval-status-pill");
+          if (pill) {
+            pill.textContent = kept.queued ? "Saved \u2014 not marked yet" : "Not saved";
+            pill.className = `pill ${kept.queued ? "orange" : "red"}`;
+          }
+          $("#raw-console-output").textContent = kept.message;
+          toast(kept.message, kept.queued ? "info" : "error");
+          return;
+        }
         toast(err.message, "error");
         $("#raw-console-output").textContent = `Execution error: ${err.message}`;
       }
@@ -13267,7 +13545,7 @@ async function renderStudentProfileSettings() {
     toast(err.message, "error");
   }
 }
-function render() {
+function render2() {
   if (!state.user) return login();
   shell();
 }
@@ -13276,7 +13554,7 @@ async function initialize() {
   try {
     const result = await request("/api/auth/me");
     state.user = result.user;
-    render();
+    render2();
   } catch {
     localStorage.removeItem("auth_token");
     state.authToken = null;
@@ -13284,6 +13562,25 @@ async function initialize() {
   }
 }
 initialize();
+initOffline({
+  sender: async (item) => {
+    try {
+      const data = await request("/api/compiler/evaluate", {
+        method: "POST",
+        body: JSON.stringify({
+          questionId: item.questionId,
+          language: item.language,
+          code: item.code,
+          mode: item.mode,
+          assessmentId: item.assessmentId
+        })
+      });
+      return { ok: true, data };
+    } catch (err) {
+      return { ok: false, status: err.status, error: err.message };
+    }
+  }
+});
 if (typeof window !== "undefined") {
   window.state = state;
   window.$ = $;
@@ -13296,7 +13593,7 @@ if (typeof window !== "undefined") {
   window.login = login;
   window.logout = logout;
   window.shell = shell;
-  window.render = render;
+  window.render = render2;
   window.speakText = speakText;
   window.loadNotificationsModal = loadNotificationsModal;
   window.loadCurrentView = loadCurrentView;

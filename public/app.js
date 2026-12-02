@@ -1,6 +1,7 @@
 // CodeLab Campus — Multi-Tenant University Learning & Assessment Platform
 // Shared State & Configuration
 import { mountEditor } from './editor.mjs';
+import { initOffline, queueAnswer, noteReachability } from './offline.mjs';
 
 const state = {
   user: null,
@@ -180,10 +181,27 @@ async function request(path, opt = {}) {
     ...(state.authToken ? { Authorization: `Bearer ${state.authToken}` } : {}),
     ...(opt.headers || {})
   };
-  const r = await fetch(path, { ...opt, headers });
+  let r;
+  try {
+    r = await fetch(path, { ...opt, headers });
+  } catch (err) {
+    // fetch only rejects when the request never reached a server. The caller needs to know
+    // that, because an answer written with no network is kept rather than lost, while an
+    // answer the server refused is not worth sending again. The strip needs to know too, so
+    // it can say the app cannot be reached rather than leaving the screen looking broken.
+    noteReachability(false);
+    const offline = Error('No network. ' + (err?.message || 'Could not reach the server.'));
+    offline.offline = true;
+    throw offline;
+  }
+  noteReachability(true);
   let d = {};
   try { d = await r.json(); } catch {}
-  if (!r.ok) throw Error(d.error || 'Request failed');
+  if (!r.ok) {
+    const failed = Error(d.error || 'Request failed');
+    failed.status = r.status;
+    throw failed;
+  }
   return d;
 }
 
@@ -13160,6 +13178,22 @@ function renderCompilerWorkspace(opts = {}) {
           toast(`Run complete: ${evalRes.totalPassed}/${evalRes.totalTests} passed.`);
         }
       } catch (err) {
+        // No network: the sandbox is on the server, so there is nothing to run against and
+        // nothing to mark. Keep what they wrote and say exactly that.
+        if (err.offline) {
+          const kept = queueAnswer({
+            questionId: q.id, language: currentLang, code,
+            mode, assessmentId: assessmentId || null
+          });
+          const pill = $('#eval-status-pill');
+          if (pill) {
+            pill.textContent = kept.queued ? 'Saved — not marked yet' : 'Not saved';
+            pill.className = `pill ${kept.queued ? 'orange' : 'red'}`;
+          }
+          $('#raw-console-output').textContent = kept.message;
+          toast(kept.message, kept.queued ? 'info' : 'error');
+          return;
+        }
         toast(err.message, 'error');
         $('#raw-console-output').textContent = `Execution error: ${err.message}`;
       }
@@ -14053,6 +14087,28 @@ async function initialize() {
 }
 
 initialize();
+
+// Working offline: the queue, the strip that says what is waiting, and the service worker.
+// The sender lives here because only this file knows about the auth token.
+initOffline({
+  sender: async item => {
+    try {
+      const data = await request('/api/compiler/evaluate', {
+        method: 'POST',
+        body: JSON.stringify({
+          questionId: item.questionId,
+          language: item.language,
+          code: item.code,
+          mode: item.mode,
+          assessmentId: item.assessmentId
+        })
+      });
+      return { ok: true, data };
+    } catch (err) {
+      return { ok: false, status: err.status, error: err.message };
+    }
+  }
+});
 
 
 // === GLOBAL WINDOW EXPORTS FOR INLINE EVENT HANDLERS ===

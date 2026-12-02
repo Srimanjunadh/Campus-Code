@@ -1,0 +1,16 @@
+{
+  "name": "Campus Code",
+  "short_name": "Campus Code",
+  "description": "Practice, labs and assessments for your course. Questions you have opened stay readable without a network, and answers you write are sent as soon as you are back.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0d3832",
+  "theme_color": "#0d3832",
+  "categories": ["education"],
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "/icon-maskable.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable" }
+  ]
+}

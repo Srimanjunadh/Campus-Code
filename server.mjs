@@ -35,6 +35,8 @@ const mime = {
   '.css': 'text/css; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.jpg': 'image/jpeg'
@@ -2606,6 +2608,12 @@ const routes = {
       message: 'Student account registered successfully!'
     });
   },
+
+  // Is the server there? Nothing else: no session, no data, nothing that could leak who is
+  // using it. The page asks this on start-up so it can tell a student "Campus Code cannot be
+  // reached" instead of showing a sign-in form that fails for no stated reason, and it is
+  // the obvious thing for a load balancer or an uptime check to point at.
+  'GET /api/health': async (req, res) => json(res, 200, { ok: true, time: new Date().toISOString() }),
 
   'POST /api/auth/login': async (req, res) => {
     const { email, password } = await readBody(req);
