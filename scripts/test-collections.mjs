@@ -247,3 +247,40 @@ test('a first fill that cannot finish leaves no rows behind', async () => {
   assert.equal(s.count, 0);
   assert.equal(store.things.length, 4, 'the in-memory records are untouched');
 });
+
+test('a submission is mirrored whichever set of names it carries its marks under', async () => {
+  const sub = spec('submissions');
+  const col = (row, name) => row[sub.columns.findIndex(c => c[0] === name) + 1];
+
+  // What the compiler endpoint writes when a student submits.
+  const fromEndpoint = {
+    id: 'sub-1', userId: 'u1', questionId: 'q-1', language: 'cpp', status: 'Partially Accepted',
+    scorePct: 57, totalPassed: 4, totalTests: 7, ranOn: 'piston', sandboxed: true,
+    submittedAt: '2026-12-02T05:00:00.000Z'
+  };
+  // The older seeded shape, which says the same thing with different words.
+  const seeded = {
+    id: 'sub-2', userId: 'u2', questionId: 'q-1', language: 'python', status: 'Accepted',
+    score: 8, maxScore: 10, passCount: 7, totalCount: 7,
+    submittedAt: '2026-12-01T05:00:00.000Z'
+  };
+
+  const pool = fakePool();
+  const store = { submissions: [fromEndpoint, seeded] };
+  assert.equal(await createCollectionStore(pool, store, sub, { log: quiet }).init(), 'seeded');
+
+  const a = pool.table.get('sub-1');
+  assert.equal(col(a, 'pass_count'), 4, 'totalPassed is read, not left null');
+  assert.equal(col(a, 'total_count'), 7, 'totalTests is read, not left null');
+  assert.equal(col(a, 'score_pct'), 57);
+  assert.equal(col(a, 'ran_on'), 'piston', 'where the marks were computed is queryable');
+
+  const b = pool.table.get('sub-2');
+  assert.equal(col(b, 'pass_count'), 7);
+  assert.equal(col(b, 'score_pct'), 80, 'score out of maxScore becomes a percentage');
+  assert.equal(col(b, 'ran_on'), null, 'a submission from before this was recorded says nothing');
+
+  // Neither shape loses anything: the whole record is still kept.
+  assert.deepEqual(JSON.parse(a.at(-1)), fromEndpoint);
+  assert.deepEqual(JSON.parse(b.at(-1)), seeded);
+});

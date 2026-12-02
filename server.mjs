@@ -5713,11 +5713,18 @@ const routes = {
     let maxTime = 0;
     let maxMemory = 0;
     let compileError = '';
+    // Which sandbox computed these marks. A mark a student can appeal has to be traceable
+    // to where it was computed, and the answer is not always the same one: when the
+    // institution's own sandbox is down the runner falls through to the next, and that
+    // belongs on the submission rather than being worked out afterwards from logs.
+    let ranOn = null;
+    let sandboxed = null;
 
     // Execute visible test cases
     for (const tc of visibleTests) {
       const execResult = await executeMultiLanguage(language, code, tc.input);
       if (execResult.compile_output && !compileError) compileError = execResult.compile_output;
+      if (ranOn === null) { ranOn = execResult.backend; sandboxed = execResult.sandboxed; }
       const passed = outputMatches(execResult.stdout, tc.expected) && !execResult.stderr && !execResult.compile_output;
       if (passed) visiblePassed++;
       if (execResult.executionTime > maxTime) maxTime = execResult.executionTime;
@@ -5738,6 +5745,7 @@ const routes = {
     let hiddenPassed = 0;
     for (const tc of hiddenTests) {
       const execResult = await executeMultiLanguage(language, code, tc.input);
+      if (ranOn === null) { ranOn = execResult.backend; sandboxed = execResult.sandboxed; }
       const passed = outputMatches(execResult.stdout, tc.expected) && !execResult.stderr && !execResult.compile_output;
       if (passed) hiddenPassed++;
       if (execResult.executionTime > maxTime) maxTime = execResult.executionTime;
@@ -5774,6 +5782,8 @@ const routes = {
       status,
       executionTime: maxTime,
       memory: maxMemory,
+      ranOn,
+      sandboxed,
       submittedAt: new Date().toISOString()
     };
     dbStore.submissions.unshift(sub);
@@ -5792,7 +5802,9 @@ const routes = {
       },
       compileError,
       executionTime: maxTime,
-      memory: maxMemory
+      memory: maxMemory,
+      ranOn,
+      sandboxed
     });
   },
 
