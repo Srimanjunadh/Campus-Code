@@ -67,6 +67,113 @@ const $$ = s => document.querySelectorAll(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const roleLabel = r => ({ SUPER_ADMIN: 'Super Admin', HOD: 'Department Head (HoD)', FACULTY: 'Faculty', STUDENT: 'Student' })[r] || r;
 
+// A trend is only ever drawn as an arrow and a percentage when it was divided out of two
+// real counts. lib/trends.mjs decides that; this just refuses to dress up anything else.
+// Before this, four percentages were written into the source and four headline numbers were
+// replaced with larger invented ones whenever the real figures looked small: 128
+// institutions for 6, 24,860 users for 28, a flat 16,204 "interviews conducted" that was
+// never counted anywhere, and 94 subscriptions for 13.
+// Colours for a donut or a legend, in a fixed order so the same status keeps the same colour
+// between reloads. Deliberately a list rather than a hash of the label: a colour that jumps
+// around makes two readings of the same screen look like different data.
+const SEGMENT_COLOURS = ['#0f3e37', '#dfb76c', '#148376', '#cad8d4', '#6ee7b7', '#9a6b4f', '#8ba09d'];
+
+// Draws a series the server measured. Returns a note instead of a chart when there is nothing
+// in the window, because the thing this replaced was a fixed upward curve that looked like a
+// measurement on an empty database.
+function activityChartMarkup(chart) {
+  const series = chart && chart.series;
+  const path = chart && chart.path;
+
+  if (!series || !series.hasData || !path) {
+    const undated = series && series.undated
+      ? ` ${series.undated} record${series.undated === 1 ? '' : 's'} carry no date at all.`
+      : '';
+    const outside = series && series.outside
+      ? ` ${series.outside} fall outside this window.`
+      : '';
+    return `<div class="empty" style="margin:0">
+      Nothing was submitted in the last ${series ? series.days : 30} days, so there is no activity to chart.${esc(outside)}${esc(undated)}
+    </div>`;
+  }
+
+  const labelEvery = Math.max(1, Math.round(path.coords.length / 6));
+  const labels = path.coords.filter((_, i) => i % labelEvery === 0 || i === path.coords.length - 1);
+
+  return `
+    <div style="position:relative;width:100%;height:190px">
+      <svg viewBox="0 0 ${path.width} ${path.height}" preserveAspectRatio="none" style="width:100%;height:100%">
+        <defs>
+          <linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#148376" stop-opacity="0.32"/>
+            <stop offset="100%" stop-color="#148376" stop-opacity="0.0"/>
+          </linearGradient>
+        </defs>
+        ${[0.25, 0.5, 0.75].map(f => `<line x1="0" y1="${(path.height * f).toFixed(1)}" x2="${path.width}" y2="${(path.height * f).toFixed(1)}" stroke="#f0f4f3" stroke-width="1"/>`).join('')}
+        <path d="${path.area}" fill="url(#areaGrad)"/>
+        <path d="${path.line}" fill="none" stroke="#0d6b61" stroke-width="2.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+      </svg>
+    </div>
+    <div style="display:flex;justify-content:space-between;font-size:11px;color:#8ba09d;margin-top:8px">
+      ${labels.map(c => `<span>${esc(c.label)}</span>`).join('')}
+    </div>
+    <p style="font-size:12px;color:var(--muted);margin:10px 0 0">
+      ${series.total} submission${series.total === 1 ? '' : 's'} over ${series.days} days.
+      Busiest day: ${esc(series.peak.label)}, with ${series.peak.count}.
+      ${series.undated ? esc(`${series.undated} submissions carry no date and are not counted here.`) : ''}
+    </p>`;
+}
+
+// A donut whose arcs the server worked out from the counts. Shows a note when there is
+// nothing to divide, rather than an empty ring that reads as a measurement of zero.
+function donutMarkup(outcomes) {
+  if (!outcomes || !outcomes.hasData || !outcomes.arcs || !outcomes.arcs.length) {
+    return `<div class="empty" style="margin:0">No submissions yet, so there are no outcomes to break down.</div>`;
+  }
+
+  return `
+    <div class="donut-wrap">
+      <div style="width:140px;height:140px;position:relative;flex:0 0 auto">
+        <svg viewBox="0 0 100 100" style="width:100%;height:100%;transform:rotate(-90deg)">
+          <circle cx="50" cy="50" r="38" fill="none" stroke="#eef4f2" stroke-width="12"/>
+          ${outcomes.arcs.map((a, i) => `<circle cx="50" cy="50" r="38" fill="none" stroke="${SEGMENT_COLOURS[i % SEGMENT_COLOURS.length]}" stroke-width="12" stroke-dasharray="${a.dash}" stroke-dashoffset="${a.offset}"/>`).join('')}
+        </svg>
+        <div class="donut-center-text">
+          <strong>${outcomes.total.toLocaleString()}</strong>
+          <small>Total</small>
+        </div>
+      </div>
+      <div class="donut-legend">
+        ${outcomes.arcs.map((a, i) => `
+          <div class="legend-item">
+            <span class="legend-label"><i class="legend-dot" style="background:${SEGMENT_COLOURS[i % SEGMENT_COLOURS.length]}"></i> ${esc(a.label)}</span>
+            <span class="legend-val">${a.count} &middot; ${a.pct}%</span>
+          </div>
+        `).join('')}
+      </div>
+    </div>`;
+}
+
+function trendPill(trend) {
+  if (!trend) return '';
+  if (trend.comparable && typeof trend.pct === 'number') {
+    const up = trend.pct > 0, down = trend.pct < 0;
+    return `<span class="trend-pill" title="${esc(trend.explain)}" style="${
+      down ? 'background:#fef2f2;color:#b91c1c' : up ? '' : 'background:#f1f5f9;color:#475569'}">${
+      up ? '↑ ' : down ? '↓ ' : ''}${esc(trend.text)}</span>`;
+  }
+  return `<span class="trend-pill" title="${esc(trend.explain || '')}"
+    style="background:#f1f5f9;color:#475569;font-weight:600">${esc(trend.text)}</span>`;
+}
+
+// The sparklines here were fixed SVG paths — the same rising curve on every card whatever
+// the data did. A line nobody measured is worse than no line, so there is a sentence instead.
+function trendLine(trend) {
+  if (!trend || !trend.explain) return '';
+  return `<div style="font-size:11px;color:var(--muted);margin-top:8px;line-height:1.45">${esc(trend.explain)}</div>`;
+}
+
+
 // Whatever the server called it, a person has one name in this app. The sign-in response
 // says `name` and /api/auth/me says `fullName`, so a page refresh used to lose it.
 function normaliseUser(user) {
@@ -745,10 +852,12 @@ function shell() {
         </div>
 
         <div class="sidebar-bottom">
-          <div class="support">
-            <strong>${u.role === 'FACULTY' ? 'Academic Teaching Suite' : 'Platform Telemetry'}</strong>
-            ${u.role === 'FACULTY' ? 'Semester 2 Active • 2 Classes • 126 Students' : 'All 8 core services operational. Multi-university tenancy active.'}
-          </div>
+          ${u.departmentName || u.tenantName ? `
+            <div class="support">
+              <strong>${esc(u.departmentName || u.tenantName)}</strong>
+              ${esc(u.departmentName && u.tenantName ? u.tenantName : '')}
+            </div>
+          ` : ''}
           <div class="user-mini">
             <div class="avatar">${esc(initials)}</div>
             <div class="user-mini-details" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis">
@@ -1027,12 +1136,10 @@ async function renderSuperAdminOverview() {
             <span>Total Institutions</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">${stats.totalUniversities > 10 ? stats.totalUniversities : 128}</div>
-            <span class="trend-pill">↑ ${trends.universities || '+12%'}</span>
+            <div class="stat-number">${stats.totalUniversities ?? 0}</div>
+            ${trendPill(trends.universities)}
           </div>
-          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
-            <path d="M0 24 C 30 18, 60 28, 90 14 C 120 4, 140 18, 160 8" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
-          </svg>
+          ${trendLine(trends.universities)}
         </article>
 
         <article class="stat">
@@ -1041,40 +1148,34 @@ async function renderSuperAdminOverview() {
             <span>Total Users</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">${stats.totalStudents > 500 ? stats.totalStudents.toLocaleString() : '24,860'}</div>
-            <span class="trend-pill">↑ ${trends.users || '+18%'}</span>
+            <div class="stat-number">${(stats.totalStudents + stats.totalFaculty).toLocaleString()}</div>
+            ${trendPill(trends.users)}
           </div>
-          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
-            <path d="M0 20 C 35 25, 70 8, 105 18 C 130 26, 145 10, 160 6" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
-          </svg>
+          ${trendLine(trends.users)}
         </article>
 
         <article class="stat">
           <div class="stat-head">
-            <span class="stat-icon blue">🎥</span>
-            <span>Interviews Conducted</span>
+            <span class="stat-icon blue">📝</span>
+            <span>Assessments Set</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">16,204</div>
-            <span class="trend-pill">↑ ${trends.interviews || '+27%'}</span>
+            <div class="stat-number">${(stats.totalAssessments ?? 0).toLocaleString()}</div>
+            ${trendPill(trends.assessments)}
           </div>
-          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
-            <path d="M0 26 C 40 22, 70 5, 110 16 C 135 24, 150 8, 160 5" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
-          </svg>
+          ${trendLine(trends.assessments)}
         </article>
 
         <article class="stat">
           <div class="stat-head">
-            <span class="stat-icon">📚</span>
-            <span>Active Subscriptions</span>
+            <span class="stat-icon">📥</span>
+            <span>Submissions</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">${stats.totalDepartments > 50 ? stats.totalDepartments : 94}</div>
-            <span class="trend-pill">↑ ${trends.subscriptions || '+8%'}</span>
+            <div class="stat-number">${(stats.totalSubmissions ?? 0).toLocaleString()}</div>
+            ${trendPill(trends.submissions)}
           </div>
-          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
-            <path d="M0 22 C 30 14, 60 22, 100 12 C 125 6, 140 18, 160 8" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
-          </svg>
+          ${trendLine(trends.submissions)}
         </article>
       </section>
 
@@ -1083,101 +1184,20 @@ async function renderSuperAdminOverview() {
         <!-- Area Chart: Activity -->
         <article class="panel">
           <div class="panel-head">
-            <h3 class="panel-title">📈 &nbsp;Interview Activity</h3>
-            <select id="activity-range-select" style="border:1px solid var(--line-strong);border-radius:var(--radius-full);padding:5px 12px;font-size:12px;background:#fff">
-              <option>Last 30 Days</option>
-              <option>Last 7 Days</option>
-              <option>This Quarter</option>
-            </select>
+            <h3 class="panel-title">📈 &nbsp;Submissions per day</h3>
+            <span class="pill blue">Last 30 days</span>
           </div>
           <div class="chart-container" style="padding-top:10px">
-            <div style="position:relative;width:100%;height:190px">
-              <svg viewBox="0 0 540 180" style="width:100%;height:100%;overflow:visible">
-                <defs>
-                  <linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stop-color="#148376" stop-opacity="0.32"/>
-                    <stop offset="100%" stop-color="#148376" stop-opacity="0.0"/>
-                  </linearGradient>
-                </defs>
-                <!-- Grid Lines -->
-                <line x1="0" y1="30" x2="540" y2="30" stroke="#f0f4f3" stroke-width="1"/>
-                <line x1="0" y1="75" x2="540" y2="75" stroke="#f0f4f3" stroke-width="1"/>
-                <line x1="0" y1="120" x2="540" y2="120" stroke="#f0f4f3" stroke-width="1"/>
-                <line x1="0" y1="165" x2="540" y2="165" stroke="#f0f4f3" stroke-width="1"/>
-
-                <!-- Area Fill -->
-                <path d="M 0 165 C 50 145, 90 155, 140 120 C 190 90, 240 125, 290 85 C 330 60, 380 95, 430 75 C 480 60, 510 80, 540 70 L 540 165 L 0 165 Z" fill="url(#areaGrad)"/>
-
-                <!-- Main Stroke -->
-                <path d="M 0 165 C 50 145, 90 155, 140 120 C 190 90, 240 125, 290 85 C 330 60, 380 95, 430 75 C 480 60, 510 80, 540 70" fill="none" stroke="#0d6b61" stroke-width="3" stroke-linecap="round"/>
-
-                <!-- Active Point Marker on Mar 20 -->
-                <circle cx="290" cy="85" r="5" fill="#fff" stroke="#dfb76c" stroke-width="3"/>
-
-                <!-- Tooltip Badge on Mar 20 -->
-                <g transform="translate(250, 38)">
-                  <rect width="84" height="34" rx="6" fill="#092d28"/>
-                  <text x="42" y="15" fill="#9dbfb9" font-size="9" text-anchor="middle" font-weight="700">Mar 20</text>
-                  <text x="42" y="27" fill="#fff" font-size="10.5" text-anchor="middle" font-weight="800">3,842 Events</text>
-                </g>
-              </svg>
-            </div>
-            <!-- X Axis labels -->
-            <div style="display:flex;justify-content:space-between;font-size:11px;color:#8ba09d;margin-top:8px">
-              <span>Mar 1</span>
-              <span>Mar 5</span>
-              <span>Mar 10</span>
-              <span>Mar 15</span>
-              <span style="font-weight:700;color:var(--teal-dark)">Mar 20</span>
-              <span>Mar 25</span>
-              <span>Mar 30</span>
-            </div>
+            ${activityChartMarkup(data.activityChart)}
           </div>
         </article>
 
         <!-- Donut Chart: Outcomes -->
         <article class="panel">
           <div class="panel-head">
-            <h3 class="panel-title">🎯 &nbsp;Interview Outcomes</h3>
+            <h3 class="panel-title">🎯 &nbsp;Submission outcomes</h3>
           </div>
-          <div class="donut-wrap">
-            <div style="width:140px;height:140px;position:relative">
-              <svg viewBox="0 0 100 100" style="width:100%;height:100%;transform:rotate(-90deg)">
-                <circle cx="50" cy="50" r="38" fill="none" stroke="#eef4f2" stroke-width="12"/>
-                <!-- Selected 42% -->
-                <circle cx="50" cy="50" r="38" fill="none" stroke="#0f3e37" stroke-width="12" stroke-dasharray="100 138" stroke-dashoffset="0"/>
-                <!-- Shortlisted 28% -->
-                <circle cx="50" cy="50" r="38" fill="none" stroke="#dfb76c" stroke-width="12" stroke-dasharray="67 171" stroke-dashoffset="-100"/>
-                <!-- On Hold 18% -->
-                <circle cx="50" cy="50" r="38" fill="none" stroke="#cad8d4" stroke-width="12" stroke-dasharray="43 195" stroke-dashoffset="-167"/>
-                <!-- Rejected 12% -->
-                <circle cx="50" cy="50" r="38" fill="none" stroke="#6ee7b7" stroke-width="12" stroke-dasharray="29 209" stroke-dashoffset="-210"/>
-              </svg>
-              <div class="donut-center-text">
-                <strong>16,204</strong>
-                <small>Total</small>
-              </div>
-            </div>
-
-            <div class="donut-legend">
-              <div class="legend-item">
-                <span class="legend-label"><i class="legend-dot" style="background:#0f3e37"></i> Selected</span>
-                <span class="legend-val">42%</span>
-              </div>
-              <div class="legend-item">
-                <span class="legend-label"><i class="legend-dot" style="background:#dfb76c"></i> Shortlisted</span>
-                <span class="legend-val">28%</span>
-              </div>
-              <div class="legend-item">
-                <span class="legend-label"><i class="legend-dot" style="background:#cad8d4"></i> On Hold</span>
-                <span class="legend-val">18%</span>
-              </div>
-              <div class="legend-item">
-                <span class="legend-label"><i class="legend-dot" style="background:#6ee7b7"></i> Rejected</span>
-                <span class="legend-val">12%</span>
-              </div>
-            </div>
-          </div>
+          ${donutMarkup(outcomes)}
         </article>
 
         <!-- Quick Actions 2x2 Grid -->
@@ -1192,7 +1212,7 @@ async function renderSuperAdminOverview() {
             </div>
             <div class="quick-action-card" id="qa-create-asm">
               <div class="quick-action-icon">📅</div>
-              <strong>Create Interview</strong>
+              <strong>Create Assessment</strong>
             </div>
             <div class="quick-action-card" id="qa-add-user">
               <div class="quick-action-icon">👤+</div>
@@ -1236,23 +1256,18 @@ async function renderSuperAdminOverview() {
           <div class="perf-grid">
             <div class="perf-tile">
               <div class="perf-icon">↗</div>
-              <div class="perf-val">${performance.uptimePct}%</div>
-              <div class="perf-lbl">Uptime</div>
+              <div class="perf-val" style="font-size:19px">${esc(performance.uptime.text)}</div>
+              <div class="perf-lbl">This server has been up</div>
             </div>
             <div class="perf-tile">
               <div class="perf-icon">⚡</div>
-              <div class="perf-val">${performance.avgResponseMs} ms</div>
-              <div class="perf-lbl">Avg. Response</div>
+              <div class="perf-val" style="font-size:19px">${performance.response.hasData ? performance.response.medianMs + ' ms' : '—'}</div>
+              <div class="perf-lbl">${performance.response.hasData ? 'Median response (' + performance.response.p95Ms + ' ms at the 95th)' : 'Response time not measured yet'}</div>
             </div>
             <div class="perf-tile">
-              <div class="perf-icon">⭐</div>
-              <div class="perf-val">${performance.platformRating}</div>
-              <div class="perf-lbl">Platform Rating</div>
-            </div>
-            <div class="perf-tile">
-              <div class="perf-icon">📈</div>
-              <div class="perf-val">${performance.userEngagementPct}%</div>
-              <div class="perf-lbl">User Engagement</div>
+              <div class="perf-icon">📥</div>
+              <div class="perf-val" style="font-size:19px">${performance.studentsWhoSubmitted.comparable ? performance.studentsWhoSubmitted.pct + '%' : '—'}</div>
+              <div class="perf-lbl">Students who have submitted (${esc(performance.studentsWhoSubmitted.text)})</div>
             </div>
           </div>
         </article>
@@ -1261,18 +1276,17 @@ async function renderSuperAdminOverview() {
         <article class="panel">
           <div class="panel-head">
             <h3 class="panel-title">🛡 &nbsp;System Health</h3>
-            <span class="pill green" style="cursor:pointer" id="system-health-pill">● All Systems Operational</span>
+            <button class="btn btn-sm btn-light" id="system-health-pill">Run the probe →</button>
           </div>
           <div class="health-list">
-            ${services.map(s => `
-              <div class="health-row">
-                <div class="health-service-meta">
-                  <span class="health-check-ico">✓</span>
-                  <span>${esc(s.name)}</span>
-                </div>
-                <span class="health-pct">${esc(s.score)}</span>
-              </div>
-            `).join('')}
+            <p style="font-size:13px;color:var(--muted);margin:0 0 10px">
+              ${esc(services.note || 'Service health is checked live.')}
+            </p>
+            <p style="font-size:12px;color:var(--muted);margin:0">
+              The probe reaches the database, the code runner, static file storage and the API
+              gateway, and reports what each one actually answered. Nothing here is a stored
+              figure, so it stays blank until you run it.
+            </p>
           </div>
         </article>
       </section>

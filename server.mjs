@@ -46,6 +46,24 @@ import {
   LANGUAGES as VIVA_LANGUAGES, OUTCOMES as VIVA_OUTCOMES, QUESTION_COUNT as VIVA_QUESTION_COUNT,
   DISCLAIMER as VIVA_DISCLAIMER
 } from './lib/viva.mjs';
+import { trendsFor, showsAsPercentage } from './lib/trends.mjs';
+import {
+  dailySeries, seriesPath, breakdown, donutArcs,
+  participation, responseTimes, uptimeSince
+} from './lib/admin-metrics.mjs';
+
+// When this process came up, and how long its recent requests took. Both are needed because
+// the overview used to report "99.9% uptime" and "245 ms" without measuring either. A single
+// process cannot know its own availability over time, so it reports how long it has been up
+// instead, which is something it does know.
+const SERVER_STARTED_AT = Date.now();
+const RESPONSE_SAMPLES = [];
+const RESPONSE_SAMPLE_LIMIT = 500;
+function recordResponseTime(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return;
+  RESPONSE_SAMPLES.push(ms);
+  if (RESPONSE_SAMPLES.length > RESPONSE_SAMPLE_LIMIT) RESPONSE_SAMPLES.shift();
+}
 import { generateKeyPair, exportJWK, importPKCS8, createRemoteJWKSet, calculateJwkThumbprint } from 'jose';
 import QRCode from 'qrcode';
 
@@ -4253,42 +4271,66 @@ const routes = {
     const totalSubmissions = dbStore.submissions.length;
 
     // Daily activity data for 30-day area chart
-    const activityDays = [];
-    const baseDate = new Date('2026-03-01T00:00:00Z');
-    const counts = [1200, 1450, 1800, 2100, 2400, 2900, 2600, 3100, 3400, 3200, 3600, 3842, 3700, 3950, 4100, 4050, 4200, 4350, 4500, 4600, 4800, 4750, 4900, 5100, 5200, 5050, 5300, 5450, 5600, 5750];
-    for (let i = 0; i < 30; i++) {
-      const d = new Date(baseDate.getTime() + i * 86400000);
-      activityDays.push({
-        date: `Mar ${i + 1}`,
-        interviews: counts[i] || 3842,
-        submissions: Math.round((counts[i] || 3800) * 0.72)
-      });
-    }
+    // This was thirty numbers typed into an array, starting at 1,200 and climbing to 5,750,
+    // dated from a fixed 1 March. The client then ignored them and drew a fixed curve with
+    // the words "Mar 20 - 3,842 Events" in it. Nobody had counted anything.
+    //
+    // It is now the real number of submissions per day over the last thirty days, with the
+    // path worked out from those counts, so the shape on the screen is the shape of the data.
+    // When there is nothing in the window the path is null and the screen says so.
+    const activitySeries = dailySeries(dbStore.submissions || [], { days: 30, dateField: 'submittedAt' });
+    const activityPath = seriesPath(activitySeries, { width: 540, height: 160, top: 8 });
 
-    // Outcomes Donut Breakdown
+    // This was the number 16,204 split into four percentages that were chosen, not counted,
+    // and the client drew them as four fixed arcs. There are no interviews in this system at
+    // all, so even the label was wrong.
+    //
+    // It is now what the submissions actually say about themselves, and the arcs are the real
+    // proportions of a real circumference.
+    const outcomeBreakdown = breakdown(dbStore.submissions || [], {
+      field: 'status',
+      labels: {
+        EVALUATED: 'Evaluated',
+        PENDING_REVIEW: 'Awaiting review',
+        REJECTED: 'Rejected',
+        DRAFT: 'Draft'
+      }
+    });
     const outcomes = {
-      total: 16204,
-      selected: 6806, // 42%
-      shortlisted: 4537, // 28%
-      onHold: 2917, // 18%
-      rejected: 1944 // 12%
+      ...outcomeBreakdown,
+      arcs: donutArcs(outcomeBreakdown, { radius: 38 }),
+      title: 'Submission outcomes'
     };
 
-    // Platform performance
+    // All four of these were written here: 99.9% uptime, 245 ms, a 4.8 / 5 platform rating and
+    // 92.3% user engagement. Nothing measured any of them, and two of them -- the rating and
+    // the engagement score -- had no possible source in this system, because nobody is ever
+    // asked to rate anything and there is no engagement event anywhere.
+    //
+    // What is left is what can honestly be reported: how long this process has been up, what
+    // its own recent requests took, and how many students have submitted anything at all.
+    const activeStudentIds = new Set((dbStore.submissions || []).map(sub => sub.userId).filter(Boolean));
     const performance = {
-      uptimePct: 99.9,
-      avgResponseMs: 245,
-      platformRating: '4.8 / 5',
-      userEngagementPct: 92.3
+      uptime: uptimeSince(SERVER_STARTED_AT),
+      response: responseTimes(RESPONSE_SAMPLES),
+      studentsWhoSubmitted: participation({
+        eligible: totalStudents,
+        tookPart: (dbStore.users || []).filter(u => u.role === 'STUDENT' && activeStudentIds.has(u.id)).length
+      })
     };
 
-    // Service health summary
-    const services = [
-      { name: 'AI Interview Engine', status: 'OPERATIONAL', score: '99.9%' },
-      { name: 'Resume Analyzer', status: 'OPERATIONAL', score: '99.8%' },
-      { name: 'Evaluation Model', status: 'OPERATIONAL', score: '99.9%' },
-      { name: 'Database & Services', status: 'OPERATIONAL', score: '99.9%' }
-    ];
+    // Four services declared OPERATIONAL with scores of 99.9%, 99.8%, 99.9% and 99.9%, none of
+    // which was a check of anything. Two of them -- an AI Interview Engine and a Resume
+    // Analyzer -- do not exist in this codebase.
+    //
+    // There is already a route that genuinely probes the dependencies, so the overview now
+    // points at it rather than keeping its own fiction. The panel shows what is checked and a
+    // link to run the check.
+    const services = {
+      checked: false,
+      probeUrl: '/api/superadmin/services/health',
+      note: 'Service health is checked live. Open Platform Health to run the probe.'
+    };
 
     // Recent activity items
     const recentActivity = dbStore.auditLogs.slice(0, 6).map(log => ({
@@ -4305,16 +4347,26 @@ const routes = {
       const students = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'STUDENT');
       const faculty = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'FACULTY');
       const courses = dbStore.courses.filter(c => c.tenantId === t.id);
+      // Every one of these counts used to fall back to an invented number when the real one
+      // was zero -- a college with no departments was shown as having 1, with no courses as
+      // having 2 -- and the participation score was Math.floor(75 + Math.random() * 20), so
+      // it changed on every reload and two colleges could be ranked on dice rolls.
+      const theirStudentIds = new Set(students.map(u => u.id));
+      const submitted = new Set(
+        (dbStore.submissions || [])
+          .filter(sub => theirStudentIds.has(sub.userId))
+          .map(sub => sub.userId)
+      );
       return {
         id: t.id,
         name: t.name,
-        code: t.code || t.slug.toUpperCase(),
+        code: t.code || (t.slug || '').toUpperCase(),
         status: t.status || (t.active ? 'ACTIVE' : 'INACTIVE'),
-        departmentsCount: depts.length || t.departmentsCount || 1,
-        studentsCount: students.length || t.studentsCount || 0,
-        facultyCount: faculty.length || t.facultyCount || 0,
-        coursesCount: courses.length || 2,
-        participationPct: Math.floor(75 + Math.random() * 20)
+        departmentsCount: depts.length,
+        studentsCount: students.length,
+        facultyCount: faculty.length,
+        coursesCount: courses.length,
+        participation: participation({ eligible: students.length, tookPart: submitted.size })
       };
     });
 
@@ -4347,13 +4399,22 @@ const routes = {
         totalSubmissions,
         platformStatus: 'All Systems Operational'
       },
-      trends: {
-        universities: '+12%',
-        users: '+18%',
-        interviews: '+27%',
-        subscriptions: '+8%'
-      },
-      activityChart: activityDays,
+      // These four used to be the strings '+12%', '+18%', '+27%' and '+8%', written here and
+      // rendered next to the headline numbers as though they were measurements. They were
+      // not. An administrator reading them to decide on licence quotas, or whether a college
+      // was taking up the platform, was reading something nobody had counted.
+      //
+      // lib/trends.mjs now works them out from createdAt, and returns a percentage only when
+      // there were two real periods to divide. Where there were not, it says what it knows:
+      // "4 new", "No change", "Nothing yet". On the seeded data, which is all dated January,
+      // the honest answer is "No change" — and that is what the panel will now show.
+      trends: trendsFor({
+        universities: dbStore.tenants || [],
+        users: dbStore.users || [],
+        assessments: dbStore.assessments || [],
+        submissions: { items: dbStore.submissions || [], dateField: 'submittedAt' }
+      }),
+      activityChart: { series: activitySeries, path: activityPath },
       outcomes,
       performance,
       services,
@@ -5785,6 +5846,10 @@ const routes = {
       aiPolicy: aiPolicy || { hints: false, mentor: false },
       published: true,
       createdBy: user.id,
+      // Without this the administration overview can only say "no dates recorded" when asked
+      // how many assessments were set recently. startsAt is when it runs, not when it was
+      // made, so it cannot answer that question.
+      createdAt: new Date().toISOString(),
       submissionsCount: 0,
       evaluatedCount: 0,
       averageScore: 0
@@ -9801,9 +9866,16 @@ const server = http.createServer(async (req, res) => {
         }
       }
       req.params = routeParams || {};
-      const result = await routeHandler(req, res, { params: routeParams || {}, query: parsedUrl.searchParams });
-      if (req.method !== 'GET') { recount(dbStore); stateStore.scheduleSave(); scheduleCollectionSync(); }
-      return result;
+      const handlerStart = Date.now();
+      try {
+        const result = await routeHandler(req, res, { params: routeParams || {}, query: parsedUrl.searchParams });
+        if (req.method !== 'GET') { recount(dbStore); stateStore.scheduleSave(); scheduleCollectionSync(); }
+        return result;
+      } finally {
+        // In a finally so a thrown request is still timed. A performance figure that only
+        // counts the requests that succeeded is the flattering half of the measurement.
+        recordResponseTime(Date.now() - handlerStart);
+      }
     }
 
     // Static Asset Serving
