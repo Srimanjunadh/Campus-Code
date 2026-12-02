@@ -13,14 +13,16 @@
     "build": "esbuild ./public/app.js --bundle --platform=browser --format=esm --target=es2022 --outfile=./public/app.bundle.js",
     "test:collections": "node --test scripts/test-collections.mjs",
     "test:counts": "node --test scripts/test-derived-counts.mjs",
-    "test:exam": "node --test scripts/test-exam-rules.mjs"
+    "test:exam": "node --test scripts/test-exam-rules.mjs",
+    "test:certs": "node --test scripts/test-certificates.mjs"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
     "dotenv": "^16.4.7",
     "esbuild": "^0.28.2",
     "jose": "^6.2.5",
-    "pg": "^8.13.1"
+    "pg": "^8.13.1",
+    "qrcode": "^1.5.4"
   },
   "engines": {
     "node": ">=20"

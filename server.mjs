@@ -14,6 +14,8 @@ import { createCollectionStore } from './lib/collection-store.mjs';
 import { COLLECTIONS } from './lib/collections.mjs';
 import { recount } from './lib/derived-counts.mjs';
 import { outputMatches, checkAttempt, clampScore, certificateStanding, attemptDeadline, remainingSeconds, checkClock } from './lib/exam-rules.mjs';
+import { findCertificate, publicView, verifyUrl, verifyPage, normaliseNumber, backfillNumbers } from './lib/certificates.mjs';
+import QRCode from 'qrcode';
 
 const { Pool } = pg;
 const connectionString = process.env.DATABASE_URL;
@@ -1803,6 +1805,17 @@ function openAttempt(userId, assessment) {
   };
   dbStore.attempts.unshift(attempt);
   return attempt;
+}
+
+// Where this server is reachable from outside. A QR code printed on a certificate is
+// scanned by a phone with no page to resolve a relative path against, so the address in it
+// has to be absolute. PUBLIC_BASE_URL wins; otherwise the host the request came in on.
+function publicBase(req) {
+  const configured = process.env.PUBLIC_BASE_URL;
+  if (configured) return configured.replace(/\/+$/, '');
+  const host = req.headers['x-forwarded-host'] || req.headers.host || `localhost:${process.env.PORT || 3101}`;
+  const proto = req.headers['x-forwarded-proto'] || (process.env.NODE_ENV === 'production' ? 'https' : 'http');
+  return `${proto}://${host}`;
 }
 
 async function profile(req) {
@@ -5343,6 +5356,74 @@ const routes = {
   },
 
   // 16. Certificates
+  //
+  // Verification is public on purpose: an employer reading a CV has no account here. These
+  // three routes take no session and show only what the certificate itself prints.
+  'GET /verify/:number': async (req, res, { params }) => {
+    const number = normaliseNumber(params.number);
+    const view = publicView(dbStore, findCertificate(dbStore, number));
+    const body = verifyPage(view, { qrPath: `/api/certificates/${encodeURIComponent(number)}/qr.svg`, number });
+    res.writeHead(view.found ? 200 : 404, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Security-Policy': "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'",
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'Cache-Control': 'no-store'
+    });
+    return res.end(body);
+  },
+
+  'GET /api/certificates/verify/:number': async (req, res, { params }) => {
+    const view = publicView(dbStore, findCertificate(dbStore, params.number));
+    return json(res, view.found ? 200 : 404, view);
+  },
+
+  'GET /api/certificates/:number/qr.svg': async (req, res, { params }) => {
+    const number = normaliseNumber(params.number);
+    if (!/^[A-Z0-9-]{6,40}$/.test(number)) return json(res, 400, { error: 'That is not a certificate number.' });
+    const svg = await QRCode.toString(verifyUrl(number, { baseUrl: publicBase(req) }), {
+      type: 'svg', errorCorrectionLevel: 'M', margin: 1, width: 240
+    });
+    res.writeHead(200, {
+      'Content-Type': 'image/svg+xml; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'public, max-age=86400'
+    });
+    return res.end(svg);
+  },
+
+  // Withdrawing a certificate issued by mistake. It is never deleted: a number that was
+  // once printed has to keep answering, so that a verifier learns it was withdrawn rather
+  // than that it never existed.
+  'POST /api/certificates/revoke': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!['SUPER_ADMIN', 'HOD'].includes(user.role)) return json(res, 403, { error: 'Access denied.' });
+
+    const { certificateId, reason } = await readBody(req);
+    const cert = findCertificate(dbStore, certificateId);
+    if (!cert) return json(res, 404, { error: 'No certificate with that number has been issued.' });
+
+    const holder = dbStore.users.find(u => u.id === cert.userId);
+    if (user.role !== 'SUPER_ADMIN' && holder && holder.tenantId !== user.tenant_id) {
+      return json(res, 403, { error: 'That certificate belongs to another campus.' });
+    }
+    if (cert.revokedAt) return json(res, 200, { certificate: cert, message: 'This certificate was already withdrawn.' });
+
+    cert.revokedAt = new Date().toISOString();
+    cert.revokedReason = String(reason || '').trim() || 'Withdrawn by the institution.';
+    recordAuditLog({
+      actorId: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'CERTIFICATE_REVOKED',
+      entityType: 'CERTIFICATE',
+      entityId: cert.certificateId,
+      details: `${cert.courseName || cert.courseId} for ${cert.rollNumber || cert.userId}: ${cert.revokedReason}`
+    });
+    return json(res, 200, { certificate: cert });
+  },
+
   'GET /api/certificates': async (req, res) => {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });
@@ -5385,7 +5466,10 @@ const routes = {
       completionScorePct: standing.pct,
       grade: `${standing.grade} (${standing.pct}%)`,
       basedOnSubmissions: standing.attempts,
-      verifierUrl: `/verify/${certId}`
+      revokedAt: null,
+      revokedReason: null,
+      verifierUrl: verifyUrl(certId, { baseUrl: publicBase(req) }),
+      qrUrl: `${publicBase(req)}/api/certificates/${certId}/qr.svg`
     };
     dbStore.certificates.unshift(cert);
     recordAuditLog({
@@ -7802,6 +7886,9 @@ const collectionStores = COLLECTIONS.map(spec => createCollectionStore(pool, dbS
 const collectionStatus = [];
 for (const cs of collectionStores) collectionStatus.push([cs, await cs.init()]);
 
+// A certificate with no number cannot be verified by anybody, so every certificate gets one.
+const numbered = backfillNumbers(dbStore, () => randomBytes(4).toString('hex').toUpperCase());
+
 // The counts the dashboards show are worked out from the records, not trusted as stored.
 const counted = recount(dbStore);
 
@@ -7813,7 +7900,7 @@ function scheduleCollectionSync() {
 }
 
 // Corrections found at boot are saved straight away rather than waiting for a write.
-if (counted.changed) { stateStore.scheduleSave(); scheduleCollectionSync(); }
+if (counted.changed || numbered) { stateStore.scheduleSave(); scheduleCollectionSync(); }
 
 setInterval(() => { stateStore.scheduleSave(); scheduleCollectionSync(); }, 60_000).unref();
 for (const signal of ['SIGINT', 'SIGTERM']) {
@@ -7833,4 +7920,5 @@ server.listen(PORT, HOST, () => {
     console.log(`🗄️  ${cs.table}: ${state ? (dbStore[cs.key] || []).length + ' ' + what : what}`);
   }
   console.log(`📐 Counts: derived from ${counted.students} students and ${counted.faculty} faculty${counted.changed ? `, correcting ${counted.changed} stored figures` : ''}`);
+  if (numbered) console.log(`🎓 Certificates: gave ${numbered} certificates a verification number.`);
 });
