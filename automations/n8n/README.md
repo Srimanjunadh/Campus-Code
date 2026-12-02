@@ -1,6 +1,6 @@
 # Campus Code n8n workflows
 
-Six importable workflows that connect n8n to the Campus Code API. Import each JSON file in n8n (Workflows > Import from file), add the credentials below, then activate it.
+Seven importable workflows that connect n8n to the Campus Code API. Import each JSON file in n8n (Workflows > Import from file), add the credentials below, then activate it.
 
 | File | Trigger | What it does | Campus Code routes |
 | --- | --- | --- | --- |
@@ -10,6 +10,7 @@ Six importable workflows that connect n8n to the Campus Code API. Import each JS
 | `04-security-alert-digest.json` | Hourly | Sends the last hour's blocked logins, failed access and exam activity events to Telegram | `POST /api/auth/login`, `GET /api/audit-logs` |
 | `05-pending-questions-reminder.json` | Weekdays 9 AM | Emails faculty a count, by topic, of AI-drafted questions waiting for approval | `POST /api/auth/login`, `GET /api/questions` |
 | `06-student-csv-import.json` | n8n form | Upload a CSV of students and import them into a university | `POST /api/auth/login`, `POST /api/users/import-csv` |
+| `07-at-risk-student-alerts.json` | Mondays 8 AM | E-mails each department the students who have gone quiet or are falling behind, with the figures behind each one | `POST /api/auth/login`, `GET /api/engagement/at-risk` |
 
 All times use the Asia/Kolkata time zone (set in each workflow's settings).
 
@@ -62,7 +63,8 @@ All times use the Asia/Kolkata time zone (set in each workflow's settings).
   weekly report signs in, downloads the real 343-byte CSV and delivers it as an attachment;
   the security digest picked up a failed sign-in and built its summary; the error alert
   delivers by e-mail with the Telegram channel broken; the CSV import form uploads, parses,
-  signs in and creates the account.
+  signs in and creates the account; and the at-risk alert groups students by department
+  and delivers the list.
 - Not verified, because they need your own secrets: the Telegram sends (a bot token) and
   delivery to a real mailbox (the runs above used a local SMTP sink).
 - The pending-approvals reminder runs, but Campus Code has no approval status on a question
