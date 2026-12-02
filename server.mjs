@@ -8397,23 +8397,15 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
 
     const submissions = (dbStore.submissions || []).filter(sub => sub.userId === student.id);
 
-    // The questions a student has actually been set: those on the courses in their
-    // department. Not a round number, and not every question in the system.
-    const theirCourses = new Set((dbStore.courses || [])
-      .filter(c => (c.departmentId ?? c.department_id) === (student.departmentId ?? student.department_id))
-      .map(c => c.id));
-    const availableQuestionIds = (dbStore.questions || [])
-      .filter(q => theirCourses.has(q.courseId))
-      .map(q => q.id);
-
-    const labs = (dbStore.labs || []).filter(l =>
-      (l.departmentId ?? l.department_id) === (student.departmentId ?? student.department_id));
-
-    const assessmentCourse = new Map((dbStore.assessments || []).map(a => [a.id, a.courseId]));
-    const questionCourse = new Map((dbStore.questions || []).map(q => [q.id, q.courseId]));
-    const courseOfSubmission = sub =>
-      assessmentCourse.get(sub.assessmentId) ?? questionCourse.get(sub.questionId) ?? null;
-
+    // This route used to work out two of the figures itself, and got both wrong.
+    //
+    // The denominator behind "problems set for you" was every question on every course in
+    // the student's department, which counted work on other sections' assessments and work
+    // on assessments nobody had published. And the labs handed over were every lab in the
+    // department, measured through courses, which could only ever report zero.
+    //
+    // Both rules now live in lib/student-progress.mjs, where they are tested, and this route
+    // hands over the records they read rather than its own interpretation of them.
     const department = (dbStore.departments || []).find(d => d.id === (student.departmentId ?? student.department_id));
     const tenant = (dbStore.tenants || []).find(t => t.id === (student.tenantId ?? student.tenant_id));
 
@@ -8424,7 +8416,11 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
           departmentName: department?.name || null,
           tenantName: tenant?.name || null
         },
-        submissions, labs, availableQuestionIds, courseOfSubmission
+        submissions,
+        labs: dbStore.labs || [],
+        experiments: dbStore.experiments || [],
+        assessments: dbStore.assessments || [],
+        courses: dbStore.courses || []
       })
     });
   },

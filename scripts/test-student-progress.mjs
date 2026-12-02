@@ -12,7 +12,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as progress from '../lib/student-progress.mjs';
 import {
-  isSolved, problemsSolved, testCasePassRate, codingStreak, labProgress, studentSnapshot
+  isSolved, problemsSolved, testCasePassRate, codingStreak, labProgress, studentSnapshot,
+  labsAssignedTo, assignedQuestionIds
 } from '../lib/student-progress.mjs';
 
 const NOW = Date.parse('2026-12-02T12:00:00Z');
@@ -167,28 +168,207 @@ test('no submissions means no streak and no number', () => {
 // Labs
 // ---------------------------------------------------------------------------
 
-test('lab progress is labs with work out of labs assigned', () => {
-  const labs = [{ id: 'l1' }, { id: 'l2' }, { id: 'l3', courseId: 'c3' }];
-  const subs = [{ id: 's1' }, { id: 's2' }, { id: 's3' }];
-  const courseOf = s => ({ s1: 'l1', s2: 'l1', s3: 'c3' })[s.id];
-  const p = labProgress(labs, subs, { courseOfSubmission: courseOf });
+const LABS = [{ id: 'l1' }, { id: 'l2' }];
+const EXPS = [
+  { id: 'e1', labId: 'l1' }, { id: 'e2', labId: 'l1' }, { id: 'e3', labId: 'l1' },
+  { id: 'e4', labId: 'l2' }
+];
+
+test('lab progress is experiments completed out of experiments set', () => {
+  const subs = [
+    { experimentId: 'e1', passCount: 4, totalCount: 4 },
+    { experimentId: 'e2', passCount: 1, totalCount: 4 }
+  ];
+  const p = labProgress(LABS, EXPS, subs);
+  assert.equal(p.totalExperiments, 4);
+  assert.equal(p.experimentsAttempted, 2);
+  assert.equal(p.experimentsPassed, 1);
+  assert.equal(p.pct, 25);
+  assert.equal(p.started, 1, 'both attempts were in the same lab');
+  assert.equal(p.totalLabs, 2);
+});
+
+test('a figure that can rise: finishing the rest reaches a hundred per cent', () => {
+  // The old rule measured labs through courses. A lab carries no courseId, so the two sets of
+  // ids could never intersect and the figure could never be anything but zero whatever the
+  // student did. This is the test that would have caught that, so it is the important one here.
+  const subs = EXPS.map(e => ({ experimentId: e.id, passCount: 2, totalCount: 2 }));
+  const p = labProgress(LABS, EXPS, subs);
+  assert.equal(p.pct, 100);
+  assert.equal(p.experimentsPassed, 4);
   assert.equal(p.started, 2);
-  assert.equal(p.total, 3);
-  assert.equal(p.pct, 66.7);
+});
+
+test('the same experiment submitted five times is one experiment', () => {
+  const subs = Array.from({ length: 5 }, () => ({ experimentId: 'e1', passCount: 2, totalCount: 2 }));
+  const p = labProgress(LABS, EXPS, subs);
+  assert.equal(p.experimentsPassed, 1);
+  assert.equal(p.experimentsAttempted, 1);
+  assert.equal(p.pct, 25);
+});
+
+test('a partly passing attempt is attempted but not complete', () => {
+  const p = labProgress(LABS, EXPS, [{ experimentId: 'e1', passCount: 3, totalCount: 4 }]);
+  assert.equal(p.experimentsAttempted, 1);
+  assert.equal(p.experimentsPassed, 0);
+  assert.equal(p.pct, 0);
+  assert.equal(p.hasData, true, 'they have done work, it is just not finished');
+});
+
+test('work on somebody else\u2019s lab is not counted towards this student', () => {
+  const subs = [
+    { experimentId: 'e1', passCount: 2, totalCount: 2 },
+    { experimentId: 'e-other', passCount: 2, totalCount: 2 }
+  ];
+  const p = labProgress([{ id: 'l1' }], EXPS, subs);
+  assert.equal(p.totalExperiments, 3, 'only lab l1 experiments');
+  assert.equal(p.experimentsPassed, 1);
+});
+
+test('a submission with no experiment id is ordinary coursework, not lab work', () => {
+  const p = labProgress(LABS, EXPS, [{ questionId: 'q1', passCount: 2, totalCount: 2 }]);
+  assert.equal(p.experimentsAttempted, 0);
+  assert.equal(p.hasData, false);
 });
 
 test('no labs assigned says so instead of showing 83%', () => {
-  const p = labProgress([], [{ id: 's1' }], { courseOfSubmission: () => 'l1' });
+  const p = labProgress([], EXPS, [{ experimentId: 'e1', passCount: 2, totalCount: 2 }]);
   assert.equal(p.pct, null);
   assert.equal(p.hasData, false);
   assert.match(p.text, /No labs assigned/);
 });
 
-test('labs with no work submitted are nought per cent, which is a real measurement', () => {
-  const p = labProgress([{ id: 'l1' }, { id: 'l2' }], [], { courseOfSubmission: () => null });
+test('labs with no experiments set is stated as that, not as nought per cent', () => {
+  const p = labProgress(LABS, [], []);
+  assert.equal(p.pct, null);
+  assert.equal(p.hasData, false);
+  assert.match(p.text, /no experiments set yet/);
+});
+
+test('experiments set but nothing attempted is nought per cent, which is a real measurement', () => {
+  const p = labProgress(LABS, EXPS, []);
   assert.equal(p.pct, 0);
-  assert.equal(p.hasData, true);
-  assert.match(p.text, /0 of 2 assigned labs/);
+  assert.equal(p.totalExperiments, 4);
+  assert.equal(p.hasData, false, 'nothing of theirs to show a trend from');
+  assert.match(p.text, /0 of 4 lab experiments complete/);
+});
+
+// ---------------------------------------------------------------------------
+// Which labs, and which problems, are actually this student's
+// ---------------------------------------------------------------------------
+
+test('a lab is assigned to the classes it names', () => {
+  const labs = [
+    { id: 'a', enrolledClasses: ['cls-1', 'cls-2'] },
+    { id: 'b', enrolledClasses: ['cls-9'] },
+    { id: 'c', departmentId: 'dept-cs' }
+  ];
+  const mine = labsAssignedTo({ classId: 'cls-1', departmentId: 'dept-cs' }, labs);
+  assert.deepEqual(mine.map(l => l.id), ['a', 'c'], 'not the lab taught only to cls-9');
+});
+
+test('a lab naming no class belongs to its department, and not to another', () => {
+  const labs = [{ id: 'c', departmentId: 'dept-cs' }, { id: 'd', departmentId: 'dept-ee' }];
+  assert.deepEqual(labsAssignedTo({ departmentId: 'dept-cs' }, labs).map(l => l.id), ['c']);
+});
+
+test('a student with no class still gets their department\u2019s open labs', () => {
+  const labs = [{ id: 'a', enrolledClasses: ['cls-1'] }, { id: 'c', departmentId: 'dept-cs' }];
+  assert.deepEqual(labsAssignedTo({ departmentId: 'dept-cs' }, labs).map(l => l.id), ['c']);
+});
+
+test('a lab with an empty class list is open to the department rather than to nobody', () => {
+  const labs = [{ id: 'c', departmentId: 'dept-cs', enrolledClasses: [] }];
+  assert.equal(labsAssignedTo({ departmentId: 'dept-cs', classId: 'cls-1' }, labs).length, 1);
+});
+
+test('problems set for a student are the ones published to their class', () => {
+  const ids = assignedQuestionIds({
+    student: { classId: 'cls-1', departmentId: 'dept-cs' },
+    courses: [{ id: 'crs-1', departmentId: 'dept-cs' }],
+    assessments: [
+      { id: 'a1', courseId: 'crs-1', classId: 'cls-1', published: true, questionIds: ['q1', 'q2'] },
+      { id: 'a2', courseId: 'crs-1', classId: 'cls-2', published: true, questionIds: ['q3'] }
+    ]
+  });
+  assert.deepEqual(ids.sort(), ['q1', 'q2'], 'q3 was set to the other section');
+});
+
+test('an unpublished assessment has not been set to anybody yet', () => {
+  const ids = assignedQuestionIds({
+    student: { classId: 'cls-1', departmentId: 'dept-cs' },
+    courses: [{ id: 'crs-1', departmentId: 'dept-cs' }],
+    assessments: [
+      { id: 'a1', courseId: 'crs-1', classId: 'cls-1', published: true, questionIds: ['q1'] },
+      { id: 'a2', courseId: 'crs-1', classId: 'cls-1', published: false, questionIds: ['q2'] }
+    ]
+  });
+  assert.deepEqual(ids, ['q1']);
+});
+
+test('an assessment naming no class is set to everybody on the course', () => {
+  const ids = assignedQuestionIds({
+    student: { classId: 'cls-1', departmentId: 'dept-cs' },
+    courses: [{ id: 'crs-1', departmentId: 'dept-cs' }, { id: 'crs-9', departmentId: 'dept-ee' }],
+    assessments: [
+      { id: 'a1', courseId: 'crs-1', published: true, questionIds: ['q1'] },
+      { id: 'a2', courseId: 'crs-9', published: true, questionIds: ['q9'] }
+    ]
+  });
+  assert.deepEqual(ids, ['q1'], 'not the other department\u2019s course');
+});
+
+test('a lab experiment is work set for the student too', () => {
+  const ids = assignedQuestionIds({
+    student: { classId: 'cls-1', departmentId: 'dept-cs' },
+    labs: [{ id: 'l1', enrolledClasses: ['cls-1'] }, { id: 'l2', enrolledClasses: ['cls-7'] }],
+    experiments: [
+      { id: 'e1', labId: 'l1', questionId: 'q-lab-1' },
+      { id: 'e2', labId: 'l2', questionId: 'q-lab-2' }
+    ]
+  });
+  assert.deepEqual(ids, ['q-lab-1']);
+});
+
+test('a question set twice counts once', () => {
+  const ids = assignedQuestionIds({
+    student: { classId: 'cls-1', departmentId: 'dept-cs' },
+    courses: [{ id: 'crs-1', departmentId: 'dept-cs' }],
+    assessments: [
+      { id: 'a1', courseId: 'crs-1', classId: 'cls-1', published: true, questionIds: ['q1'] },
+      { id: 'a2', courseId: 'crs-1', classId: 'cls-1', published: true, questionIds: ['q1', 'q2'] }
+    ]
+  });
+  assert.deepEqual(ids.sort(), ['q1', 'q2']);
+});
+
+test('a question on the department\u2019s course but set to nobody is not set for this student', () => {
+  // This is the finding: the denominator was every question on every course in the
+  // department, so it counted work no assessment had ever put in front of the student.
+  const ids = assignedQuestionIds({
+    student: { classId: 'cls-1', departmentId: 'dept-cs' },
+    courses: [{ id: 'crs-1', departmentId: 'dept-cs' }],
+    assessments: [{ id: 'a1', courseId: 'crs-1', classId: 'cls-1', published: true, questionIds: ['q1'] }],
+    questions: [{ id: 'q1', courseId: 'crs-1' }, { id: 'q-unset', courseId: 'crs-1' }]
+  });
+  assert.ok(!ids.includes('q-unset'));
+  assert.equal(ids.length, 1);
+});
+
+test('the snapshot works the denominator out itself rather than trusting a caller', () => {
+  const snap = studentSnapshot({
+    student: { name: 'Priya', classId: 'cls-1', departmentId: 'dept-cs' },
+    courses: [{ id: 'crs-1', departmentId: 'dept-cs' }],
+    assessments: [
+      { id: 'a1', courseId: 'crs-1', classId: 'cls-1', published: true, questionIds: ['q1', 'q2'] },
+      { id: 'a2', courseId: 'crs-1', classId: 'cls-2', published: true, questionIds: ['q3', 'q4'] }
+    ],
+    submissions: [{ questionId: 'q1', passCount: 2, totalCount: 2, submittedAt: daysAgo(0) }],
+    now: NOW
+  });
+  assert.equal(snap.problems.available, 2, 'the other section\u2019s two questions are not hers');
+  assert.equal(snap.problems.solved, 1);
+  assert.match(snap.problems.text, /1 of 2 problems set for you/);
 });
 
 // ---------------------------------------------------------------------------

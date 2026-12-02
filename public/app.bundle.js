@@ -11278,11 +11278,19 @@ async function renderStudentOverview() {
         <article class="stat">
           <div class="stat-head">
             <span class="stat-icon">\u{1F52C}</span>
-            <span>Labs with work submitted</span>
+            <span>Lab experiments complete</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">${snap.labs.hasData ? snap.labs.started + ' <span style="font-size:14px;color:var(--muted)">/ ' + snap.labs.total + "</span>" : "\u2014"}</div>
+            <!-- This read "Labs with work submitted", counted through courses, and could only
+                 ever be zero: a lab carries no course id, so the two sets of ids never met.
+                 It is now counted through experiments, which is the link the records actually
+                 hold, and the figure can reach a hundred. -->
+            <div class="stat-number">${snap.labs.totalExperiments ? snap.labs.experimentsPassed + ' <span style="font-size:14px;color:var(--muted)">/ ' + snap.labs.totalExperiments + "</span>" : "\u2014"}</div>
           </div>
+          ${snap.labs.totalExperiments ? `
+            <div class="progress" style="margin-top:8px">
+              <i style="width:${Math.max(snap.labs.pct, 1.5)}%"></i>
+            </div>` : ""}
           <p style="font-size:12px;color:var(--muted);margin:8px 0 0">${esc2(snap.labs.text)}</p>
         </article>
 
