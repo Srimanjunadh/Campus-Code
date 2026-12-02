@@ -22,6 +22,11 @@ import { createRunner, canonicalLanguage, LANGUAGES } from './lib/runner.mjs';
 import { stateOf, isOpen, clockOf, standings, standingsVersion, myProgress, validateContest, visibleContests } from './lib/contests.mjs';
 import { practicePath, topicStanding, nextSteps } from './lib/practice.mjs';
 import { TRACKS, findTrack, readiness, allTracks, mockPaper, DISCLAIMER as DISCLAIMER_TEXT } from './lib/placement.mjs';
+import {
+  beginLogin, validateLaunch, validateRegistration, findRegistration, toolConfiguration,
+  LOGIN_TTL_SECONDS as LTI_LOGIN_TTL
+} from './lib/lti.mjs';
+import { generateKeyPair, exportJWK, importPKCS8, createRemoteJWKSet, calculateJwkThumbprint } from 'jose';
 import QRCode from 'qrcode';
 
 const { Pool } = pg;
@@ -1749,8 +1754,181 @@ const dbStore = {
   },
   // Coding contests. Seeded empty: a contest belongs to whoever sets it, and a made-up one
   // on a real campus would be a contest students could enter.
-  contests: []
+  contests: [],
+  // Colleges whose Moodle or Canvas may launch Campus Code. Empty until an administrator
+  // sets one up: a seeded registration would be a door into a real campus.
+  ltiRegistrations: []
 };
+
+// ===========================================================================
+// LTI 1.3 — a college's Moodle or Canvas launching Campus Code
+//
+// lib/lti.mjs decides whether a launch is genuine. This part does the things a pure file
+// cannot: fetch the platform's keys, hold the handful of in-flight logins, and turn an
+// accepted launch into a Campus Code session.
+// ===========================================================================
+
+// Logins we have started and not yet finished. In memory on purpose: they live for ten
+// minutes, and a restart losing them means a student clicks the activity again, which is a
+// far better failure than a table of half-finished logins accumulating for ever.
+const ltiPendingLogins = new Map();     // state -> pending
+const ltiUsedNonces = new Map();        // nonce -> when it may be forgotten
+
+function ltiSweep(now = Date.now()) {
+  for (const [state, pending] of ltiPendingLogins) {
+    if (Date.parse(pending.expiresAt) <= now) ltiPendingLogins.delete(state);
+  }
+  for (const [nonce, until] of ltiUsedNonces) {
+    // A nonce only needs remembering for as long as a token carrying it could still be
+    // accepted; after that its own expiry check does the work.
+    if (until <= now) ltiUsedNonces.delete(nonce);
+  }
+}
+setInterval(() => ltiSweep(), 60_000).unref?.();
+
+// The platforms' key sets, cached by jose, which handles the refresh and the rate limiting.
+const ltiKeySets = new Map();
+function ltiKeysFor(registration) {
+  if (!ltiKeySets.has(registration.jwksUri)) {
+    ltiKeySets.set(registration.jwksUri, createRemoteJWKSet(new URL(registration.jwksUri), {
+      cooldownDuration: 30_000,
+      timeoutDuration: 8_000
+    }));
+  }
+  return ltiKeySets.get(registration.jwksUri);
+}
+
+// Our own key, which platforms use to verify the calls we make back to them (sending a mark
+// to the gradebook). LTI_PRIVATE_KEY should be set in production: without it a restart
+// changes our key, and every platform then has to re-read our JWKS before grade passback
+// works again.
+let ltiOwnKey = null;
+async function ltiKey() {
+  if (ltiOwnKey) return ltiOwnKey;
+  const configured = process.env.LTI_PRIVATE_KEY;
+  if (configured) {
+    const privateKey = await importPKCS8(configured.replace(/\\n/g, '\n'), 'RS256');
+    const publicJwk = await exportJWK(privateKey);
+    ltiOwnKey = { privateKey, publicJwk };
+  } else {
+    const { privateKey, publicKey } = await generateKeyPair('RS256', { extractable: true });
+    ltiOwnKey = { privateKey, publicJwk: await exportJWK(publicKey) };
+    console.warn('🔑 LTI_PRIVATE_KEY is not set, so a key was generated for this run only. ' +
+      'Grade passback will stop working after a restart until each platform re-reads the JWKS.');
+  }
+  ltiOwnKey.publicJwk.alg = 'RS256';
+  ltiOwnKey.publicJwk.use = 'sig';
+  ltiOwnKey.publicJwk.kid = await calculateJwkThumbprint(ltiOwnKey.publicJwk);
+  return ltiOwnKey;
+}
+
+/** The page a student sees when a launch cannot be trusted. Says what to do, not what broke. */
+function ltiRefusal(res, reason) {
+  const safe = String(reason).replace(/[<>&"]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c]));
+  return htmlPage(res, 400, `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>Campus Code could not open</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;margin:0;padding:40px 24px;color:#102c28;background:#f6f8f7}
+main{max-width:34rem;margin:0 auto}h1{font-size:19px;margin:0 0 12px}p{margin:0 0 10px;color:#3c4f4b}</style></head>
+<body><main><h1>Campus Code could not open this activity</h1>
+<p>${safe}</p>
+<p>If it keeps happening, your college's Campus Code administrator can check the setup in their VLE.</p>
+</main></body></html>`, { frameable: true });
+}
+
+/**
+ * Hands the browser a Campus Code session and sends it to the right screen.
+ *
+ * The token goes in the page rather than in the URL: a URL ends up in the browser history,
+ * in the VLE's logs and in a Referer header, and this one signs someone in for a week.
+ */
+function ltiHandOver(res, token, target) {
+  const payload = JSON.stringify({ token, target }).replace(/</g, '\\u003c');
+  return htmlPage(res, 200, `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>Opening Campus Code…</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;margin:0;padding:40px 24px;color:#102c28;background:#f6f8f7}</style>
+</head><body><p>Opening Campus Code…</p><script>
+(function () {
+  var d = ${payload};
+  try { localStorage.setItem('auth_token', d.token); } catch (e) {}
+  location.replace(d.target);
+})();
+</script></body></html>`, { frameable: true });
+}
+
+/**
+ * Finds or creates the Campus Code user a launch is for.
+ *
+ * Matched first on the platform's own user id, which is the only identifier guaranteed to be
+ * stable — an email can change, and a name is not an identifier at all. An existing account
+ * is linked by email only within the registration's own university, so one college's Moodle
+ * can never attach itself to another college's student.
+ *
+ * Two deliberate limits:
+ *   * a launch never changes an existing user's role. Being an Instructor in one Moodle
+ *     course is not a reason to become faculty across Campus Code.
+ *   * a launch only creates staff when the administrator who registered the platform said
+ *     it may. By default it can create students and nothing else.
+ */
+async function ltiUserFor(launch, registration) {
+  const identity = `${launch.issuer}|${launch.platformUserId}`;
+  let user = dbStore.users.find(u => u.ltiIdentity === identity);
+  if (user) return { user, created: false };
+
+  if (launch.email) {
+    const match = dbStore.users.find(u =>
+      (u.email || '').toLowerCase() === launch.email && u.tenantId === registration.tenantId);
+    if (match) {
+      match.ltiIdentity = identity;
+      return { user: match, created: false, linked: true };
+    }
+  }
+
+  if (!launch.email) {
+    return { error: 'Your college\'s system did not send an email address, so Campus Code ' +
+      'cannot tell which account is yours. Please sign in directly once, and the next launch will work.' };
+  }
+
+  const staff = ['FACULTY', 'HOD'].includes(launch.role);
+  if (staff && registration.allowStaffProvisioning !== true) {
+    return { error: 'Campus Code has no account for you yet, and this platform is not set up ' +
+      'to create staff accounts. Your department administrator can add you.' };
+  }
+
+  user = {
+    id: 'usr-lti-' + randomBytes(8).toString('hex'),
+    email: launch.email,
+    fullName: launch.name || launch.email.split('@')[0],
+    role: staff ? launch.role : 'STUDENT',
+    tenantId: registration.tenantId,
+    departmentId: registration.defaultDepartmentId || null,
+    active: true,
+    createdAt: new Date().toISOString(),
+    ltiIdentity: identity,
+    // There is no password: this account exists because a college's own system vouched for
+    // it, and giving it a blank or guessable one would be a second way in.
+    createdVia: 'LTI',
+    className: launch.context.title || launch.context.label || null
+  };
+  dbStore.users.push(user);
+  return { user, created: true };
+}
+
+async function ltiLogin(req, res, params) {
+  ltiSweep();
+  const registration = findRegistration(dbStore.ltiRegistrations, params.iss, params.client_id);
+  const started = beginLogin(params, registration);
+  if (started.error) {
+    recordAuditLog({
+      action: 'LTI_LOGIN_REJECTED', entityType: 'SECURITY', status: 'BLOCKED',
+      details: `A login from ${params.iss || 'an unnamed platform'} was refused: ${started.error}`
+    });
+    return ltiRefusal(res, started.error);
+  }
+  // A college with a lot of students clicking at once should not be able to fill memory.
+  if (ltiPendingLogins.size > 5000) ltiSweep(Date.now());
+  ltiPendingLogins.set(started.pending.state, started.pending);
+  return redirect(res, started.redirectTo);
+}
 
 function json(res, status, value) {
   res.writeHead(status, {
@@ -1760,6 +1938,51 @@ function json(res, status, value) {
     'Referrer-Policy': 'same-origin'
   });
   res.end(JSON.stringify(value));
+}
+
+/** A 302 to somewhere we have already decided is safe. */
+function redirect(res, url) {
+  res.writeHead(302, {
+    Location: url,
+    'Cache-Control': 'no-store',
+    'Referrer-Policy': 'no-referrer'
+  });
+  res.end();
+}
+
+/**
+ * A small HTML page. Used only for the LTI handshake, which happens in the browser rather
+ * than in fetch(), and for the error a student sees when a launch fails.
+ *
+ * frame-ancestors is open here on purpose: an LTI tool is supposed to run inside the
+ * college's VLE in an iframe, and that is the whole point of the feature.
+ */
+function htmlPage(res, status, body, { frameable = false } = {}) {
+  res.writeHead(status, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy':
+      "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; " +
+      (frameable ? 'frame-ancestors *' : "frame-ancestors 'none'")
+  });
+  res.end(body);
+}
+
+/** An LTI launch arrives as a form post, not as JSON. */
+async function readForm(req) {
+  const raw = await new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', chunk => {
+      data += chunk;
+      if (data.length > 1e6) req.destroy();       // an id_token is a few KB at most
+    });
+    req.on('end', () => resolve(data));
+    req.on('error', reject);
+  });
+  const params = new URLSearchParams(raw);
+  return Object.fromEntries(params.entries());
 }
 
 async function readBody(req) {
@@ -2607,6 +2830,203 @@ const routes = {
       },
       message: 'Student account registered successfully!'
     });
+  },
+
+  // -------------------------------------------------------------------------
+  // LTI 1.3
+  // -------------------------------------------------------------------------
+
+  // What a college administrator pastes into their VLE's tool setup. Public, because every
+  // value in it is already public by design.
+  'GET /api/lti/config': async (req, res) => json(res, 200, toolConfiguration(publicBase(req))),
+
+  // Our public key, so a platform can verify the calls we make back to it.
+  'GET /api/lti/jwks': async (_req, res) => {
+    const { publicJwk } = await ltiKey();
+    return json(res, 200, { keys: [publicJwk] });
+  },
+
+  // Step one of the handshake: the platform tells us someone wants to launch. A GET and a
+  // POST both happen in the wild, so both are handled.
+  'POST /api/lti/login': async (req, res) => ltiLogin(req, res, await readForm(req)),
+  'GET /api/lti/login': async (req, res, { query }) => ltiLogin(req, res, Object.fromEntries(query || [])),
+
+  // Step two: the platform posts the id_token back. Everything about trusting it lives in
+  // lib/lti.mjs; what is here is the signature check, which needs the network, and turning
+  // an accepted launch into a session.
+  'POST /api/lti/launch': async (req, res) => {
+    const form = await readForm(req);
+    ltiSweep();
+
+    if (form.error) {
+      return ltiRefusal(res, `Your college's system refused the launch (${form.error}).`);
+    }
+    if (!form.id_token || !form.state) {
+      return ltiRefusal(res, 'The launch arrived incomplete. Please click the activity again.');
+    }
+
+    const pending = ltiPendingLogins.get(form.state) || null;
+    // One state, one launch: taken out now so a replay of the same post finds nothing.
+    ltiPendingLogins.delete(form.state);
+
+    if (!pending) {
+      return ltiRefusal(res, 'This launch did not start here, or it has already been used. Please click the activity again.');
+    }
+
+    const registration = findRegistration(dbStore.ltiRegistrations, pending.issuer, pending.clientId);
+    if (!registration) return ltiRefusal(res, 'This platform is no longer registered with Campus Code.');
+
+    // The signature, against the keys the platform publishes. Nothing in the token is
+    // believed before this, including which key it claims to be signed with.
+    let payload;
+    try {
+      const verified = await jwtVerify(form.id_token, ltiKeysFor(registration), {
+        algorithms: ['RS256', 'RS384', 'RS512', 'ES256', 'ES384', 'ES512'],
+        issuer: registration.issuer,
+        audience: registration.clientId,
+        clockTolerance: 300
+      });
+      payload = verified.payload;
+    } catch (err) {
+      recordAuditLog({
+        action: 'LTI_LAUNCH_REJECTED', entityType: 'SECURITY', status: 'BLOCKED',
+        details: `A launch from ${pending.issuer} could not be verified: ${err.message}`
+      });
+      return ltiRefusal(res, 'Campus Code could not verify who sent this launch.');
+    }
+
+    const checked = validateLaunch(payload, {
+      registration,
+      pending,
+      state: form.state,
+      seenNonce: ltiUsedNonces.has(payload.nonce)
+    });
+    if (!checked.ok) {
+      recordAuditLog({
+        action: 'LTI_LAUNCH_REJECTED', entityType: 'SECURITY', status: 'BLOCKED',
+        details: `A launch from ${pending.issuer} was refused: ${checked.error}`
+      });
+      return ltiRefusal(res, checked.error);
+    }
+
+    const launch = checked.launch;
+    ltiUsedNonces.set(payload.nonce, Date.now() + (LTI_LOGIN_TTL + 600) * 1000);
+
+    const found = await ltiUserFor(launch, registration);
+    if (found.error) return ltiRefusal(res, found.error);
+    const user = found.user;
+
+    if (!user.active) return ltiRefusal(res, 'This Campus Code account has been deactivated.');
+
+    const token = await new SignJWT({ sub: user.id, role: user.role, via: 'lti' })
+      .setProtectedHeader({ alg: 'HS256' })
+      .setIssuedAt()
+      .setExpirationTime('7d')
+      .sign(JWT_SECRET);
+
+    registration.lastLaunchAt = new Date().toISOString();
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: found.created ? 'LTI_ACCOUNT_CREATED' : 'LTI_LAUNCH',
+      entityType: 'AUTH',
+      details: `Launched from ${registration.platformName || registration.issuer}` +
+        (launch.context.title ? ` (${launch.context.title})` : '') +
+        (found.created ? ', and a Campus Code account was created for them.' : '.'),
+      metadata: { deploymentId: launch.deploymentId, ltiRole: launch.role, contextId: launch.context.id }
+    });
+
+    const target = launch.targetLinkUri && launch.targetLinkUri !== registration.redirectUri
+      ? launch.targetLinkUri
+      : publicBase(req) + '/';
+    return ltiHandOver(res, token, target);
+  },
+
+  // An administrator setting their college's VLE up.
+  'GET /api/lti/registrations': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!['HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 403, { error: 'Only an administrator can see how your VLE is connected.' });
+    }
+    const mine = dbStore.ltiRegistrations.filter(r =>
+      user.role === 'SUPER_ADMIN' || r.tenantId === user.tenant_id);
+    return json(res, 200, { registrations: mine, config: toolConfiguration(publicBase(req)) });
+  },
+
+  'POST /api/lti/registrations': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!['HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 403, { error: 'Only an administrator can connect a VLE.' });
+    }
+
+    const body = await readBody(req);
+    const base = publicBase(req);
+
+    // A super admin is not attached to any one university, so they have to say which one a
+    // VLE belongs to. Said here rather than left to the generic validation, because "a
+    // registration must belong to one university" is not actionable when you are looking at
+    // a form that has no such field for you.
+    if (user.role === 'SUPER_ADMIN' && !body.tenantId) {
+      return json(res, 400, { error: 'Please say which university this VLE belongs to.' });
+    }
+
+    const registration = {
+      id: 'lti-' + randomBytes(6).toString('hex'),
+      // An HOD connects their own university and nobody else's, whatever the body says.
+      tenantId: user.role === 'SUPER_ADMIN' ? (body.tenantId || user.tenant_id) : user.tenant_id,
+      platformName: body.platformName || null,
+      issuer: body.issuer,
+      clientId: body.clientId,
+      authorizationEndpoint: body.authorizationEndpoint,
+      jwksUri: body.jwksUri,
+      tokenEndpoint: body.tokenEndpoint || null,
+      deploymentIds: Array.isArray(body.deploymentIds) ? body.deploymentIds : [],
+      defaultDepartmentId: body.defaultDepartmentId || null,
+      // Off unless an administrator deliberately turns it on: a launch that can create
+      // faculty accounts is a privilege handed to someone else's server.
+      allowStaffProvisioning: body.allowStaffProvisioning === true,
+      redirectUri: `${base}/api/lti/launch`,
+      toolBaseUrl: base,
+      active: true,
+      createdBy: user.id,
+      createdAt: new Date().toISOString()
+    };
+
+    const checked = validateRegistration(registration);
+    if (!checked.ok) return json(res, 400, { error: checked.problems.join(' '), problems: checked.problems });
+
+    const clash = dbStore.ltiRegistrations.find(r =>
+      r.issuer === registration.issuer && r.clientId === registration.clientId);
+    if (clash) return json(res, 409, { error: 'That platform and client id are already connected.' });
+
+    dbStore.ltiRegistrations.push(registration);
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: 'LTI_REGISTRATION_CREATED', entityType: 'SECURITY', entityId: registration.id,
+      details: `Connected ${registration.platformName || registration.issuer} to Campus Code.`
+    });
+    return json(res, 201, { registration });
+  },
+
+  'DELETE /api/lti/registrations/:id': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!['HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 403, { error: 'Only an administrator can disconnect a VLE.' });
+    }
+    const found = dbStore.ltiRegistrations.find(r => r.id === params.id);
+    if (!found) return json(res, 404, { error: 'That connection does not exist.' });
+    if (user.role !== 'SUPER_ADMIN' && found.tenantId !== user.tenant_id) {
+      return json(res, 403, { error: 'That connection belongs to another university.' });
+    }
+    dbStore.ltiRegistrations = dbStore.ltiRegistrations.filter(r => r.id !== params.id);
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: 'LTI_REGISTRATION_REMOVED', entityType: 'SECURITY', entityId: params.id,
+      details: `Disconnected ${found.platformName || found.issuer}.`
+    });
+    return json(res, 200, { removed: params.id });
   },
 
   // Is the server there? Nothing else: no session, no data, nothing that could leak who is
