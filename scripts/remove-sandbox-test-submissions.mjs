@@ -10,7 +10,9 @@ import pg from 'pg';
 // The eight submissions the proof made, by id, so nothing else can be caught by mistake.
 const IDS = [
   'sub-1796187966295', 'sub-1796187968939', 'sub-1796187974390', 'sub-1796187979964',
-  'sub-1796188180613', 'sub-1796188183257', 'sub-1796188188607', 'sub-1796188194717'
+  'sub-1796188180613', 'sub-1796188183257', 'sub-1796188188607', 'sub-1796188194717',
+  // and the one made while checking the new editor's Run button in a browser.
+  'sub-1796188722160'
 ];
 
 const cs = process.env.DATABASE_URL;
