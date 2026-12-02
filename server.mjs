@@ -13,6 +13,7 @@ import { createStateStore } from './lib/state-store.mjs';
 import { createCollectionStore } from './lib/collection-store.mjs';
 import { COLLECTIONS } from './lib/collections.mjs';
 import { recount } from './lib/derived-counts.mjs';
+import { outputMatches, checkAttempt, clampScore, certificateStanding } from './lib/exam-rules.mjs';
 
 const { Pool } = pg;
 const connectionString = process.env.DATABASE_URL;
@@ -1801,6 +1802,8 @@ async function profile(req) {
         role: u.role,
         tenant_id: u.tenantId,
         department_id: u.departmentId,
+        rollNumber: u.rollNumber || null,
+        classId: u.classId || null,
         tenantName: dbStore.tenants.find(t => t.id === u.tenantId)?.name || 'CodeLab Campus System'
       };
     }
@@ -5161,14 +5164,21 @@ const routes = {
     const { assessmentId, questionId, language = 'python', sourceCode = '' } = await readBody(req);
     if (!sourceCode.trim()) return json(res, 400, { error: 'Code cannot be empty.' });
 
-    const q = dbStore.questions.find(x => x.id === questionId) || dbStore.questions[0];
-    const asm = dbStore.assessments.find(a => a.id === assessmentId) || dbStore.assessments[0];
+    // No falling back to the first question or assessment in the list: an unknown id
+    // used to be graded against whatever happened to be first.
+    const q = dbStore.questions.find(x => x.id === questionId);
+    const asm = dbStore.assessments.find(x => x.id === assessmentId);
+    const allowed = checkAttempt(dbStore, { user, assessment: asm, question: q });
+    if (!allowed.ok) return json(res, allowed.status, { error: allowed.error });
 
     let passed = 0;
-    const testCases = q.testCases || [{ input: 'test', expected: 'test' }];
+    const testCases = q.testCases || [];
+    if (!testCases.length) return json(res, 409, { error: 'This question has no test cases, so it cannot be graded.' });
     for (const tc of testCases) {
-      const run = await runLocalPython(sourceCode, tc.input);
-      if (run.stdout === tc.expected) passed++;
+      // The language the student wrote in, not always Python, and output compared the way
+      // a human would: trailing spaces and newlines are not mistakes.
+      const run = await executeMultiLanguage(language, sourceCode, tc.input);
+      if (!run.stderr && !run.compile_output && outputMatches(run.stdout, tc.expected)) passed++;
     }
 
     const sub = {
@@ -5177,7 +5187,8 @@ const routes = {
       userId: user.id,
       questionId: q.id,
       studentName: user.full_name,
-      courseTitle: 'Programming Fundamentals',
+      rollNumber: user.rollNumber,
+      courseTitle: (dbStore.courses.find(c => c.id === asm.courseId) || {}).title || null,
       assessmentTitle: asm.title,
       language,
       sourceCode,
@@ -5185,11 +5196,22 @@ const routes = {
       passCount: passed,
       totalCount: testCases.length,
       score: Math.round((passed / testCases.length) * (q.marks || 10)),
+      maxScore: q.marks || 10,
+      scorePct: Math.round((passed / testCases.length) * 100),
       status: 'EVALUATED',
       feedback: passed === testCases.length ? 'All test cases passed cleanly!' : `${passed}/${testCases.length} test cases passed. Review edge cases.`
     };
 
     dbStore.submissions.unshift(sub);
+    recordAuditLog({
+      actorId: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'ASSESSMENT_SUBMITTED',
+      entityType: 'SUBMISSION',
+      entityId: sub.id,
+      details: `${passed} of ${testCases.length} tests passed on ${q.title} (${asm.title}).`
+    });
     return json(res, 201, { submission: sub });
   },
 
@@ -5200,8 +5222,36 @@ const routes = {
     const sub = dbStore.submissions.find(s => s.id === id);
     if (!sub) return json(res, 404, { error: 'Submission not found.' });
 
-    if (score !== undefined) sub.score = Number(score);
+    // A marker only marks their own campus's work.
+    const author = dbStore.users.find(u => u.id === sub.userId);
+    if (user.role !== 'SUPER_ADMIN' && author && author.tenantId !== user.tenant_id) {
+      return json(res, 403, { error: 'That submission belongs to another campus.' });
+    }
+
+    const was = sub.score;
+    if (score !== undefined) {
+      // A mark cannot exceed what the question is worth, and cannot be negative.
+      const question = dbStore.questions.find(q => q.id === sub.questionId);
+      const ceiling = Number.isFinite(sub.maxScore) ? sub.maxScore : (question && question.marks);
+      const marked = clampScore(score, ceiling);
+      if (marked === null) return json(res, 400, { error: 'A score must be a number.' });
+      sub.score = marked;
+      sub.maxScore = Number.isFinite(ceiling) ? ceiling : sub.maxScore;
+      sub.status = 'EVALUATED';
+      sub.evaluatedBy = user.id;
+      sub.evaluatedAt = new Date().toISOString();
+    }
     if (feedback !== undefined) sub.feedback = feedback;
+
+    recordAuditLog({
+      actorId: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'SUBMISSION_EVALUATED',
+      entityType: 'SUBMISSION',
+      entityId: sub.id,
+      details: `Score ${was ?? 'none'} -> ${sub.score} for ${sub.rollNumber || sub.userId}.`
+    });
     return json(res, 200, { submission: sub });
   },
 
@@ -5217,21 +5267,49 @@ const routes = {
   'POST /api/certificates/generate': async (req, res) => {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });
-    const { courseId = 'crs-1', courseName = 'Programming Fundamentals (Python)' } = await readBody(req);
+    const { courseId = 'crs-1' } = await readBody(req);
+    const course = dbStore.courses.find(c => c.id === courseId);
+    if (!course) return json(res, 404, { error: 'Course not found.' });
+    if (user.role !== 'SUPER_ADMIN' && course.tenantId && course.tenantId !== user.tenant_id) {
+      return json(res, 403, { error: 'That course belongs to another campus.' });
+    }
 
-    const certId = 'CERT-CC-' + new Date().getFullYear() + '-' + Math.random().toString(36).substring(2, 8).toUpperCase();
+    // One certificate per course, and only for work actually done. The grade used to be
+    // the words 'Distinction (94%)' for everyone, whatever they had scored.
+    const held = dbStore.certificates.find(c => c.userId === user.id && c.courseId === courseId);
+    if (held) return json(res, 200, { certificate: held, message: 'This certificate has already been issued.' });
+
+    const standing = certificateStanding(dbStore, { userId: user.id, courseId });
+    if (!standing.eligible) {
+      return json(res, 403, { error: standing.reason, completionScorePct: standing.pct, eligible: false });
+    }
+
+    const certId = 'CERT-CC-' + new Date().getFullYear() + '-' + randomBytes(4).toString('hex').toUpperCase();
     const cert = {
       id: 'cert-' + Date.now(),
       userId: user.id,
       userName: user.full_name,
+      rollNumber: user.rollNumber,
       courseId,
-      courseName,
+      courseName: course.title,
       certificateId: certId,
       issuedAt: new Date().toISOString(),
-      grade: 'Distinction (94%)',
-      verifierUrl: `http://localhost:3101/verify/${certId}`
+      eligible: true,
+      completionScorePct: standing.pct,
+      grade: `${standing.grade} (${standing.pct}%)`,
+      basedOnSubmissions: standing.attempts,
+      verifierUrl: `/verify/${certId}`
     };
     dbStore.certificates.unshift(cert);
+    recordAuditLog({
+      actorId: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'CERTIFICATE_ISSUED',
+      entityType: 'CERTIFICATE',
+      entityId: certId,
+      details: `${course.title} at ${standing.pct}% across ${standing.attempts} graded submissions.`
+    });
     return json(res, 201, { certificate: cert });
   },
 
@@ -5261,8 +5339,17 @@ const routes = {
     const { questionId, language = 'python', code = '', mode = 'PRACTICE', assessmentId = null, experimentId = null } = await readBody(req);
     if (!code || !code.trim()) return json(res, 400, { error: 'Code cannot be empty.' });
 
-    let q = dbStore.questions.find(item => item.id === questionId) || dbStore.questions[0];
+    let q = dbStore.questions.find(item => item.id === questionId);
     if (!q) return json(res, 404, { error: 'Question not found.' });
+
+    // Graded work goes through the same gate as a submission: the right campus, a
+    // published assessment, inside its window, and within the attempts allowed.
+    const graded = assessmentId !== null || ['ASSIGNMENT', 'EXAMINATION', 'EXAM', 'LAB_EXAM'].includes(mode);
+    if (graded) {
+      const assessment = dbStore.assessments.find(x => x.id === assessmentId);
+      const allowed = checkAttempt(dbStore, { user, assessment, question: q });
+      if (!allowed.ok) return json(res, allowed.status, { error: allowed.error });
+    }
 
     // Anti-Cheating Integrity: If student, evaluate against their specific unique variant
     if (user.role === 'STUDENT' && q.antiCheatEnabled !== false) {
@@ -5283,9 +5370,7 @@ const routes = {
     for (const tc of visibleTests) {
       const execResult = await executeMultiLanguage(language, code, tc.input);
       if (execResult.compile_output && !compileError) compileError = execResult.compile_output;
-      const actual = (execResult.stdout || '').trim();
-      const expected = (tc.expected || '').trim();
-      const passed = actual === expected && !execResult.stderr && !execResult.compile_output;
+      const passed = outputMatches(execResult.stdout, tc.expected) && !execResult.stderr && !execResult.compile_output;
       if (passed) visiblePassed++;
       if (execResult.executionTime > maxTime) maxTime = execResult.executionTime;
       if (execResult.memory > maxMemory) maxMemory = execResult.memory;
@@ -5305,9 +5390,7 @@ const routes = {
     let hiddenPassed = 0;
     for (const tc of hiddenTests) {
       const execResult = await executeMultiLanguage(language, code, tc.input);
-      const actual = (execResult.stdout || '').trim();
-      const expected = (tc.expected || '').trim();
-      const passed = actual === expected && !execResult.stderr && !execResult.compile_output;
+      const passed = outputMatches(execResult.stdout, tc.expected) && !execResult.stderr && !execResult.compile_output;
       if (passed) hiddenPassed++;
       if (execResult.executionTime > maxTime) maxTime = execResult.executionTime;
       if (execResult.memory > maxMemory) maxMemory = execResult.memory;

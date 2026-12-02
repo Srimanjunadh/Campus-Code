@@ -159,3 +159,65 @@ test('changing a password needs a session', async () => {
   const r = await call(base, '/api/auth/change-password', { method: 'POST', body: { newPassword: 'NoSessionHere2026!' } });
   assert.equal(r.status, 401);
 });
+
+test('an unknown question or assessment is refused instead of graded against another', async () => {
+  const base = await startServer(3201, DEMO);
+  const student = await login(base, 'student@gmail.com', '1122');
+  assert.equal(student.status, 200);
+  const token = student.data.token;
+
+  const made_up = await call(base, '/api/compiler/evaluate', { method: 'POST', token, body: { questionId: 'q-does-not-exist', code: 'print(1)' } });
+  assert.equal(made_up.status, 404, 'it used to fall back to the first question in the list');
+
+  const noExam = await call(base, '/api/assessments/submit', { method: 'POST', token, body: { assessmentId: 'asm-does-not-exist', questionId: 'q-1', sourceCode: 'print(1)' } });
+  assert.equal(noExam.status, 404);
+  assert.match(noExam.data.error, /Assessment not found/);
+});
+
+test('a marker cannot put a score above what the question is worth', async () => {
+  const base = await startServer(3202, DEMO);
+  const faculty = await login(base, 'faculty@gmail.com', '1122');
+  assert.equal(faculty.status, 200);
+
+  const list = await call(base, '/api/submissions', { token: faculty.data.token });
+  const one = (list.data.submissions || []).find(s => Number.isFinite(s.maxScore) && s.maxScore > 0);
+  assert.ok(one, 'the seed data has a submission with a maximum score');
+
+  const over = await call(base, '/api/submissions/evaluate', { method: 'POST', token: faculty.data.token, body: { id: one.id, score: 9999 } });
+  assert.equal(over.status, 200);
+  assert.equal(over.data.submission.score, one.maxScore, 'the score is held at the ceiling');
+
+  const under = await call(base, '/api/submissions/evaluate', { method: 'POST', token: faculty.data.token, body: { id: one.id, score: -40 } });
+  assert.equal(under.data.submission.score, 0, 'and never goes below zero');
+
+  const words = await call(base, '/api/submissions/evaluate', { method: 'POST', token: faculty.data.token, body: { id: one.id, score: 'top marks' } });
+  assert.equal(words.status, 400);
+});
+
+test('a certificate reflects the work done, not a fixed distinction', async () => {
+  const base = await startServer(3203, DEMO);
+  const student = await login(base, 'student@gmail.com', '1122');
+  const token = student.data.token;
+
+  const first = await call(base, '/api/certificates/generate', { method: 'POST', token, body: { courseId: 'crs-1' } });
+  if (first.status === 201) {
+    assert.notEqual(first.data.certificate.grade, 'Distinction (94%)', 'the grade used to be this for everyone');
+    assert.equal(typeof first.data.certificate.completionScorePct, 'number');
+    // Asking again gives the same certificate rather than minting another.
+    const again = await call(base, '/api/certificates/generate', { method: 'POST', token, body: { courseId: 'crs-1' } });
+    assert.equal(again.status, 200);
+    assert.equal(again.data.certificate.certificateId, first.data.certificate.certificateId);
+  } else if (first.status === 200) {
+    // The seed data already holds one for this course, so it is handed back rather than
+    // a second one being minted.
+    assert.ok(first.data.certificate, 'the certificate already on file comes back');
+    assert.match(first.data.message, /already been issued/);
+  } else {
+    assert.equal(first.status, 403, `issued, already held, or refused with a reason, got ${first.status}`);
+    assert.ok(first.data.error, 'the refusal says why');
+    assert.equal(first.data.eligible, false);
+  }
+
+  const madeUp = await call(base, '/api/certificates/generate', { method: 'POST', token, body: { courseId: 'crs-nope' } });
+  assert.equal(madeUp.status, 404);
+});
