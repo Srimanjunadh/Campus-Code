@@ -10841,20 +10841,27 @@ async function renderFacultyProfileSettings() {
               ${profile.assignedSections.map(sec => `<span class="pill green">${esc(sec)}</span>`).join('')}
             </div>
           </div>
+          <!-- These three were hardcoded as ticked in the markup whatever the person had chosen, so a
+               lecturer who turned an alert off and came back found it on again. Two of them
+               now reflect what is stored and govern what the notifications feed shows. The
+               third offered "Auto-save draft assessments every 60 seconds" and there is no
+               draft to auto-save anywhere in this system, and an "email alerts" option when
+               nothing in the platform sends email was the same promise in a worse place. A
+               control that cannot work is not a setting; it is a claim. -->
           <div style="border-top:1px solid var(--line);padding-top:14px;display:flex;flex-direction:column;gap:12px">
-            <strong style="font-size:13px">System Preferences</strong>
+            <strong style="font-size:13px">Notification Preferences</strong>
             <label style="display:flex;align-items:center;gap:10px;font-size:12.5px;cursor:pointer">
-              <input type="checkbox" id="set-sub-alerts" checked>
-              <span>Instant email alerts on new student submissions</span>
+              <input type="checkbox" id="set-sub-alerts" ${settings && settings.submissionAlerts === false ? '' : 'checked'}>
+              <span>Show work waiting to be marked in my notifications</span>
             </label>
             <label style="display:flex;align-items:center;gap:10px;font-size:12.5px;cursor:pointer">
-              <input type="checkbox" id="set-risk-alerts" checked>
-              <span>Flag students with low participation consistency (< 50%)</span>
+              <input type="checkbox" id="set-risk-alerts" ${settings && settings.atRiskStudentAlerts === false ? '' : 'checked'}>
+              <span>Tell me when a student in my classes falls behind</span>
             </label>
-            <label style="display:flex;align-items:center;gap:10px;font-size:12.5px;cursor:pointer">
-              <input type="checkbox" id="set-autosave" checked>
-              <span>Auto-save draft assessments every 60 seconds</span>
-            </label>
+            <div style="font-size:11.5px;color:var(--muted);line-height:1.6">
+              These govern the bell in the top bar. Nothing on this platform sends email, so
+              there is no email alert to offer.
+            </div>
             <button class="btn btn-sm" id="save-settings-btn" style="align-self:flex-start;margin-top:8px">Save Preferences</button>
           </div>
         </article>
@@ -10862,15 +10869,20 @@ async function renderFacultyProfileSettings() {
     `;
 
     $('#save-settings-btn').onclick = async () => {
-      await request('/api/faculty/profile/settings', {
-        method: 'PUT',
-        body: JSON.stringify({
-          submissionAlerts: $('#set-sub-alerts').checked,
-          atRiskStudentAlerts: $('#set-risk-alerts').checked,
-          autoSaveDrafts: $('#set-autosave').checked
-        })
-      });
-      toast('Faculty preferences saved successfully.');
+      try {
+        await request('/api/faculty/profile/settings', {
+          method: 'PUT',
+          body: JSON.stringify({
+            submissionAlerts: $('#set-sub-alerts').checked,
+            atRiskStudentAlerts: $('#set-risk-alerts').checked
+          })
+        });
+        // Said as what it does, not as "saved successfully": the previous wording was the
+        // only evidence the lecturer had, and it was wrong.
+        toast('Saved. Your notifications will follow these from now on.');
+      } catch (err) {
+        toast(err.message, 'error');
+      }
     };
   } catch (err) {
     toast(err.message, 'error');

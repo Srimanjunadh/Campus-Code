@@ -10028,10 +10028,19 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
 
     const notifications = [];
 
+    // The two preferences on the Profile & Settings screen that this feed can honour. They
+    // were checkboxes that stored a value nothing read: a lecturer who turned submission
+    // alerts off kept getting them, and the one about students falling behind governed
+    // nothing at all because no such alert was ever generated. Default on, since that was
+    // the behaviour before anybody could choose.
+    const prefs = (dbStore.userSettings || []).find(x => x.userId === user.id) || {};
+    const wantSubmissionAlerts = prefs.submissionAlerts !== false;
+    const wantRiskAlerts = prefs.atRiskStudentAlerts !== false;
+
     // Work waiting to be marked, newest first.
-    const awaiting = dbStore.submissions
+    const awaiting = wantSubmissionAlerts ? dbStore.submissions
       .filter(sub => myAsmIds.has(sub.assessmentId) && sub.status !== 'EVALUATED')
-      .sort((a, b) => new Date(b.submittedAt || 0) - new Date(a.submittedAt || 0));
+      .sort((a, b) => new Date(b.submittedAt || 0) - new Date(a.submittedAt || 0)) : [];
 
     for (const sub of awaiting.slice(0, 10)) {
       const student = dbStore.users.find(u => u.id === sub.userId);
@@ -10044,6 +10053,32 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         createdAt: sub.submittedAt || null,
         read: false
       });
+    }
+
+    // Students in this person's own classes who have fallen behind. The rules live in
+    // lib/engagement.mjs and are the same ones the at-risk screen uses, so the feed and the
+    // screen cannot disagree about who is struggling.
+    if (wantRiskAlerts) {
+      // The classes this person teaches, the same way the profile route works it out: from
+      // the classes their courses are taught to, not from whichever classes happen to have
+      // an assessment already.
+      const myClassIds = new Set();
+      for (const course of myCourses) {
+        for (const classId of classesTeachingCourse(dbStore, course.id)) myClassIds.add(classId);
+      }
+      const myStudents = scopeToTenant(user, dbStore.users)
+        .filter(u => u.role === 'STUDENT' && isActive(u) && myClassIds.has(u.classId));
+      const flagged = myStudents.length ? atRiskStudents(dbStore, { students: myStudents }) : [];
+      for (const row of flagged.slice(0, 10)) {
+        notifications.push({
+          id: `risk-${row.userId}`,
+          title: 'Student falling behind',
+          body: `${row.name ?? 'A student'}: ${(row.reasons || []).join(' ') || 'Participation below the threshold.'}.`,
+          category: 'AT_RISK',
+          createdAt: null,
+          read: false
+        });
+      }
     }
 
     // Questions this person's courses have waiting for approval.
