@@ -13,6 +13,12 @@ import { createStateStore } from './lib/state-store.mjs';
 import { seedData } from './lib/seed-data.mjs';
 import { scrubSecrets } from './lib/response-guard.mjs';
 import { scopeToTenant, scopeByParent, coursesForStaff, actorTenantId, sameTenant } from './lib/tenant-scope.mjs';
+// The Settings screen's controls, which until now were stored and never read. See
+// lib/platform-settings.mjs for what each one was quietly not doing.
+import {
+  setting as platformSetting, settingsProblem, sessionLifetime, effectivePassMark,
+  passwordProblem
+} from './lib/platform-settings.mjs';
 import { createCollectionStore } from './lib/collection-store.mjs';
 import { COLLECTIONS } from './lib/collections.mjs';
 import { recount } from './lib/derived-counts.mjs';
@@ -134,6 +140,8 @@ const LOCAL_EXEC_ENABLED = process.env.ALLOW_LOCAL_CODE_EXECUTION === 'true' && 
 // addresses exhausted the process using the very component meant to blunt that.
 const rateLimiter = createRateLimiter();
 const rateLimited = (key, limit, windowMs) => rateLimiter.limited(key, limit, windowMs);
+const rateLimitReached = (key, limit) => rateLimiter.exceeded(key, limit);
+const rateLimitForget = (key) => rateLimiter.clear(key);
 
 // A DEMO_PASSWORD_HASH constant used to sit here, a bcrypt hash of '1122'. Nothing read it:
 // the demo accounts are let in by isDemoPassword above, which compares the string directly.
@@ -948,7 +956,12 @@ const codeRunner = createRunner({
 
 // The result shape the grading paths already expect, plus which sandbox ran the code.
 async function executeMultiLanguage(language, code, stdin = '') {
-  const result = await codeRunner.run({ language, code, stdin });
+  // No timeout was passed at all, so the runner used its own and the "Code Execution Timeout
+  // (Sec)" control on the Settings screen governed nothing.
+  const result = await codeRunner.run({
+    language, code, stdin,
+    timeoutMs: platformSetting(dbStore, 'codeExecutionTimeoutSec') * 1000
+  });
   return {
     stdout: result.stdout,
     stderr: result.stderr,
@@ -1630,7 +1643,7 @@ const routes = {
     const token = await new SignJWT({ sub: newStudent.id, role: 'STUDENT' })
       .setProtectedHeader({ alg: 'HS256' })
       .setIssuedAt()
-      .setExpirationTime('7d')
+      .setExpirationTime(sessionLifetime(dbStore))
       .sign(JWT_SECRET);
 
     return json(res, 201, {
@@ -2386,7 +2399,7 @@ const routes = {
     const token = await new SignJWT({ sub: user.id, role: user.role, via: 'sso' })
       .setProtectedHeader({ alg: 'HS256' })
       .setIssuedAt()
-      .setExpirationTime('7d')
+      .setExpirationTime(sessionLifetime(dbStore))
       .sign(JWT_SECRET);
 
     recordAuditLog({
@@ -2590,7 +2603,7 @@ const routes = {
     const token = await new SignJWT({ sub: user.id, role: user.role, via: 'lti' })
       .setProtectedHeader({ alg: 'HS256' })
       .setIssuedAt()
-      .setExpirationTime('7d')
+      .setExpirationTime(sessionLifetime(dbStore))
       .sign(JWT_SECRET);
 
     registration.lastLaunchAt = new Date().toISOString();
@@ -2710,9 +2723,31 @@ const routes = {
     const cleanInput = String(email).toLowerCase().trim();
     const strPassword = String(password);
 
-    if (rateLimited(`login:${req.socket.remoteAddress}`, 10, 60_000) || rateLimited(`login-id:${cleanInput}`, 10, 15 * 60_000)) {
-      return json(res, 429, { error: 'Too many sign-in attempts. Please wait a few minutes and try again.' });
+    // The threshold is the one on the Settings screen, which was stored and never read: a
+    // literal 10 was the real answer in both places.
+    //
+    // These count failures, not attempts. The limiter records a hit when asked, so checking
+    // the allowance with it made every sign-in count -- a person signing in correctly on
+    // five devices was locked out, which the suite caught. Asking costs nothing now, and a
+    // failure below is what spends the allowance.
+    const maxFailed = platformSetting(dbStore, 'maxFailedLogins');
+
+    // The configured threshold is per account. The per-address one is deliberately far
+    // higher: a university is usually one public address, so three failures from "the campus"
+    // is three people mistyping their password at once, and applying the account threshold
+    // there would lock out everybody behind it. The address limit exists to blunt broad
+    // scanning, which looks nothing like a campus and costs hundreds of attempts a minute.
+    const maxFailedHere = Math.max(60, maxFailed * 10);
+    const failKeys = [`login-fail:${req.socket.remoteAddress}`, `login-fail-id:${cleanInput}`];
+    const limits = [maxFailedHere, maxFailed];
+
+    if (failKeys.some((key, i) => rateLimitReached(key, limits[i]))) {
+      return json(res, 429, { error: 'Too many failed sign-in attempts. Please wait a few minutes and try again.' });
     }
+    const recordFailure = () => {
+      rateLimited(failKeys[0], maxFailedHere, 60_000);
+      rateLimited(failKeys[1], maxFailed, 15 * 60_000);
+    };
 
     // 1. Check in-memory users & demo accounts first (by email or rollNumber)
     const u = dbStore.users.find(x => 
@@ -2734,6 +2769,9 @@ const routes = {
         (u.passwordHash && await bcrypt.compare(strPassword, u.passwordHash).catch(() => false));
 
       if (valid) {
+        // The right password forgets the failures recorded against this account, so
+        // somebody who mistyped twice and then got it right is not left nearer a lockout.
+        rateLimitForget(failKeys[1]);
         const tenant = dbStore.tenants.find(t => t.id === u.tenantId);
         // INSTANCE RUNNING/STOPPED CHECK (Super Admin can always sign in)
         if (u.role !== 'SUPER_ADMIN' && tenant) {
@@ -2756,7 +2794,7 @@ const routes = {
         const token = await new SignJWT({ sub: u.id, role: u.role })
           .setProtectedHeader({ alg: 'HS256' })
           .setIssuedAt()
-          .setExpirationTime('7d')
+          .setExpirationTime(sessionLifetime(dbStore))
           .sign(JWT_SECRET);
 
         recordAuditLog({
@@ -2811,10 +2849,11 @@ const routes = {
             valid = await bcrypt.compare(strPassword, user.password_hash);
           }
           if (valid) {
+            rateLimitForget(failKeys[1]);
             const token = await new SignJWT({ sub: user.id, role: user.role })
               .setProtectedHeader({ alg: 'HS256' })
               .setIssuedAt()
-              .setExpirationTime('7d')
+              .setExpirationTime(sessionLifetime(dbStore))
               .sign(JWT_SECRET);
 
             return json(res, 200, {
@@ -2842,6 +2881,7 @@ const routes = {
       }
     }
 
+    recordFailure();
     recordAuditLog({
       actorId: null,
       actorEmail: cleanInput,
@@ -4081,8 +4121,9 @@ const routes = {
     // the demo-login bypass accepts. Only an explicit `false` asks for an account with no way
     // in at all, which is what a single sign-on account is.
     const generated = password === undefined || password === null || password === '';
-    if (!generated && password !== false && String(password).length < 8) {
-      return json(res, 400, { error: 'An initial password must be at least 8 characters long.' });
+    if (!generated && password !== false) {
+      const tooWeak = passwordProblem(password, dbStore);
+      if (tooWeak) return json(res, 400, { error: tooWeak });
     }
     const initialPassword = password === false ? null : (generated ? temporaryPassword_() : String(password));
 
@@ -4203,8 +4244,11 @@ const routes = {
     const target = dbStore.users.find(u => u.id === user.id);
     if (!target) return json(res, 404, { error: 'User not found.' });
 
+    // Eight characters was the whole rule, and the "Require Complex Passwords" tick box on
+    // the Settings screen did nothing. passwordProblem keeps eight as the floor either way.
     const next = String(newPassword || '');
-    if (next.length < 8) return json(res, 400, { error: 'New password must be at least 8 characters long.' });
+    const weak = passwordProblem(next, dbStore);
+    if (weak) return json(res, 400, { error: weak });
     if (rateLimited(`change-pw:${target.id}`, 5, 15 * 60_000)) {
       return json(res, 429, { error: 'Too many attempts. Please wait a few minutes and try again.' });
     }
@@ -4873,8 +4917,10 @@ const routes = {
       classId: asmClass ? asmClass.id : null,
       startsAt: startsAt || new Date().toISOString(),
       endsAt: endsAt || new Date(Date.now() + 30 * 86400000).toISOString(),
-      durationMinutes: Number(durationMinutes) || 90,
-      attemptsAllowed: Number(attemptsAllowed) || 1,
+      // Were the literals 90 and 1, beside a Settings screen offering "Default Assessment
+      // Duration" and "Maximum Attempts Allowed".
+      durationMinutes: Number(durationMinutes) || platformSetting(dbStore, 'defaultAssessmentDurationMin'),
+      attemptsAllowed: Number(attemptsAllowed) || platformSetting(dbStore, 'maxAttemptsAllowed'),
       questionIds: Array.isArray(questionIds) ? questionIds.filter(Boolean) : [],
       aiPolicy: aiPolicy || { hints: false, mentor: false },
       published: true,
@@ -5716,7 +5762,7 @@ const routes = {
     const assessmentStats = {
       totalAssessments: dbStore.assessments.length,
       totalSubmissions: allSubmissions.length,
-      passMark: PASS_MARK,
+      passMark: effectivePassMark(dbStore),
       score: scoreSummary(allSubmissions),
       topLanguages: [...languageCounts.entries()]
         .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
@@ -5762,7 +5808,7 @@ const routes = {
         depts, fac, stu, courses.length, score.graded,
         cell(score.hasData ? score.averagePct + '%' : 'not measured'),
         cell(score.hasData ? score.passRatePct + '%' : 'not measured'),
-        cell(PASS_MARK + '%')
+        cell(effectivePassMark(dbStore) + '%')
       ].join(',') + '\n';
     });
 
@@ -5787,7 +5833,14 @@ const routes = {
     const user = await requireSuperAdmin(req, res);
     if (!user) return;
 
-    const { platform, academicDefaults, rolePermissions, notifications, security, branding } = await readBody(req);
+    const body = await readBody(req);
+    const { platform, academicDefaults, rolePermissions, notifications, security, branding } = body;
+
+    // Refused rather than stored and then ignored on read. A session timeout of 0 saved
+    // successfully and displayed as 0 while the system used the default would be the same
+    // defect this whole change is about, moved one step along.
+    const problem = settingsProblem({ academicDefaults, security });
+    if (problem) return json(res, 400, { error: problem });
 
     if (platform) dbStore.settings.platform = { ...dbStore.settings.platform, ...platform };
     if (academicDefaults) dbStore.settings.academicDefaults = { ...dbStore.settings.academicDefaults, ...academicDefaults };
@@ -7731,7 +7784,8 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const averageScore = graded.length
       ? Math.round((graded.reduce((t, { pct }) => t + pct, 0) / graded.length) * 10) / 10
       : null;
-    const passed = graded.filter(({ pct }) => pct >= PASS_MARK).length;
+    const passMarkNow = effectivePassMark(dbStore);
+    const passed = graded.filter(({ pct }) => pct >= passMarkNow).length;
     const passRate = graded.length ? Math.round((passed / graded.length) * 1000) / 10 : null;
 
     // A deadline in the future, from the assessments this person owns. The three-item
@@ -7783,7 +7837,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
             : null,
           scorePct: pct,
           submittedAt: sub.submittedAt,
-          status: pct === null ? 'INFO' : (pct >= PASS_MARK ? 'SUCCESS' : 'WARNING')
+          status: pct === null ? 'INFO' : (pct >= passMarkNow ? 'SUCCESS' : 'WARNING')
         };
       });
 
@@ -7791,7 +7845,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       const inClass = myStudents.filter(u => u.classId === cls.id);
       const ids = new Set(inClass.map(u => u.id));
       const theirGraded = graded.filter(({ sub }) => ids.has(sub.userId));
-      const theirPassed = theirGraded.filter(({ pct }) => pct >= PASS_MARK).length;
+      const theirPassed = theirGraded.filter(({ pct }) => pct >= passMarkNow).length;
       return {
         classId: cls.id,
         section: cls.name,

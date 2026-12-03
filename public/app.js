@@ -4429,21 +4429,21 @@ async function renderSuperAdminSettings() {
           <div class="form-row">
             <div class="form-group">
               <label>Passing Score Percentage</label>
-              <input type="number" id="set-acad-pass" value="${academicDefaults.passingScorePct}" min="30" max="90">
+              <input type="number" id="set-acad-pass" value="${academicDefaults.passingScorePct}" min="1" max="100">
             </div>
             <div class="form-group">
               <label>Default Assessment Duration (Min)</label>
-              <input type="number" id="set-acad-dur" value="${academicDefaults.defaultAssessmentDurationMin}">
+              <input type="number" id="set-acad-dur" value="${academicDefaults.defaultAssessmentDurationMin}" min="1" max="1440">
             </div>
           </div>
           <div class="form-row">
             <div class="form-group">
               <label>Maximum Attempts Allowed</label>
-              <input type="number" id="set-acad-att" value="${academicDefaults.maxAttemptsAllowed}">
+              <input type="number" id="set-acad-att" value="${academicDefaults.maxAttemptsAllowed}" min="1" max="20">
             </div>
             <div class="form-group">
               <label>Code Execution Timeout (Sec)</label>
-              <input type="number" id="set-acad-timeout" value="${academicDefaults.codeExecutionTimeoutSec}">
+              <input type="number" id="set-acad-timeout" value="${academicDefaults.codeExecutionTimeoutSec}" min="1" max="60">
             </div>
           </div>
         </article>
@@ -4454,16 +4454,24 @@ async function renderSuperAdminSettings() {
             <h3 class="panel-title">🔒 &nbsp;Security & Authentication Rules</h3>
           </div>
           <div class="form-group">
-            <label>Session Inactivity Timeout (Minutes)</label>
-            <input type="number" id="set-sec-timeout" value="${security.sessionTimeoutMinutes}">
+            <label>Session Length (Minutes)</label>
+            <input type="number" id="set-sec-timeout" value="${security.sessionTimeoutMinutes}" min="5" max="10080">
+            <div style="font-size:11.5px;color:var(--muted);margin-top:4px">
+              How long a sign-in lasts before the person signs in again. 5 minutes to 7 days.
+            </div>
           </div>
           <div class="form-group">
             <label>Maximum Failed Logins Before Lockout</label>
-            <input type="number" id="set-sec-lockout" value="${security.maxFailedLogins}">
+            <input type="number" id="set-sec-lockout" value="${security.maxFailedLogins}" min="1" max="100">
+            <div style="font-size:11.5px;color:var(--muted);margin-top:4px">
+              Per account, counting failures only, and reset by a correct password. A single
+              address is allowed far more, so one campus behind one connection cannot lock
+              itself out.
+            </div>
           </div>
           <div class="form-group">
             <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:normal;text-transform:none">
-              <input type="checkbox" id="set-sec-pwd" ${security.requireComplexPassword ? 'checked' : ''}> Require Complex Passwords (8+ chars, numbers, symbols)
+              <input type="checkbox" id="set-sec-pwd" ${security.requireComplexPassword ? 'checked' : ''}> Require complex passwords: 8 characters with a capital, a lower-case letter, a number and a symbol
             </label>
           </div>
         </article>
@@ -4520,7 +4528,7 @@ async function renderSuperAdminSettings() {
             }
           })
         });
-        toast('Platform governance settings updated and saved.');
+        toast('Settings saved. Session length, lockout threshold, password rules, pass mark, assessment defaults and execution timeout all take effect immediately.');
       } catch (err) {
         toast(err.message, 'error');
       }
