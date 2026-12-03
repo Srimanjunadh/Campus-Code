@@ -9,6 +9,7 @@ import {
   renderFacultyLiveLab, labObservationBanner
 } from './screens.mjs';
 import { renderFacultySyllabus } from './syllabus-screen.mjs';
+import { renderFacultyLabSessions } from './lab-sessions-screen.mjs';
 
 // The pure part of the rendering layer, moved out so it can be tested. This file had one
 // test for fourteen thousand lines, and every defect found in the last two rounds was in it.
@@ -692,6 +693,7 @@ function shell() {
       group: 'AI & CURRICULUM',
       items: [
         { name: 'Syllabus & Experiments', icon: '📄', badge: 'NEW', badgeClass: 'ai' },
+        { name: 'Lab Sessions & Approvals', icon: '🗓️', badge: 'NEW', badgeClass: 'ai' },
         { name: 'AI Question Bank', icon: '🧠', badge: 'AI', badgeClass: 'ai' }
       ]
     },
@@ -976,6 +978,7 @@ function loadCurrentView() {
     if (view === 'Academic Resources') return renderFacultyAcademicResources();
     if (view === 'Student Credentials & Onboarding' || view === 'Student Credentials' || view === 'Student Onboarding') return renderFacultyStudentCredentials();
     if (view === 'Syllabus & Experiments') return renderFacultySyllabus();
+    if (view === 'Lab Sessions & Approvals') return renderFacultyLabSessions();
     if (view === 'AI Question Bank') return renderFacultyAIQuestionBank();
     if (view === 'Lab Assignments') return renderFacultyLabAssignments();
     if (view === 'Live Lab') return renderFacultyLiveLab();
@@ -11230,7 +11233,15 @@ async function openLabWorkspace(labId) {
             const canAttemptPractice = isUnlocked && isOpen && !isExpired;
             const canAttemptExam = isUnlocked && isOpen && !isExpired && (exp.labExamUnlocked || isFacultyOrAdmin);
 
-            const scheduleBadge = isExpired
+            const when = t => new Date(t).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+            const LAB_BADGE = {
+              OPEN: ls => `<span class="pill green">🟢 Open now, until ${esc(when(ls.closesAt))}</span>`,
+              LOCKED: ls => `<span class="pill orange">🔒 ${ls.nextOpensAt ? `Opens ${esc(when(ls.nextOpensAt))}` : 'Opens in its lab session'}</span>`,
+              AWAITING_REVIEW: () => `<span class="pill blue">⏳ Submitted. Waiting for your faculty to review</span>`,
+              COMPLETED: () => `<span class="pill green">✅ Completed</span>`,
+              REPRACTICE: ls => `<span class="pill orange">🔁 Re-practice${ls.nextOpensAt ? `, next session ${esc(when(ls.nextOpensAt))}` : ''}</span>`
+            };
+            const scheduleBadge = exp.labStatus ? LAB_BADGE[exp.labStatus.status](exp.labStatus) : isExpired
               ? `<span class="pill red">⛔ Closed (${new Date(exp.closeAt).toLocaleDateString([], { month: 'short', day: 'numeric' })})</span>`
               : (!isOpen
                 ? (exp.openAt
