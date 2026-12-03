@@ -551,6 +551,12 @@ function nameText(value, absent = "Not recorded") {
   if (text) return esc(text);
   return `<span style="color:var(--muted)">${esc(absent)}</span>`;
 }
+function timeText(iso, { absent = "No time set" } = {}) {
+  if (!iso) return absent;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return absent;
+  return d.toLocaleTimeString(void 0, { hour: "numeric", minute: "2-digit" });
+}
 
 // public/screens.mjs
 var w = () => typeof window !== "undefined" ? window : {};
@@ -10649,7 +10655,7 @@ function openCertificatePreviewModal(cert) {
 }
 async function renderFacultyCalendar() {
   try {
-    const { events } = await request2("/api/faculty/calendar");
+    const { events, conflicts = [], conflictRule = null, note: note2 = null } = await request2("/api/faculty/calendar");
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -10659,9 +10665,20 @@ async function renderFacultyCalendar() {
         </div>
       </div>
 
+      ${conflicts.length ? `
+        <div class="empty" style="margin-bottom:16px;border-left:4px solid #dc2626;text-align:left">
+          <strong>${plural(conflicts.length, "scheduling clash")} on your subjects</strong>
+          ${conflicts.map((c) => `<div style="margin-top:6px;font-size:12.5px">${esc(c.text)}</div>`).join("")}
+          ${conflictRule ? `<small style="display:block;margin-top:10px;color:var(--muted)">${esc(conflictRule)}</small>` : ""}
+        </div>
+      ` : ""}
+
+      ${note2 ? `<div class="empty" style="margin-bottom:16px">${esc(note2)}</div>` : ""}
       <article class="panel">
         <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
-          <div class="panel-title">March 2026 Academic Timetable</div>
+          <!-- Was "March 2026 Academic Timetable", because the five events this route
+               used to invent were all in March 2026. -->
+          <div class="panel-title">${events.length && events[0].startsAt ? `Scheduled from ${esc(dateText(events[0].startsAt))}` : "Nothing scheduled"}</div>
           <div style="display:flex;gap:6px">
             <span class="pill green">Classes & Labs</span>
             <span class="pill blue">Practice Sets</span>
@@ -10674,11 +10691,14 @@ async function renderFacultyCalendar() {
             <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 16px;background:var(--paper-soft);border-radius:10px;border-left:4px solid ${ev.color};border:1px solid var(--line);border-left-width:4px">
               <div style="display:flex;gap:14px;align-items:center">
                 <div style="font-weight:700;font-size:12px;color:var(--ink);min-width:90px">
-                  ${ev.date}<br><small style="color:var(--muted)">${ev.startTime} - ${ev.endTime}</small>
+                  <!-- Were ev.date, ev.startTime and ev.endTime: fields of the literal this
+                       route used to return. An assessment records startsAt and endsAt. -->
+                  ${dateText(ev.startsAt, { absent: "Not scheduled" })}<br>
+                  <small style="color:var(--muted)">${!ev.startsAt ? "No time set" : ev.sitting ? `${timeText(ev.startsAt)} - ${timeText(ev.endsAt)}` : `open until ${dateText(ev.endsAt, { absent: "no closing date" })}`}</small>
                 </div>
                 <div>
                   <strong style="font-size:14px;display:block;color:var(--ink)">${esc(ev.title)}</strong>
-                  <small style="color:var(--muted)">Cohort: <strong>${esc(ev.section)}</strong> \xB7 Type: ${esc(ev.type)}</small>
+                  <small style="color:var(--muted)">Cohort: <strong>${nameText(ev.section, "No class set")}</strong> \xB7 Type: ${nameText(ev.type, "Not recorded")}</small>
                 </div>
               </div>
               <div>

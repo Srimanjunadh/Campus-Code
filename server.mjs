@@ -62,6 +62,7 @@ import { syllabusFor } from './lib/curriculum.mjs';
 import { enforcePosture } from './lib/deployment-posture.mjs';
 import { createRateLimiter } from './lib/rate-limit.mjs';
 import { classesForStaff } from './lib/class-roster.mjs';
+import { scheduleFor } from './lib/schedule.mjs';
 import { substantiateAll } from './lib/certificate-check.mjs';
 import { cohortFor, courseCompletion, deriveEnrolments, classesTeachingCourse } from './lib/enrolment.mjs';
 import { studentSnapshot, isSolved, labsAssignedTo, testCasePassRate, codingStreak } from './lib/student-progress.mjs';
@@ -9352,20 +9353,21 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    const events = [
-      { id: 'ev-1', title: 'CS101 Lab: Recursion & Stack Frames', date: '2026-03-12', startTime: '09:30', endTime: '11:00', type: 'CLASS', section: 'Section A', color: '#0d3832' },
-      { id: 'ev-2', title: 'CS201 Lecture: Dynamic Programming Principles', date: '2026-03-12', startTime: '11:30', endTime: '13:00', type: 'CLASS', section: 'Section B', color: '#0d3832' },
-      { id: 'ev-3', title: 'Python Algorithmic Logic Practice Deadline', date: '2026-03-15', startTime: '18:00', endTime: '23:59', type: 'PRACTICE', section: 'All Sections', color: '#2563eb' },
-      { id: 'ev-4', title: 'Lab Assessment 01 Submission Window Closes', date: '2026-03-20', startTime: '23:59', endTime: '23:59', type: 'ASSIGNMENT', section: 'Section A', color: '#d97706' },
-      { id: 'ev-5', title: 'CS201 Mid-Term Proctored Coding Examination', date: '2026-03-25', startTime: '10:00', endTime: '12:00', type: 'EXAMINATION', section: 'Section A & B', color: '#dc2626' }
-    ];
+    // Five events used to be written in here with fixed dates in March 2026, including a
+    // 'CS201 Mid-Term Proctored Coding Examination' on the 25th. Nothing read the store, so
+    // every lecturer at every university was shown those same five and an examination that
+    // does not exist. `conflicts` was an empty array under a comment reading 'Safe by
+    // default, detector is active' -- there was no detector, so an empty array asserted a
+    // check that had never run.
+    const { events, conflicts } = scheduleFor(dbStore, user, coursesForStaff(user, dbStore.courses));
 
-    // Check for potential scheduling conflicts
-    const conflicts = [
-      // Safe by default, detector is active
-    ];
-
-    return json(res, 200, { events, conflicts });
+    return json(res, 200, {
+      events,
+      conflicts,
+      note: events.length
+        ? null
+        : 'Nothing is scheduled for your subjects. A diary entry here is an assessment with a start and end time set on it.'
+    });
   },
 
   // PAGE 16: Faculty Notifications

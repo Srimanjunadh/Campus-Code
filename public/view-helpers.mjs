@@ -248,3 +248,18 @@ export function nameText(value, absent = 'Not recorded') {
   if (text) return esc(text);
   return `<span style="color:var(--muted)">${esc(absent)}</span>`;
 }
+
+/**
+ * The clock time of an instant, or an explicit absence.
+ *
+ * The calendar used to read `ev.startTime` and `ev.endTime`, which were '09:30' and '11:00'
+ * strings in a literal the route returned. An assessment records a startsAt and an endsAt,
+ * so the time is derived from those -- in the reader's own timezone, which is also why it is
+ * not sliced out of the ISO string.
+ */
+export function timeText(iso, { absent = 'No time set' } = {}) {
+  if (!iso) return absent;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return absent;
+  return d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+}
