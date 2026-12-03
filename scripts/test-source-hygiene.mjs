@@ -10,71 +10,85 @@ import { dirname, join } from 'node:path';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const BROWSER_SOURCES = ['public/app.js', 'public/screens.mjs', 'public/view-helpers.mjs'];
 
-test('no backtick inside an HTML comment in browser source', () => {
-  // The whole of app.js renders through template literals. A backtick inside an HTML comment
-  // in one of those literals closes the literal: everything after it is parsed as code, the
-  // markup is cut off at that point, and the page below it silently disappears. There is no
-  // exception, no console error and no failing test -- the suite stayed green while the
-  // bottom half of the faculty dashboard rendered as the text "These four read".
+// A template literal does not stop interpolating inside an HTML comment. Two things in a
+// comment are therefore live code: a backtick, which closes the literal outright, and a
+// ${...}, which is evaluated. The second one is how `<!-- Was ${s.operational ? green :
+// red} -->` turned a note about the previous version of a line into a ReferenceError that
+// replaced the whole platform health page with the words "green is not defined".
+//
+// One function so the check and its self-test cannot drift apart.
+const LIVE_IN_COMMENT = /`|\$\{/;
+
+function liveCodeInComments(lines) {
+  const hits = [];
+  let inComment = false;
+
+  lines.forEach((line, i) => {
+    let rest = line;
+
+    while (rest.length) {
+      if (!inComment) {
+        const open = rest.indexOf('<!--');
+        if (open === -1) break;
+        inComment = true;
+        rest = rest.slice(open + 4);
+        continue;
+      }
+      const close = rest.indexOf('-->');
+      const segment = close === -1 ? rest : rest.slice(0, close);
+      if (LIVE_IN_COMMENT.test(segment)) hits.push({ line: i + 1, text: line.trim().slice(0, 90) });
+      if (close === -1) break;
+      inComment = false;
+      rest = rest.slice(close + 3);
+    }
+  });
+
+  return hits;
+}
+
+test('no backtick or ${...} inside an HTML comment in browser source', () => {
+  // A backtick closes the literal: everything after it is parsed as code, the markup is cut
+  // off, and the page below it silently disappears with no exception and no failing test --
+  // the suite stayed green while the bottom half of the faculty dashboard rendered as the
+  // text "These four read". A ${...} is worse in one way: it runs, so a comment describing
+  // what a line used to say becomes the thing that throws.
   //
-  // I have made this mistake three times in this codebase, which is why it is now a test
-  // rather than a note in a comment. If this fails, reword the comment without backticks.
+  // I have made both mistakes in this codebase. If this fails, reword the comment in prose.
   const offences = [];
 
   for (const rel of BROWSER_SOURCES) {
     const lines = readFileSync(join(root, rel), 'utf8').split('\n');
-    let inComment = false;
-
-    lines.forEach((line, i) => {
-      let rest = line;
-
-      while (rest.length) {
-        if (!inComment) {
-          const open = rest.indexOf('<!--');
-          if (open === -1) break;
-          inComment = true;
-          rest = rest.slice(open + 4);
-          continue;
-        }
-        const close = rest.indexOf('-->');
-        const segment = close === -1 ? rest : rest.slice(0, close);
-        if (segment.includes('`')) {
-          offences.push(`${rel}:${i + 1}: ${line.trim().slice(0, 90)}`);
-        }
-        if (close === -1) break;
-        inComment = false;
-        rest = rest.slice(close + 3);
-      }
-    });
+    for (const hit of liveCodeInComments(lines)) {
+      offences.push(`${rel}:${hit.line}: ${hit.text}`);
+    }
   }
 
   assert.deepEqual(offences, [],
-    'a backtick in an HTML comment closes the template literal it sits in');
+    'a backtick or ${...} in an HTML comment is live code, not a note');
 });
 
-test('the check above can actually fail', () => {
+test('the check above can actually fail, on both shapes', () => {
   // A hygiene check that cannot fail is worse than none, because it reads as a guarantee.
-  // This runs the same scan over a known-bad string.
-  const bad = '  <!-- this comment mentions `|| 78.4` and breaks the page -->';
-  let inComment = false, found = false, rest = bad;
+  // Both shapes are injected, because the ${...} half was added after the backtick half had
+  // been passing for a while -- and a check that only ever sees one of the two defects it
+  // claims to cover is the vacuous sweep again.
+  assert.equal(liveCodeInComments(['  <!-- mentions `|| 78.4` and breaks the page -->']).length, 1,
+    'a backtick inside a comment');
 
-  while (rest.length) {
-    if (!inComment) {
-      const open = rest.indexOf('<!--');
-      if (open === -1) break;
-      inComment = true;
-      rest = rest.slice(open + 4);
-      continue;
-    }
-    const close = rest.indexOf('-->');
-    const segment = close === -1 ? rest : rest.slice(0, close);
-    if (segment.includes('`')) found = true;
-    if (close === -1) break;
-    inComment = false;
-    rest = rest.slice(close + 3);
-  }
+  assert.equal(liveCodeInComments(['  <!-- Was ${s.operational ? green : red} -->']).length, 1,
+    'an interpolation inside a comment');
 
-  assert.equal(found, true, 'the scan recognises a backtick inside a comment');
+  assert.equal(liveCodeInComments([
+    '  <!-- a comment opened here,',
+    '       mentioning ${bad} on the next line -->'
+  ]).length, 1, 'and across a comment that spans lines');
+
+  assert.deepEqual(liveCodeInComments(['  <!-- an ordinary note about the code -->']), [],
+    'prose is not a finding');
+
+  assert.deepEqual(liveCodeInComments([
+    '  <!-- note --> ${realCode} <!-- another note -->'
+  ]), [], 'and interpolation outside the comment is the page working as intended');
 });
 
 test('no invented fallback figures in browser source', () => {

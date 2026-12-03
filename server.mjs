@@ -5106,14 +5106,18 @@ const routes = {
       category: 'Core Runtime',
       status: 'HEALTHY',
       operational: true,
-      latencyMs: 1,
+      // Was a literal 1. This process answering is not a round trip, so there is no
+      // latency to report for it.
+      latencyMs: null,
       details: `Node ${process.version} | RSS: ${(mem.rss / 1024 / 1024).toFixed(1)} MB | Heap: ${(mem.heapUsed / 1024 / 1024).toFixed(1)} / ${(mem.heapTotal / 1024 / 1024).toFixed(1)} MB`
     });
 
     // 2. Database Probe
     const dbStart = Date.now();
     let dbStatus = 'HEALTHY';
-    let dbDetails = 'In-Memory Store verified (Relational sync active)';
+    // Was 'In-Memory Store verified (Relational sync active)'. With no pool there is
+    // nothing to sync to, so the second half of that was false exactly when it mattered.
+    let dbDetails = 'No DATABASE_URL is set: records are in memory only and are lost when this process stops.';
     if (pool) {
       try {
         const client = await pool.connect();
@@ -5132,7 +5136,9 @@ const routes = {
       category: 'Persistence',
       status: dbStatus,
       operational: dbStatus !== 'OFFLINE',
-      latencyMs: Date.now() - dbStart + 3,
+      // Was `Date.now() - dbStart + 3`. The measurement was real and then three
+      // milliseconds were added to it.
+      latencyMs: Date.now() - dbStart,
       details: dbDetails
     });
 
@@ -5173,9 +5179,13 @@ const routes = {
       name: 'Groq AI Gateway',
       category: 'AI Services',
       status: groqStatus,
-      operational: true,
-      latencyMs: groqKey ? 84 : 2,
-      details: groqDetails
+      // Nothing in this route calls Groq. `operational: true` asserted that a service
+      // which had never been contacted was working, so this row reports configuration
+      // and says that is what it is.
+      operational: null,
+      probed: false,
+      latencyMs: null,
+      details: groqDetails + ' (read from configuration; the service was not contacted)'
     });
 
     // 5. Code Execution Service Probe
@@ -5189,19 +5199,20 @@ const routes = {
       status: execOk ? 'HEALTHY' : 'DEGRADED',
       operational: execOk,
       latencyMs: Date.now() - codeStart,
-      details: `Python 3.12 sandbox operational (Test return: ${execOk ? 'SUCCESS' : 'WARN'})`
+      // Was 'Python 3.12 sandbox operational'. The probe runs a print and checks its
+      // output; it establishes that something ran, not which version of Python it was.
+      details: execOk
+        ? 'A test program ran and returned its expected output.'
+        : 'A test program did not return its expected output.'
     });
 
-    // 6. Background Jobs & Worker Queue
-    services.push({
-      id: 'bg-jobs',
-      name: 'Background Jobs & Queue',
-      category: 'Workers',
-      status: 'HEALTHY',
-      operational: true,
-      latencyMs: 1,
-      details: 'Task queue: 0 pending, worker state: IDLE_HEALTHY'
-    });
+    // A "Background Jobs & Queue" service used to be reported here as HEALTHY with
+    // 'Task queue: 0 pending, worker state: IDLE_HEALTHY' and a latency of 1ms. There is
+    // no job queue and no worker in this system. An administrator reading a green row
+    // for a component that does not exist has been told that something was checked.
+    //
+    // It is gone rather than reported as degraded, because a queue that is absent by
+    // design is not a fault.
 
     // 7. Storage & File System
     const storeStart = Date.now();
@@ -5217,7 +5228,11 @@ const routes = {
       status: storeOk ? 'HEALTHY' : 'DEGRADED',
       operational: storeOk,
       latencyMs: Date.now() - storeStart,
-      details: 'Local file cluster read/write response nominal'
+      // Was 'Local file cluster read/write response nominal'. There is no cluster, and
+      // the probe only reads one file.
+      details: storeOk
+        ? 'public/index.html was read from disk.'
+        : 'public/index.html could not be read from disk.'
     });
 
     // 8. API Availability
@@ -5228,14 +5243,23 @@ const routes = {
       status: 'HEALTHY',
       operational: true,
       latencyMs: Date.now() - startTotal,
-      details: 'End-to-end router response: 200 OK'
+      // Was 'End-to-end router response: 200 OK'. This row is produced by the request
+      // it is describing, so it can only ever say OK -- which is worth stating rather
+      // than presenting as a check that passed.
+      details: 'This row is produced by the request that served this page, so it reports only that the request arrived.'
     });
 
-    const allHealthy = services.every(s => s.operational);
+    // Only the rows that were actually probed decide the overall state. Counting an
+    // unprobed row as healthy overstates it; counting it as a failure understates it.
+    const probed = services.filter(s => s.probed !== false);
+    const unprobed = services.filter(s => s.probed === false);
+    const allHealthy = probed.every(s => s.operational);
 
     return json(res, 200, {
       overallStatus: allHealthy ? 'ALL_OPERATIONAL' : 'DEGRADED',
-      totalChecked: services.length,
+      // Was `services.length`, which counted the rows served rather than the checks run.
+      totalChecked: probed.length,
+      notProbed: unprobed.map(s => s.id),
       timestamp: new Date().toISOString(),
       durationMs: Date.now() - startTotal,
       services

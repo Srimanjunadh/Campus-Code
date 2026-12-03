@@ -3611,7 +3611,11 @@ async function renderSuperAdminPlatformHealth() {
         <div>
           <div class="eyebrow">OBSERVABILITY & RELIABILITY</div>
           <h1 class="h1">Platform Health & Telemetry</h1>
-          <p class="sub">Continuous live diagnostics across runtime nodes, PostgreSQL database, JWT signing, Groq AI, and sandbox runners.</p>
+          <!-- Was "Continuous live diagnostics across runtime nodes, PostgreSQL database,
+               JWT signing, Groq AI, and sandbox runners." Nothing here runs continuously:
+               the probe runs when the button below is pressed. Groq is not contacted at all. -->
+          <p class="sub">Each check below runs when you press the button. Nothing on this page
+            is monitored in the background, so it describes this moment only.</p>
         </div>
         <button class="btn" id="run-health-probe-btn">🔄 &nbsp;Run Live Probe Check</button>
       </div>
@@ -3636,19 +3640,36 @@ async function pollLiveHealth() {
   try {
     const data = await request('/api/platform/health-live');
     const { overallStatus, services, durationMs } = data;
+    const healthy = overallStatus === 'ALL_OPERATIONAL';
+    // Was the literal "8 of 8". These are counted from the rows that came back.
+    const checked = services.filter(s => s.probed !== false).length;
+    const skipped = services.length - checked;
+    // The slowest probe that actually returned a measurement. Nothing here is a verdict
+    // on whether that is good: the pill used to read '● Optimal Latency' in green
+    // unconditionally, which is a judgement with no threshold behind it.
+    const measured = services.map(s => s.latencyMs).filter(n => Number.isFinite(n));
+    const slowest = measured.length ? Math.max(...measured) : null;
 
     zone.innerHTML = `
       <div style="background:var(--white);border:1px solid var(--line);border-radius:16px;padding:20px 24px;margin-bottom:24px;display:flex;justify-content:space-between;align-items:center;box-shadow:var(--shadow-card)">
         <div style="display:flex;align-items:center;gap:16px">
-          <div style="width:48px;height:48px;border-radius:50%;background:#ecfdf5;border:2px solid #10b981;color:#059669;display:grid;place-items:center;font-size:22px;font-weight:800">✓</div>
+          <!-- The tick and its green ring used to be drawn whatever the outcome, so a
+               degraded platform was headed by a green tick. -->
+          <div style="width:48px;height:48px;border-radius:50%;display:grid;place-items:center;font-size:22px;font-weight:800;${healthy
+            ? 'background:#ecfdf5;border:2px solid #10b981;color:#059669'
+            : 'background:#fef2f2;border:2px solid #dc2626;color:#b91c1c'}">${healthy ? '✓' : '!'}</div>
           <div>
             <h3 style="margin:0;font-family:'Manrope',sans-serif;color:var(--teal-dark)">
               ${overallStatus === 'ALL_OPERATIONAL' ? 'All Platform Systems Operational' : 'Degraded System Performance'}
             </h3>
-            <small style="color:var(--muted)">Verified 8 of 8 service dependencies in ${durationMs} ms</small>
+            <small style="color:var(--muted)">${plural(checked, 'service')} checked in ${durationMs} ms${skipped
+              ? `, ${skipped} reported from configuration without being contacted`
+              : ''}</small>
           </div>
         </div>
-        <span class="pill green" style="font-size:12px;padding:6px 14px">● Optimal Latency</span>
+        <span class="pill" style="font-size:12px;padding:6px 14px;color:var(--muted)">${slowest === null
+          ? 'No latency measured'
+          : `Slowest probe ${slowest} ms`}</span>
       </div>
 
       <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(320px, 1fr));gap:16px">
@@ -3659,11 +3680,16 @@ async function pollLiveHealth() {
                 <span style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">${esc(s.category)}</span>
                 <h4 style="margin:3px 0 0;font-size:15px;color:var(--teal-dark)">${esc(s.name)}</h4>
               </div>
-              <span class="pill ${s.operational ? 'green' : 'red'}">${esc(s.status)}</span>
+              <!-- Was a two-state pill: green when s.operational, red otherwise. A row that
+                   was never probed has operational: null, and red says it is down. -->
+              <span class="pill ${s.probed === false ? '' : s.operational ? 'green' : 'red'}"
+                    style="${s.probed === false ? 'color:var(--muted)' : ''}">${s.probed === false
+                      ? 'NOT CHECKED'
+                      : esc(s.status)}</span>
             </div>
             <div style="display:flex;justify-content:space-between;align-items:baseline;margin:12px 0 8px">
               <span style="font-size:12px;color:var(--muted)">Response Latency</span>
-              <code style="font-size:14px;font-weight:700;color:var(--teal-dark)">${s.latencyMs} ms</code>
+              <code style="font-size:14px;font-weight:700;color:var(--teal-dark)">${Number.isFinite(s.latencyMs) ? s.latencyMs + ' ms' : 'not measured'}</code>
             </div>
             <!-- An "Uptime SLA" of 99.9% sat here next to the latency the probe genuinely
                  measured, and the two looked alike. This server has no record of its own
