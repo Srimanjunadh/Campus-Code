@@ -31,7 +31,7 @@ import { findCertificate, publicView, verifyUrl, verifyPage, normaliseNumber, ba
 import { planImport } from './lib/user-import.mjs';
 import { badgesOf, leaderboard, atRiskStudents, riskOf, streaks, submissionsOf } from './lib/engagement.mjs';
 import { similarPairs, similarity, fingerprint, aiSignals, labSimilarity } from './lib/similarity.mjs';
-import { createRunner, canonicalLanguage, LANGUAGES } from './lib/runner.mjs';
+import { createRunner, canonicalLanguage, LANGUAGES, judge0Health } from './lib/runner.mjs';
 import { stateOf, isOpen, clockOf, standings, standingsVersion, myProgress, validateContest, visibleContests } from './lib/contests.mjs';
 import { practicePath, topicStanding, nextSteps } from './lib/practice.mjs';
 import { TRACKS, findTrack, readiness, allTracks, mockPaper, DISCLAIMER as DISCLAIMER_TEXT } from './lib/placement.mjs';
@@ -1403,14 +1403,15 @@ function runPythonOnHost(code, stdin = '') {
 //
 // Before this, Python ran as a child process here with no isolation at all, and every other
 // language went to the public ce.judge0.com, a free shared service with no agreement behind
-// it: when it is slow or down, a C or Java exam simply stops. Set PISTON_URL and it runs on
-// a sandbox of your own instead (see sandbox/docker-compose.yml).
+// it: when it is slow or down, a C or Java exam simply stops. Set JUDGE0_URL to the
+// institution's own Judge0 server (sandbox/JUDGE0.md), or PISTON_URL to a Piston one.
 const codeRunner = createRunner({
   env: {
     ...process.env,
-    // With no sandbox of its own, the public service is still used, as it was before, so
+    // With no runner of its own, the public service is still used, as it was before, so
     // nothing breaks on an existing install. /api/health says plainly that it is in use.
-    JUDGE0_URL: process.env.JUDGE0_URL || (process.env.PISTON_URL ? '' : 'https://ce.judge0.com')
+    JUDGE0_PUBLIC_URL: (process.env.JUDGE0_URL || process.env.PISTON_URL || process.env.PISTON_BACKUP_URL
+      || process.env.ONECOMPILER_API_KEY) ? '' : 'https://ce.judge0.com'
   },
   runOnHost: (code, stdin) => runPythonOnHost(code, stdin)
 });
@@ -1435,6 +1436,26 @@ async function executeMultiLanguage(language, code, stdin = '') {
     sandboxed: result.sandboxed,
     language: result.language
   };
+}
+
+// Every test case of one submission in one go: one batch on Judge0, one mark from one runner.
+async function executeMultiLanguageBatch(language, code, inputs) {
+  const results = await codeRunner.runBatch({
+    language, code, inputs,
+    timeoutMs: platformSetting(dbStore, 'codeExecutionTimeoutSec') * 1000
+  });
+  return results.map(result => ({
+    stdout: result.stdout,
+    stderr: result.stderr,
+    compile_output: result.compileOutput,
+    status: result.status,
+    statusId: result.status === 'Accepted' ? 3 : result.status === 'Timed out' ? 5 : 11,
+    executionTime: result.timeMs,
+    memory: 0,
+    backend: result.backend,
+    sandboxed: result.sandboxed,
+    language: result.language
+  }));
 }
 
 // =========================================================================
@@ -1953,6 +1974,7 @@ const routes = {
       ...codeRunner.posture,
       backends: codeRunner.backends,
       languages: LANGUAGES,
+      judge0: { ...await judge0Health(process.env), load: codeRunner.load },
       selfHosted: process.env.PISTON_URL ? { url: process.env.PISTON_URL, reachable, runtimes } : null
     });
   },
@@ -6971,10 +6993,11 @@ const routes = {
     let passed = 0;
     const testCases = q.testCases || [];
     if (!testCases.length) return json(res, 409, { error: 'This question has no test cases, so it cannot be graded.' });
-    for (const tc of testCases) {
-      // The language the student wrote in, not always Python, and output compared the way
-      // a human would: trailing spaces and newlines are not mistakes.
-      const run = await executeMultiLanguage(language, sourceCode, tc.input);
+    // The language the student wrote in, not always Python, and output compared the way
+    // a human would: trailing spaces and newlines are not mistakes.
+    const runs = await executeMultiLanguageBatch(language, sourceCode, testCases.map(tc => tc.input));
+    for (const [i, tc] of testCases.entries()) {
+      const run = runs[i];
       if (!run.stderr && !run.compile_output && outputMatches(run.stdout, tc.expected)) passed++;
     }
 
@@ -7775,9 +7798,12 @@ const routes = {
     let ranOn = null;
     let sandboxed = null;
 
+    // Every case, visible and hidden, in one batch on one runner.
+    const allRuns = await executeMultiLanguageBatch(language, code, [...visibleTests, ...hiddenTests].map(tc => tc.input));
+
     // Execute visible test cases
-    for (const tc of visibleTests) {
-      const execResult = await executeMultiLanguage(language, code, tc.input);
+    for (const [i, tc] of visibleTests.entries()) {
+      const execResult = allRuns[i];
       if (execResult.compile_output && !compileError) compileError = execResult.compile_output;
       if (ranOn === null) { ranOn = execResult.backend; sandboxed = execResult.sandboxed; }
       const passed = outputMatches(execResult.stdout, tc.expected) && !execResult.stderr && !execResult.compile_output;
@@ -7798,8 +7824,8 @@ const routes = {
 
     // Execute hidden test cases server-side (NEVER expose inputs/expected to frontend!)
     let hiddenPassed = 0;
-    for (const tc of hiddenTests) {
-      const execResult = await executeMultiLanguage(language, code, tc.input);
+    for (const [i, tc] of hiddenTests.entries()) {
+      const execResult = allRuns[visibleTests.length + i];
       if (ranOn === null) { ranOn = execResult.backend; sandboxed = execResult.sandboxed; }
       const passed = outputMatches(execResult.stdout, tc.expected) && !execResult.stderr && !execResult.compile_output;
       if (passed) hiddenPassed++;
@@ -9487,6 +9513,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       firstPassword: students.filter(s => s.mustChangePassword === true).length,
       runner, runnerCount: configured.length, runnerNames: configured,
       publicRunner: configured.includes('judge0-hosted'),
+      judge0: await judge0Health(process.env),
       aiReady: Boolean(createGroqChat()),
       persistent: Boolean(pool),
       nextSession: next ? when(next.startsAt) : null,
