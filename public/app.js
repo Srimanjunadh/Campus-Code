@@ -3,7 +3,7 @@
 import { mountEditor } from './editor.mjs';
 import { initOffline, queueAnswer, noteReachability } from './offline.mjs';
 import {
-  renderStudentContests, renderPracticePath, renderPlacement,
+  renderStudentContests, renderPlacement,
   renderStudentVivas, renderFacultyVivas,
   renderStudentGuardians, renderFacultyGuardians,
   renderFacultyLiveLab, labObservationBanner
@@ -172,7 +172,7 @@ const state = {
       'Profile & Settings',
       'Account security'
     ],
-    STUDENT: ['Overview', 'University Lab', 'Weekly challenges', 'Practice Topics', 'Practice Path', 'Contests',
+    STUDENT: ['Overview', 'University Lab', 'Weekly challenges', 'Contests',
       'Placement', 'Assignments', 'Examinations', 'Results', 'My Vivas', 'Certificates',
       'Family Updates', 'Profile & Settings', 'Account security']
   }
@@ -831,8 +831,6 @@ function shell() {
     'Profile & Settings': '⚙',
     'University Lab': '🔬',
     'Weekly challenges': '🏆',
-    'Practice Topics': '📚',
-    'Practice Path': '🧭',
     'Contests': '🏁',
     'Placement': '🎯',
     'My Vivas': '🎙',
@@ -1222,9 +1220,8 @@ function loadCurrentView() {
   if (role === 'STUDENT') {
     if (view === 'Overview') return renderStudentOverview();
     if (view === 'University Lab' || view === 'My learning') return renderStudentLabs();
-    if (view === 'Practice Topics' || view === 'Practice Compiler' || view === 'Code playground' || view === 'Practice library') return renderPracticeTopics();
-    if (view === 'Practice Path') return renderPracticePath();
-    if (view === 'Weekly challenges') return renderStudentChallenges({
+    // Practice is the weekly coding challenge now; the old practice pages lead there.
+    if (['Weekly challenges', 'Practice Topics', 'Practice Path', 'Practice Compiler', 'Code playground', 'Practice library'].includes(view)) return renderStudentChallenges({
       // A challenge problem opens in the coding workspace with no AI help, like an exam, but unproctored.
       openProblem: ({ challenge, questionId, questions }) => renderCompilerWorkspace({
         mode: 'CONTEST',
@@ -11528,7 +11525,7 @@ async function renderStudentOverview() {
           <div class="lv-actions">
             <button class="btn btn-sm btn-light" id="hero-goto-labs">${uiIcon('flask', 13)} Labs (${labs.length})</button>
             <button class="btn btn-sm btn-light" id="hero-goto-asms">${uiIcon('clipboard', 13)} Assessments (${assessments.length})</button>
-            <button class="btn btn-sm" id="hero-open-full-compiler">${uiIcon('book', 13)} Practice by topics</button>
+            <button class="btn btn-sm" id="hero-open-full-compiler">${uiIcon('trophy', 13)} Weekly challenges</button>
           </div>
         </div>
 
@@ -11728,7 +11725,7 @@ async function renderStudentOverview() {
     $$('input[name="lv-series"]').forEach(r => { r.onchange = () => { series = r.value; drawChart(); }; });
 
     // Wire Up Handlers
-    $('#hero-open-full-compiler').onclick = () => { state.view = 'Practice Topics'; shell(); };
+    $('#hero-open-full-compiler').onclick = () => { state.view = 'Weekly challenges'; shell(); };
     $('#hero-goto-labs').onclick = () => { state.view = 'University Lab'; shell(); };
     $('#hero-goto-asms').onclick = () => { state.view = 'Assignments'; shell(); };
     $('#view-all-labs-link').onclick = () => { state.view = 'University Lab'; shell(); };
@@ -11784,7 +11781,7 @@ async function renderStudentLabs() {
             <h1 class="lv-title">Courses and labs</h1>
             <p class="lv-sub">The laboratories assigned to your class, with your experiments in each.</p>
           </div>
-          <button class="btn btn-sm btn-light" id="open-standalone-practice">${uiIcon('book', 13)} Practice topics</button>
+          <button class="btn btn-sm btn-light" id="open-standalone-practice">${uiIcon('trophy', 13)} Weekly challenges</button>
         </div>
 
         <div id="lab-observation"></div>
@@ -11818,7 +11815,7 @@ async function renderStudentLabs() {
 
     tellThem();
 
-    $('#open-standalone-practice').onclick = () => { state.view = 'Practice Topics'; shell(); };
+    $('#open-standalone-practice').onclick = () => { state.view = 'Weekly challenges'; shell(); };
     if ($('#lab-search')) {
       $('#lab-search').oninput = () => {
         const q = $('#lab-search').value.trim().toLowerCase();
@@ -13252,7 +13249,7 @@ function renderCompilerWorkspace(opts = {}) {
       document.body.classList.remove('compiler-fullpage-mode');
       if (typingInterval) clearInterval(typingInterval);
       if (examTimerInterval) clearInterval(examTimerInterval);
-      const targetView = opts.returnView || (opts.labId ? 'University Lab' : (mode === 'EXAMINATION' ? 'Examinations' : (mode === 'ASSIGNMENT' ? 'Assignments' : 'Practice Topics')));
+      const targetView = opts.returnView || (opts.labId ? 'University Lab' : (mode === 'EXAMINATION' ? 'Examinations' : (mode === 'ASSIGNMENT' ? 'Assignments' : 'Weekly challenges')));
       state.view = targetView;
       shell();
     }
@@ -14472,7 +14469,7 @@ async function renderStudentResults() {
               <ul class="lv-focus">
                 ${focus.slice(0, 4).map(t => `<li><span>${esc(t.topic)}</span><span class="pill orange">${t.avg}%</span></li>`).join('')}
               </ul>
-              <button type="button" class="btn btn-sm btn-light" id="res-practice" style="margin-top:10px">${uiIcon('book', 13)} Practise these topics</button>
+              <button type="button" class="btn btn-sm btn-light" id="res-practice" style="margin-top:10px">${uiIcon('trophy', 13)} Practise in the weekly challenge</button>
             ` : ''}
           </section>
         </div>
@@ -14511,7 +14508,7 @@ async function renderStudentResults() {
         $$('.lv-table tbody tr').forEach(tr => { tr.style.display = !q || tr.dataset.search.includes(q) ? '' : 'none'; });
       };
     }
-    if ($('#res-practice')) $('#res-practice').onclick = () => { state.view = 'Practice Topics'; shell(); };
+    if ($('#res-practice')) $('#res-practice').onclick = () => { state.view = 'Weekly challenges'; shell(); };
   } catch (err) {
     toast(err.message, 'error');
   }

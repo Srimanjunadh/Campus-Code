@@ -31,6 +31,7 @@ const pre = t => `<pre style="margin:0;white-space:pre-wrap;font-size:12px">${es
 
 const EVENT_TEXT = { TAB_SWITCH: 'left the exam tab', PASTE_ATTEMPT: 'tried to paste', FULLSCREEN_EXIT: 'left full screen', COPY_ATTEMPT: 'tried to copy' };
 
+const LEVEL_NAMES = { EASY: 'Easy', MEDIUM: 'Intermediate', HARD: 'Expert' };
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const STATE_TEXT = { DRAFT: ['orange', 'Being prepared'], UPCOMING: ['blue', 'Ready, starts soon'], RUNNING: ['green', 'Running now'], FROZEN: ['green', 'Running (leaderboard frozen)'], ENDED: ['', 'Finished'] };
 
@@ -50,7 +51,7 @@ function challengePanel(c, experiments) {
   const editable = cur && Date.parse(cur.startsAt) > Date.now();
   const [pill, label] = cur ? STATE_TEXT[cur.state] || ['', cur.state] : ['', ''];
   const problem = p => `<div style="border-top:1px solid var(--line);padding-top:8px;display:grid;gap:6px">
-    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="pill ${p.difficulty === 'EASY' ? 'green' : p.difficulty === 'MEDIUM' ? 'blue' : 'orange'}">${esc(p.difficulty.toLowerCase())}</span>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="pill ${p.difficulty === 'EASY' ? 'green' : p.difficulty === 'MEDIUM' ? 'blue' : 'orange'}">${esc(LEVEL_NAMES[p.difficulty] || p.difficulty)}</span>
       <strong>${esc(p.title || 'Being written')}</strong><small style="color:var(--muted)">from ${esc(expTitle[p.experimentId] || 'an experiment')}</small>
       ${p.status === 'READY' ? '' : `<span class="pill orange">${esc(p.error || 'Waiting for the AI')}</span>`}</div>
     ${p.statement ? `<details><summary style="cursor:pointer;font-size:12.5px">Read the problem</summary><p style="white-space:pre-wrap;font-size:12.5px">${esc(p.statement)}</p>
@@ -61,7 +62,7 @@ function challengePanel(c, experiments) {
   </div>`;
   return `<div class="panel" style="display:grid;gap:12px">
     <div class="panel-title">Weekly coding challenge</div>
-    <p style="margin:0;font-size:12.5px;color:var(--muted)">Once a week, like CodeChef: the AI writes an easy, a medium and a hard problem from experiments the class has already done, with hidden test cases. Students enter, solve, and see a live leaderboard (frozen for the last 15 minutes). It builds skill and is not part of marks. It is prepared by itself every Monday.</p>
+    <p style="margin:0;font-size:12.5px;color:var(--muted)">Once a week, like CodeChef: the AI writes three problems from experiments the class has already done, with hidden test cases. Easy is like the lab exercises, Intermediate is like HackerRank, HackerEarth or LeetCode, and Expert is placement preparation, like company written tests. Students enter, solve, and see a live leaderboard (frozen for the last 15 minutes). It builds skill and is not part of marks. It is prepared by itself every Monday.</p>
     <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
       <label style="display:grid;gap:4px;font-size:12.5px">Day <select id="wc-day">${DAYS.map((d, i) => `<option value="${i}" ${c.slot.day === i ? 'selected' : ''}>${d}</option>`).join('')}</select></label>
       <label style="display:grid;gap:4px;font-size:12.5px">Starts (India time) <input id="wc-time" type="time" value="${esc(c.slot.time)}"></label>

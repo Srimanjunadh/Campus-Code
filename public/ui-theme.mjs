@@ -72,7 +72,7 @@ export function icon(key, size = 14) {
 }
 
 const STUDENT_GROUPS = [
-  ['MAIN', ['Overview', 'University Lab', 'Weekly challenges', 'Practice Topics', 'Practice Path', 'Contests', 'Placement']],
+  ['MAIN', ['Overview', 'University Lab', 'Weekly challenges', 'Contests', 'Placement']],
   ['MY WORK', ['Assignments', 'Examinations', 'Results', 'My Vivas', 'Certificates']],
   ['ACCOUNT', ['Family Updates', 'Profile & Settings', 'Account security']]
 ];

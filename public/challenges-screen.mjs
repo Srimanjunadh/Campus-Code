@@ -1,5 +1,5 @@
 // Student: the weekly coding challenge of each lab, run like a CodeChef contest. Enter while it
-// runs, solve the easy, medium and hard problems, and watch the leaderboard. After it ends the
+// runs, solve the Easy, Intermediate and Expert problems, and watch the leaderboard. After it ends the
 // problems stay open as practice. Challenges build skill and are not part of marks.
 import { esc } from './view-helpers.mjs';
 import { boardTable } from './lab-sessions-screen.mjs';
@@ -12,6 +12,7 @@ const $$ = s => [...document.querySelectorAll(s)];
 
 const when = t => new Date(t).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 const LEVEL = { EASY: 'green', MEDIUM: 'blue', HARD: 'orange' };
+const LEVEL_NAMES = { EASY: 'Easy', MEDIUM: 'Intermediate', HARD: 'Expert' };
 
 /** A challenge problem as the coding workspace expects a question. */
 export function asQuestion(p) {
@@ -40,7 +41,7 @@ function problemRow(c, p, mine) {
   const result = mine?.problems.find(x => x.questionId === p.questionId);
   const badge = result?.solved ? `<span class="pill green">✓ Solved at minute ${esc(result.atMinute)}</span>` : result?.attempts ? `<span class="pill orange">${esc(result.attempts)} tries so far</span>` : '';
   return `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;border-top:1px solid var(--line);padding-top:8px">
-    <span class="pill ${LEVEL[p.difficulty] || ''}">${esc(p.difficulty.toLowerCase())}</span><strong>${esc(p.title)}</strong>${badge}
+    <span class="pill ${LEVEL[p.difficulty] || ''}">${esc(LEVEL_NAMES[p.difficulty] || p.difficulty)}</span><strong>${esc(p.title)}</strong>${badge}
     <button class="btn btn-sm wc-solve" data-id="${esc(c.id)}" data-q="${esc(p.questionId)}">${c.state === 'ENDED' ? 'Practise' : 'Solve'}</button></div>`;
 }
 
@@ -52,7 +53,7 @@ function labBlock(l, mine) {
       : c?.entered ? '<span class="pill green">You are in</span>' : '';
   return `<div class="panel" style="display:grid;gap:10px">
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><div class="panel-title" style="margin:0">${esc(l.lab)}</div>${statusLine(c)}${action}</div>
-    <small style="color:var(--muted)">Every ${esc(l.slotText)} (India time). Three problems: easy, medium and hard, from experiments you have already done.</small>
+    <small style="color:var(--muted)">Every ${esc(l.slotText)} (India time). Three problems from experiments you have already done: Easy (like your lab exercises), Intermediate (like HackerRank or LeetCode) and Expert (placement test style).</small>
     ${c ? c.problems.map(p => problemRow(c, p, mine[c.id])).join('') : ''}
     ${c && c.state !== 'DRAFT' ? `<div><button class="btn btn-sm btn-light wc-board" data-id="${esc(c.id)}">Leaderboard</button></div><div class="wc-board-box" data-id="${esc(c.id)}"></div>` : ''}
     ${l.past.length ? `<small style="color:var(--muted)">Earlier weeks: ${l.past.map(x => `<a href="#" class="wc-past" data-id="${esc(x.id)}">${esc(x.weekKey)}</a>`).join(', ')}</small>` : ''}

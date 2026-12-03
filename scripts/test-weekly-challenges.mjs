@@ -70,3 +70,14 @@ test('a problem gets test cases that are the same for everyone, and its key neve
   assert.equal(challengeReady({ problems: [p, p, { ...p, status: 'FAILED' }] }), false);
   assert.equal(challengeTests({ ...p, status: 'FAILED' }), null);
 });
+
+test('each level asks the AI for its own style of problem', async () => {
+  const { problemPrompt, LEVEL_NAMES } = await import('../lib/weekly-challenges.mjs');
+  const exp = { aim: 'Find the largest of three numbers.' };
+  const ask = d => problemPrompt(exp, d)[1].content;
+  assert.match(ask('EASY'), /lab exercise/);
+  assert.match(ask('MEDIUM'), /HackerRank, HackerEarth or LeetCode/);
+  assert.match(ask('HARD'), /placement/);
+  for (const d of ['EASY', 'MEDIUM', 'HARD']) assert.match(ask(d), /original/);
+  assert.deepEqual(Object.values(LEVEL_NAMES), ['Easy', 'Intermediate', 'Expert']);
+});
