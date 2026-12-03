@@ -3,7 +3,7 @@
 import { mountEditor } from './editor.mjs';
 import { initOffline, queueAnswer, noteReachability } from './offline.mjs';
 import {
-  renderStudentContests, renderPracticePath, renderPlacement,
+  renderStudentContests, renderPlacement,
   renderStudentVivas, renderFacultyVivas,
   renderStudentGuardians, renderFacultyGuardians,
   renderFacultyLiveLab, labObservationBanner
@@ -16,6 +16,8 @@ import { renderLabDashboard } from './lab-dashboard-screen.mjs';
 import { renderFacultyClassSeats } from './class-seats-screen.mjs';
 import { renderVivaTake } from './viva-take-screen.mjs';
 import { stagesPanel, wireStages } from './lab-stages.mjs';
+import { renderStudentChallenges } from './challenges-screen.mjs';
+const CHALLENGE_HEADING = 'Weekly coding challenge';
 import {
   navIcon, icon as uiIcon, groupStudentNav, greeting, averageScore, scorePct, submissionSeries,
   resultsByCourseDifficulty, DIFFICULTIES, ringMarkup, lineChartMarkup,
@@ -170,7 +172,7 @@ const state = {
       'Profile & Settings',
       'Account security'
     ],
-    STUDENT: ['Overview', 'University Lab', 'Practice Topics', 'Practice Path', 'Contests',
+    STUDENT: ['Overview', 'University Lab', 'Weekly challenges', 'Contests',
       'Placement', 'Assignments', 'Examinations', 'Results', 'My Vivas', 'Certificates',
       'Family Updates', 'Profile & Settings', 'Account security']
   }
@@ -828,8 +830,7 @@ function shell() {
     'Calendar & Schedule': '📅',
     'Profile & Settings': '⚙',
     'University Lab': '🔬',
-    'Practice Topics': '📚',
-    'Practice Path': '🧭',
+    'Weekly challenges': '🏆',
     'Contests': '🏁',
     'Placement': '🎯',
     'My Vivas': '🎙',
@@ -1219,8 +1220,15 @@ function loadCurrentView() {
   if (role === 'STUDENT') {
     if (view === 'Overview') return renderStudentOverview();
     if (view === 'University Lab' || view === 'My learning') return renderStudentLabs();
-    if (view === 'Practice Topics' || view === 'Practice Compiler' || view === 'Code playground' || view === 'Practice library') return renderPracticeTopics();
-    if (view === 'Practice Path') return renderPracticePath();
+    // Practice is the weekly coding challenge now; the old practice pages lead there.
+    if (['Weekly challenges', 'Practice Topics', 'Practice Path', 'Practice Compiler', 'Code playground', 'Practice library'].includes(view)) return renderStudentChallenges({
+      // A challenge problem opens in the coding workspace with no AI help, like an exam, but unproctored.
+      openProblem: ({ challenge, questionId, questions }) => renderCompilerWorkspace({
+        mode: 'CONTEST',
+        questionId, challengeQuestions: questions, assessmentTitle: CHALLENGE_HEADING,
+        durationMinutes: challenge.secondsLeft ? challenge.secondsLeft / 60 : 0, returnView: 'Weekly challenges'
+      })
+    });
     if (view === 'Contests') return renderStudentContests();
     if (view === 'Placement') return renderPlacement();
     if (view === 'My Vivas') return renderStudentVivas();
@@ -11517,7 +11525,7 @@ async function renderStudentOverview() {
           <div class="lv-actions">
             <button class="btn btn-sm btn-light" id="hero-goto-labs">${uiIcon('flask', 13)} Labs (${labs.length})</button>
             <button class="btn btn-sm btn-light" id="hero-goto-asms">${uiIcon('clipboard', 13)} Assessments (${assessments.length})</button>
-            <button class="btn btn-sm" id="hero-open-full-compiler">${uiIcon('book', 13)} Practice by topics</button>
+            <button class="btn btn-sm" id="hero-open-full-compiler">${uiIcon('trophy', 13)} Weekly challenges</button>
           </div>
         </div>
 
@@ -11717,7 +11725,7 @@ async function renderStudentOverview() {
     $$('input[name="lv-series"]').forEach(r => { r.onchange = () => { series = r.value; drawChart(); }; });
 
     // Wire Up Handlers
-    $('#hero-open-full-compiler').onclick = () => { state.view = 'Practice Topics'; shell(); };
+    $('#hero-open-full-compiler').onclick = () => { state.view = 'Weekly challenges'; shell(); };
     $('#hero-goto-labs').onclick = () => { state.view = 'University Lab'; shell(); };
     $('#hero-goto-asms').onclick = () => { state.view = 'Assignments'; shell(); };
     $('#view-all-labs-link').onclick = () => { state.view = 'University Lab'; shell(); };
@@ -11773,7 +11781,7 @@ async function renderStudentLabs() {
             <h1 class="lv-title">Courses and labs</h1>
             <p class="lv-sub">The laboratories assigned to your class, with your experiments in each.</p>
           </div>
-          <button class="btn btn-sm btn-light" id="open-standalone-practice">${uiIcon('book', 13)} Practice topics</button>
+          <button class="btn btn-sm btn-light" id="open-standalone-practice">${uiIcon('trophy', 13)} Weekly challenges</button>
         </div>
 
         <div id="lab-observation"></div>
@@ -11807,7 +11815,7 @@ async function renderStudentLabs() {
 
     tellThem();
 
-    $('#open-standalone-practice').onclick = () => { state.view = 'Practice Topics'; shell(); };
+    $('#open-standalone-practice').onclick = () => { state.view = 'Weekly challenges'; shell(); };
     if ($('#lab-search')) {
       $('#lab-search').oninput = () => {
         const q = $('#lab-search').value.trim().toLowerCase();
@@ -11882,7 +11890,7 @@ async function openLabWorkspace(labId) {
               COMPLETED: () => `<span class="pill green">✅ Completed</span>`,
               REPRACTICE: ls => `<span class="pill orange">🔁 Re-practice${ls.nextOpensAt ? `, next session ${esc(when(ls.nextOpensAt))}` : ''}</span>`
             };
-            const scheduleBadge = exp.labStatus ? LAB_BADGE[exp.labStatus.status](exp.labStatus) + (exp.practiceOpen && exp.labStatus.status !== 'OPEN' ? ' <span class="pill blue">📝 Practice open</span>' : '') : isExpired
+            const scheduleBadge = exp.labStatus ? LAB_BADGE[exp.labStatus.status](exp.labStatus) : isExpired
               ? `<span class="pill red">⛔ Closed (${new Date(exp.closeAt).toLocaleDateString([], { month: 'short', day: 'numeric' })})</span>`
               : (!isOpen
                 ? (exp.openAt
@@ -12493,7 +12501,9 @@ function renderCompilerWorkspace(opts = {}) {
     durationMinutes = 90,
     assessmentQuestionIds = null
   } = opts;
-  const isExamMode = mode === 'EXAMINATION' || mode === 'ASSIGNMENT' || mode === 'LAB_EXAM' || mode === 'EXAM';
+  // A weekly challenge (CONTEST) runs like an exam (no AI help, a clock) but is not proctored.
+  const isContest = mode === 'CONTEST';
+  const isExamMode = mode === 'EXAMINATION' || mode === 'ASSIGNMENT' || mode === 'LAB_EXAM' || mode === 'EXAM' || isContest;
 
   // Strict Practice Session lifecycle: AI Mentor voice ONLY operates in PRACTICE mode
   if (!isExamMode && mode === 'PRACTICE') {
@@ -12570,7 +12580,9 @@ function renderCompilerWorkspace(opts = {}) {
     const uniqueTopics = [...new Set(questions.map(item => item.topic).filter(Boolean))];
     const activeTopic = topic || null;
 
-    if (isExamMode && labQ) {
+    if (isContest) {
+      filteredQuestions = opts.challengeQuestions || [];
+    } else if (isExamMode && labQ) {
       // A lab exam is the one experiment the student drew, nothing else.
       filteredQuestions = [labQ];
     } else if (isExamMode) {
@@ -12658,9 +12670,9 @@ function renderCompilerWorkspace(opts = {}) {
             </div>
 
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-              <div class="exam-security-badge ${tabViolations === 0 ? '' : (tabViolations === 1 ? 'warning' : 'critical')}" id="exam-proctor-badge">
+              ${isContest ? '' : `<div class="exam-security-badge ${tabViolations === 0 ? '' : (tabViolations === 1 ? 'warning' : 'critical')}" id="exam-proctor-badge">
                 <span>🛡 Proctored</span> · Tab Violations: <strong id="exam-violation-counter">${tabViolations} / 3 Allowed</strong>
-              </div>
+              </div>`}
 
               <div class="exam-countdown-clock" id="exam-timer-display">
                 ⏱ 01:29:59
@@ -13237,7 +13249,7 @@ function renderCompilerWorkspace(opts = {}) {
       document.body.classList.remove('compiler-fullpage-mode');
       if (typingInterval) clearInterval(typingInterval);
       if (examTimerInterval) clearInterval(examTimerInterval);
-      const targetView = opts.returnView || (opts.labId ? 'University Lab' : (mode === 'EXAMINATION' ? 'Examinations' : (mode === 'ASSIGNMENT' ? 'Assignments' : 'Practice Topics')));
+      const targetView = opts.returnView || (opts.labId ? 'University Lab' : (mode === 'EXAMINATION' ? 'Examinations' : (mode === 'ASSIGNMENT' ? 'Assignments' : 'Weekly challenges')));
       state.view = targetView;
       shell();
     }
@@ -13434,7 +13446,7 @@ function renderCompilerWorkspace(opts = {}) {
       if ((e.ctrlKey || e.metaKey) && (e.key === 'v' || e.key === 'V')) {
         e.preventDefault();
         toast('Paste operation is restricted in CodeLab Campus. Please type your code.', 'error');
-        if (isExamMode) {
+        if (isExamMode && !isContest) {
           request('/api/exam/log-activity', {
             method: 'POST',
             body: JSON.stringify({ assessmentId: labExamId ? `labexam:${labExamId}` : (assessmentId || 'EXAM'), eventType: 'PASTE_ATTEMPT', details: 'Student attempted Ctrl+V in exam editor.' })
@@ -13472,7 +13484,7 @@ function renderCompilerWorkspace(opts = {}) {
     // -----------------------------------------------------------------------
     let lastViolationTime = 0;
     function handleTabViolation(triggerSource) {
-      if (!isExamMode) return;
+      if (!isExamMode || isContest) return;
       const now = Date.now();
       if (now - lastViolationTime < 1800) return; // Debounce rapid consecutive triggers
       lastViolationTime = now;
@@ -14174,8 +14186,8 @@ function renderCompilerWorkspace(opts = {}) {
       $('#terminal-content-diag').style.display = 'block';
     };
 
-    // Assessment Countdown Timer Setup
-    if (isExamMode) {
+    // Assessment Countdown Timer Setup (a weekly challenge that has ended is practice, with no clock)
+    if (isExamMode && !(isContest && !durationMinutes)) {
       // `|| 90` drove the exam countdown: an assessment with no duration recorded silently
       // became a ninety minute exam, and the clock the student was racing was made up.
       let secondsLeft = (Number.isFinite(durationMinutes) ? durationMinutes : 0) * 60;
@@ -14457,7 +14469,7 @@ async function renderStudentResults() {
               <ul class="lv-focus">
                 ${focus.slice(0, 4).map(t => `<li><span>${esc(t.topic)}</span><span class="pill orange">${t.avg}%</span></li>`).join('')}
               </ul>
-              <button type="button" class="btn btn-sm btn-light" id="res-practice" style="margin-top:10px">${uiIcon('book', 13)} Practise these topics</button>
+              <button type="button" class="btn btn-sm btn-light" id="res-practice" style="margin-top:10px">${uiIcon('trophy', 13)} Practise in the weekly challenge</button>
             ` : ''}
           </section>
         </div>
@@ -14496,7 +14508,7 @@ async function renderStudentResults() {
         $$('.lv-table tbody tr').forEach(tr => { tr.style.display = !q || tr.dataset.search.includes(q) ? '' : 'none'; });
       };
     }
-    if ($('#res-practice')) $('#res-practice').onclick = () => { state.view = 'Practice Topics'; shell(); };
+    if ($('#res-practice')) $('#res-practice').onclick = () => { state.view = 'Weekly challenges'; shell(); };
   } catch (err) {
     toast(err.message, 'error');
   }

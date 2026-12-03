@@ -44,7 +44,7 @@ const PATHS = {
 
 const NAV_ICON = {
   'Overview': 'grid', 'Dashboard': 'grid',
-  'University Lab': 'flask', 'Practice Topics': 'book', 'Practice Path': 'route',
+  'University Lab': 'flask', 'Weekly challenges': 'trophy', 'Practice Topics': 'book', 'Practice Path': 'route',
   'Contests': 'trophy', 'Placement': 'target', 'Assignments': 'clipboard',
   'Examinations': 'timer', 'Results': 'chart', 'My Vivas': 'mic', 'Vivas': 'mic',
   'Certificates': 'award', 'Family Updates': 'users', 'Profile & Settings': 'gear',
@@ -72,7 +72,7 @@ export function icon(key, size = 14) {
 }
 
 const STUDENT_GROUPS = [
-  ['MAIN', ['Overview', 'University Lab', 'Practice Topics', 'Practice Path', 'Contests', 'Placement']],
+  ['MAIN', ['Overview', 'University Lab', 'Weekly challenges', 'Contests', 'Placement']],
   ['MY WORK', ['Assignments', 'Examinations', 'Results', 'My Vivas', 'Certificates']],
   ['ACCOUNT', ['Family Updates', 'Profile & Settings', 'Account security']]
 ];

@@ -90,12 +90,20 @@ test('an assigned external examiner reviews, changes with a reason, and finalise
   const exps = (await call(base, '/api/faculty/labs/lab-1/answer-keys', { token: fac })).data.experiments;
   for (const e of exps) await call(base, `/api/faculty/experiments/${e.id}/answer-key/generate`, { method: 'POST', token: fac });
 
+  // The syllabus was finished last week, and the internal exam was held after it.
+  const weekAgo = Date.now() - 7 * 864e5;
+  for (const [i, e] of exps.entries()) {
+    const r = await call(base, '/api/faculty/labs/lab-1/sessions', { method: 'POST', token: fac, body: { mode: 'SINGLE', classId: 'cls-1', experimentId: e.id, startsAt: new Date(weekAgo + i * 864e5).toISOString(), durationMinutes: 120 } });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+  }
+  const internal = await call(base, '/api/faculty/labs/lab-1/exams', { method: 'POST', token: fac, body: { kind: 'INTERNAL', startsAt: new Date(Date.now() - 3 * 864e5).toISOString(), durationMinutes: 60, marks: 20 } });
+  assert.equal(internal.status, 201, JSON.stringify(internal.data));
+
   // An external exam whose window closes a few seconds from now.
   const closesAt = Date.now() + 5000;
   const made = await call(base, '/api/faculty/labs/lab-1/exams', { method: 'POST', token: fac, body: { kind: 'EXTERNAL', startsAt: new Date(closesAt - 30 * 60_000).toISOString(), durationMinutes: 30, marks: 20 } });
   assert.equal(made.status, 201, JSON.stringify(made.data));
   const examId = made.data.exam.id;
-  const internal = await call(base, '/api/faculty/labs/lab-1/exams', { method: 'POST', token: fac, body: { kind: 'INTERNAL', startsAt: new Date(Date.now() + 864e5).toISOString(), durationMinutes: 60, marks: 20 } });
 
   const listed = await call(base, '/api/faculty/labs/lab-1/exams', { token: fac });
   assert.deepEqual(listed.data.examinerChoices.map(c => c.id), ['usr-examiner']);

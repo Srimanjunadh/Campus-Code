@@ -1,44 +1,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { practiceState, makeExam, examState, drawExperiment, startAttempt, recordEvent, examMark } from '../lib/lab-exams.mjs';
+import { makeExam, examState, drawExperiment, startAttempt, recordEvent, examMark } from '../lib/lab-exams.mjs';
 
 const H = 3_600_000;
 const NOW = Date.parse('2026-12-10T10:00:00Z');
 const exps = [{ id: 'e1' }, { id: 'e2' }, { id: 'e3' }];
-const student = { id: 's1', classId: 'c1' };
-const ended = id => ({ experimentId: id, kind: 'REGULAR', classId: 'c1', endsAt: new Date(NOW - H).toISOString() });
-
-test('practice unlocks when every experiment has had its session, or by hand', () => {
-  const lab = {};
-  assert.equal(practiceState({ lab, experiments: exps, sessions: [ended('e1'), ended('e2')], student, submissions: [], now: NOW }).unlocked, false);
-  const all = [ended('e1'), ended('e2'), ended('e3')];
-  assert.equal(practiceState({ lab, experiments: exps, sessions: all, student, submissions: [], now: NOW }).unlocked, true);
-  assert.equal(practiceState({ lab, experiments: exps, sessions: all, student: { id: 's2', classId: 'c2' }, submissions: [], now: NOW }).unlocked, false, 'per class');
-  assert.equal(practiceState({ lab: { practiceMode: 'OPEN' }, experiments: exps, sessions: [], student, submissions: [], now: NOW }).unlocked, true);
-  assert.equal(practiceState({ lab: { practiceMode: 'CLOSED' }, experiments: exps, sessions: all, student, submissions: [], now: NOW }).unlocked, false);
-});
-
-test('practice is done when every experiment is passed in practice', () => {
-  const subs = ['e1', 'e2', 'e3'].map(e => ({ userId: 's1', experimentId: e, stage: 'PRACTICE', scorePct: 100 }));
-  subs[2].scorePct = 50;
-  const lab = { practiceMode: 'OPEN' };
-  assert.deepEqual(practiceState({ lab, experiments: exps, sessions: [], student, submissions: subs }).passed, 2);
-  subs.push({ userId: 's1', experimentId: 'e3', stage: 'LAB', scorePct: 100 });
-  assert.equal(practiceState({ lab, experiments: exps, sessions: [], student, submissions: subs }).done, false, 'lab-session runs are not practice');
-  subs.push({ userId: 's1', experimentId: 'e3', stage: 'PRACTICE', scorePct: 100 });
-  assert.equal(practiceState({ lab, experiments: exps, sessions: [], student, submissions: subs }).done, true);
-});
-
-test('exams validate and follow their window; the internal one needs practice', () => {
+test('exams validate and follow their window; both open for every student', () => {
   assert.match(makeExam({ lab: { id: 'l' }, kind: 'MID', startsAt: NOW, durationMinutes: 60, marks: 20 }).error, /internal or external/);
   assert.match(makeExam({ lab: { id: 'l' }, kind: 'INTERNAL', startsAt: NOW, durationMinutes: 10, marks: 20 }).error, /30 and 240/);
   const { exam } = makeExam({ lab: { id: 'l' }, kind: 'INTERNAL', startsAt: new Date(NOW), durationMinutes: 120, marks: 20 });
-  assert.equal(examState(exam, { practiceDone: false, now: NOW + H }), 'NOT_ELIGIBLE');
-  assert.equal(examState(exam, { practiceDone: true, now: NOW - H }), 'UPCOMING');
-  assert.equal(examState(exam, { practiceDone: true, now: NOW + H }), 'OPEN');
-  assert.equal(examState(exam, { practiceDone: true, now: NOW + 3 * H }), 'MISSED');
+  assert.equal(examState(exam, { now: NOW - H }), 'UPCOMING');
+  assert.equal(examState(exam, { now: NOW + H }), 'OPEN');
+  assert.equal(examState(exam, { now: NOW + 3 * H }), 'MISSED');
   const ext = makeExam({ lab: { id: 'l' }, kind: 'EXTERNAL', startsAt: new Date(NOW), durationMinutes: 120, marks: 50 }).exam;
-  assert.equal(examState(ext, { practiceDone: false, now: NOW + H }), 'OPEN', 'external is for everyone');
+  assert.equal(examState(ext, { now: NOW + H }), 'OPEN', 'external is for everyone');
 });
 
 test('students draw different experiments and keep their attempt', () => {
@@ -63,4 +38,27 @@ test('proctoring events and marks', () => {
   assert.equal(examMark({ marks: 20, partialMarks: false }, subs).mark, 0);
   assert.equal(examMark({ marks: 20, partialMarks: false }, [{ scorePct: 100 }]).mark, 20);
   assert.equal(examMark({ marks: 20, partialMarks: true }, []).mark, 0);
+});
+
+test('the internal exam follows the syllabus, and the external exam follows the internal one', async () => {
+  const { examOrderError } = await import('../lib/lab-exams.mjs');
+  const sessions = [{ experimentId: 'e1', kind: 'REGULAR', endsAt: new Date(NOW).toISOString() }, { experimentId: 'e2', kind: 'REGULAR', endsAt: new Date(NOW + H).toISOString() }];
+  const two = [{ id: 'e1' }, { id: 'e2' }];
+  const at = t => new Date(t).toISOString();
+  assert.match(examOrderError({ kind: 'INTERNAL', startsAt: at(NOW + 2 * H) }, { experiments: exps, sessions }), /every experiment/);
+  assert.match(examOrderError({ kind: 'INTERNAL', startsAt: at(NOW) }, { experiments: two, sessions }), /after the last lab session/);
+  assert.equal(examOrderError({ kind: 'INTERNAL', startsAt: at(NOW + 2 * H) }, { experiments: two, sessions }), null);
+  assert.match(examOrderError({ kind: 'EXTERNAL', startsAt: at(NOW + 9 * H) }, { experiments: two, sessions, exams: [] }), /internal exam first/);
+  const internal = { kind: 'INTERNAL', endsAt: at(NOW + 4 * H) };
+  assert.match(examOrderError({ kind: 'EXTERNAL', startsAt: at(NOW + 3 * H) }, { experiments: two, sessions, exams: [internal] }), /after the internal exam ends/);
+  assert.equal(examOrderError({ kind: 'EXTERNAL', startsAt: at(NOW + 5 * H) }, { experiments: two, sessions, exams: [internal] }), null);
+});
+
+test('the external exam finishes before the end semester exams, when their date is known', async () => {
+  const { examOrderError } = await import('../lib/lab-exams.mjs');
+  const at = t => new Date(t).toISOString();
+  const exams = [{ kind: 'INTERNAL', endsAt: at(NOW) }];
+  const ext = { kind: 'EXTERNAL', startsAt: at(NOW + 2 * H), endsAt: at(NOW + 5 * H) };
+  assert.match(examOrderError(ext, { experiments: [], sessions: [], exams, endSemesterStartsAt: at(NOW + 4 * H) }), /before the end semester exams/);
+  assert.equal(examOrderError(ext, { experiments: [], sessions: [], exams, endSemesterStartsAt: at(NOW + 6 * H) }), null);
 });

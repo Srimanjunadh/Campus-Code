@@ -28,8 +28,8 @@ function groupTable(title, rows) {
 function labsTable(labs, audience) {
   if (!labs.length) return '<div class="panel"><p style="margin:0;color:var(--muted)">No labs yet.</p></div>';
   return `<div class="panel" style="display:grid;gap:10px"><div class="panel-title">Labs</div>
-    <div style="overflow-x:auto"><table class="table" style="width:100%"><thead><tr><th>Lab</th>${audience === 'FACULTY' ? '' : '<th>Faculty</th>'}<th>Students</th><th>Completed</th><th>Re-practice</th><th>Waiting reviews</th><th>Practice finished</th><th>Exams</th></tr></thead>
-    <tbody>${labs.map(l => `<tr><td>${esc(l.lab)}</td>${audience === 'FACULTY' ? '' : `<td>${esc(l.facultyName)}</td>`}<td>${esc(l.students)}</td><td>${esc(l.completionPct)}%</td><td>${esc(l.repractice)}</td><td>${esc(l.awaitingReview)}</td><td>${esc(l.practiceDone)} of ${esc(l.students)}</td>
+    <div style="overflow-x:auto"><table class="table" style="width:100%"><thead><tr><th>Lab</th>${audience === 'FACULTY' ? '' : '<th>Faculty</th>'}<th>Students</th><th>Completed</th><th>Re-practice</th><th>Waiting reviews</th><th>Joined a weekly challenge</th><th>Exams</th></tr></thead>
+    <tbody>${labs.map(l => `<tr><td>${esc(l.lab)}</td>${audience === 'FACULTY' ? '' : `<td>${esc(l.facultyName)}</td>`}<td>${esc(l.students)}</td><td>${esc(l.completionPct)}%</td><td>${esc(l.repractice)}</td><td>${esc(l.awaitingReview)}</td><td>${esc(l.challengeStudents)} of ${esc(l.students)}</td>
       <td>${l.exams.map(e => `${e.kind === 'INTERNAL' ? 'Internal' : 'External'} ${esc(e.averagePct)}%`).join(', ') || '-'}</td></tr>`).join('')}</tbody></table></div></div>`;
 }
 
