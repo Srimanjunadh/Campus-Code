@@ -3,7 +3,7 @@
 import { mountEditor } from './editor.mjs';
 import { initOffline, queueAnswer, noteReachability } from './offline.mjs';
 import {
-  renderStudentContests, renderPlacement,
+  renderPlacement,
   renderStudentVivas, renderFacultyVivas,
   renderStudentGuardians, renderFacultyGuardians,
   renderFacultyLiveLab, labObservationBanner
@@ -18,9 +18,11 @@ import { renderVivaTake } from './viva-take-screen.mjs';
 import { stagesPanel, wireStages } from './lab-stages.mjs';
 import { renderStudentChallenges } from './challenges-screen.mjs';
 import { renderRegulations } from './regulations-screen.mjs';
+import { renderGlobalContests, renderAdminGlobalContests } from './global-contests-screen.mjs';
 import { startAutosave } from './autosave.mjs';
 import { openLabRecord } from './lab-record-screen.mjs';
 const CHALLENGE_HEADING = 'Weekly coding challenge';
+const GLOBAL_CONTEST_HEADING = 'Global Contest';
 import {
   navIcon, icon as uiIcon, groupStudentNav, greeting, averageScore, scorePct, submissionSeries,
   resultsByCourseDifficulty, DIFFICULTIES, ringMarkup, lineChartMarkup,
@@ -148,6 +150,7 @@ const state = {
       'Notifications',
       'Audit Logs',
       'Reports & Analytics',
+      'Global Contests',
       'Regulations',
       'Settings',
       'Account security'
@@ -175,7 +178,7 @@ const state = {
       'Profile & Settings',
       'Account security'
     ],
-    STUDENT: ['Overview', 'University Lab', 'Weekly challenges', 'Contests',
+    STUDENT: ['Overview', 'University Lab', 'Weekly challenges', 'Global Contests',
       'Placement', 'Assignments', 'Examinations', 'Results', 'My Vivas', 'Certificates',
       'Family Updates', 'Profile & Settings', 'Account security']
   }
@@ -834,7 +837,7 @@ function shell() {
     'Profile & Settings': '⚙',
     'University Lab': '🔬',
     'Weekly challenges': '🏆',
-    'Contests': '🏁',
+    'Global Contests': '🏁',
     'Placement': '🎯',
     'My Vivas': '🎙',
     'Vivas': '🎙',
@@ -1160,6 +1163,7 @@ function loadCurrentView() {
     if (view === 'Audit Logs') return renderSuperAdminAuditLogs();
     if (view === 'Reports & Analytics') return renderSuperAdminReports();
     if (view === 'Regulations') return renderRegulations();
+    if (view === 'Global Contests') return renderAdminGlobalContests();
     if (view === 'Settings') return renderSuperAdminSettings();
   }
 
@@ -1233,7 +1237,13 @@ function loadCurrentView() {
         durationMinutes: challenge.secondsLeft ? challenge.secondsLeft / 60 : 0, returnView: 'Weekly challenges'
       })
     });
-    if (view === 'Contests') return renderStudentContests();
+    if (view === 'Global Contests' || view === 'Contests') return renderGlobalContests({
+      openProblem: ({ contest, questionId, questions }) => renderCompilerWorkspace({
+        mode: 'CONTEST',
+        questionId, challengeQuestions: questions, assessmentTitle: GLOBAL_CONTEST_HEADING,
+        durationMinutes: contest.secondsLeft ? contest.secondsLeft / 60 : 0, returnView: 'Global Contests'
+      })
+    });
     if (view === 'Placement') return renderPlacement();
     if (view === 'My Vivas') return renderStudentVivas();
     if (view === 'Family Updates') return renderStudentGuardians();

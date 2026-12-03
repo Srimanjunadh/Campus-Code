@@ -9,7 +9,7 @@ import {
   initials, sectionBars, examPhase
 } from '../public/ui-theme.mjs';
 
-const STUDENT_NAV = ['Overview', 'University Lab', 'Weekly challenges', 'Contests',
+const STUDENT_NAV = ['Overview', 'University Lab', 'Weekly challenges', 'Global Contests',
   'Placement', 'Assignments', 'Examinations', 'Results', 'My Vivas', 'Certificates',
   'Family Updates', 'Profile & Settings'];
 

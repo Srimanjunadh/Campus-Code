@@ -88,6 +88,7 @@ import { seatState, placeStudent, fillFromWaitlist, setCapacity, waitlistOf } fr
 import { generateAnswerKey, chooseVersion, testsFor, keySummary, PROGRAM_LANGUAGE } from './lib/answer-key.mjs';
 import { labRecord, marksRow, marksCsv } from './lib/lab-record.mjs';
 import { PRESETS, DEFAULT_REGULATION_ID, cleanRegulation, combineInternal } from './lib/regulations.mjs';
+import { PREFIX as GLOBAL_PREFIX, snapshotProblems, publicProblem, boardForViewer } from './lib/global-contests.mjs';
 import { readinessChecks } from './lib/readiness.mjs';
 import { slotOf, slotText, setSlot as setChallengeSlot, windowFor, coveredExperiments, pickExperiments, buildProblem, challengeTests, challengeReady, problemView, FREEZE_MINUTES } from './lib/weekly-challenges.mjs';
 import { questionCountFor, setQuestionCount, questionsPrompt, parseQuestions, markingPrompt, parseMarking, confirmMark, vivaStateFor } from './lib/viva-marks.mjs';
@@ -1004,6 +1005,21 @@ function challengeProblemFor(user, questionId, now = Date.now()) {
   const tests = challengeTests(problem);
   if (!tests) return { status: 409, error: 'The test cases for this problem are still being prepared.' };
   return { challenge, problem, question: { id: `chq:${problem.id}`, title: problem.title, antiCheatEnabled: false, testCases: tests } };
+}
+
+/** A Global Contest problem for marking: entrants once it starts, anyone after it ends. */
+function globalProblemFor(user, questionId, now = Date.now()) {
+  const problemId = String(questionId).slice(GLOBAL_PREFIX.length);
+  const contest = (dbStore.contests || []).find(c => c.global && (c.problems || []).some(p => p.id === problemId));
+  if (!contest) return { status: 404, error: 'Question not found.' };
+  const state = stateOf(contest, now);
+  if (user.role !== 'SUPER_ADMIN') {
+    if (state === 'DRAFT') return { status: 404, error: 'Question not found.' };
+    if (state === 'UPCOMING') return { status: 403, error: 'This contest has not started yet.' };
+    if (state !== 'ENDED' && !(contest.entrants || []).some(e => (e.userId || e) === user.id)) return { status: 403, error: 'Enter the contest first, then you can submit.' };
+  }
+  const problem = contest.problems.find(p => p.id === problemId);
+  return { global: true, challenge: contest, problem, question: { id: GLOBAL_PREFIX + problem.id, title: problem.title, antiCheatEnabled: false, testCases: problem.tests } };
 }
 
 const challengeJobs = new Set();
@@ -7258,37 +7274,46 @@ const routes = {
         questionCount: (contest.questionIds || []).length,
         entrantCount: (contest.entrants || []).length,
         entered: (contest.entrants || []).some(e => (e.userId || e) === user.id),
+        global: !!contest.global,
         ...clockOf(contest)
       }))
     });
   },
 
+  // Global Contests: set up by the platform admin, open to every student of every college.
   'POST /api/contests': async (req, res) => {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });
-    if (!['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) {
-      return json(res, 403, { error: 'Only staff can set a contest.' });
+    if (user.role !== 'SUPER_ADMIN') {
+      return json(res, 403, { error: 'Only the platform admin can set a Global Contest.' });
     }
 
     const body = await readBody(req);
-    const me = dbStore.users.find(u => u.id === user.id) || user;
+    const id = `ct-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
+    const chosen = Array.isArray(body.questionIds) ? body.questionIds : [];
+    const missing = chosen.find(qid => !dbStore.questions.some(q => q.id === qid));
+    if (missing) return json(res, 400, { error: `There is no question ${missing}.` });
+    const problems = snapshotProblems(id, chosen.map(qid => dbStore.questions.find(q => q.id === qid)));
     const contest = {
-      id: `ct-${Date.now()}`,
+      id,
       title: String(body.title || '').trim(),
       description: String(body.description || '').trim(),
-      tenantId: body.tenantId || me.tenantId || null,
-      departmentId: body.departmentId || me.departmentId || null,
+      global: true,
+      tenantId: null,
+      departmentId: null,
       createdBy: user.id,
       published: body.published !== false,
       startsAt: body.startsAt,
       endsAt: body.endsAt,
       freezeMinutes: body.freezeMinutes,
-      questionIds: Array.isArray(body.questionIds) ? body.questionIds : [],
+      problems,
+      questionIds: problems.map(p => GLOBAL_PREFIX + p.id),
       entrants: [],
       createdAt: new Date().toISOString()
     };
 
-    const errors = validateContest(contest, { questions: dbStore.questions });
+    const errors = validateContest(contest, { questions: contest.questionIds.map(qid => ({ id: qid })) });
+    if (new Set(chosen).size !== chosen.length) errors.unshift('The same question is in the contest twice.');
     if (errors.length) return json(res, 400, { error: errors[0], errors });
 
     dbStore.contests.unshift(contest);
@@ -7318,7 +7343,9 @@ const routes = {
     const staff = ['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role);
     const maySeeQuestions = staff || (entered && state !== 'UPCOMING');
 
-    const questions = maySeeQuestions
+    const questions = maySeeQuestions && contest.global
+      ? (contest.problems || []).map(publicProblem)
+      : maySeeQuestions
       ? (contest.questionIds || []).map(id => {
           const q = dbStore.questions.find(x => x.id === id);
           return q ? { id: q.id, title: q.title, difficulty: q.difficulty } : { id, title: 'Missing question' };
@@ -7337,6 +7364,7 @@ const routes = {
         questionCount: (contest.questionIds || []).length,
         entrantCount: (contest.entrants || []).length,
         entered,
+        global: !!contest.global,
         ...clockOf(contest)
       },
       questions,
@@ -7386,9 +7414,12 @@ const routes = {
 
     const asAdmin = ['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role);
     const board = standings(contest, dbStore.submissions, dbStore.users, { asAdmin });
+    const me = dbStore.users.find(u => u.id === user.id) || user;
+    const rows = boardForViewer(board.rows, { role: user.role, tenantId: me.tenantId }, { users: dbStore.users, tenants: dbStore.tenants || [] });
 
     return json(res, 200, {
       ...board,
+      rows,
       title: contest.title,
       // A page watching a contest asks for this and redraws only when it changes, rather
       // than rebuilding the board every few seconds for nothing.
@@ -7604,7 +7635,8 @@ const routes = {
     // A syllabus experiment is checked against its AI answer key, not a question bank item.
     const labExp = experimentId && (dbStore.experiments || []).find(e => e.id === experimentId);
     // A weekly challenge problem lives in its challenge, not in the question bank.
-    const challengeRun = String(questionId || '').startsWith('chq:') ? challengeProblemFor(user, questionId) : null;
+    const challengeRun = String(questionId || '').startsWith('chq:') ? challengeProblemFor(user, questionId)
+      : String(questionId || '').startsWith(GLOBAL_PREFIX) ? globalProblemFor(user, questionId) : null;
     if (challengeRun?.error) return json(res, challengeRun.status, { error: challengeRun.error });
     let q = challengeRun ? challengeRun.question : labExp?.source === 'SYLLABUS' ? null : dbStore.questions.find(item => item.id === questionId);
     if (!q && labExp?.source !== 'SYLLABUS') return json(res, 404, { error: 'Question not found.' });
@@ -7614,7 +7646,7 @@ const routes = {
     let labStage = null;
     let labExam = null;
     if (challengeRun) {
-      labStage = 'CHALLENGE';
+      labStage = challengeRun.global ? 'CONTEST' : 'CHALLENGE';
     } else if (labExp?.source === 'SYLLABUS') {
       let tests;
       if (labExamId) {
@@ -7730,7 +7762,8 @@ const routes = {
       questionTitle: q.title,
       assessmentId: assessmentId || null,
       experimentId: challengeRun ? null : experimentId || null,
-      challengeId: challengeRun ? challengeRun.challenge.id : null,
+      challengeId: challengeRun && !challengeRun.global ? challengeRun.challenge.id : null,
+      contestId: challengeRun?.global ? challengeRun.challenge.id : null,
       stage: labStage,
       labExamId: labExam ? labExam.id : null,
       mode,
