@@ -17,6 +17,7 @@ import { renderFacultyClassSeats } from './class-seats-screen.mjs';
 import { renderVivaTake } from './viva-take-screen.mjs';
 import { stagesPanel, wireStages } from './lab-stages.mjs';
 import { renderStudentChallenges } from './challenges-screen.mjs';
+import { renderRegulations } from './regulations-screen.mjs';
 import { startAutosave } from './autosave.mjs';
 import { openLabRecord } from './lab-record-screen.mjs';
 const CHALLENGE_HEADING = 'Weekly coding challenge';
@@ -147,12 +148,13 @@ const state = {
       'Notifications',
       'Audit Logs',
       'Reports & Analytics',
+      'Regulations',
       'Settings',
       'Account security'
     ],
     HOD: ['Overview', 'Faculty', 'Courses', 'Classes', 'Students', 'Assessments',
       'Live Lab', 'Vivas', 'Family Updates', 'Department reports', 'Lab dashboard',
-      'Lab audit log', 'Account security'],
+      'Lab audit log', 'Regulations', 'Account security'],
     EXTERNAL_EXAMINER: ['External exams', 'Account security'],
     MANAGEMENT: ['Lab dashboard', 'Account security'],
     FACULTY: [
@@ -161,7 +163,6 @@ const state = {
       'My Subjects',
       'Academic Resources',
       'AI Question Bank',
-      'Practice Sessions',
       'Assignments',
       'Examinations',
       'Submissions & Evaluation',
@@ -852,9 +853,9 @@ function shell() {
   };
 
   const isSuperAdmin = u.role === 'SUPER_ADMIN';
-  // Students and faculty get the lavender look from the design canvas: white card sidebar,
-  // stroke icons, search in the sidebar and a greeting in the header. Other roles keep theirs.
-  const lavender = u.role === 'STUDENT' || u.role === 'FACULTY';
+  // Every role gets the lavender look from the design canvas: white card sidebar,
+  // stroke icons, search in the sidebar and a greeting in the header.
+  const lavender = true;
   const navGlyph = (name, emoji) => lavender ? navIcon(name) : emoji;
 
   const facultyNavSections = [
@@ -882,7 +883,6 @@ function shell() {
       items: [
         { name: 'Lab Assignments', icon: '🧪', badge: 'LIVE', badgeClass: 'live' },
         { name: 'Live Lab', icon: '📡', badge: 'LIVE', badgeClass: 'live' },
-        { name: 'Practice Sessions', icon: '💻', badge: 'LIVE', badgeClass: 'live' },
         { name: 'Assignments', icon: '📝' },
         { name: 'Examinations', icon: '🎯' }
       ]
@@ -966,7 +966,7 @@ function shell() {
             <div class="nav">
               ${nav.map(n => `
                 <button class="${state.view === n ? 'active' : ''}" data-view="${esc(n)}" title="${esc(n)}">
-                  <span class="ico">${moduleIcons[n] || '•'}</span>
+                  <span class="ico">${navGlyph(n, moduleIcons[n] || '•')}</span>
                   <span class="nav-label">${esc(n)}</span>
                 </button>
               `).join('')}
@@ -999,7 +999,7 @@ function shell() {
             ${lavender ? `
               <div class="top-greeting">
                 <strong>${esc(greeting())}, ${esc((u.name || '').replace(/^(Dr|Prof|Mr|Ms|Mrs)\.?\s+/i, '').split(' ')[0] || 'there')}</strong>
-                <small>${esc([u.role === 'FACULTY' ? 'Faculty' : (u.rollNumber || 'Student'), u.tenantName].filter(Boolean).join(' · '))}</small>
+                <small>${esc([u.role === 'STUDENT' ? (u.rollNumber || 'Student') : roleLabel(u.role), u.tenantName].filter(Boolean).join(' · '))}</small>
               </div>
             ` : u.role === 'FACULTY' ? `
               <div class="academic-year-badge" style="background:#eaf4f2;border:1px solid #cad8d4;padding:6px 14px;border-radius:20px;font-size:12px;font-weight:700;color:var(--teal-primary);display:flex;align-items:center;gap:6px">
@@ -1159,6 +1159,7 @@ function loadCurrentView() {
     if (view === 'Notifications') return renderSuperAdminNotifications();
     if (view === 'Audit Logs') return renderSuperAdminAuditLogs();
     if (view === 'Reports & Analytics') return renderSuperAdminReports();
+    if (view === 'Regulations') return renderRegulations();
     if (view === 'Settings') return renderSuperAdminSettings();
   }
 
@@ -1180,6 +1181,7 @@ function loadCurrentView() {
     if (view === 'Family Updates') return renderFacultyGuardians();
     if (view === 'Lab audit log') return renderLabAuditLog();
     if (view === 'Lab dashboard') return renderLabDashboard();
+    if (view === 'Regulations') return renderRegulations();
   }
 
   // Management: the college lab dashboard.
@@ -5915,8 +5917,7 @@ async function renderFacultyDashboard() {
       [s.pendingSubmissions, 'Submissions to review', 'Marked work waiting on you', 'Submissions & Evaluation', '#fff3e6', '#b4532a'],
       [s.questionsAwaitingApproval, 'Questions to approve', 'Generated questions in review', 'AI Question Bank', 'var(--lv-accent-soft)', 'var(--lv-accent-ink)'],
       [s.upcomingExaminations, 'Upcoming examinations', 'Scheduled and published', 'Examinations', '#e3f7f4', '#11795f'],
-      [s.upcomingAssignments, 'Open assignments', 'Published with a future deadline', 'Assignments', '#eaf1ff', '#3b5fc4'],
-      [s.activePracticeSessions, 'Practice sets running', 'Published practice', 'Practice Sessions', 'var(--lv-tint)', 'var(--lv-ink-2)']
+      [s.upcomingAssignments, 'Open assignments', 'Published with a future deadline', 'Assignments', '#eaf1ff', '#3b5fc4']
     ];
 
     $('#page').innerHTML = `
@@ -5929,7 +5930,6 @@ async function renderFacultyDashboard() {
           <div class="lv-actions">
             <button class="btn btn-sm btn-light" id="dash-upload-syl">${uiIcon('file', 13)} Upload syllabus</button>
             <button class="btn btn-sm btn-light" id="dash-gen-q">${uiIcon('brain', 13)} AI questions</button>
-            <button class="btn btn-sm btn-light" id="dash-create-prac">${uiIcon('code', 13)} Create practice</button>
             <button class="btn btn-sm" id="dash-create-asm">${uiIcon('clipboard', 13)} Assignment or exam</button>
           </div>
         </div>
@@ -6049,7 +6049,6 @@ async function renderFacultyDashboard() {
           <div class="lv-quick">
             <button class="btn btn-sm btn-light" id="qa-upload-syl">${uiIcon('file', 13)} Upload syllabus or lab manual</button>
             <button class="btn btn-sm btn-light" id="qa-gen-q">${uiIcon('brain', 13)} Generate questions from the syllabus</button>
-            <button class="btn btn-sm btn-light" id="qa-create-practice">${uiIcon('code', 13)} Create a practice session</button>
             <button class="btn btn-sm btn-light" id="qa-create-assignment">${uiIcon('clipboard', 13)} Create a graded assignment</button>
             <button class="btn btn-sm btn-light" id="qa-schedule-exam">${uiIcon('timer', 13)} Schedule an examination</button>
             <button class="btn btn-sm btn-light" id="qa-view-reports">${uiIcon('chart', 13)} Reports</button>
@@ -6061,17 +6060,15 @@ async function renderFacultyDashboard() {
     // Action handlers
     $('#dash-upload-syl').onclick = () => { state.view = 'Academic Resources'; shell(); };
     $('#dash-gen-q').onclick = () => { state.view = 'AI Question Bank'; shell(); };
-    $('#dash-create-prac').onclick = () => { state.view = 'Practice Sessions'; shell(); };
     $('#dash-create-asm').onclick = () => { state.view = 'Assignments'; shell(); };
     $('#dash-open-live').onclick = () => { state.view = 'Live Lab'; shell(); };
     $$('.lv-goto').forEach(b => { b.onclick = () => { state.view = b.dataset.goto; shell(); }; });
     $('#qa-upload-syl').onclick = () => { state.view = 'Academic Resources'; shell(); };
     $('#qa-gen-q').onclick = () => { state.view = 'AI Question Bank'; shell(); };
-    $('#qa-create-practice').onclick = () => { state.view = 'Practice Sessions'; shell(); };
     $('#qa-create-assignment').onclick = () => { state.view = 'Assignments'; shell(); };
     $('#qa-schedule-exam').onclick = () => { state.view = 'Examinations'; shell(); };
     $('#qa-view-reports').onclick = () => { state.view = 'Reports & Analytics'; shell(); };
-    $('#goto-all-asms').onclick = () => { state.view = 'Practice Sessions'; shell(); };
+    $('#goto-all-asms').onclick = () => { state.view = 'Assignments'; shell(); };
     $('#goto-all-subs').onclick = () => { state.view = 'Submissions & Evaluation'; shell(); };
     $('#goto-analytics').onclick = () => { state.view = 'Reports & Analytics'; shell(); };
   } catch (err) {
@@ -6514,7 +6511,6 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = 'Overview') {
               <div style="display:flex;flex-direction:column;gap:6px">
                 <button class="btn btn-sm btn-light" onclick="closeModal();state.view='Academic Resources';shell();">📄 Upload New Lab Manual</button>
                 <button class="btn btn-sm btn-light" onclick="closeModal();state.view='AI Question Bank';shell();">✨ Generate Subject Questions</button>
-                <button class="btn btn-sm" onclick="closeModal();state.view='Practice Sessions';shell();">⚡ Create Practice Session</button>
               </div>
             </div>
           </div>
