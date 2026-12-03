@@ -5641,6 +5641,14 @@ body:has(.layout.ui-lavender) { background: #efedf7 !important; }
   background: var(--lv-deep) !important; border: 0 !important; border-radius: 14px !important; box-shadow: none !important;
 }
 .layout.ui-lavender .student-hero-banner::after { display: none; }
+.layout.ui-lavender .hero-card .hero-greeting,
+.layout.ui-lavender .hero-card .hero-title { color: #fff !important; }
+.layout.ui-lavender .hero-card .hero-sub { color: rgba(255, 255, 255, 0.72) !important; }
+/* Course rows on the HOD overview had no styles of their own */
+.layout.ui-lavender .course { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--lv-line-soft); }
+.layout.ui-lavender .course-icon { flex: none; width: 32px; height: 32px; border-radius: 8px; display: grid; place-items: center; font-size: 11px; font-weight: 600; background: var(--lv-accent-soft); color: var(--lv-accent-ink); }
+.layout.ui-lavender .course-meta { flex: 1; min-width: 0; display: grid; gap: 4px; }
+.layout.ui-lavender .course .percent { font-size: 12px; font-weight: 600; color: var(--lv-ink-2); }
 .layout.ui-lavender .bar.dark { background: var(--lv-accent) !important; }
 
 /* Student home page */

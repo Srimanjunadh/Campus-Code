@@ -3,6 +3,7 @@
 // only a faculty decision here does.
 import { esc } from './view-helpers.mjs';
 import { openLabRecord, downloadMarksSheet } from './lab-record-screen.mjs';
+import { splitLine } from './regulations-screen.mjs';
 
 const w = () => (typeof window !== 'undefined' ? window : {});
 const request = (...a) => w().request(...a);
@@ -304,10 +305,14 @@ async function load(labId) {
         <label style="font-size:12.5px;display:flex;gap:6px;align-items:center"><input id="ex-partial" type="checkbox" checked> Partial marks</label>
         <button class="btn" id="ex-add">Schedule exam</button>
       </div>
-      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
-        <button class="btn btn-sm btn-light" id="ex-marks-csv">Download internal marks (JNTUK, CSV)</button>
-        <small style="color:var(--muted)">R23 split: day-to-day 15 (experiments completed 10, viva 5) + internal lab exam 15 = 30 internal; external lab exam 70.</small>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
+        <label style="display:grid;gap:4px;font-size:12.5px">Marks follow
+          <select id="ex-reg">${exams.regulationChoices.map(r => `<option value="${esc(r.id)}"${r.id === exams.regulation.id ? ' selected' : ''}>${esc(r.name)}</option>`).join('')}</select>
+        </label>
+        <button class="btn btn-sm btn-light" id="ex-reg-save">Save</button>
+        <button class="btn btn-sm btn-light" id="ex-marks-csv">Download marks sheet (CSV)</button>
       </div>
+      <small style="color:var(--muted)">${esc(exams.regulation.name)}: ${esc(splitLine(exams.regulation))}</small>
       <p style="margin:0;font-size:12.5px;color:var(--muted)">The internal exam comes after the syllabus is complete (after the last lab session). The external exam comes after the internal exam and before the end semester exams. Each student draws one experiment and gets their own test cases. Each exam opens and closes by itself at the set time, for every student of the lab.</p>
       ${exams.exams.map(x => examBlock(x, exams.examinerChoices || [])).join('') || '<p style="margin:0;color:var(--muted)">No exams scheduled yet.</p>'}
     </div>
@@ -429,6 +434,13 @@ async function load(labId) {
   }; });
 
   $('#ex-marks-csv').onclick = () => downloadMarksSheet(labId);
+  $('#ex-reg-save').onclick = async () => {
+    try {
+      await request(`/api/faculty/labs/${encodeURIComponent(labId)}/regulation`, { method: 'PUT', body: JSON.stringify({ regulationId: $('#ex-reg').value }) });
+      toast('Saved. The marks sheet now follows this regulation.', 'success');
+      load(labId);
+    } catch (err) { toast(err.message, 'error'); }
+  };
   $('#rd-check').onclick = async () => {
     $('#rd-box').innerHTML = '<small style="color:var(--muted)">Checking…</small>';
     try {

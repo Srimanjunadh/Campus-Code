@@ -74,5 +74,5 @@ test('students get their own record; faculty get any student\'s record and the m
   assert.equal(sheet.status, 200);
   assert.ok(sheet.data.rows.some(r => r.rollNumber && r.dayToDay === 0));
   assert.match(sheet.data.csv, /JNTUK R23/);
-  assert.match(sheet.data.fileName, /internal-marks\.csv$/);
+  assert.match(sheet.data.fileName, /-marks\.csv$/);
 });

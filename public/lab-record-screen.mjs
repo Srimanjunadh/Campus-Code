@@ -1,5 +1,5 @@
 // The lab record (one student's experiments, programs and outcomes) as a printable page,
-// saved as a PDF from the browser's print dialog, and the JNTUK internal marks download.
+// saved as a PDF from the browser's print dialog, and the marks sheet download.
 import { esc } from './view-helpers.mjs';
 
 const w = () => (typeof window !== 'undefined' ? window : {});
@@ -50,7 +50,7 @@ export async function openLabRecord(labId, studentId = null) {
   }
 }
 
-/** Download the JNTUK internal marks sheet as a CSV file. */
+/** Download the lab marks sheet, under the lab's regulation, as a CSV file. */
 export async function downloadMarksSheet(labId) {
   try {
     const { csv, fileName } = await request(`/api/faculty/labs/${encodeURIComponent(labId)}/marks-sheet`);

@@ -56,7 +56,12 @@ const NAV_ICON = {
   'Lab insights': 'bulb', 'Lab audit log': 'receipt', 'Student Performance': 'target',
   'Reports & Analytics': 'chart', 'Announcements': 'megaphone',
   'Calendar & Schedule': 'calendar', 'Notifications': 'bell',
-  'Account security': 'key'
+  'Account security': 'key',
+  'Universities': 'home', 'Departments': 'folder', 'Users': 'users', 'Courses': 'book',
+  'Assessments': 'clipboard', 'Question Bank': 'brain', 'Platform Health': 'radio',
+  'AI & Integrations': 'bulb', 'Audit Logs': 'receipt', 'Settings': 'gear',
+  'Faculty': 'users', 'Classes': 'users', 'Students': 'users', 'Department reports': 'chart',
+  'Lab dashboard': 'chart', 'External exams': 'timer', 'Regulations': 'file'
 };
 
 /** An inline stroke icon for a nav entry, or a plain dot for one with no icon of its own. */
