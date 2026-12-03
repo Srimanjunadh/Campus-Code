@@ -75,7 +75,7 @@
           "conditions": [
             {
               "id": "c-2",
-              "leftValue": "={{ $json.statusCode !== 200 || $json.body?.status !== 'ok' }}",
+              "leftValue": "={{ $json.statusCode !== 200 || !($json.body?.ok === true || $json.body?.status === 'ok') }}",
               "operator": {
                 "type": "boolean",
                 "operation": "true",
