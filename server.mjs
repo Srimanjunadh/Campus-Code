@@ -30,7 +30,7 @@ import { outputMatches, checkAttempt, clampScore, certificateStanding, attemptDe
 import { findCertificate, publicView, verifyUrl, verifyPage, normaliseNumber, backfillNumbers } from './lib/certificates.mjs';
 import { planImport } from './lib/user-import.mjs';
 import { badgesOf, leaderboard, atRiskStudents, riskOf, streaks, submissionsOf } from './lib/engagement.mjs';
-import { similarPairs, similarity, fingerprint, aiSignals } from './lib/similarity.mjs';
+import { similarPairs, similarity, fingerprint, aiSignals, labSimilarity } from './lib/similarity.mjs';
 import { createRunner, canonicalLanguage, LANGUAGES } from './lib/runner.mjs';
 import { stateOf, isOpen, clockOf, standings, standingsVersion, myProgress, validateContest, visibleContests } from './lib/contests.mjs';
 import { practicePath, topicStanding, nextSteps } from './lib/practice.mjs';
@@ -9301,6 +9301,21 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     for (const v of waiting) v.mark = { ...confirmMark(v, { lecturerId: user.id, mark: v.marking.suggestedMark }).mark, lecturerName: user.fullName };
     recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'VIVA_MARKS_ACCEPTED', entityType: 'LAB', entityId: lab.id, details: `Accepted ${waiting.length} suggested viva mark(s) in ${lab.code || lab.id}.`, metadata: { vivaIds: waiting.map(v => v.id) } });
     return json(res, 200, { accepted: waiting.length });
+  },
+
+  // Copy detection for a lab: each student's latest lab-session code on an experiment,
+  // compared with their classmates'. A high figure is a reason to look, never proof.
+  'GET /api/faculty/labs/:id/similar': async (req, res, { params, query }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const threshold = Math.min(Math.max(Number(query?.get('threshold')) || 80, 50), 100);
+    const experiments = labSimilarity({ experiments: labExperiments(lab), students: labStudents(lab), submissions: dbStore.submissions || [], threshold });
+    return json(res, 200, {
+      threshold, experiments,
+      note: 'Similarity compares the shape of the code, so renaming variables does not hide it. A high figure is a reason to talk with the students, not proof that anyone copied: a short experiment with one natural answer gives high figures honestly.'
+    });
   },
 
   // Autosave of the coding workspace. A draft is the person's own and is never marked.

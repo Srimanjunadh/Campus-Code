@@ -84,6 +84,19 @@ function challengePanel(c, experiments) {
   </div>`;
 }
 
+function similarList(r) {
+  const found = r.experiments.filter(e => e.pairs.length);
+  if (!found.length) return `<p style="margin:0;color:var(--muted)">No pairs at ${esc(r.threshold)}% or more. Compared ${esc(r.experiments.reduce((t, e) => t + e.compared, 0))} pieces of lab work.</p>`;
+  const who = x => `${esc(x.rollNumber || '')} ${esc(x.name || '')}`.trim();
+  return found.map(e => `<div style="border-top:1px solid var(--line);padding-top:8px;display:grid;gap:6px">
+    <strong style="font-size:13px">${esc(e.number)}. ${esc(e.title)}</strong>
+    ${e.pairs.map(p => `<details><summary style="cursor:pointer;font-size:12.5px"><span class="pill ${p.similarityPct >= 95 ? 'orange' : 'blue'}">${esc(p.similarityPct)}% alike</span> ${who(p.left)} and ${who(p.right)}</summary>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px;margin-top:6px">
+        ${[p.left, p.right].map(x => `<div><small>${who(x)}</small>${pre(x.code)}</div>`).join('')}
+      </div></details>`).join('')}
+  </div>`).join('');
+}
+
 function examinerPicker(x, choices) {
   if (x.kind !== 'EXTERNAL') return '';
   const named = x.examiners.length ? x.examiners.map(e => esc(e.name)).join(', ') : 'none yet';
@@ -288,6 +301,13 @@ async function load(labId) {
     </div>
 
     <div class="panel" style="display:grid;gap:12px">
+      <div class="panel-title">Similar code</div>
+      <p style="margin:0;font-size:12.5px;color:var(--muted)">Compares each student's latest lab-session code with their classmates', by the shape of the code, so renaming variables does not hide it. A high figure is a reason to talk with the students, not proof of copying.</p>
+      <div><button class="btn btn-sm btn-light" id="sim-check">Check for similar code</button></div>
+      <div id="sim-box"></div>
+    </div>
+
+    <div class="panel" style="display:grid;gap:12px">
       <div class="panel-title">Viva marks</div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
         <label style="font-size:12.5px">Questions per viva <input id="vv-count" type="number" min="5" max="10" value="${vivas.questionCount}" style="width:60px"></label>
@@ -390,6 +410,13 @@ async function load(labId) {
     try { await request(`/api/faculty/lab-exams/${encodeURIComponent(b.dataset.id)}`, { method: 'DELETE' }); toast('Exam cancelled.', 'success'); load(labId); } catch (err) { toast(err.message, 'error'); }
   }; });
 
+  $('#sim-check').onclick = async () => {
+    $('#sim-box').innerHTML = '<small style="color:var(--muted)">Comparing…</small>';
+    try {
+      const r = await request(`/api/faculty/labs/${encodeURIComponent(labId)}/similar`);
+      $('#sim-box').innerHTML = similarList(r);
+    } catch (err) { toast(err.message, 'error'); $('#sim-box').innerHTML = ''; }
+  };
   $('#vv-count-save').onclick = async () => {
     try { await request(`/api/faculty/labs/${encodeURIComponent(labId)}/viva-settings`, { method: 'PUT', body: JSON.stringify({ questions: Number($('#vv-count').value) }) }); toast('Saved. New vivas will use this.', 'success'); } catch (err) { toast(err.message, 'error'); }
   };

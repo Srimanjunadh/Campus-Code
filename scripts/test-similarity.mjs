@@ -208,3 +208,24 @@ test('every signal states what a person could check for themselves', () => {
       `${signal.id} must not accuse anyone`);
   }
 });
+
+test('copy detection compares each student\'s latest lab code on an experiment, once per pair', async () => {
+  const { labSimilarity } = await import('../lib/similarity.mjs');
+  const A = 'a = int(input())\nb = int(input())\nif a > b:\n    print(a)\nelse:\n    print(b)\n';
+  const renamed = 'x = int(input())\ny = int(input())\nif x > y:\n    print(x)\nelse:\n    print(y)\n';
+  const other = 'nums = list(map(int, input().split()))\ntotal = 0\nfor n in nums:\n    total += n * n\nprint(total)\n';
+  const sub = (userId, sourceCode, t, extra = {}) => ({ id: `${userId}-${t}`, userId, experimentId: 'e1', stage: 'LAB', sourceCode, submittedAt: new Date(Date.UTC(2026, 11, 1, 10, t)).toISOString(), ...extra });
+  const submissions = [
+    sub('s1', other, 1), sub('s1', A, 2), // s1's latest is A
+    sub('s2', renamed, 3), sub('s2', renamed, 4),
+    sub('s3', other, 5),
+    sub('s4', A, 6, { stage: 'INTERNAL' }), // exam work is not compared here
+    sub('outsider', A, 7)
+  ];
+  const [e] = labSimilarity({ experiments: [{ id: 'e1', number: 1, title: 'Largest' }], students: ['s1', 's2', 's3', 's4'].map(id => ({ id })), submissions });
+  assert.equal(e.compared, 3);
+  assert.equal(e.pairs.length, 1, 'one pair, not one per run');
+  assert.deepEqual([e.pairs[0].left.userId, e.pairs[0].right.userId].sort(), ['s1', 's2']);
+  assert.ok(e.pairs[0].similarityPct >= 80);
+  assert.ok(e.pairs[0].left.code && e.pairs[0].right.code, 'faculty can read both');
+});
