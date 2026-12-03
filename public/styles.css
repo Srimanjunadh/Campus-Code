@@ -5719,3 +5719,74 @@ body:has(.layout.ui-lavender) { background: #efedf7 !important; }
   .layout.ui-lavender .user-profile-pill { padding: 3px; }
 }
 body.compiler-fullpage-mode .layout.ui-lavender .main { border-radius: 0 !important; box-shadow: none !important; }
+
+/* Lavender look, step 2: the other student screens (boards r02 exams, r05 courses, r07 results) */
+.lv-toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
+.layout.ui-lavender .lv-search {
+  display: flex; align-items: center; gap: 8px; height: 34px; width: 240px; max-width: 100%;
+  padding: 0 10px; border: 1px solid var(--lv-line); border-radius: 8px; color: var(--lv-muted); background: #fff;
+}
+.layout.ui-lavender .lv-search input { flex: 1; min-width: 0; border: 0 !important; outline: 0; padding: 0 !important; font-size: 12.5px; background: transparent; box-shadow: none !important; }
+.lv-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.layout.ui-lavender .lv-chip-btn {
+  height: 34px; padding: 0 12px; border: 1px solid var(--lv-line); border-radius: 8px; background: #fff;
+  color: var(--lv-ink); font-size: 12.5px; font-weight: 500; display: inline-flex; align-items: center; gap: 6px;
+}
+.layout.ui-lavender .lv-chip-btn span { font-size: 10.5px; color: var(--lv-muted); }
+.layout.ui-lavender .lv-chip-btn.on { background: var(--lv-accent-soft); border-color: #c9bcf5; color: var(--lv-accent-ink); }
+.layout.ui-lavender .lv-chip-btn.on span { color: var(--lv-accent-ink); }
+.lv-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(236px, 1fr)); gap: 14px; }
+.layout.ui-lavender .lv-tile-card {
+  border: 1px solid var(--lv-line-soft); border-radius: 14px; padding: 8px 8px 12px; background: #fff;
+  display: flex; flex-direction: column; gap: 8px; min-width: 0;
+}
+.lv-tile { height: 120px; border-radius: 10px; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.lv-abbr { width: 44px; height: 44px; border-radius: 12px; background: rgba(255, 255, 255, 0.92); font-weight: 700; display: flex; align-items: center; justify-content: center; }
+.lv-tile-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; padding: 0 4px; }
+.layout.ui-lavender .lv-tile-head h2 { margin: 0; font-size: 13px !important; font-weight: 600 !important; color: var(--lv-ink); line-height: 1.35; }
+.lv-tile-meta { margin: 0; padding: 0 4px; font-size: 11px; color: var(--lv-ink-2); display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.lv-tile-meta i { width: 1px; height: 10px; background: #c9c6d6; }
+.lv-tile-progress { padding: 0 4px; }
+.lv-tile-progress > div { height: 5px; border-radius: 3px; background: var(--lv-tint); overflow: hidden; }
+.lv-tile-progress span { display: block; height: 100%; border-radius: 3px; }
+.lv-tile-progress p { margin: 3px 0 0; font-size: 10.5px; color: var(--lv-muted); }
+.layout.ui-lavender .lv-tile-card .btn { margin: auto 4px 0; height: 30px; }
+.layout.ui-lavender .btn[disabled] { opacity: 0.6; cursor: not-allowed; }
+.layout.ui-lavender .pill.grey { background: var(--lv-tint) !important; color: var(--lv-muted) !important; }
+.lv-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+.lv-kpi { padding: 12px 14px; }
+.lv-kpi .lv-value { font-size: 17px; }
+.lv-chip.sm { width: 20px; height: 20px; border-radius: 6px; }
+.lv-heat { margin-top: 12px; display: grid; grid-template-columns: 110px 1fr 40px; align-items: center; row-gap: 6px; column-gap: 10px; }
+.lv-heat-name { font-size: 11px; color: var(--lv-ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lv-heat-row { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 3px; }
+.lv-heat-row span { aspect-ratio: 1; border-radius: 3px; max-height: 22px; }
+.lv-heat-avg { font-size: 11px; font-weight: 600; text-align: right; }
+.lv-split { display: flex; margin-top: 14px; gap: 6px; }
+.lv-split > div { min-width: 70px; }
+.lv-split .lv-value { font-size: 17px; margin: 0; }
+.lv-split-bar { margin-top: 10px; height: 10px; display: flex; gap: 2px; border-radius: 5px; overflow: hidden; }
+.lv-growth { margin-top: 8px; display: flex; flex-direction: column; gap: 10px; }
+.lv-growth-row { display: grid; grid-template-columns: 110px 1fr 40px; align-items: center; gap: 10px; font-size: 11.5px; color: var(--lv-ink-2); }
+.lv-growth-row strong { text-align: right; color: var(--lv-ink); }
+.lv-focus { margin: 8px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
+.lv-focus li { display: flex; justify-content: space-between; align-items: center; font-size: 12px; padding: 6px 8px; border-radius: 8px; background: #fffcf7; }
+
+/* Practice topics and other student screens: lavender instead of navy accents */
+.layout.ui-lavender .topic-icon-badge { background: var(--lv-accent-soft) !important; color: var(--lv-accent) !important; border: 0 !important; box-shadow: none !important; }
+.layout.ui-lavender .filter-pill { border-radius: 8px !important; border-color: var(--lv-line) !important; background: #fff !important; color: var(--lv-ink) !important; }
+.layout.ui-lavender .topic-concept-chip { background: #faf9fd !important; border-color: var(--lv-line) !important; color: var(--lv-ink-2) !important; border-radius: 6px !important; }
+.layout.ui-lavender .start-topic-btn { background: var(--lv-accent) !important; border-color: var(--lv-accent) !important; border-radius: 8px !important; box-shadow: none !important; }
+.layout.ui-lavender .toggle-questions-btn { border-radius: 8px !important; border-color: var(--lv-line) !important; }
+.layout.ui-lavender .accordion-problem-row:hover { background: #faf9fd !important; }
+.layout.ui-lavender .problem-num-badge { background: var(--lv-tint) !important; color: var(--lv-accent-ink) !important; }
+.layout.ui-lavender .practice-hero-tag,
+.layout.ui-lavender .hero-stat-pill { background: rgba(255, 255, 255, 0.1) !important; border-color: rgba(255, 255, 255, 0.18) !important; color: #fff !important; }
+.layout.ui-lavender .lab-card, .layout.ui-lavender .topic-card { border-color: var(--lv-line-soft) !important; box-shadow: none !important; border-radius: 14px !important; }
+@media (max-width: 600px) {
+  .lv-heat, .lv-growth-row { grid-template-columns: 80px 1fr 36px; }
+  .layout.ui-lavender .lv-search { width: 100%; }
+}
+.layout.ui-lavender .topic-card-title { font-size: 14.5px !important; font-weight: 600 !important; }
+/* Manrope is never loaded, so inline "font: ... Manrope" fell back to the browser serif. */
+.layout.ui-lavender [style*="Manrope"], .layout.ui-lavender [style*="var(--serif)"] { font-family: var(--lv-font) !important; }

@@ -4,7 +4,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   navIcon, groupStudentNav, greeting, scorePct, averageScore, submissionSeries,
-  resultsByCourseDifficulty, ringMarkup, lineChartMarkup
+  resultsByCourseDifficulty, ringMarkup, lineChartMarkup,
+  assessmentStatus, tileColour, abbreviation, topicWeeks, attemptGrowth, heatColour
 } from '../public/ui-theme.mjs';
 
 const STUDENT_NAV = ['Overview', 'University Lab', 'Practice Topics', 'Practice Path', 'Contests',
@@ -97,4 +98,52 @@ test('the ring shows a dash and no arc when there is no score', () => {
 
 test('chart labels are escaped', () => {
   assert.doesNotMatch(lineChartMarkup([{ label: '<b>', value: 1 }], { label: '"x"' }), /<b>/);
+});
+
+// --- step 2: exams, courses and results ------------------------------------------------
+
+test('an assessment is active, upcoming, closed or completed by the same window the server enforces', () => {
+  const now = Date.parse('2026-06-01T12:00:00Z');
+  const a = { id: 'a1', startsAt: '2026-05-01T00:00:00Z', endsAt: '2026-07-01T00:00:00Z' };
+  assert.equal(assessmentStatus(a, [], now), 'active');
+  assert.equal(assessmentStatus({ ...a, startsAt: '2026-06-02T00:00:00Z' }, [], now), 'upcoming');
+  assert.equal(assessmentStatus({ ...a, endsAt: '2026-05-31T00:00:00Z' }, [], now), 'closed');
+  assert.equal(assessmentStatus({ ...a, endsAt: '2026-05-31T00:00:00Z' }, [{ assessmentId: 'a1' }], now), 'completed');
+  assert.equal(assessmentStatus({ id: 'open-ended' }, [{ assessmentId: 'other' }], now), 'active');
+});
+
+test('a course keeps one tile colour and a short abbreviation', () => {
+  assert.equal(tileColour('CS101L'), tileColour('CS101L'));
+  assert.equal(abbreviation('Data Structures & Algorithms Lab'), 'DSA');
+  assert.equal(abbreviation(''), '?');
+});
+
+test('the topic heat map puts a mark in the week it was made and leaves other weeks empty', () => {
+  const now = Date.parse('2026-12-03T12:00:00Z');
+  const questions = [{ id: 'q1', topic: 'Loops' }, { id: 'q2' }];
+  const subs = [
+    { questionId: 'q1', score: 6, maxScore: 10, submittedAt: '2026-12-02T10:00:00Z' },
+    { questionId: 'q1', score: 9, maxScore: 10, submittedAt: '2026-12-01T10:00:00Z' },
+    { questionId: 'q1', score: 4, maxScore: 10, submittedAt: '2025-01-01T10:00:00Z' }, // too old for a square
+    { questionId: 'q2', score: 10, maxScore: 10, submittedAt: '2026-12-02T10:00:00Z' }  // no topic
+  ];
+  const [row, ...rest] = topicWeeks(subs, questions, { now });
+  assert.equal(rest.length, 0);
+  assert.equal(row.topic, 'Loops');
+  assert.equal(row.cells.at(-1), 90);
+  assert.equal(row.cells.filter(c => c !== null).length, 1);
+  assert.equal(row.avg, 63);
+});
+
+test('attempt growth follows the order of attempts on each question', () => {
+  const g = attemptGrowth([
+    { questionId: 'q', score: 4, maxScore: 10, submittedAt: '2026-01-01' },
+    { questionId: 'q', score: 8, maxScore: 10, submittedAt: '2026-01-02' },
+    { questionId: 'r', score: 6, maxScore: 10, submittedAt: '2026-01-01' }
+  ]);
+  assert.deepEqual(g.map(x => x.avg), [50, 80, null]);
+});
+
+test('an empty heat cell is not coloured as a low score', () => {
+  assert.notEqual(heatColour(null), heatColour(0));
 });
