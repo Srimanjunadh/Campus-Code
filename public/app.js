@@ -12,6 +12,7 @@ import { renderFacultySyllabus } from './syllabus-screen.mjs';
 import { renderFacultyLabSessions } from './lab-sessions-screen.mjs';
 import { renderExaminerExams } from './examiner-screen.mjs';
 import { renderLabAuditLog } from './lab-audit-screen.mjs';
+import { renderLabDashboard } from './lab-dashboard-screen.mjs';
 import { renderFacultyClassSeats } from './class-seats-screen.mjs';
 import { renderVivaTake } from './viva-take-screen.mjs';
 import { stagesPanel, wireStages } from './lab-stages.mjs';
@@ -51,8 +52,9 @@ const state = {
       'Settings'
     ],
     HOD: ['Overview', 'Faculty', 'Courses', 'Classes', 'Students', 'Assessments',
-      'Live Lab', 'Vivas', 'Family Updates', 'Department reports', 'Lab audit log'],
+      'Live Lab', 'Vivas', 'Family Updates', 'Department reports', 'Lab dashboard', 'Lab audit log'],
     EXTERNAL_EXAMINER: ['External exams'],
+    MANAGEMENT: ['Lab dashboard'],
     FACULTY: [
       'Dashboard',
       'My Classes',
@@ -680,7 +682,9 @@ function shell() {
     'Results': '🏆',
     'Certificates': '📜',
     'External exams': '🎓',
-    'Lab audit log': '🧾'
+    'Lab audit log': '🧾',
+    'Lab dashboard': '📈',
+    'Lab insights': '💡'
   };
 
   const isSuperAdmin = u.role === 'SUPER_ADMIN';
@@ -720,6 +724,7 @@ function shell() {
       items: [
         { name: 'Submissions & Evaluation', icon: '📥', badge: '4 New', badgeClass: 'pending' },
         { name: 'Vivas', icon: '🎙' },
+        { name: 'Lab insights', icon: '💡', badge: 'AI', badgeClass: 'ai' },
         { name: 'Lab audit log', icon: '🧾' },
         { name: 'Student Performance', icon: '📈' },
         { name: 'Reports & Analytics', icon: '📊' },
@@ -978,7 +983,11 @@ function loadCurrentView() {
     if (view === 'Vivas') return renderFacultyVivas();
     if (view === 'Family Updates') return renderFacultyGuardians();
     if (view === 'Lab audit log') return renderLabAuditLog();
+    if (view === 'Lab dashboard') return renderLabDashboard();
   }
+
+  // Management: the college lab dashboard.
+  if (role === 'MANAGEMENT') return renderLabDashboard();
 
   // External examiner: only the external exams they are assigned to.
   if (role === 'EXTERNAL_EXAMINER') return renderExaminerExams();
@@ -993,6 +1002,7 @@ function loadCurrentView() {
     if (view === 'Syllabus & Experiments') return renderFacultySyllabus();
     if (view === 'Lab Sessions & Approvals') return renderFacultyLabSessions();
     if (view === 'Lab audit log') return renderLabAuditLog();
+    if (view === 'Lab insights') return renderLabDashboard();
     if (view === 'Class Seats & Waitlist') return renderFacultyClassSeats();
     if (view === 'AI Question Bank') return renderFacultyAIQuestionBank();
     if (view === 'Lab Assignments') return renderFacultyLabAssignments();
@@ -2491,6 +2501,7 @@ function openRoleAssignmentModal(userId, name, currentRole) {
           <option value="FACULTY" ${currentRole === 'FACULTY' ? 'selected' : ''}>Faculty Member</option>
           <option value="HOD" ${currentRole === 'HOD' ? 'selected' : ''}>Department Head (HoD)</option>
           <option value="EXTERNAL_EXAMINER" ${currentRole === 'EXTERNAL_EXAMINER' ? 'selected' : ''}>External Examiner</option>
+          <option value="MANAGEMENT" ${currentRole === 'MANAGEMENT' ? 'selected' : ''}>Management (principal, director)</option>
           <option value="SUPER_ADMIN" ${currentRole === 'SUPER_ADMIN' ? 'selected' : ''}>Super Administrator</option>
         </select>
       </div>
@@ -2537,6 +2548,7 @@ function openInviteUserModal(tenants, departments) {
             <option value="FACULTY">Faculty</option>
             <option value="HOD">Department Head (HoD)</option>
             <option value="EXTERNAL_EXAMINER">External Examiner</option>
+            <option value="MANAGEMENT">Management (principal, director)</option>
             <option value="SUPER_ADMIN">Super Administrator</option>
           </select>
         </div>
