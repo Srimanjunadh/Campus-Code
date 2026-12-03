@@ -211,7 +211,55 @@ export function ratioPct(part, whole) {
   return Math.round((part / whole) * 100);
 }
 
+/**
+ * A date a person reads, from an ISO timestamp.
+ *
+ * The faculty dashboard was printing `2026-12-31T23:59:59Z` into a line of prose, and other
+ * screens call `new Date(x).toLocaleDateString()` directly, which renders "Invalid Date" for
+ * a missing or malformed value rather than saying there is no date. An absent date is absent.
+ */
+export function dateText(iso, { absent = 'No closing date', withTime = false } = {}) {
+  if (!iso) return absent;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return absent;
+  const date = d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+  if (!withTime) return date;
+  return `${date}, ${d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`;
+}
+
 /** "1 submission" / "2 submissions", with the verb where one is wanted. */
 export function plural(n, singular, pluralForm = singular + 's') {
   return `${n} ${n === 1 ? singular : pluralForm}`;
+}
+
+/**
+ * The name of a related record, where that record may not be there.
+ *
+ * The server used to answer a dangling reference with a plausible name -- a submission whose
+ * course could not be found came back as "CS101 Programming Lab", a department with no
+ * university as "Unknown University", a class as "CS Section A". Those are gone and the
+ * routes return null, which `esc` renders as an empty string: safe, but a blank cell does not
+ * say whether nothing was recorded or the screen failed to ask.
+ *
+ * So an absence is rendered as an absence, in muted text, saying which thing is missing.
+ */
+export function nameText(value, absent = 'Not recorded') {
+  const text = String(value ?? '').trim();
+  if (text) return esc(text);
+  return `<span style="color:var(--muted)">${esc(absent)}</span>`;
+}
+
+/**
+ * The clock time of an instant, or an explicit absence.
+ *
+ * The calendar used to read `ev.startTime` and `ev.endTime`, which were '09:30' and '11:00'
+ * strings in a literal the route returned. An assessment records a startsAt and an endsAt,
+ * so the time is derived from those -- in the reader's own timezone, which is also why it is
+ * not sliced out of the ISO string.
+ */
+export function timeText(iso, { absent = 'No time set' } = {}) {
+  if (!iso) return absent;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return absent;
+  return d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
 }

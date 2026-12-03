@@ -8,17 +8,38 @@ import { SignJWT } from 'jose';
 const OLD_HARDCODED_SECRET = 'codelab-campus-secure-jwt-secret-key-32-chars-min';
 const servers = [];
 
-async function startServer(port, env) {
+// Was: take a hand-picked port, then poll it until /api/health answers. Thirty ports were
+// assigned by hand across this suite and two of them collided -- but the quieter failure is
+// the dangerous one. If another test's server is still bound to that port, /api/health answers
+// at once and the test talks to THAT server, with that server's environment. A security test
+// can then pass against an instance started with entirely different settings.
+//
+// PORT=0 lets the operating system pick a free one and the server prints what it bound, so the
+// address can only ever be this server's.
+async function startServer(_legacyPort, env) {
   const proc = spawn(process.execPath, ['server.mjs'], {
-    env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', ...env },
+    env: { ...process.env, PORT: '0', HOST: '127.0.0.1', ...env },
     stdio: ['ignore', 'pipe', 'pipe']
   });
   servers.push(proc);
-  const base = `http://127.0.0.1:${port}`;
+  const base = `http://127.0.0.1:${await boundPort(proc)}`;
   for (let i = 0; i < 50; i++) {
-    try { await fetch(`${base}/api/health`); return base; } catch { await new Promise(r => setTimeout(r, 200)); }
+    try { await fetch(`${base}/api/health`); return base; } catch { await new Promise(r => setTimeout(r, 100)); }
   }
-  throw new Error(`server on ${port} did not start`);
+  throw new Error(`server at ${base} did not answer`);
+}
+
+export function boundPort(proc, timeoutMs = 30_000) {
+  return new Promise((resolve, reject) => {
+    let out = '';
+    const timer = setTimeout(() => reject(new Error('server never reported a port')), timeoutMs);
+    proc.stdout.on('data', chunk => {
+      out += chunk;
+      const m = out.match(/LISTENING_ON (\d+)/);
+      if (m) { clearTimeout(timer); resolve(Number(m[1])); }
+    });
+    proc.once('exit', code => { clearTimeout(timer); reject(new Error(`server exited (${code})`)); });
+  });
 }
 
 async function call(base, path, { method = 'GET', body, token, ip } = {}) {
@@ -57,7 +78,22 @@ test('student signup needs 8+ character passwords, and students cannot see crede
   const weak = await call(base, '/api/auth/register-student', { method: 'POST', body: { fullName: 'Weak Pw', rollNumber: 'SEC-T-001', email: 'weak@test.local', password: 'abcd' } });
   assert.equal(weak.status, 400);
 
-  const ok = await call(base, '/api/auth/register-student', { method: 'POST', body: { fullName: 'Strong Pw', rollNumber: 'SEC-T-002', email: 'strong@test.local', password: 'correct-horse-9' } });
+  // The university, department and section are named now. They used to default to
+  // 'ten-1', 'dept-cs' and CampusCode's Section A, so anybody who posted a name and a
+  // password without naming an institution got an account at that one -- on a route that
+  // needs no sign-in.
+  const signup = {
+    fullName: 'Strong Pw', rollNumber: 'SEC-T-002', email: 'strong@test.local',
+    password: 'correct-horse-9',
+    tenantId: 'ten-1', departmentId: 'dept-cs', className: 'CS Section A'
+  };
+  const vague = await call(base, '/api/auth/register-student', { method: 'POST', body: { ...signup, tenantId: undefined } });
+  assert.equal(vague.status, 400, 'a signup that names no university is refused');
+
+  const madeUpSection = await call(base, '/api/auth/register-student', { method: 'POST', body: { ...signup, className: 'Section Q' } });
+  assert.equal(madeUpSection.status, 400, 'and one naming a section that does not exist');
+
+  const ok = await call(base, '/api/auth/register-student', { method: 'POST', body: signup });
   assert.ok(ok.status === 200 || ok.status === 201, `signup failed: ${ok.status} ${JSON.stringify(ok.data)}`);
 
   const signedIn = await login(base, 'strong@test.local', 'correct-horse-9');
@@ -417,7 +453,10 @@ test('registering one student still hands its one-time credential to the staff m
       fullName: 'Guard Test Student',
       rollNumber: 'CS2026-GUARD-1',
       email: 'guard.test.student@example.edu',
-      departmentId: 'dept-cs'
+      // The class is named by id now. It used to be a free-text section name, which the
+      // route resolved with a substring test that answered 'cls-1' for anything it did not
+      // recognise -- so a student could be registered into a class nobody had chosen.
+      classId: 'cls-1'
     }
   });
 
@@ -429,4 +468,160 @@ test('registering one student still hands its one-time credential to the staff m
   // And the account record alongside it carries neither the password nor its hash.
   assert.ok(!('password' in data.student), 'the student record has no password');
   assert.ok(!('passwordHash' in data.student), 'nor a hash');
+});
+
+// ---------------------------------------------------------------------------------------
+// Tenant isolation.
+//
+// The test above called 'demo mode: faculty only see students from their own university'
+// did not test that. It compared two list lengths with <=, so it passed if the faculty
+// member saw none of the other university's students and equally if they saw all of them,
+// and both accounts it signed in as belonged to the same university anyway, so no request
+// in it ever crossed a tenant boundary.
+//
+// It could not be fixed in place, because lib/seed-data.mjs had one solitary faculty member
+// in tenant ten-2 and no students at all -- there was no second university to cross into.
+// Apex Institute of Technology now has a head of department, two faculty and six students
+// of its own, and these tests sign in as Apex staff and assert that nothing belonging to
+// CampusCode University comes back from anywhere.
+
+// Matched on a word boundary, not as a substring. The first version of this list used
+// String.includes, which reported `usr-faculty` against `usr-faculty3` -- an Apex faculty
+// member, correctly returned to Apex staff -- and so accused routes that were filtering
+// properly. I nearly reported fifteen cross-tenant breaches on the strength of it.
+//
+// The marker list holds only letters, digits, hyphens, spaces, dots and an @, so the only
+// character needing an escape is the dot; nothing here needs a general regex escaper.
+const CAMPUSCODE_MARKERS = [
+  'usr-hod', 'usr-faculty', 'dept-cs', 'dept-ds', 'dept-it', 'cls-1', 'crs-1',
+  'hod@gmail.com', 'faculty@gmail.com', 'campuscode.edu',
+  'CampusCode University', 'Dr. Ravi Kumar'
+];
+
+const MARKER_PATTERNS = CAMPUSCODE_MARKERS.map(marker => ({
+  marker,
+  // A hyphen counts as part of an identifier here, so usr-faculty does not match
+  // usr-faculty3 and dept-cs does not match dept-cse.
+  re: new RegExp('(?<![\\w-])' + marker.replace(/\./g, '\\.') + '(?![\\w-])')
+}));
+
+// Roll numbers of the CampusCode cohort: CS2026-001 and the like. Apex's are AIT2026-.
+const FOREIGN_ROLL = /\bCS2026-\d+/;
+
+// The one route that must answer without a session, because a student registering has
+// no session yet. Listing universities by name is its entire purpose, so the sweeps
+// skip it and the test below holds it to a tighter rule instead.
+const SIGNUP_ROUTE = '/api/auth/registration-options';
+
+function findForeignMarkers(body) {
+  const found = MARKER_PATTERNS.filter(({ re }) => re.test(body)).map(({ marker }) => marker);
+  const roll = FOREIGN_ROLL.exec(body);
+  if (roll) found.push(roll[0]);
+  return found;
+}
+
+test('a head of department at one university sees nothing from another', async () => {
+  const base = await startServer(3208, DEMO);
+  const apex = await login(base, 'hod@apex.edu', '1122');
+  assert.equal(apex.status, 200, JSON.stringify(apex.data));
+  const token = apex.data.token;
+
+  // Proof the account is who we think, and in the tenant we think.
+  const me = await call(base, '/api/auth/me', { token });
+  assert.equal(me.data.user.role, 'HOD');
+  assert.equal(me.data.user.tenantId ?? me.data.user.tenant_id, 'ten-2');
+
+  const breaches = [];
+  let answered = 0;
+
+  for (const path of PARAMETERLESS_GETS) {
+    if (path === SIGNUP_ROUTE) continue;   // see the test below: names are its whole purpose
+    const res = await fetch(base + path, { headers: { Authorization: `Bearer ${token}` } });
+    if (res.status !== 200) continue;
+    answered++;
+    const found = findForeignMarkers(await res.text());
+    if (found.length) breaches.push(`${path} -> ${found.join(', ')}`);
+  }
+
+  assert.ok(answered >= 20, `only ${answered} routes answered for an Apex head of department`);
+  assert.deepEqual(breaches, [], 'no route may hand over another university\'s records');
+});
+
+test('a faculty member at one university sees nothing from another', async () => {
+  const base = await startServer(3209, DEMO);
+  const token = (await login(base, 'arjun.nair@apex.edu', '1122')).data.token;
+  assert.ok(token, 'the Apex faculty member signed in');
+
+  const breaches = [];
+  let answered = 0;
+  for (const path of PARAMETERLESS_GETS) {
+    if (path === SIGNUP_ROUTE) continue;   // see the test below: names are its whole purpose
+    const res = await fetch(base + path, { headers: { Authorization: `Bearer ${token}` } });
+    if (res.status !== 200) continue;
+    answered++;
+    const found = findForeignMarkers(await res.text());
+    if (found.length) breaches.push(`${path} -> ${found.join(', ')}`);
+  }
+
+  assert.ok(answered >= 15, `only ${answered} routes answered for an Apex faculty member`);
+  assert.deepEqual(breaches, [], 'no route may hand over another university\'s records');
+});
+
+test('a student at one university sees nothing from another', async () => {
+  const base = await startServer(3210, DEMO);
+  const token = (await login(base, 'AIT2026-001', '1122')).data.token;
+  assert.ok(token, 'the Apex student signed in by roll number');
+
+  const breaches = [];
+  let answered = 0;
+  for (const path of PARAMETERLESS_GETS) {
+    if (path === SIGNUP_ROUTE) continue;   // see the test below: names are its whole purpose
+    const res = await fetch(base + path, { headers: { Authorization: `Bearer ${token}` } });
+    if (res.status !== 200) continue;
+    answered++;
+    const found = findForeignMarkers(await res.text());
+    if (found.length) breaches.push(`${path} -> ${found.join(', ')}`);
+  }
+
+  assert.ok(answered >= 8, `only ${answered} routes answered for an Apex student`);
+  assert.deepEqual(breaches, [], 'no route may hand over another university\'s records');
+});
+
+test('signup lists universities, and nothing else about them, until one is chosen', async () => {
+  // This route used to return every active university, every department and every class on
+  // the platform to any anonymous caller. A competitor could enumerate each customer's
+  // internal structure, and the signup form's own department list offered every other
+  // university's departments alongside the right ones.
+  const base = await startServer(3211, DEMO);
+
+  const anon = await fetch(`${base}${SIGNUP_ROUTE}`);
+  assert.equal(anon.status, 200, 'it must answer without a session');
+  const first = await anon.json();
+
+  assert.ok(first.universities.length >= 2, 'the chooser needs the universities');
+  assert.deepEqual(first.departments, [], 'but not their departments');
+  assert.deepEqual(first.classes, [], 'nor their class sections');
+
+  // Asking about one university returns that one's structure and no other's.
+  const apex = first.universities.find(u => u.name.includes('Apex'));
+  assert.ok(apex, 'Apex is listed');
+
+  const scoped = await (await fetch(`${base}${SIGNUP_ROUTE}?tenantId=${apex.id}`)).json();
+  assert.ok(scoped.departments.length >= 1, 'Apex has departments');
+  assert.ok(
+    scoped.departments.every(d => d.tenantId === apex.id),
+    'every department returned belongs to the university asked about'
+  );
+  assert.ok(
+    scoped.classes.every(c => c.tenantId === apex.id),
+    'and every class section does too'
+  );
+  assert.ok(
+    !JSON.stringify(scoped.departments.concat(scoped.classes)).includes('dept-cs'),
+    'no department of another university comes back'
+  );
+
+  // An id that is not a university is refused rather than answered with the first one.
+  const bogus = await fetch(`${base}${SIGNUP_ROUTE}?tenantId=ten-does-not-exist`);
+  assert.equal(bogus.status, 404);
 });

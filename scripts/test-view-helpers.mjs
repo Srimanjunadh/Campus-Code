@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import {
   esc, roleLabel, normaliseUser, formatTimeAgo, gradeBand, PASS_MARK,
   scoreCell, passCell, trendPill, trendLine, donutMarkup, activityChartMarkup,
-  figure, ratioPct, plural
+  figure, ratioPct, plural, dateText
 } from '../public/view-helpers.mjs';
 
 // --- escaping ---------------------------------------------------------------------------
@@ -291,4 +291,29 @@ test('plural agrees', () => {
   assert.equal(plural(0, 'submission'), '0 submissions');
   assert.equal(plural(1, 'class', 'classes'), '1 class');
   assert.equal(plural(3, 'class', 'classes'), '3 classes');
+});
+
+test('dateText says there is no date rather than Invalid Date', () => {
+  // new Date(undefined).toLocaleDateString() is the string "Invalid Date", which the
+  // faculty dashboard would have printed into a sentence. An absent date is absent.
+  assert.equal(dateText(null), 'No closing date');
+  assert.equal(dateText(undefined), 'No closing date');
+  assert.equal(dateText(''), 'No closing date');
+  assert.equal(dateText('not a date'), 'No closing date');
+  assert.equal(dateText(null, { absent: 'Not scheduled' }), 'Not scheduled');
+});
+
+test('dateText renders a real timestamp as a date a person reads', () => {
+  // The screen was printing the raw ISO string into a line of prose.
+  // Midday, so that no reader's time zone rolls it into the next day. My first version of
+  // this used 23:59:59Z and asserted the year, which fails east of UTC -- in India that
+  // instant is the 1st of January. The helper was right and the test was wrong.
+  const out = dateText('2026-06-15T12:00:00Z');
+  assert.ok(!out.includes('T'), 'no ISO T separator in what a person reads');
+  assert.ok(/2026/.test(out), 'the year is there');
+  assert.ok(out.length < 30, 'short enough for a line of prose');
+
+  const withTime = dateText('2026-06-15T12:00:00Z', { withTime: true });
+  assert.ok(withTime.length > out.length, 'withTime adds a clock time');
+  assert.ok(withTime.startsWith(out), 'and keeps the date in front of it');
 });

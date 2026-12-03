@@ -49,7 +49,9 @@ test('a full class waitlists new students; more seats admit them in order', asyn
   assert.equal((await call(base, '/api/faculty/classes/cls-1/seats', { method: 'PUT', token: fac, body: { seats: a.used - 1 } })).status, 400);
   assert.equal((await call(base, '/api/faculty/classes/cls-1/seats', { method: 'PUT', token: fac, body: { seats: a.used } })).status, 200);
 
-  const opts = await call(base, '/api/auth/registration-options');
+  // The university is named because this route no longer hands any anonymous caller every
+  // university's departments and classes. Without one it answers with the universities only.
+  const opts = await call(base, '/api/auth/registration-options?tenantId=ten-1');
   assert.equal(opts.data.classes.find(c => c.id === 'cls-1').full, true);
 
   const r1 = await register(base, 1, 'cls-1');

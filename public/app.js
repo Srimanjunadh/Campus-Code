@@ -16,6 +16,10 @@ import { renderLabDashboard } from './lab-dashboard-screen.mjs';
 import { renderFacultyClassSeats } from './class-seats-screen.mjs';
 import { renderVivaTake } from './viva-take-screen.mjs';
 import { stagesPanel, wireStages } from './lab-stages.mjs';
+import {
+  navIcon, icon as uiIcon, groupStudentNav, greeting, averageScore, scorePct, submissionSeries,
+  resultsByCourseDifficulty, DIFFICULTIES, ringMarkup, lineChartMarkup
+} from './ui-theme.mjs';
 
 // The pure part of the rendering layer, moved out so it can be tested. This file had one
 // test for fourteen thousand lines, and every defect found in the last two rounds was in it.
@@ -23,8 +27,96 @@ import { stagesPanel, wireStages } from './lab-stages.mjs';
 import {
   esc, roleLabel, normaliseUser, formatTimeAgo, gradeBand, PASS_MARK, SEGMENT_COLOURS,
   scoreCell, passCell, trendPill, trendLine, donutMarkup, activityChartMarkup,
-  figure, ratioPct, plural
+  figure, ratioPct, plural, dateText, timeText, nameText
 } from './view-helpers.mjs';
+
+// A subject picker built from the lecturer's own subjects.
+//
+// Four separate forms carried this as a literal:
+//
+//   <option value="crs-1">Programming Fundamentals (CS101)</option>
+//   <option value="crs-2">Data Structures & Algorithms (CS201)</option>
+//
+// The label named CampusCode's courses and the value was CampusCode's course id, so a
+// lecturer at any other university picked a subject that was not hers and submitted another
+// campus's id. It was wrong at CampusCode too: Prof. Singh teaches four subjects and this
+// offered two of them, so the other two could not be chosen on any of those four screens.
+let subjectCache = null;
+
+async function mySubjects({ refresh = false } = {}) {
+  if (subjectCache && !refresh) return subjectCache;
+  try {
+    const { subjects } = await request('/api/faculty/subjects');
+    subjectCache = Array.isArray(subjects) ? subjects : [];
+  } catch {
+    subjectCache = [];
+  }
+  return subjectCache;
+}
+
+// A filter should offer what is actually in the list it filters.
+//
+// Several toolbars carried "Section A" to "Section E" as literals, and others named
+// CampusCode's classes outright ("CS Section A"). At any other university every option matched
+// nothing, and a section that did exist could not be picked. Deriving the list from the rows
+// on screen also means it cannot drift when a class is added or renamed.
+function filterOptions(values, { all = 'All', allValue = 'ALL' } = {}) {
+  const distinct = [...new Set(
+    values.flat().flatMap(v => String(v ?? '').split(',')).map(v => v.trim()).filter(Boolean)
+  )].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+
+  return `<option value="${esc(allValue)}">${esc(all)}</option>`
+    + distinct.map(v => `<option value="${esc(v)}">${esc(v)}</option>`).join('');
+}
+
+// The same problem for classes: pickers offered "CS Section A", "Section A Only (64
+// Students)" and so on, which name CampusCode's classes and carry counts nothing measured.
+let classCache = null;
+
+async function myClasses({ refresh = false } = {}) {
+  if (classCache && !refresh) return classCache;
+  try {
+    const { classes } = await request('/api/faculty/classes');
+    classCache = Array.isArray(classes) ? classes : [];
+  } catch {
+    classCache = [];
+  }
+  return classCache;
+}
+
+function classOptions(classes, { selected = '', empty = 'You have no classes assigned' } = {}) {
+  if (!classes.length) return `<option value="">${esc(empty)}</option>`;
+  return classes.map(c => {
+    // The academic year is shown only where the record holds one. These labels used to read
+    // "CS Section A (2025-2026)" for every class at every university, year included.
+    const label = c.academicYear ? `${c.name} (${c.academicYear})` : (c.name ?? c.id);
+    return `<option value="${esc(c.id)}"${c.id === selected ? ' selected' : ''}>${esc(label)}</option>`;
+  }).join('');
+}
+
+// The class sections that exist at this university, which is a different question from
+// myClasses() above -- that one answers "which classes do I teach", derived from the
+// assessments already set, and so it is empty at a university that has not set any.
+let cohortCache = null;
+
+async function myCohorts({ refresh = false } = {}) {
+  if (cohortCache && !refresh) return cohortCache;
+  try {
+    const { classes } = await request('/api/classes');
+    cohortCache = Array.isArray(classes) ? classes : [];
+  } catch {
+    cohortCache = [];
+  }
+  return cohortCache;
+}
+
+function subjectOptions(subjects, { selected = '', empty = 'You have no subjects assigned' } = {}) {
+  if (!subjects.length) return `<option value="">${esc(empty)}</option>`;
+  return subjects.map(s => {
+    const label = [s.code, s.name ?? s.title].filter(Boolean).join(' — ') || s.id;
+    return `<option value="${esc(s.id)}"${s.id === selected ? ' selected' : ''}>${esc(label)}</option>`;
+  }).join('');
+}
 
 const state = {
   user: null,
@@ -49,12 +141,14 @@ const state = {
       'Notifications',
       'Audit Logs',
       'Reports & Analytics',
-      'Settings'
+      'Settings',
+      'Account security'
     ],
     HOD: ['Overview', 'Faculty', 'Courses', 'Classes', 'Students', 'Assessments',
-      'Live Lab', 'Vivas', 'Family Updates', 'Department reports', 'Lab dashboard', 'Lab audit log'],
-    EXTERNAL_EXAMINER: ['External exams'],
-    MANAGEMENT: ['Lab dashboard'],
+      'Live Lab', 'Vivas', 'Family Updates', 'Department reports', 'Lab dashboard',
+      'Lab audit log', 'Account security'],
+    EXTERNAL_EXAMINER: ['External exams', 'Account security'],
+    MANAGEMENT: ['Lab dashboard', 'Account security'],
     FACULTY: [
       'Dashboard',
       'My Classes',
@@ -71,11 +165,12 @@ const state = {
       'Certificates',
       'Calendar & Schedule',
       'Notifications',
-      'Profile & Settings'
+      'Profile & Settings',
+      'Account security'
     ],
     STUDENT: ['Overview', 'University Lab', 'Practice Topics', 'Practice Path', 'Contests',
       'Placement', 'Assignments', 'Examinations', 'Results', 'My Vivas', 'Certificates',
-      'Family Updates', 'Profile & Settings']
+      'Family Updates', 'Profile & Settings', 'Account security']
   }
 };
 
@@ -384,15 +479,19 @@ function speakText(text) {
 async function login(error = '', mode = 'signin') {
   document.body.classList.remove('role-student');
   let regOptions = { universities: [], departments: [], classes: [] };
+  let regOptionsError = '';
   if (mode === 'register') {
     try {
+      // Universities only at this point. The departments and classes of the one chosen are
+      // fetched when it is chosen, because the server no longer hands out every
+      // university's structure at once -- and the form used to offer every other
+      // university's departments in the same list as the right ones.
       regOptions = await request('/api/auth/registration-options');
     } catch (_) {
-      regOptions = {
-        universities: [{ id: 'ten-1', name: 'CampusCode University', code: 'CCU' }],
-        departments: [{ id: 'dept-cs', name: 'Computer Science & Engineering', code: 'CS' }],
-        classes: [{ id: 'cls-1', name: 'CS Section A' }, { id: 'cls-2', name: 'CS Section B' }]
-      };
+      // This used to fall back to a hard-coded CampusCode University with dept-cs and two
+      // CS sections. A student at any other university was then offered one university that
+      // was not theirs, and registering against it would have put them in the wrong tenant.
+      regOptionsError = 'The list of universities could not be loaded. Please try again.';
     }
   }
 
@@ -467,22 +566,28 @@ async function login(error = '', mode = 'signin') {
               <div class="field">
                 <label for="reg-uni">University Campus</label>
                 <select id="reg-uni" name="tenantId" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:12px">
+                  <option value="">Choose your university…</option>
                   ${(regOptions.universities || []).map(u => `<option value="${esc(u.id)}">${esc(u.name)} (${esc(u.code)})</option>`).join('')}
                 </select>
+                ${regOptionsError ? `<small style="color:var(--text-danger,#b91c1c);font-size:11px">${esc(regOptionsError)}</small>` : ''}
               </div>
 
               <div class="field">
                 <label for="reg-dept">Department</label>
-                <select id="reg-dept" name="departmentId" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:12px">
-                  ${(regOptions.departments || []).map(d => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('')}
+                <select id="reg-dept" name="departmentId" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:12px" disabled>
+                  <option value="">Choose a university first</option>
                 </select>
               </div>
             </div>
 
             <div class="field">
               <label for="reg-class">Class Section</label>
-              <select id="reg-class" name="classId" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:12px">
-                ${(regOptions.classes || []).map(c => `<option value="${esc(c.id)}">${esc(c.name)}${c.full ? ' (full, you will join the waitlist)' : (c.seatsLeft != null ? ` (${c.seatsLeft} seats left)` : '')}</option>`).join('')}
+              <!-- Two hard-coded options, CS Section A and CS Section B, used to sit here.
+                   They are classes of one particular university, so a student anywhere else
+                   was offered a section that does not exist on their campus. The list is now
+                   filled from the university they choose, with the seats left in each. -->
+              <select id="reg-class" name="classId" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:12px" disabled>
+                <option value="">Choose a university first</option>
               </select>
             </div>
 
@@ -530,6 +635,7 @@ async function login(error = '', mode = 'signin') {
           method: 'POST',
           body: JSON.stringify({ email, password })
         });
+        if (result.mfaRequired) return showMfaStep(result.challenge, result.message);
         state.authToken = result.token;
         state.user = normaliseUser(result.user);
         localStorage.setItem('auth_token', result.token);
@@ -543,6 +649,58 @@ async function login(error = '', mode = 'signin') {
   // Student registration submission
   const regForm = $('#student-register-form');
   if (regForm) {
+    // Departments and classes belong to one university, so they are fetched once the
+    // student has said which. The server no longer returns every university's structure at
+    // once, and the form no longer offers another campus's departments and sections.
+    const uniSelect = $('#reg-uni');
+    const deptSelect = $('#reg-dept');
+    const classSelect = $('#reg-class');
+    if (uniSelect && deptSelect && classSelect) {
+      const placeholder = (select, text) => {
+        select.innerHTML = `<option value="">${esc(text)}</option>`;
+        select.disabled = true;
+      };
+
+      uniSelect.onchange = async () => {
+        const tenantId = uniSelect.value;
+        if (!tenantId) {
+          placeholder(deptSelect, 'Choose a university first');
+          placeholder(classSelect, 'Choose a university first');
+          return;
+        }
+
+        placeholder(deptSelect, 'Loading\u2026');
+        placeholder(classSelect, 'Loading\u2026');
+
+        try {
+          const opts = await request(`/api/auth/registration-options?tenantId=${encodeURIComponent(tenantId)}`);
+          const depts = opts.departments || [];
+          const classes = opts.classes || [];
+
+          // An empty list says so rather than leaving a box that looks loadable for ever.
+          deptSelect.innerHTML = depts.length
+            ? depts.map(d => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('')
+            : '<option value="">No departments are listed for this university</option>';
+          deptSelect.disabled = !depts.length;
+
+          classSelect.innerHTML = classes.length
+            // The value is the class id, which is what decides the seat: a name alone
+            // cannot, since two universities may each have a Section A.
+            ? classes.map(c => {
+                const seats = c.full
+                  ? ' (full, you will join the waitlist)'
+                  : (c.seatsLeft != null ? ` (${c.seatsLeft} seats left)` : '');
+                return `<option value="${esc(c.id)}">${esc(c.name)}${seats}</option>`;
+              }).join('')
+            : '<option value="">No class sections are listed for this university</option>';
+          classSelect.disabled = !classes.length;
+        } catch (_) {
+          placeholder(deptSelect, 'Could not load departments. Please try again.');
+          placeholder(classSelect, 'Could not load class sections. Please try again.');
+        }
+      };
+    }
+
     regForm.onsubmit = async e => {
       e.preventDefault();
       const f = new FormData(e.currentTarget);
@@ -646,6 +804,7 @@ function shell() {
     'Audit Logs': '📜',
     'Reports & Analytics': '📊',
     'Settings': '🛠',
+    'Account security': '🔐',
     'Faculty': '👨‍🏫',
     'Classes': '🏫',
     'My Classes': '🏫',
@@ -688,6 +847,10 @@ function shell() {
   };
 
   const isSuperAdmin = u.role === 'SUPER_ADMIN';
+  // Students and faculty get the lavender look from the design canvas: white card sidebar,
+  // stroke icons, search in the sidebar and a greeting in the header. Other roles keep theirs.
+  const lavender = u.role === 'STUDENT' || u.role === 'FACULTY';
+  const navGlyph = (name, emoji) => lavender ? navIcon(name) : emoji;
 
   const facultyNavSections = [
     {
@@ -744,25 +907,32 @@ function shell() {
   ];
 
   $('#app').innerHTML = `
-    <div class="layout ${isStudent ? 'role-student student-portal' : ''}">
+    <div class="layout ${isStudent ? 'role-student student-portal' : ''} ${lavender ? 'ui-lavender' : ''}">
       <aside class="sidebar ${state.sidebarCollapsed ? 'collapsed' : ''}" id="sidebar">
         <button class="sidebar-toggle-btn" id="sidebar-toggle" title="${state.sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}">
           ${state.sidebarCollapsed ? '▶' : '◀'}
         </button>
         <div class="brand">
-          <span class="brand-mark">❖</span>
+          <span class="brand-mark">${lavender ? 'C' : '❖'}</span>
           <div class="brand-text">
-            <strong>CodeLab Campus</strong>
-            <span>Enterprise Platform</span>
+            <strong>${lavender ? 'CampusCode' : 'CodeLab Campus'}</strong>
+            ${lavender ? '' : '<span>Enterprise Platform</span>'}
           </div>
         </div>
+        ${lavender ? `
+          <label class="search-bar sidebar-search">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
+            <input id="global-search" type="search" aria-label="Search" placeholder="Search" autocomplete="off">
+            <span class="kbd">⌘K</span>
+          </label>
+        ` : ''}
 
         <div class="org">
           <small>${isSuperAdmin ? 'PLATFORM ADMINISTRATION' : 'UNIVERSITY TENANT'}</small>
           <strong>${esc(u.tenantName || (isSuperAdmin ? 'Platform Command Center' : 'Campus Workspace'))}</strong>
         </div>
 
-        ${u.role !== 'FACULTY' ? `<span class="section-label">${esc(roleLabel(u.role))} portal</span>` : ''}
+        ${u.role !== 'FACULTY' && !lavender ? `<span class="section-label">${esc(roleLabel(u.role))} portal</span>` : ''}
 
         <div class="sidebar-scrollable" id="sidebar-nav">
           ${u.role === 'FACULTY' ? facultyNavSections.map(sec => `
@@ -770,9 +940,19 @@ function shell() {
             <div class="nav">
               ${sec.items.map(item => `
                 <button class="${state.view === item.name ? 'active' : ''}" data-view="${esc(item.name)}" title="${esc(item.name)}">
-                  <span class="ico">${item.icon}</span>
+                  <span class="ico">${navGlyph(item.name, item.icon)}</span>
                   <span class="nav-label">${esc(item.name)}</span>
                   ${item.badge ? `<span class="nav-badge ${item.badgeClass || ''}">${esc(item.badge)}</span>` : ''}
+                </button>
+              `).join('')}
+            </div>
+          `).join('') : isStudent && lavender ? groupStudentNav(nav).map(sec => `
+            <div class="nav-group-header">${esc(sec.group)}</div>
+            <div class="nav">
+              ${sec.items.map(n => `
+                <button class="${state.view === n ? 'active' : ''}" data-view="${esc(n)}" title="${esc(n)}">
+                  <span class="ico">${navIcon(n)}</span>
+                  <span class="nav-label">${esc(n)}</span>
                 </button>
               `).join('')}
             </div>
@@ -810,20 +990,26 @@ function shell() {
         <header class="topbar">
           <div class="top-left" style="display:flex;align-items:center;gap:12px;flex:1">
             <button class="icon-btn mobile-menu" id="menu" aria-label="Open menu">☰</button>
-            ${u.role === 'FACULTY' ? `
+            ${lavender ? `
+              <div class="top-greeting">
+                <strong>${esc(greeting())}, ${esc((u.name || '').replace(/^(Dr|Prof|Mr|Ms|Mrs)\.?\s+/i, '').split(' ')[0] || 'there')}</strong>
+                <small>${esc([u.role === 'FACULTY' ? 'Faculty' : (u.rollNumber || 'Student'), u.tenantName].filter(Boolean).join(' · '))}</small>
+              </div>
+            ` : u.role === 'FACULTY' ? `
               <div class="academic-year-badge" style="background:#eaf4f2;border:1px solid #cad8d4;padding:6px 14px;border-radius:20px;font-size:12px;font-weight:700;color:var(--teal-primary);display:flex;align-items:center;gap:6px">
                 <span>🎓</span> 2025–2026 Academic Year • Semester 2
               </div>
             ` : ''}
+            ${lavender ? '' : `
             <div class="search-bar" style="max-width:380px">
               <span style="color:#8c9e9b">🔍</span>
               <input id="global-search" placeholder="Search subjects, classes, students, questions..." autocomplete="off">
               <span class="kbd">⌘K</span>
-            </div>
+            </div>`}
           </div>
           <div class="top-actions">
             <button class="icon-btn" id="notifications" title="Notifications" aria-label="Notifications">
-              🔔
+              ${lavender ? uiIcon('bell') : '🔔'}
               <span class="notif-badge"></span>
             </button>
             <button class="icon-btn" id="help-btn" title="Platform Documentation" aria-label="Help">?</button>
@@ -901,7 +1087,7 @@ function shell() {
         <div><strong>Organization:</strong> CodeLab Campus Core Platform</div>
       </div>
     `, `
-      <button class="btn btn-light" onclick="state.view='Settings';closeModal();shell()">Settings</button>
+      <button class="btn btn-light" onclick="state.view='Account security';closeModal();shell()">Account security</button>
       <button class="btn btn-danger" onclick="closeModal();logout()">Sign out</button>
     `);
   };
@@ -969,6 +1155,10 @@ function loadCurrentView() {
     if (view === 'Reports & Analytics') return renderSuperAdminReports();
     if (view === 'Settings') return renderSuperAdminSettings();
   }
+
+  // The one screen that is the same for everybody: your own password and your own second
+  // factor. Checked before the per-role lists so a single entry serves all four roles.
+  if (view === 'Account security') return renderAccountSecurity();
 
   // HoD Views
   if (role === 'HOD') {
@@ -1315,7 +1505,9 @@ async function renderSuperAdminUniversities() {
       <div class="cards" style="margin-bottom:20px">
         <article class="stat">
           <div class="stat-head">Monthly Revenue (MRR)<span class="stat-icon">💵</span></div>
-          <div class="stat-number">$${(summary.mrr || 36000).toLocaleString()} <span style="font-size:12px;color:var(--muted)">/mo</span></div>
+          <div class="stat-number">${Number.isFinite(summary.mrr)
+            ? `$${summary.mrr.toLocaleString()} <span style="font-size:12px;color:var(--muted)">/mo</span>`
+            : figure(null)}</div>
           <!-- This read summary.mrr with a fallback of 36000, so a platform with no revenue
                recorded reported an annual run rate of $432,000. A backtick cannot appear
                in this comment: it would close the template literal. -->
@@ -1326,7 +1518,7 @@ async function renderSuperAdminUniversities() {
         <article class="stat">
           <div class="stat-head">University Instances<span class="stat-icon">⚡</span></div>
           <div class="stat-number">
-            <span style="color:#10b981">${summary.activeInstances || 3} RUNNING</span>
+            <span style="color:#10b981">${figure(summary.activeInstances)} RUNNING</span>
             <span style="font-size:14px;color:#ef4444;margin-left:6px">${summary.stoppedInstances || 1} STOPPED</span>
           </div>
           <div class="stat-foot"><span>${summary.totalCampuses || tenants.length} Provisioned Campuses</span></div>
@@ -1345,17 +1537,25 @@ async function renderSuperAdminUniversities() {
             <div class="quota-bar-track" style="margin-top:6px">
               <div class="quota-bar-fill normal" style="width:${summary.facultySeats.utilizationPct}%"></div>
             </div>` : ''}
-            <span style="font-size:11px;color:var(--muted)">${summary.facultySeats?.utilizationPct || 81}% Global Utilization</span>
+            <span style="font-size:11px;color:var(--muted)">${Number.isFinite(summary.facultySeats?.utilizationPct)
+              ? `${summary.facultySeats.utilizationPct}% Global Utilization`
+              : 'Utilization not measured'}</span>
           </div>
         </article>
         <article class="stat">
           <div class="stat-head">Student License Quota<span class="stat-icon">🎓</span></div>
-          <div class="stat-number">${(summary.studentSeats?.used || 3200).toLocaleString()} <span style="font-size:14px;color:var(--muted)">/ ${(summary.studentSeats?.allocated || 3800).toLocaleString()}</span></div>
+          <!-- Fell back to 3,200 used of 3,800 allocated, so a platform with no seats
+               sold reported three thousand two hundred students. -->
+          <div class="stat-number">${Number.isFinite(summary.studentSeats?.used) && Number.isFinite(summary.studentSeats?.allocated)
+            ? `${summary.studentSeats.used.toLocaleString()} <span style="font-size:14px;color:var(--muted)">/ ${summary.studentSeats.allocated.toLocaleString()} Seats</span>`
+            : figure(null)}</div>
           <div class="stat-foot">
             <div class="quota-bar-track" style="margin-top:6px">
-              <div class="quota-bar-fill normal" style="width:${summary.studentSeats?.utilizationPct || 84}%"></div>
+              <div class="quota-bar-fill normal" style="width:${Number.isFinite(summary.studentSeats?.utilizationPct) ? summary.studentSeats.utilizationPct : 0}%"></div>
             </div>
-            <span style="font-size:11px;color:var(--muted)">${summary.studentSeats?.utilizationPct || 84}% Global Capacity</span>
+            <span style="font-size:11px;color:var(--muted)">${Number.isFinite(summary.studentSeats?.utilizationPct)
+              ? `${summary.studentSeats.utilizationPct}% Global Capacity`
+              : 'Capacity not measured'}</span>
           </div>
         </article>
       </div>
@@ -1394,11 +1594,11 @@ async function renderSuperAdminUniversities() {
               ${tenants.map(t => {
                 const isRunning = (t.instanceStatus || (t.active ? 'RUNNING' : 'STOPPED')) === 'RUNNING';
                 const facUsed = t.facultyCount || 0;
-                const facMax = t.maxFaculty || 50;
+                const facMax = Number.isFinite(t.maxFaculty) ? t.maxFaculty : null;
                 const facPct = Math.round((facUsed / facMax) * 100);
 
                 const stuUsed = t.studentsCount || 0;
-                const stuMax = t.maxStudents || 1000;
+                const stuMax = Number.isFinite(t.maxStudents) ? t.maxStudents : null;
                 const stuPct = Math.round((stuUsed / stuMax) * 100);
 
                 return `
@@ -2055,7 +2255,7 @@ async function renderSuperAdminDepartments() {
                 <tr>
                   <td><strong>${esc(d.name)}</strong></td>
                   <td><code>${esc(d.code)}</code></td>
-                  <td>${esc(d.tenantName)}</td>
+                  <td>${nameText(d.tenantName, "No university recorded")}</td>
                   <td>
                     ${d.hodName && d.hodName !== 'Unassigned'
                       ? `<strong>${esc(d.hodName)}</strong>`
@@ -2118,7 +2318,7 @@ function renderDepartmentRows(departments) {
     <tr>
       <td><strong>${esc(d.name)}</strong></td>
       <td><code>${esc(d.code)}</code></td>
-      <td>${esc(d.tenantName)}</td>
+      <td>${nameText(d.tenantName, "No university recorded")}</td>
       <td>${d.hodName ? `<strong>${esc(d.hodName)}</strong>` : '<span class="pill orange">Unassigned</span>'}</td>
       <td>${d.facultyCount || 0}</td>
       <td>${d.studentCount || 0}</td>
@@ -3110,7 +3310,7 @@ async function renderSuperAdminAssessments() {
                       ${esc(a.kind)}
                     </span>
                   </td>
-                  <td><code>${esc(a.courseCode)}</code></td>
+                  <td><code>${nameText(a.courseCode, "No subject")}</code></td>
                   <td>${esc(a.tenantName)}</td>
                   <td>${a.durationMinutes}m</td>
                   <td>${a.attemptsAllowed}</td>
@@ -3287,7 +3487,10 @@ function openEvaluateModal(sub) {
       <div class="form-row">
         <div class="form-group">
           <label>Assign Score (Marks)</label>
-          <input type="number" id="eval-score" value="${sub.score || 10}">
+          <!-- Same as the other evaluation box: an unmarked submission used to
+               open with full marks already filled in. -->
+          <input type="number" id="eval-score" placeholder="Enter the score"
+                 value="${Number.isFinite(sub.score) ? sub.score : ''}">
         </div>
       </div>
       <div class="form-group">
@@ -3388,7 +3591,7 @@ async function renderSuperAdminQuestionBank() {
                     </span>
                   </td>
                   <td><strong>${q.marks} pts</strong></td>
-                  <td><code>${esc(q.courseCode || 'CS101')}</code></td>
+                  <td><code>${nameText(q.courseCode, "No subject")}</code></td>
                   <td>
                     <span class="pill ${q.approvalStatus === 'APPROVED' ? 'green' : q.approvalStatus === 'PENDING' ? 'orange' : 'red'}">
                       ${esc(q.approvalStatus)}
@@ -3454,13 +3657,19 @@ async function renderSuperAdminQuestionBank() {
   }
 }
 
-function openAddQuestionModal(courses) {
+async function openAddQuestionModal(courses) {
+  const subjects = Array.isArray(courses) && courses.length ? courses : await mySubjects();
+
   showModal(
     'Create Algorithmic Coding Problem',
     `
       <div class="form-group">
         <label>Problem Title</label>
         <input id="new-q-title" placeholder="e.g. Invert Binary Tree" required>
+      </div>
+      <div class="form-group">
+        <label>Subject</label>
+        <select id="new-q-course">${subjectOptions(subjects)}</select>
       </div>
       <div class="form-row">
         <div class="form-group">
@@ -3516,6 +3725,7 @@ function openAddQuestionModal(courses) {
 
   $('#confirm-save-q').onclick = async () => {
     const title = $('#new-q-title').value.trim();
+    const courseId = $('#new-q-course').value;
     const language = $('#new-q-lang').value;
     const difficulty = $('#new-q-diff').value;
     const topic = $('#new-q-topic').value.trim();
@@ -3525,11 +3735,12 @@ function openAddQuestionModal(courses) {
     const sampleOutput = $('#new-q-sample-out').value;
 
     if (!title || !statement) return toast('Title and statement are required.', 'error');
+    if (!courseId) return toast('Choose the subject this question belongs to.', 'error');
 
     try {
       await request('/api/questions', {
         method: 'POST',
-        body: JSON.stringify({ title, language, difficulty, topic, marks, statement, sampleInput, sampleOutput })
+        body: JSON.stringify({ title, courseId, language, difficulty, topic, marks, statement, sampleInput, sampleOutput })
       });
       toast(`Question "${title}" added successfully.`);
       closeModal();
@@ -3580,7 +3791,11 @@ async function renderSuperAdminPlatformHealth() {
         <div>
           <div class="eyebrow">OBSERVABILITY & RELIABILITY</div>
           <h1 class="h1">Platform Health & Telemetry</h1>
-          <p class="sub">Continuous live diagnostics across runtime nodes, PostgreSQL database, JWT signing, Groq AI, and sandbox runners.</p>
+          <!-- Was "Continuous live diagnostics across runtime nodes, PostgreSQL database,
+               JWT signing, Groq AI, and sandbox runners." Nothing here runs continuously:
+               the probe runs when the button below is pressed. Groq is not contacted at all. -->
+          <p class="sub">Each check below runs when you press the button. Nothing on this page
+            is monitored in the background, so it describes this moment only.</p>
         </div>
         <button class="btn" id="run-health-probe-btn">🔄 &nbsp;Run Live Probe Check</button>
       </div>
@@ -3605,19 +3820,36 @@ async function pollLiveHealth() {
   try {
     const data = await request('/api/platform/health-live');
     const { overallStatus, services, durationMs } = data;
+    const healthy = overallStatus === 'ALL_OPERATIONAL';
+    // Was the literal "8 of 8". These are counted from the rows that came back.
+    const checked = services.filter(s => s.probed !== false).length;
+    const skipped = services.length - checked;
+    // The slowest probe that actually returned a measurement. Nothing here is a verdict
+    // on whether that is good: the pill used to read '● Optimal Latency' in green
+    // unconditionally, which is a judgement with no threshold behind it.
+    const measured = services.map(s => s.latencyMs).filter(n => Number.isFinite(n));
+    const slowest = measured.length ? Math.max(...measured) : null;
 
     zone.innerHTML = `
       <div style="background:var(--white);border:1px solid var(--line);border-radius:16px;padding:20px 24px;margin-bottom:24px;display:flex;justify-content:space-between;align-items:center;box-shadow:var(--shadow-card)">
         <div style="display:flex;align-items:center;gap:16px">
-          <div style="width:48px;height:48px;border-radius:50%;background:#ecfdf5;border:2px solid #10b981;color:#059669;display:grid;place-items:center;font-size:22px;font-weight:800">✓</div>
+          <!-- The tick and its green ring used to be drawn whatever the outcome, so a
+               degraded platform was headed by a green tick. -->
+          <div style="width:48px;height:48px;border-radius:50%;display:grid;place-items:center;font-size:22px;font-weight:800;${healthy
+            ? 'background:#ecfdf5;border:2px solid #10b981;color:#059669'
+            : 'background:#fef2f2;border:2px solid #dc2626;color:#b91c1c'}">${healthy ? '✓' : '!'}</div>
           <div>
             <h3 style="margin:0;font-family:'Manrope',sans-serif;color:var(--teal-dark)">
               ${overallStatus === 'ALL_OPERATIONAL' ? 'All Platform Systems Operational' : 'Degraded System Performance'}
             </h3>
-            <small style="color:var(--muted)">Verified 8 of 8 service dependencies in ${durationMs} ms</small>
+            <small style="color:var(--muted)">${plural(checked, 'service')} checked in ${durationMs} ms${skipped
+              ? `, ${skipped} reported from configuration without being contacted`
+              : ''}</small>
           </div>
         </div>
-        <span class="pill green" style="font-size:12px;padding:6px 14px">● Optimal Latency</span>
+        <span class="pill" style="font-size:12px;padding:6px 14px;color:var(--muted)">${slowest === null
+          ? 'No latency measured'
+          : `Slowest probe ${slowest} ms`}</span>
       </div>
 
       <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(320px, 1fr));gap:16px">
@@ -3628,11 +3860,16 @@ async function pollLiveHealth() {
                 <span style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">${esc(s.category)}</span>
                 <h4 style="margin:3px 0 0;font-size:15px;color:var(--teal-dark)">${esc(s.name)}</h4>
               </div>
-              <span class="pill ${s.operational ? 'green' : 'red'}">${esc(s.status)}</span>
+              <!-- Was a two-state pill: green when s.operational, red otherwise. A row that
+                   was never probed has operational: null, and red says it is down. -->
+              <span class="pill ${s.probed === false ? '' : s.operational ? 'green' : 'red'}"
+                    style="${s.probed === false ? 'color:var(--muted)' : ''}">${s.probed === false
+                      ? 'NOT CHECKED'
+                      : esc(s.status)}</span>
             </div>
             <div style="display:flex;justify-content:space-between;align-items:baseline;margin:12px 0 8px">
               <span style="font-size:12px;color:var(--muted)">Response Latency</span>
-              <code style="font-size:14px;font-weight:700;color:var(--teal-dark)">${s.latencyMs} ms</code>
+              <code style="font-size:14px;font-weight:700;color:var(--teal-dark)">${Number.isFinite(s.latencyMs) ? s.latencyMs + ' ms' : 'not measured'}</code>
             </div>
             <!-- An "Uptime SLA" of 99.9% sat here next to the latency the probe genuinely
                  measured, and the two looked alike. This server has no record of its own
@@ -4229,7 +4466,12 @@ async function renderSuperAdminReports() {
 // =========================================================================
 async function renderSuperAdminSettings() {
   try {
-    const { settings } = await request('/api/settings/platform');
+    const [{ settings }, retention] = await Promise.all([
+      request('/api/settings/platform'),
+      // Live, not stored: how much is held and when the policy last ran is the part an
+      // administrator cannot work out from the numbers they typed in.
+      request('/api/settings/retention')
+    ]);
     const { platform, academicDefaults, security, branding } = settings;
 
     $('#page').innerHTML = `
@@ -4276,21 +4518,21 @@ async function renderSuperAdminSettings() {
           <div class="form-row">
             <div class="form-group">
               <label>Passing Score Percentage</label>
-              <input type="number" id="set-acad-pass" value="${academicDefaults.passingScorePct}" min="30" max="90">
+              <input type="number" id="set-acad-pass" value="${academicDefaults.passingScorePct}" min="1" max="100">
             </div>
             <div class="form-group">
               <label>Default Assessment Duration (Min)</label>
-              <input type="number" id="set-acad-dur" value="${academicDefaults.defaultAssessmentDurationMin}">
+              <input type="number" id="set-acad-dur" value="${academicDefaults.defaultAssessmentDurationMin}" min="1" max="1440">
             </div>
           </div>
           <div class="form-row">
             <div class="form-group">
               <label>Maximum Attempts Allowed</label>
-              <input type="number" id="set-acad-att" value="${academicDefaults.maxAttemptsAllowed}">
+              <input type="number" id="set-acad-att" value="${academicDefaults.maxAttemptsAllowed}" min="1" max="20">
             </div>
             <div class="form-group">
               <label>Code Execution Timeout (Sec)</label>
-              <input type="number" id="set-acad-timeout" value="${academicDefaults.codeExecutionTimeoutSec}">
+              <input type="number" id="set-acad-timeout" value="${academicDefaults.codeExecutionTimeoutSec}" min="1" max="60">
             </div>
           </div>
         </article>
@@ -4301,18 +4543,69 @@ async function renderSuperAdminSettings() {
             <h3 class="panel-title">🔒 &nbsp;Security & Authentication Rules</h3>
           </div>
           <div class="form-group">
-            <label>Session Inactivity Timeout (Minutes)</label>
-            <input type="number" id="set-sec-timeout" value="${security.sessionTimeoutMinutes}">
+            <label>Session Length (Minutes)</label>
+            <input type="number" id="set-sec-timeout" value="${security.sessionTimeoutMinutes}" min="5" max="10080">
+            <div style="font-size:11.5px;color:var(--muted);margin-top:4px">
+              How long a sign-in lasts before the person signs in again. 5 minutes to 7 days.
+            </div>
           </div>
           <div class="form-group">
             <label>Maximum Failed Logins Before Lockout</label>
-            <input type="number" id="set-sec-lockout" value="${security.maxFailedLogins}">
+            <input type="number" id="set-sec-lockout" value="${security.maxFailedLogins}" min="1" max="100">
+            <div style="font-size:11.5px;color:var(--muted);margin-top:4px">
+              Per account, counting failures only, and reset by a correct password. A single
+              address is allowed far more, so one campus behind one connection cannot lock
+              itself out.
+            </div>
           </div>
           <div class="form-group">
             <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:normal;text-transform:none">
-              <input type="checkbox" id="set-sec-pwd" ${security.requireComplexPassword ? 'checked' : ''}> Require Complex Passwords (8+ chars, numbers, symbols)
+              <input type="checkbox" id="set-sec-pwd" ${security.requireComplexPassword ? 'checked' : ''}> Require complex passwords: 8 characters with a capital, a lower-case letter, a number and a symbol
             </label>
           </div>
+        </article>
+
+        <!-- Data Retention -->
+        <article class="panel">
+          <div class="panel-head">
+            <h3 class="panel-title">🗄 &nbsp;Data Retention</h3>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label>Keep Audit Trail (Days)</label>
+              <input type="number" id="set-ret-audit" value="${retention.policy.auditLogDays}" min="30" max="3650">
+            </div>
+            <div class="form-group">
+              <label>Keep Notifications (Days)</label>
+              <input type="number" id="set-ret-notif" value="${retention.policy.notificationDays}" min="7" max="1095">
+            </div>
+          </div>
+          <div class="form-group">
+            <label>Audit Trail Entry Limit</label>
+            <input type="number" id="set-ret-cap" value="${retention.policy.auditLogMaxEntries}" min="1000" max="500000">
+            <div style="font-size:11.5px;color:var(--muted);margin-top:4px">
+              A safety limit on the size of the record, not a policy. Reaching it before the
+              retention period expires means entries are removed sooner than you intended, and
+              the trail will say so when that happens.
+            </div>
+          </div>
+
+          <div style="border-top:1px solid var(--line);padding-top:14px;margin-top:4px;font-size:12.5px;display:flex;flex-direction:column;gap:6px">
+            <div><strong>Held now:</strong> ${retention.held.auditLogs.toLocaleString()} audit entries, ${retention.held.notifications.toLocaleString()} notifications</div>
+            <div><strong>Oldest audit entry:</strong> ${esc(dateText(retention.held.oldestAuditLog) ?? 'None held')}</div>
+            <div><strong>Last sweep:</strong> ${retention.lastSweep
+              ? esc(`${dateText(retention.lastSweep.at) ?? 'Unknown'} (${retention.lastSweep.trigger}) — ${retention.lastSweep.auditLogsExpired + retention.lastSweep.auditLogsEvicted} audit entries, ${retention.lastSweep.notificationsRemoved} notifications removed`)
+              : 'Not run yet'}</div>
+          </div>
+
+          <div style="margin-top:12px;background:var(--paper-soft);border:1px solid var(--line);border-radius:8px;padding:12px;font-size:11.5px;color:var(--muted);line-height:1.6">
+            <strong style="color:var(--ink)">Never deleted on a timer:</strong>
+            ${retention.keptIndefinitely.map(esc).join(', ')}. A student's academic record
+            outlives their time on the course, so nothing here removes coursework, results or
+            certificates, and there is no setting that offers to.
+          </div>
+
+          <button class="btn btn-light btn-sm" id="run-retention-sweep-btn" style="margin-top:12px">Apply retention policy now</button>
         </article>
 
         <!-- Branding & Theme Customization -->
@@ -4364,10 +4657,28 @@ async function renderSuperAdminSettings() {
               portalTitle: $('#set-brand-title').value.trim(),
               primaryColor: $('#set-brand-primary').value,
               accentColor: $('#set-brand-accent').value
+            },
+            dataRetention: {
+              auditLogDays: Number($('#set-ret-audit').value),
+              notificationDays: Number($('#set-ret-notif').value),
+              auditLogMaxEntries: Number($('#set-ret-cap').value)
             }
           })
         });
-        toast('Platform governance settings updated and saved.');
+        toast('Settings saved. Session length, lockout threshold, password rules, pass mark, assessment defaults, execution timeout and retention periods all take effect immediately.');
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    };
+
+    // A shortened retention period otherwise waits until the next daily run, which leaves an
+    // administrator who has just tightened a policy with no way to see it applied.
+    $('#run-retention-sweep-btn').onclick = async () => {
+      if (!confirm('Apply the retention policy now? Records past their period will be deleted. Coursework, results and certificates are not affected.')) return;
+      try {
+        const res = await request('/api/settings/retention/sweep', { method: 'POST' });
+        toast(res.message || 'Retention policy applied.');
+        renderSuperAdminSettings();
       } catch (err) {
         toast(err.message, 'error');
       }
@@ -4394,10 +4705,15 @@ async function renderHodOverview() {
     const students = usersRes.users.filter(u => u.role === 'STUDENT');
     const faculty = usersRes.users.filter(u => u.role === 'FACULTY');
     const stats = hodRes?.stats || {};
-    const maxFac = stats.maxFaculty || 50;
-    const facQuotaPct = Math.round(((stats.tenantFacultyCount || faculty.length) / maxFac) * 100);
-    const maxStu = stats.maxStudents || 1000;
-    const stuQuotaPct = Math.round(((stats.tenantStudentCount || students.length) / maxStu) * 100);
+    // The ceilings were 50 and 1000, so a university with no seat allowance recorded
+    // was shown a utilisation percentage against a limit nobody had agreed to. With no
+    // ceiling there is no percentage, so these are null and the bars read as unknown.
+    const maxFac = Number.isFinite(stats.maxFaculty) ? stats.maxFaculty : null;
+    const usedFacCount = Number.isFinite(stats.tenantFacultyCount) ? stats.tenantFacultyCount : faculty.length;
+    const facQuotaPct = maxFac ? Math.round((usedFacCount / maxFac) * 100) : null;
+    const maxStu = Number.isFinite(stats.maxStudents) ? stats.maxStudents : null;
+    const usedStuCount = Number.isFinite(stats.tenantStudentCount) ? stats.tenantStudentCount : students.length;
+    const stuQuotaPct = maxStu ? Math.round((usedStuCount / maxStu) * 100) : null;
 
     $('#page').innerHTML = `
       <div class="welcome">
@@ -4564,12 +4880,17 @@ async function renderHodFaculty() {
     ]);
     const faculty = users.filter(u => u.role === 'FACULTY').map(f => ({
       ...f,
-      assignedSectionsStr: f.assignedSections ? f.assignedSections.join(', ') : 'CS Section A & B'
+      assignedSectionsStr: Array.isArray(f.assignedSections) && f.assignedSections.length
+        ? f.assignedSections.join(', ')
+        : ''
     }));
     const stats = hodRes?.stats || {};
-    const maxFac = stats.maxFaculty || 50;
-    const usedFac = stats.tenantFacultyCount || faculty.length;
-    const isFull = stats.isFacultyQuotaFull || (usedFac >= maxFac);
+    // Same invented ceiling of 50. With no limit recorded, a quota cannot be full,
+    // so isFull falls back to what the server says rather than to a comparison against a
+    // number this screen made up.
+    const maxFac = Number.isFinite(stats.maxFaculty) ? stats.maxFaculty : null;
+    const usedFac = Number.isFinite(stats.tenantFacultyCount) ? stats.tenantFacultyCount : faculty.length;
+    const isFull = stats.isFacultyQuotaFull === true || (maxFac !== null && usedFac >= maxFac);
 
     $('#page').innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
@@ -4600,11 +4921,8 @@ async function renderHodFaculty() {
           <div style="display:flex;align-items:center;gap:6px">
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Assigned Section:</label>
             <select id="hod-fac-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              <option value="ALL">All Sections</option>
-              <option value="Section A">Section A</option>
-              <option value="Section B">Section B</option>
-              <option value="Section C">Section C</option>
-              <option value="Section D">Section D</option>
+              <!-- Was Section A to D as literals, which are CampusCode's. -->
+              ${filterOptions(faculty.map(f => f.assignedSectionsStr), { all: 'All Sections' })}
             </select>
           </div>
           <span class="pill blue" id="hod-fac-counter" style="font-weight:700">Showing ${faculty.length} of ${faculty.length} Instructors</span>
@@ -4648,7 +4966,7 @@ async function renderHodFaculty() {
         }
 
         if (sec !== 'ALL') {
-          if (!f.assignedSectionsStr.includes(sec)) return false;
+          if (!(f.assignedSectionsStr || '').includes(sec)) return false;
         }
 
         return true;
@@ -4675,24 +4993,48 @@ async function renderHodFaculty() {
         <tr>
           <td><strong>${esc(f.fullName)}</strong></td>
           <td><code>${esc(f.email)}</code></td>
-          <td>${esc(f.employeeId || 'EMP-FAC-' + f.id.slice(-4))}</td>
-          <td><span class="pill blue">${esc(f.assignedSectionsStr)}</span></td>
+          <td>${f.employeeId
+            ? esc(f.employeeId)
+            : '<span style="color:var(--muted);font-size:11.5px">Not recorded</span>'}</td>
+          <td>${f.assignedSectionsStr
+            ? `<span class="pill blue">${esc(f.assignedSectionsStr)}</span>`
+            : '<span style="color:var(--muted);font-size:11.5px">None recorded</span>'}</td>
           <td><span class="pill green">Active</span></td>
           <td>
-            <button class="btn btn-sm btn-light inspect-fac-btn" data-name="${esc(f.fullName)}" data-email="${esc(f.email)}">Credentials</button>
+            <button class="btn btn-sm btn-light inspect-fac-btn" data-id="${esc(f.id)}" data-name="${esc(f.fullName)}" data-email="${esc(f.email)}" data-emp="${esc(f.employeeId || '')}" data-sections="${esc(f.assignedSectionsStr)}">Reissue password</button>
           </td>
         </tr>
       `).join('');
 
       $$('.inspect-fac-btn').forEach(b => {
-        b.onclick = () => {
-          showFacultyPasscardModal({
-            fullName: b.dataset.name,
-            email: b.dataset.email,
-            employeeId: 'EMP-FAC-01',
-            assignedSections: 'CS Section A & B',
-            temporaryPassword: 'CampusCode2026!'
-          });
+        b.onclick = async () => {
+          // A stored password is a bcrypt hash: nobody can read it back, so there is no
+          // passcard to show for an existing account. Issuing a new temporary one is the
+          // honest version of this button, and the server records who did it.
+          if (!confirm(`Issue a new temporary password for ${b.dataset.name}?\n\n`
+            + 'Their current password will stop working immediately, and they will be asked '
+            + 'to choose a new one when they next sign in.')) return;
+
+          b.disabled = true;
+          try {
+            const res = await request('/api/users/reset-password', {
+              method: 'POST',
+              body: JSON.stringify({ userId: b.dataset.id })
+            });
+            showFacultyPasscardModal({
+              fullName: b.dataset.name,
+              email: b.dataset.email,
+              role: 'Faculty Instructor',
+              department: state.user?.departmentName ?? null,
+              sections: b.dataset.sections ? b.dataset.sections.split(', ') : [],
+              password: res.temporaryPassword,
+              loginUrl: location.origin
+            });
+          } catch (err) {
+            toast(err.message, 'error');
+          } finally {
+            b.disabled = false;
+          }
         };
       });
     }
@@ -4712,10 +5054,12 @@ async function renderHodFaculty() {
   }
 }
 
-function openHodProvisionFacultyModal(stats) {
+async function openHodProvisionFacultyModal(stats) {
   if (stats && stats.isFacultyQuotaFull) {
     return toast(`University faculty quota reached (${stats.maxFaculty} seats). Contact Super Admin to increase limit.`, 'error');
   }
+
+  const classes = await myCohorts();
 
   showModal(
     'Provision Faculty Instructor Account',
@@ -4746,15 +5090,15 @@ function openHodProvisionFacultyModal(stats) {
       <div class="form-row">
         <div class="form-group">
           <label>Assigned Class Section(s)</label>
-          <select id="hod-fac-section">
-            <option value="CS Section A &amp; B">CS Section A &amp; B (Both)</option>
-            <option value="CS Section A">CS Section A only</option>
-            <option value="CS Section B">CS Section B only</option>
+          <select id="hod-fac-section" multiple size="4">
+            ${classes.length
+              ? classes.map(c => `<option value="${esc(c.name)}">${esc(c.name)}</option>`).join('')
+              : '<option value="" disabled>No class sections recorded yet</option>'}
           </select>
         </div>
         <div class="form-group">
           <label>Initial Temporary Password</label>
-          <input id="hod-fac-pwd" value="CampusCode2026!" placeholder="••••••••">
+          <input id="hod-fac-pwd" placeholder="Leave blank to generate a strong one">
         </div>
       </div>
     `,
@@ -4770,6 +5114,8 @@ function openHodProvisionFacultyModal(stats) {
     const employeeId = $('#hod-fac-empid').value.trim();
     const password = $('#hod-fac-pwd').value.trim();
     const role = $('#hod-fac-role').value;
+    const assignedSections = [...$('#hod-fac-section').selectedOptions]
+      .map(o => o.value).filter(Boolean);
 
     if (!fullName || !email) return toast('Name and email are required.', 'error');
 
@@ -4781,7 +5127,10 @@ function openHodProvisionFacultyModal(stats) {
           email,
           role,
           employeeId: employeeId || 'EMP-FAC-' + Math.floor(100 + Math.random() * 900),
-          password: password || 'CampusCode2026!'
+          // Blank asks the server to generate one. It used to default to a constant that
+          // every account on the platform shared.
+          password: password || undefined,
+          assignedSections
         })
       });
 
@@ -4790,9 +5139,12 @@ function openHodProvisionFacultyModal(stats) {
         fullName,
         email,
         role: role === 'FACULTY' ? 'Faculty Instructor' : 'External Examiner',
-        department: 'Computer Science & Engineering',
-        password: password || 'CampusCode2026!',
-        loginUrl: 'http://127.0.0.1:3101'
+        // The created account's own department, as the server recorded it, and this
+        // deployment's own address -- not one department's name and a developer's port.
+        department: res?.user?.departmentName ?? null,
+        sections: assignedSections,
+        password: res?.temporaryPassword ?? password,
+        loginUrl: location.origin
       });
       renderHodFaculty();
     } catch (err) {
@@ -4819,7 +5171,13 @@ function showFacultyPasscardModal(cred) {
           </div>
           <div class="passcard-field">
             <label>Department</label>
-            <div><strong>${esc(cred.department)}</strong></div>
+            <div><strong>${cred.department ? esc(cred.department) : '<span style="color:var(--muted);font-weight:600">Not recorded</span>'}</strong></div>
+          </div>
+          <div class="passcard-field">
+            <label>Assigned Sections</label>
+            <div><strong>${cred.sections && cred.sections.length
+              ? esc(cred.sections.join(', '))
+              : '<span style="color:var(--muted);font-weight:600">None assigned yet</span>'}</strong></div>
           </div>
           <div class="passcard-field">
             <label>Sign-in Email</label>
@@ -4852,7 +5210,7 @@ async function renderHodClasses() {
     const classes = (rawClasses || []).map(c => ({
       ...c,
       studentCount: Number(c.studentCount || 0),
-      maxCapacity: Number(c.maxCapacity || 70),
+      maxCapacity: Number.isFinite(c.maxCapacity) ? Number(c.maxCapacity) : null,   // was 70
       active: Boolean(c.active)
     }));
 
@@ -4884,13 +5242,8 @@ async function renderHodClasses() {
           <div style="display:flex;align-items:center;gap:6px">
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
             <select id="hod-cls-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              <option value="ALL">All Sections</option>
-              <option value="Section A">Section A</option>
-              <option value="Section B">Section B</option>
-              <option value="Section C">Section C</option>
-              <option value="Section D">Section D</option>
-              <option value="Section E">Section E</option>
-              <option value="Section F">Section F</option>
+              <!-- Was Section A to E as literals. There is no Section E. -->
+              ${filterOptions(classes.map(c => c.name), { all: 'All Sections' })}
             </select>
           </div>
 
@@ -5138,10 +5491,8 @@ async function renderHodStudents() {
           <div style="display:flex;align-items:center;gap:6px">
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
             <select id="hod-stu-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              <option value="ALL">All Sections</option>
-              <option value="Section A">CS Section A</option>
-              <option value="Section B">CS Section B</option>
-              <option value="Section C">CS Section C</option>
+              <!-- Was a fixed list of section names, which were CampusCode's. -->
+              ${filterOptions(allStudents.map(s => s.className || s.section), { all: 'All Sections' })}
             </select>
           </div>
 
@@ -5238,7 +5589,7 @@ async function renderHodStudents() {
 
         // Section filter
         if (sec !== 'ALL') {
-          if (s.section !== sec && !s.className.includes(sec)) return false;
+          if (s.section !== sec && !(s.className || '').includes(sec)) return false;
         }
 
         // Practiced labs filter
@@ -5558,44 +5909,53 @@ async function renderFacultyDashboard() {
       <div class="cards" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;margin-bottom:22px">
         <article class="stat">
           <div class="stat-head">Assigned Classes<span class="stat-icon">🏫</span></div>
-          <div class="stat-number">${s.totalAssignedClasses || 2} <small style="font-size:12px;color:var(--muted)">(${s.totalSections || 4} sections)</small></div>
-          <div class="stat-foot"><span class="positive">B.Tech CSE & AIML</span></div>
+          <div class="stat-number">${figure(s.totalAssignedClasses)} <small style="font-size:12px;color:var(--muted)">(${plural(s.totalSections || 0, 'section')})</small></div>
+          <!-- Was the literal "B.Tech CSE & AIML", which is one university's programme
+               names shown to every lecturer on the platform. -->
+          <div class="stat-foot"><span class="positive">${s.totalAssignedClasses ? 'Assigned to you' : 'None assigned yet'}</span></div>
         </article>
         <article class="stat">
           <div class="stat-head">Assigned Subjects<span class="stat-icon">📚</span></div>
-          <div class="stat-number">${s.totalSubjects || 2}</div>
-          <div class="stat-foot"><span>CS101, CS201</span></div>
+          <div class="stat-number">${figure(s.totalSubjects)}</div>
+          <!-- Was the literal "CS101, CS201" -- two course codes belonging to one
+               university, printed under every lecturer's subject count. The codes now come
+               from the subjects actually assigned, and say so when there are none. -->
+          <div class="stat-foot"><span>${(s.subjectCodes && s.subjectCodes.length)
+            ? esc(s.subjectCodes.join(', '))
+            : 'No subjects assigned'}</span></div>
         </article>
         <article class="stat">
           <div class="stat-head">Total Students<span class="stat-icon">🎓</span></div>
           <!-- A fallback of 126 here: a department with no student count reported 126. -->
           <div class="stat-number">${Number.isFinite(s.totalStudents) ? s.totalStudents : '—'}</div>
-          <div class="stat-foot"><span class="positive">Active enrollments</span></div>
+          <div class="stat-foot"><span class="positive">${s.totalStudents ? 'In the classes you teach' : 'No students assigned yet'}</span></div>
         </article>
         <article class="stat">
           <div class="stat-head">Active Practice Sets<span class="stat-icon">💻</span></div>
-          <div class="stat-number">${s.activePracticeSessions || 3}</div>
-          <div class="stat-foot"><span class="pill green" style="font-size:10px">AI Mentor ON</span></div>
+          <div class="stat-number">${figure(s.activePracticeSessions)}</div>
+          <div class="stat-foot">${s.activePracticeSessions
+            ? '<span class="pill green" style="font-size:10px">AI Mentor ON</span>'
+            : '<span style="color:var(--muted)">None running</span>'}</div>
         </article>
         <article class="stat">
           <div class="stat-head">Upcoming Assignments<span class="stat-icon">📋</span></div>
-          <div class="stat-number">${s.upcomingAssignments || 2}</div>
-          <div class="stat-foot"><span>Due in 7 days</span></div>
+          <div class="stat-number">${figure(s.upcomingAssignments)}</div>
+          <div class="stat-foot"><span>${s.upcomingAssignments ? 'Published and open' : 'None scheduled'}</span></div>
         </article>
         <article class="stat">
           <div class="stat-head">Upcoming Examinations<span class="stat-icon">⏱</span></div>
-          <div class="stat-number">${s.upcomingExaminations || 1}</div>
-          <div class="stat-foot"><span style="color:#d97706">Mid-Term Proctored</span></div>
+          <div class="stat-number">${figure(s.upcomingExaminations)}</div>
+          <div class="stat-foot"><span style="color:${s.upcomingExaminations ? '#d97706' : 'var(--muted)'}">${s.upcomingExaminations ? 'Scheduled' : 'None scheduled'}</span></div>
         </article>
         <article class="stat">
           <div class="stat-head">Pending Submissions<span class="stat-icon">📥</span></div>
-          <div class="stat-number" style="color:var(--teal-primary)">${s.pendingSubmissions || 4}</div>
-          <div class="stat-foot"><span>Awaiting evaluation</span></div>
+          <div class="stat-number" style="color:var(--teal-primary)">${figure(s.pendingSubmissions)}</div>
+          <div class="stat-foot"><span>${s.pendingSubmissions ? 'Awaiting evaluation' : 'Nothing waiting'}</span></div>
         </article>
         <article class="stat">
           <div class="stat-head">Questions in Review<span class="stat-icon">🧩</span></div>
-          <div class="stat-number">${s.questionsAwaitingApproval || 2}</div>
-          <div class="stat-foot"><span>AI Drafted</span></div>
+          <div class="stat-number">${figure(s.questionsAwaitingApproval)}</div>
+          <div class="stat-foot"><span>${s.questionsAwaitingApproval ? 'Awaiting approval' : 'None waiting'}</span></div>
         </article>
       </div>
 
@@ -5611,6 +5971,11 @@ async function renderFacultyDashboard() {
               <span class="pill green">Semester 2 Active</span>
             </div>
             <div style="display:flex;flex-direction:column;gap:10px">
+              ${schedule.length ? '' : `
+                <div class="empty" style="margin:0">
+                  ${esc(data.todaysScheduleNote || 'Nothing is scheduled for today.')}
+                </div>
+              `}
               ${schedule.map(sc => `
                 <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 14px;background:var(--paper-soft);border:1px solid var(--line);border-radius:10px">
                   <div style="display:flex;gap:14px;align-items:center">
@@ -5620,7 +5985,7 @@ async function renderFacultyDashboard() {
                     </div>
                     <div>
                       <strong style="font-size:14px;display:block;color:var(--ink)">${esc(sc.subject)} (${esc(sc.code)})</strong>
-                      <small style="color:var(--muted)">${esc(sc.className)} · <strong>${esc(sc.section)}</strong> · ${sc.studentsCount} Students</small>
+                      <small style="color:var(--muted)">${nameText(sc.className, "No class")} · <strong>${esc(sc.section)}</strong> · ${sc.studentsCount} Students</small>
                       <div style="font-size:11px;margin-top:2px;color:var(--teal-accent)">${esc(sc.sessionType)}</div>
                     </div>
                   </div>
@@ -5639,6 +6004,12 @@ async function renderFacultyDashboard() {
               <button class="text-link" id="goto-all-asms">View All Activities →</button>
             </div>
             <div style="display:flex;flex-direction:column;gap:10px">
+              ${activities.length ? '' : `
+                <div class="empty" style="margin:0">
+                  No assignment, practice set or examination of yours is open with a closing
+                  date in the future.
+                </div>
+              `}
               ${activities.map(act => `
                 <div style="padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--white)">
                   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
@@ -5646,11 +6017,19 @@ async function renderFacultyDashboard() {
                       <span class="pill ${act.type === 'EXAMINATION' ? 'orange' : (act.type === 'ASSIGNMENT' ? 'blue' : 'green')}">${esc(act.type)}</span>
                       <strong style="color:var(--ink);font-size:13.5px">${esc(act.title)}</strong>
                     </div>
-                    <small style="font-weight:600;color:${act.status === 'Due Soon' ? '#b91c1c' : 'var(--muted)'}">${esc(act.deadline)}</small>
+                    <small style="font-weight:600;color:${act.status === 'Due Soon' ? '#b91c1c' : 'var(--muted)'}">${esc(dateText(act.deadline, { withTime: true }))}</small>
                   </div>
                   <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--muted)">
-                    <span>Submissions: <strong>${act.submissionsCount}</strong> / ${act.totalStudents} enrolled</span>
-                    <div class="progress" style="width:140px;height:6px"><i style="width:${Math.round((act.submissionsCount / act.totalStudents) * 100)}%"></i></div>
+                    <span>${Number.isFinite(act.totalStudents)
+                      ? `Submissions: <strong>${act.submissionsCount}</strong> of ${plural(act.totalStudents, 'student')}${act.className ? ` in ${esc(act.className)}` : ''}`
+                      : `<strong>${plural(act.submissionsCount, 'submission')}</strong> \u00b7 no class is set on this assessment, so there is no cohort to measure against`}</span>
+                    ${(() => {
+                      const pct = ratioPct(act.submissionsCount, act.totalStudents);
+                      // No bar at all where there is no denominator. A bar needs a whole to be
+                      // a part of, and dividing by null gave Infinity% -- a full bar on an
+                      // assessment nobody had been set.
+                      return pct === null ? '' : `<div class="progress" style="width:140px;height:6px"><i style="width:${pct}%"></i></div>`;
+                    })()}
                   </div>
                 </div>
               `).join('')}
@@ -5666,19 +6045,26 @@ async function renderFacultyDashboard() {
             <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin-bottom:16px">
               <div style="background:var(--paper-soft);padding:12px;border-radius:10px;text-align:center;border:1px solid var(--line)">
                 <small style="color:var(--muted);display:block">Average Score</small>
-                <strong style="font-size:22px;color:var(--teal-primary)">${perf.averageScore || 78.4}%</strong>
+                <!-- These four fell back to 78.4, 84.6, 91.2 and 93.8, so a cohort with
+                     no graded work showed a 78.4% average and a 91.2% pass rate. Nothing
+                     counts a completion rate, a submission rate against an expected total,
+                     or practice participation, so the server returns null for those three
+                     and they show as absent rather than as a figure.
+                     NB: no backticks in a comment inside a template literal -- they close
+                     the literal, and the rest of the page silently stops rendering. -->
+                <strong style="font-size:22px;color:var(--teal-primary)">${figure(perf.averageScore, { suffix: '%' })}</strong>
               </div>
               <div style="background:var(--paper-soft);padding:12px;border-radius:10px;text-align:center;border:1px solid var(--line)">
                 <small style="color:var(--muted);display:block">Completion Rate</small>
-                <strong style="font-size:22px;color:var(--ink)">${perf.completionPct || 84.6}%</strong>
+                <strong style="font-size:22px;color:var(--ink)">${figure(perf.completionPct, { suffix: '%' })}</strong>
               </div>
               <div style="background:var(--paper-soft);padding:12px;border-radius:10px;text-align:center;border:1px solid var(--line)">
                 <small style="color:var(--muted);display:block">Pass Rate</small>
-                <strong style="font-size:22px;color:#10b981">${perf.passRate || 91.2}%</strong>
+                <strong style="font-size:22px;color:#10b981">${figure(perf.passRate, { suffix: '%' })}</strong>
               </div>
               <div style="background:var(--paper-soft);padding:12px;border-radius:10px;text-align:center;border:1px solid var(--line)">
                 <small style="color:var(--muted);display:block">Submission Rate</small>
-                <strong style="font-size:22px;color:var(--ink)">${perf.submissionRate || 93.8}%</strong>
+                <strong style="font-size:22px;color:var(--ink)">${figure(perf.submissionRate, { suffix: '%' })}</strong>
               </div>
             </div>
             <table class="table">
@@ -5687,18 +6073,29 @@ async function renderFacultyDashboard() {
                   <th>Section</th>
                   <th>Students</th>
                   <th>Average Score</th>
-                  <th>Submission Rate</th>
+                  <!-- Was "Submission Rate". Nothing counts an expected total to divide
+                       by, so the column shows how many submissions were graded instead. -->
+                  <th>Graded</th>
                   <th>Pass Rate</th>
                 </tr>
               </thead>
               <tbody>
+                ${(perf.sectionComparison || []).length ? '' : `
+                  <tr><td colspan="6" style="color:var(--muted);padding:14px">
+                    No class sections are assigned to you, so there is nothing to compare.
+                  </td></tr>
+                `}
                 ${(perf.sectionComparison || []).map(sec => `
                   <tr>
                     <td><strong>${esc(sec.section)}</strong></td>
                     <td>${sec.students}</td>
-                    <td><strong>${sec.avgScore}%</strong></td>
-                    <td>${sec.submissionRate}%</td>
-                    <td><span class="pill green">${sec.passRate}%</span></td>
+                    <!-- These three printed the value straight into the cell, so a
+                         section with nothing graded read "null%", "undefined%", "null%". -->
+                    <td><strong>${figure(sec.avgScore, { suffix: '%' })}</strong></td>
+                    <td>${figure(sec.gradedSubmissions)}</td>
+                    <td>${Number.isFinite(sec.passRate)
+                      ? `<span class="pill ${sec.passRate >= PASS_MARK ? 'green' : 'orange'}">${sec.passRate}%</span>`
+                      : figure(null)}</td>
                   </tr>
                 `).join('')}
               </tbody>
@@ -5740,6 +6137,11 @@ async function renderFacultyDashboard() {
               <button class="text-link" id="goto-all-subs">Review All →</button>
             </div>
             <div style="display:flex;flex-direction:column;gap:10px">
+              ${recent.length ? '' : `
+                <div class="empty" style="margin:0">
+                  No work has been submitted to your assessments yet.
+                </div>
+              `}
               ${recent.map(r => `
                 <div style="display:flex;gap:10px;padding:10px;background:var(--paper-soft);border-radius:8px;border:1px solid var(--line);align-items:center">
                   <div style="width:34px;height:34px;border-radius:50%;background:${r.status === 'WARNING' ? '#fef3c7' : '#e4f3f0'};color:${r.status === 'WARNING' ? '#b45309' : 'var(--teal-primary)'};display:grid;place-items:center;font-weight:700">
@@ -5819,38 +6221,54 @@ async function renderFacultyClasses() {
           <article class="panel">
             <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
               <div>
-                <span class="pill blue" style="margin-bottom:4px">${esc(c.degree)} · ${esc(c.year)} · ${esc(c.semester)}</span>
-                <div class="panel-title" style="font-size:18px">${esc(c.name)}</div>
-                <small style="color:var(--muted)">Assigned Subjects: ${c.assignedSubjects.join(', ')}</small>
+                <span class="pill blue" style="margin-bottom:4px">${[c.academicYear, c.semester].filter(Boolean).map(esc).join(' · ') || 'No academic year recorded'}</span>
+                <div class="panel-title" style="font-size:18px">${nameText(c.name, 'Unnamed class')}</div>
+                <small style="color:var(--muted)">Subjects taught to this class: ${(c.subjects || []).length
+                  ? c.subjects.map(s => esc([s.code, s.title].filter(Boolean).join(' '))).join(', ')
+                  : 'none recorded'}</small>
               </div>
               <div style="text-align:right">
-                <strong style="font-size:20px;color:var(--teal-primary)">${allStudents.length}</strong>
-                <small style="display:block;color:var(--muted)">Total Students Enrolled</small>
+                <!-- Was allStudents.length -- the whole of this lecturer's cohort, printed
+                     the same on every card, so each class claimed all of her students. -->
+                <strong style="font-size:20px;color:var(--teal-primary)">${figure(c.studentCount)}</strong>
+                <small style="display:block;color:var(--muted)">${plural(c.studentCount, 'student')} in this class</small>
+                ${Number.isFinite(c.maxCapacity)
+                  ? `<small style="display:block;color:var(--muted)">Capacity ${c.maxCapacity}</small>`
+                  : ''}
               </div>
             </div>
 
-            <!-- Section Selector & Metrics Comparison -->
+            <!-- A class is the section level in this system: there is no class-to-section
+                 hierarchy, so the three sub-cards that used to sit here (Lab 402/405/408,
+                 averages 82.5/74.2/79.1, pass rates 93.5%/88.8%/90.2%) described a
+                 structure that does not exist. These are this class's own figures,
+                 counted from the submissions marked against its assessments. -->
             <div style="margin:16px 0;background:var(--paper-soft);padding:16px;border-radius:12px;border:1px solid var(--line)">
               <div style="font-size:12px;font-weight:700;color:var(--ink-secondary);margin-bottom:10px;text-transform:uppercase">
-                Section Overview &amp; Average Score:
+                How this class is doing
               </div>
-              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px">
-                ${c.sections.map(sec => `
-                  <div style="background:var(--white);padding:14px;border-radius:10px;border:2px solid var(--line)" class="section-card">
-                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-                      <strong style="font-size:15px;color:var(--ink)">${esc(sec.name)}</strong>
-                      <span class="pill green">${allStudents.filter(st => st.section === sec.name || st.className.includes(sec.name)).length || sec.studentCount} Students</span>
-                    </div>
-                    <div style="font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px">
-                      <div>Lab Venue: <strong>${esc(sec.room)}</strong></div>
-                      <div>Average Score: <strong style="color:var(--teal-primary)">${sec.avgScore}%</strong></div>
-                      <div>Pass Rate: <strong>${sec.passRate}</strong> · Submissions: <strong>${sec.submissionRate}</strong></div>
-                    </div>
-                  </div>
-                `).join('')}
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:14px">
+                <div style="background:var(--white);padding:14px;border-radius:10px;border:1px solid var(--line)">
+                  <small style="color:var(--muted)">Average score</small>
+                  <strong style="display:block;font-size:18px;color:var(--teal-primary)">${figure(c.averagePct, { suffix: '%' })}</strong>
+                </div>
+                <div style="background:var(--white);padding:14px;border-radius:10px;border:1px solid var(--line)">
+                  <small style="color:var(--muted)">Pass rate</small>
+                  <strong style="display:block;font-size:18px;color:var(--ink)">${figure(c.passPct, { suffix: '%' })}</strong>
+                </div>
+                <div style="background:var(--white);padding:14px;border-radius:10px;border:1px solid var(--line)">
+                  <small style="color:var(--muted)">Marked submissions</small>
+                  <strong style="display:block;font-size:18px;color:var(--ink)">${figure(c.gradedSubmissions)}</strong>
+                </div>
               </div>
+              ${c.figuresNote
+                ? `<small style="display:block;margin-top:10px;color:var(--muted)">${esc(c.figuresNote)}</small>`
+                : ''}
+              <small style="display:block;margin-top:6px;color:var(--muted)">
+                Campus Code does not record a lab venue, a degree, a year of study or a class
+                representative, so none of those are shown.
+              </small>
             </div>
-
             <!-- MULTI-CRITERIA FILTER TOOLBAR FOR THIS COHORT -->
             <div style="background:#ffffff;border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-top:20px;margin-bottom:16px">
               <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
@@ -5859,22 +6277,12 @@ async function renderFacultyClasses() {
                   <input id="cohort-search-${esc(c.id)}" placeholder="Search roster by student name, roll number, or email…" style="width:100%;padding:8px 12px 8px 32px;border:1px solid var(--line);border-radius:7px;font-size:12px;outline:none">
                 </div>
                 <div style="display:flex;align-items:center;gap:8px">
-                  <span class="pill green" id="cohort-counter-${esc(c.id)}" style="font-weight:700">Showing ${allStudents.length} of ${allStudents.length} Students</span>
+                  <span class="pill green" id="cohort-counter-${esc(c.id)}" style="font-weight:700">Showing ${allStudents.filter(st => st.classId === c.id).length} of ${allStudents.filter(st => st.classId === c.id).length} Students</span>
                   <button class="btn btn-sm btn-light" id="cohort-reset-${esc(c.id)}" style="padding:6px 10px;font-size:11.5px">↺ Reset</button>
                 </div>
               </div>
 
               <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-                <div style="display:flex;align-items:center;gap:6px">
-                  <label style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
-                  <select id="cohort-sec-${esc(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
-                    <option value="ALL">All Sections</option>
-                    <option value="Section A">CS Section A</option>
-                    <option value="Section B">CS Section B</option>
-                    <option value="Section C">CS Section C</option>
-                  </select>
-                </div>
-
                 <div style="display:flex;align-items:center;gap:6px">
                   <label style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Practiced Labs:</label>
                   <select id="cohort-labs-${esc(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
@@ -5945,15 +6353,19 @@ async function renderFacultyClasses() {
     // Bind cohort filters for each class
     classes.forEach(c => {
       const cid = c.id;
+      // The students in THIS class. Every filter and counter below worked from
+      // `allStudents`, the lecturer's whole cohort, so each class card listed all of
+      // her students and its counter contradicted the count in its own header.
+      const cohort = allStudents.filter(s => s.classId === cid);
+
       function filterCohortTable() {
         const q = ($(`#cohort-search-${cid}`)?.value || '').toLowerCase().trim();
-        const sec = $(`#cohort-sec-${cid}`)?.value || 'ALL';
         const labs = $(`#cohort-labs-${cid}`)?.value || 'ALL';
         const streak = $(`#cohort-streak-${cid}`)?.value || 'ALL';
         const support = $(`#cohort-support-${cid}`)?.value || 'ALL';
         const sortBy = $(`#cohort-sort-${cid}`)?.value || 'SCORE_DESC';
 
-        let filtered = allStudents.filter(s => {
+        let filtered = cohort.filter(s => {
           if (q) {
             const mName = s.fullName.toLowerCase().includes(q);
             const mRoll = (s.rollNumber || '').toLowerCase().includes(q);
@@ -5961,9 +6373,6 @@ async function renderFacultyClasses() {
             if (!mName && !mRoll && !mEmail) return false;
           }
 
-          if (sec !== 'ALL') {
-            if (s.section !== sec && !s.className.includes(sec)) return false;
-          }
 
           if (labs === 'HIGH' && s.labsCompleted < 12) return false;
           if (labs === 'MED' && (s.labsCompleted < 6 || s.labsCompleted >= 12)) return false;
@@ -5991,7 +6400,7 @@ async function renderFacultyClasses() {
         });
 
         const counter = $(`#cohort-counter-${cid}`);
-        if (counter) counter.textContent = `Showing ${filtered.length} of ${allStudents.length} Students`;
+        if (counter) counter.textContent = `Showing ${filtered.length} of ${cohort.length} Students`;
 
         const tbody = $(`#student-tbody-${cid}`);
         if (!tbody) return;
@@ -6081,6 +6490,10 @@ async function renderFacultySubjects() {
   try {
     const { subjects } = await request('/api/faculty/subjects');
 
+    // subjects.map over an empty list left a blank grid with no explanation, which reads as
+    // a broken page rather than as "no subjects are assigned to you".
+    const subjectsEmpty = !subjects || !subjects.length;
+
     $('#page').innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -6089,6 +6502,13 @@ async function renderFacultySubjects() {
           <p class="sub">Assigned university subjects, curriculum alignment, syllabus completion, and workspaces.</p>
         </div>
       </div>
+
+      ${subjectsEmpty ? `
+        <div class="empty">
+          No subjects are assigned to you yet. A subject appears here once a course in your
+          department names you as its faculty member.
+        </div>
+      ` : ''}
 
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:20px">
         ${subjects.map(s => `
@@ -6099,13 +6519,19 @@ async function renderFacultySubjects() {
                   <span class="pill blue" style="font-weight:700">${esc(s.code)}</span>
                   <span class="pill green" style="margin-left:6px">${esc(s.language)}</span>
                   <h2 style="font-size:18px;margin:8px 0 4px;color:var(--ink)">${esc(s.name)}</h2>
-                  <small style="color:var(--muted)">${esc(s.department)} · ${s.credits} Credits · ${esc(s.semester)}</small>
+                  <small style="color:var(--muted)">${[
+                    s.department && esc(s.department),
+                    Number.isFinite(s.credits) ? `${s.credits} Credits` : null,
+                    s.semester && esc(s.semester)
+                  ].filter(Boolean).join(' · ') || 'Course details not recorded'}</small>
                 </div>
                 <div style="text-align:right">
-                  <span class="pill green" title="Syllabus Status">Syllabus: ${esc(s.syllabusStatus)}</span>
+                  ${s.syllabusStatus
+                    ? `<span class="pill green" title="Syllabus Status">Syllabus: ${esc(s.syllabusStatus)}</span>`
+                    : ''}
                 </div>
               </div>
-              <p style="font-size:12.5px;color:var(--ink-secondary);line-height:1.6;margin-bottom:16px">${esc(s.description)}</p>
+              <p style="font-size:12.5px;color:var(--ink-secondary);line-height:1.6;margin-bottom:16px">${esc(s.description || 'No description recorded for this course.')}</p>
 
               <div style="background:var(--paper-soft);padding:14px;border-radius:10px;border:1px solid var(--line);margin-bottom:16px">
                 <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;text-align:center">
@@ -6118,7 +6544,7 @@ async function renderFacultySubjects() {
                     <small style="display:block;color:var(--muted);font-size:11px">Active Sessions</small>
                   </div>
                   <div>
-                    <strong style="font-size:16px;color:var(--ink)">${s.unitsCount}</strong>
+                    <strong style="font-size:16px;color:var(--ink)">${figure(s.unitsCount)}</strong>
                     <small style="display:block;color:var(--muted);font-size:11px">Syllabus Units</small>
                   </div>
                 </div>
@@ -6150,7 +6576,8 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = 'Overview') {
   try {
     const data = await request(`/api/faculty/subjects/${subjectId}/workspace`);
     const sub = data.subject || {};
-    const units = data.units || [];
+    const syllabus = data.syllabus || {};
+    const stats = data.stats || {};
     const questions = data.questions || [];
     const asms = data.assessments || [];
     const tabs = ['Overview', 'Syllabus', 'Lab Manuals', 'Units & Topics', 'Question Bank', 'Practice Sessions', 'Assignments', 'Examinations', 'Student Performance', 'Resources'];
@@ -6167,15 +6594,18 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = 'Overview') {
               <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:16px 0">
                 <div style="background:#f4f8f7;padding:12px;border-radius:8px;border:1px solid var(--line)">
                   <small style="color:var(--muted)">Syllabus Coverage</small>
-                  <strong style="display:block;font-size:18px;color:var(--teal-primary)">${data.stats.syllabusCoveragePct}%</strong>
+                  <strong style="display:block;font-size:18px;color:var(--teal-primary)">${figure(stats.syllabusCoveragePct, { suffix: '%' })}</strong>
                 </div>
                 <div style="background:#f4f8f7;padding:12px;border-radius:8px;border:1px solid var(--line)">
                   <small style="color:var(--muted)">Enrolled Cohort</small>
-                  <strong style="display:block;font-size:18px;color:var(--ink)">${data.stats.enrolledStudents}</strong>
+                  <strong style="display:block;font-size:18px;color:var(--ink)" title="${esc(stats.cohortText || '')}">${figure(stats.enrolledStudents)}</strong>
                 </div>
                 <div style="background:#f4f8f7;padding:12px;border-radius:8px;border:1px solid var(--line)">
                   <small style="color:var(--muted)">Average Score</small>
-                  <strong style="display:block;font-size:18px;color:#10b981">${data.stats.averageClassScore}%</strong>
+                  <strong style="display:block;font-size:18px;color:#10b981">${figure(stats.averageClassScore, { suffix: '%' })}</strong>
+                  ${Number.isFinite(stats.gradedSubmissions)
+                    ? `<small style="color:var(--muted)">${plural(stats.gradedSubmissions, 'graded submission')}</small>`
+                    : ''}
                 </div>
               </div>
             </div>
@@ -6191,36 +6621,82 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = 'Overview') {
         `;
       }
       if (activeTab === 'Syllabus' || activeTab === 'Units & Topics') {
+        // The heading here read "Approved Board of Studies Syllabus (5 Units)" and the pill
+        // beside it "Coverage: 71% Complete" -- both literals in the page, so both said the
+        // same thing for every subject at every university, whatever the records held. The
+        // table below them listed five invented units with completion counts.
+        //
+        // What this system records is the documents uploaded against the subject and the
+        // topics extracted from them, which is what this shows.
+        const topics = syllabus.topics || [];
+        const sources = syllabus.sources || [];
+
         return `
           <div>
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
-              <h4 style="margin:0;color:var(--teal-dark)">Approved Board of Studies Syllabus (5 Units)</h4>
-              <span class="pill green">Coverage: 71% Complete</span>
+              <h4 style="margin:0;color:var(--teal-dark)">Syllabus Topics${topics.length ? ` (${plural(topics.length, 'topic')})` : ''}</h4>
+              ${Number.isFinite(syllabus.coveragePct)
+                ? `<span class="pill ${syllabus.coveragePct >= 50 ? 'green' : 'orange'}" title="Topics with at least one question written for them">Question coverage: ${syllabus.coveragePct}%</span>`
+                : ''}
             </div>
-            <table class="table">
-              <thead>
-                <tr>
-                  <th>Unit</th>
-                  <th>Unit Title</th>
-                  <th>Topics</th>
-                  <th>Completed</th>
-                  <th>Questions Mapped</th>
-                  <th>Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${units.map(u => `
-                  <tr>
-                    <td><strong>Unit ${u.unit}</strong></td>
-                    <td><strong>${esc(u.title)}</strong></td>
-                    <td>${u.topicsCount} Topics</td>
-                    <td>${u.completedTopics} / ${u.topicsCount}</td>
-                    <td><span class="pill blue">${u.mappedQuestions} Questions</span></td>
-                    <td><span class="pill ${u.status === 'COMPLETED' ? 'green' : (u.status === 'IN_PROGRESS' ? 'blue' : 'orange')}">${u.status}</span></td>
-                  </tr>
+
+            ${sources.length ? `
+              <div style="background:var(--paper-soft);padding:10px 12px;border-radius:8px;border:1px solid var(--line);margin-bottom:12px">
+                <small style="color:var(--muted);display:block;margin-bottom:4px">Taken from</small>
+                ${sources.map(d => `
+                  <div style="font-size:12.5px">
+                    <strong>${esc(d.title || 'Untitled document')}</strong>
+                    ${Number.isFinite(d.version) ? `<span class="pill blue">v${d.version}</span>` : ''}
+                    ${d.status ? `<span class="pill ${d.status === 'APPROVED' ? 'green' : 'orange'}">${esc(d.status)}</span>` : ''}
+                    ${d.uploadedBy ? `<small style="color:var(--muted)"> \u00b7 uploaded by ${esc(d.uploadedBy)}${d.uploadedAt ? ` on ${esc(dateText(d.uploadedAt))}` : ''}</small>` : ''}
+                  </div>
                 `).join('')}
-              </tbody>
-            </table>
+              </div>
+            ` : ''}
+
+            ${syllabus.coverageNote
+              ? `<div class="empty" style="margin:0 0 12px">${esc(syllabus.coverageNote)}</div>`
+              : ''}
+
+            ${topics.length ? `
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>Topic</th>
+                    <th>Questions written</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${topics.map(t => `
+                    <tr>
+                      <td><strong>${esc(t.name)}</strong></td>
+                      <td>${t.questionsMapped
+                        ? `<span class="pill blue">${plural(t.questionsMapped, 'question')}</span>`
+                        : '<span style="color:var(--muted)">None yet</span>'}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            ` : ''}
+
+            ${(syllabus.unmatchedQuestionTopics || []).length ? `
+              <div style="margin-top:14px">
+                <small style="color:var(--muted)">
+                  The question bank also uses ${plural(syllabus.unmatchedQuestionTopics.length, 'topic name')}
+                  that no syllabus document mentions:
+                  ${syllabus.unmatchedQuestionTopics.map(t => `<span class="pill">${esc(t)}</span>`).join(' ')}
+                </small>
+              </div>
+            ` : ''}
+
+            ${(syllabus.notRecorded || []).length ? `
+              <div style="margin-top:14px">
+                <small style="color:var(--muted)">
+                  Campus Code does not record a unit structure, contact hours, learning
+                  objectives or which topics have been taught, so none of those are shown.
+                </small>
+              </div>
+            ` : ''}
           </div>
         `;
       }
@@ -6238,7 +6714,7 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = 'Overview') {
                   <tr>
                     <td><strong>${esc(q.title)}</strong></td>
                     <td><span class="pill ${q.difficulty === 'EASY' ? 'green' : 'orange'}">${esc(q.difficulty)}</span></td>
-                    <td>${q.marks || 10} pts</td>
+                    <td>${Number.isFinite(q.marks) ? `${q.marks} pts` : figure(null)}</td>
                     <td><button class="btn btn-sm btn-light" onclick="showQuestionPreviewModal(${JSON.stringify(q).replace(/"/g, '&quot;')})">Preview</button></td>
                   </tr>
                 `).join('')}
@@ -6367,7 +6843,8 @@ async function renderFacultyAcademicResources() {
   }
 }
 
-function openUploadResourceModal() {
+async function openUploadResourceModal() {
+  const subjects = await mySubjects();
   showModal(
     'Upload Academic Curriculum Document',
     `
@@ -6390,8 +6867,7 @@ function openUploadResourceModal() {
           <div class="form-group">
             <label>Assigned Subject</label>
             <select id="up-subject">
-              <option value="crs-1">Programming Fundamentals (CS101)</option>
-              <option value="crs-2">Data Structures & Algorithms (CS201)</option>
+              ${subjectOptions(subjects)}
             </select>
           </div>
         </div>
@@ -6456,7 +6932,9 @@ function openInspectResourceModal(doc) {
         <div style="background:var(--paper-soft);padding:14px;border-radius:10px;border:1px solid var(--line)">
           <strong style="display:block;margin-bottom:8px">Extracted Curriculum Architecture:</strong>
           <ul style="margin:0;padding-left:18px;line-height:1.6">
-            <li><strong>Units Identified:</strong> ${doc.unitsIdentified || 5} Units</li>
+            <li><strong>Units Identified:</strong> ${Number.isFinite(doc.unitsIdentified)
+            ? plural(doc.unitsIdentified, 'Unit')
+            : 'not extracted'}</li>
             <!-- A document whose extraction recorded no topics claimed 24 of them. -->
             <li><strong>Topics &amp; Concepts:</strong> ${Number.isFinite(doc.topicsIdentified)
               ? `${doc.topicsIdentified} granular concepts`
@@ -6481,7 +6959,7 @@ async function renderFacultyAIQuestionBank() {
     const { questions: rawQuestions } = await request('/api/questions');
     const questions = (rawQuestions || []).map(q => ({
       ...q,
-      marks: Number(q.marks || 10),
+      marks: Number.isFinite(q.marks) ? Number(q.marks) : null,   // was an assumed 10
       difficulty: String(q.difficulty || 'EASY').toUpperCase(),
       status: String(q.status || 'APPROVED').toUpperCase()
     }));
@@ -6701,7 +7179,50 @@ async function renderFacultyAIQuestionBank() {
   }
 }
 
-function openAiQuestionGenModal() {
+// The modal promises questions drawn "strictly from approved university syllabus topics
+// and lab manual experiments". It then offered two documents and six units that were
+// typed into the page: "CS101 Official University Syllabus 2025-26.pdf (v1.2 Approved)",
+// "Unit 1: Variables, Type Inference & Expressions" and so on. No document by that name
+// exists -- no document exists at all on a fresh campus -- and there are no units in this
+// system. The promise and the dropdowns contradicted each other.
+//
+// Both lists now come from the subject that is actually selected, and reload when it
+// changes, because the curriculum of CS101 is not the curriculum of CS305.
+async function curriculumFor(subjectId) {
+  if (!subjectId) return { documents: [], topics: [] };
+  try {
+    const [workspace, resources] = await Promise.all([
+      request(`/api/faculty/subjects/${encodeURIComponent(subjectId)}/workspace`),
+      request('/api/faculty/resources').catch(() => ({ documents: [] }))
+    ]);
+    const syllabusTopics = (workspace?.syllabus?.topics || []).map(t => t.name);
+    const questionTopics = (workspace?.questions || []).map(q => q.topic);
+    return {
+      documents: (resources?.documents || []).filter(d =>
+        (d.courseId ?? d.course_id) === subjectId),
+      topics: [...new Set([...syllabusTopics, ...questionTopics]
+        .map(t => String(t ?? '').trim()).filter(Boolean))].sort((x, y) => x.localeCompare(y))
+    };
+  } catch {
+    return { documents: [], topics: [] };
+  }
+}
+
+function curriculumOptions({ documents, topics }) {
+  return {
+    docs: documents.length
+      ? documents.map(d => `<option value="${esc(d.id)}">${esc(d.title)}${d.version
+          ? ` (v${esc(d.version)})` : ''}${d.status ? ` — ${esc(d.status)}` : ''}</option>`).join('')
+      : '<option value="">No syllabus or manual uploaded for this subject</option>',
+    topics: topics.length
+      ? topics.map(t => `<option value="${esc(t)}">${esc(t)}</option>`).join('')
+      : '<option value="">No topics recorded for this subject</option>'
+  };
+}
+
+async function openAiQuestionGenModal() {
+  const subjects = await mySubjects();
+  const curriculum = curriculumOptions(await curriculumFor(subjects[0]?.id));
   showModal(
     '✨ AI Question Generator (Approved Curriculum Grounded)',
     `
@@ -6713,15 +7234,13 @@ function openAiQuestionGenModal() {
           <div class="form-group">
             <label>Select Subject</label>
             <select id="gen-sub">
-              <option value="crs-1">Programming Fundamentals (CS101)</option>
-              <option value="crs-2">Data Structures & Algorithms (CS201)</option>
+              ${subjectOptions(subjects)}
             </select>
           </div>
           <div class="form-group">
             <label>Approved Curriculum Source</label>
             <select id="gen-doc">
-              <option>CS101 Official University Syllabus 2025-26.pdf (v1.2 Approved)</option>
-              <option>CS101 Programming Lab Practical Manual.pdf (v1.0 Approved)</option>
+              ${curriculum.docs}
             </select>
           </div>
         </div>
@@ -6729,12 +7248,7 @@ function openAiQuestionGenModal() {
           <div class="form-group">
             <label>Unit & Topic</label>
             <select id="gen-topic">
-              <option value="Unit 1: Variables, Type Inference & Expressions">Unit 1: Variables, Type Inference & Expressions</option>
-              <option value="Unit 2: Function Definitions, Parameters & Scope">Unit 2: Function Definitions, Parameters & Scope</option>
-              <option value="Unit 2: Recursive Decomposition & Base Cases">Unit 2: Recursive Decomposition & Base Cases</option>
-              <option value="Unit 3: Hash Map Key-Value Pairs & Frequency Counting">Unit 3: Hash Map Key-Value Pairs & Frequency Counting</option>
-              <option value="Unit 3: Two-Pointer Technique & Sliding Windows">Unit 3: Two-Pointer Technique & Sliding Windows</option>
-              <option value="Unit 4: Classes, Attributes & Custom Exceptions">Unit 4: Classes, Attributes & Custom Exceptions</option>
+              ${curriculum.topics}
             </select>
           </div>
           <div class="form-group">
@@ -6773,6 +7287,12 @@ function openAiQuestionGenModal() {
     `
   );
 
+  $('#gen-sub')?.addEventListener('change', async (e) => {
+    const next = curriculumOptions(await curriculumFor(e.target.value));
+    if ($('#gen-doc')) $('#gen-doc').innerHTML = next.docs;
+    if ($('#gen-topic')) $('#gen-topic').innerHTML = next.topics;
+  });
+
   $('#run-ai-gen-btn').onclick = async () => {
     const subjectId = $('#gen-sub').value;
     const sourceDocTitle = $('#gen-doc').value;
@@ -6805,11 +7325,11 @@ async function renderFacultyPracticeSessions() {
     const { assessments } = await request('/api/faculty/assessments');
     const practiceSets = (assessments || []).filter(a => a.kind === 'PRACTICE').map(p => ({
       ...p,
-      submissionsCount: Number(p.submissionsCount || 42),
-      targetStudentsCount: Number(p.targetStudentsCount || 64),
+      submissionsCount: Number.isFinite(p.submissionsCount) ? Number(p.submissionsCount) : null,   // was 42
+      targetStudentsCount: Number.isFinite(p.targetStudentsCount) ? Number(p.targetStudentsCount) : null,   // was 64
       published: Boolean(p.published),
-      durationMinutes: Number(p.durationMinutes || 60),
-      targetSectionsStr: (p.targetSections || ['CS Section A']).join(', ')
+      durationMinutes: Number.isFinite(p.durationMinutes) ? Number(p.durationMinutes) : null,   // was 60
+      targetSectionsStr: (p.targetSections || []).join(', ')   // was ['CS Section A'], one university's section
     }));
 
     $('#page').innerHTML = `
@@ -6840,11 +7360,8 @@ async function renderFacultyPracticeSessions() {
           <div style="display:flex;align-items:center;gap:6px">
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Cohort / Section:</label>
             <select id="practice-cohort-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              <option value="ALL">All Cohorts</option>
-              <option value="Section A">Section A</option>
-              <option value="Section B">Section B</option>
-              <option value="Section C">Section C</option>
-              <option value="Section D">Section D</option>
+              <!-- Was a fixed list of section names, which were CampusCode's. -->
+              ${filterOptions(practiceSets.map(p => p.targetSectionsStr), { all: 'All Cohorts' })}
             </select>
           </div>
 
@@ -6996,7 +7513,8 @@ async function renderFacultyPracticeSessions() {
   }
 }
 
-function openCreatePracticeWizard() {
+async function openCreatePracticeWizard() {
+  const subjects = await mySubjects();
   let step = 1;
   const formData = {
     title: '',
@@ -7030,8 +7548,7 @@ function openCreatePracticeWizard() {
             <div class="form-group">
               <label>Subject</label>
               <select id="wiz-sub">
-                <option value="crs-1">Programming Fundamentals (CS101)</option>
-                <option value="crs-2">Data Structures & Algorithms (CS201)</option>
+                ${subjectOptions(subjects)}
               </select>
             </div>
             <div class="form-group">
@@ -7208,10 +7725,10 @@ async function renderFacultyAssignments() {
     const { assessments } = await request('/api/faculty/assessments');
     const assignments = (assessments || []).filter(a => a.kind === 'ASSIGNMENT').map(a => ({
       ...a,
-      submissionsCount: Number(a.submissionsCount || 28),
-      targetStudentsCount: Number(a.targetStudentsCount || 126),
+      submissionsCount: Number.isFinite(a.submissionsCount) ? Number(a.submissionsCount) : null,   // was 28
+      targetStudentsCount: Number.isFinite(a.targetStudentsCount) ? Number(a.targetStudentsCount) : null,   // was 126
       pendingReviewCount: Number(a.pendingReviewCount ?? 4),
-      averageScore: Number(a.averageScore || 84),
+      averageScore: Number.isFinite(a.averageScore) ? Number(a.averageScore) : null,   // was 84
       targetCohortStr: (a.targetSections || [a.className || 'CS Section A']).join(', ')
     }));
 
@@ -7243,11 +7760,8 @@ async function renderFacultyAssignments() {
           <div style="display:flex;align-items:center;gap:6px">
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Cohort / Section:</label>
             <select id="asm-cohort-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              <option value="ALL">All Cohorts</option>
-              <option value="Section A">Section A</option>
-              <option value="Section B">Section B</option>
-              <option value="Section C">Section C</option>
-              <option value="Section D">Section D</option>
+              <!-- Was a fixed list of section names, which were CampusCode's. -->
+              ${filterOptions(assignments.map(x => x.targetCohortStr), { all: 'All Cohorts' })}
             </select>
           </div>
 
@@ -7435,10 +7949,12 @@ async function renderFacultyLabAssignments() {
 
     const labAssignments = (rawAsm || []).map(a => ({
       ...a,
-      submissionsCount: Number(a.submissionsCount || 24),
-      targetStudentsCount: Number(a.targetStudentsCount || 64),
-      className: a.className || 'CS Section A',
-      courseCode: a.courseCode || 'CS101'
+      submissionsCount: Number.isFinite(a.submissionsCount) ? Number(a.submissionsCount) : null,   // was 24
+      targetStudentsCount: Number.isFinite(a.targetStudentsCount) ? Number(a.targetStudentsCount) : null,   // was 64
+      // Were 'CS Section A' and 'CS101' -- a class section and a subject code that both
+      // exist, named for a lab assignment whose own class and subject were not recorded.
+      className: a.className || null,
+      courseCode: a.courseCode || null
     }));
 
     $('#page').innerHTML = `
@@ -7468,8 +7984,13 @@ async function renderFacultyLabAssignments() {
         </div>
         <div class="stat-card" style="border-top:3px solid #f59e0b">
           <div class="stat-label">Enrolled Batches</div>
-          <div class="stat-val">${classes.length || 4}</div>
-          <div class="stat-sub">CS Section A, B, C, &amp; D</div>
+          <!-- classes.length is already a count, so the fallback of 4 only ever replaced
+               a true zero. The subtitle was the literal "CS Section A, B, C, & D", which
+               are one university's sections printed under every lecturer's batch count. -->
+          <div class="stat-val">${classes.length}</div>
+          <div class="stat-sub">${classes.length
+            ? esc(classes.map(c => c.name).filter(Boolean).join(', '))
+            : 'No class sections assigned'}</div>
         </div>
         <div class="stat-card" style="border-top:3px solid #8b5cf6">
           <div class="stat-label">Anti-Cheating Engine</div>
@@ -7496,11 +8017,8 @@ async function renderFacultyLabAssignments() {
           <div style="display:flex;align-items:center;gap:6px">
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Cohort / Section:</label>
             <select id="lab-asm-cohort-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              <option value="ALL">All Cohorts</option>
-              <option value="Section A">CS Section A</option>
-              <option value="Section B">CS Section B</option>
-              <option value="Section C">CS Section C</option>
-              <option value="Section D">CS Section D</option>
+              <!-- Was a fixed list of section names, which were CampusCode's. -->
+              ${filterOptions(labAssignments.map(x => x.className), { all: 'All Cohorts' })}
             </select>
           </div>
 
@@ -7508,11 +8026,7 @@ async function renderFacultyLabAssignments() {
           <div style="display:flex;align-items:center;gap:6px">
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Course:</label>
             <select id="lab-asm-course-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              <option value="ALL">All Courses</option>
-              <option value="CS101">CS101 Programming</option>
-              <option value="CS201">CS201 Data Structures</option>
-              <option value="CS102">CS102 Systems in C</option>
-              <option value="CS301">CS301 Databases</option>
+              ${filterOptions(labAssignments.map(x => x.courseCode), { all: 'All Courses' })}
             </select>
           </div>
 
@@ -7967,10 +8481,8 @@ async function renderFacultyStudentCredentials() {
             <div style="display:flex;align-items:center;gap:6px">
               <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
               <select id="creds-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-                <option value="ALL">All Sections</option>
-                <option value="Section A">CS Section A</option>
-                <option value="Section B">CS Section B</option>
-                <option value="Section C">CS Section C</option>
+                <!-- Was a fixed list of section names, which were CampusCode's. -->
+                ${filterOptions(classes.map(c => c.name), { all: 'All Sections' })}
               </select>
             </div>
             <span class="pill green" id="creds-counter" style="font-weight:700">${students.length} Accounts Active</span>
@@ -8091,6 +8603,14 @@ async function renderFacultyStudentCredentials() {
           <div id="ocr-preview-wrap" style="margin-top:20px;display:none">
             <h4 style="margin:0 0 10px;font-size:14px;color:var(--ink)">Extracted Candidate Roster — Review Before Provisioning</h4>
             <div id="ocr-candidates-table-wrap"></div>
+            <div style="margin-top:14px">
+              <label style="font-size:11px;font-weight:700">Assign all of these students to</label>
+              <select id="ocr-class" class="select" style="width:100%;max-width:320px">
+                ${classes.length
+                  ? classes.map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('')
+                  : '<option value="">No class sections are assigned to you</option>'}
+              </select>
+            </div>
             <div style="margin-top:14px;display:flex;gap:10px">
               <button class="btn" id="btn-confirm-ocr-register">⚡ Confirm & Generate Official Student Credentials</button>
             </div>
@@ -8118,7 +8638,9 @@ async function renderFacultyStudentCredentials() {
             <div>
               <label style="font-size:11px;font-weight:700">Assigned Cohort / Class</label>
               <select id="single-class" class="select" style="width:100%">
-                ${classes.map(c => `<option value="${esc(c.name)}">${esc(c.name)}</option>`).join('')}
+                ${classes.length
+                  ? classes.map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('')
+                  : '<option value="">No class sections are assigned to you</option>'}
               </select>
             </div>
             <div>
@@ -8310,14 +8832,22 @@ async function renderFacultyStudentCredentials() {
         rollNumber: $(`#ocr-roll-${idx}`) ? $(`#ocr-roll-${idx}`).value.trim() : c.rollNumber,
         fullName: $(`#ocr-name-${idx}`) ? $(`#ocr-name-${idx}`).value.trim() : c.fullName,
         email: $(`#ocr-email-${idx}`) ? $(`#ocr-email-${idx}`).value.trim() : c.email,
-        generatedPassword: c.generatedPassword,
-        className: 'CS Section A'
+        generatedPassword: c.generatedPassword
+        // `className: 'CS Section A'` used to sit here, on every candidate, whoever was
+        // registering them. The route takes one class for the batch, which the picker
+        // above now supplies, and ignored this field anyway.
       }));
+
+      const classId = $('#ocr-class') ? $('#ocr-class').value : '';
+      if (!classId) {
+        toast('Choose the class these students belong to first.', 'error');
+        return;
+      }
 
       try {
         const res = await request('/api/faculty/students/ocr-confirm', {
           method: 'POST',
-          body: JSON.stringify({ candidates: finalized })
+          body: JSON.stringify({ candidates: finalized, classId })
         });
         toast(`Successfully provisioned ${res.createdCount} student accounts from OCR!`);
         renderFacultyStudentCredentials();
@@ -8330,18 +8860,27 @@ async function renderFacultyStudentCredentials() {
       const fullName = $('#single-name').value.trim();
       const rollNumber = $('#single-roll').value.trim();
       const email = $('#single-email').value.trim();
-      const className = $('#single-class').value;
+      const classId = $('#single-class').value;
       const password = $('#single-pass').value.trim();
 
       if (!fullName || !rollNumber) {
         toast('Please enter full name and roll number.', 'error');
         return;
       }
+      if (!email) {
+        // The server used to build one ending '@campuscode.edu' for every university.
+        toast('Please enter an email address for the student to sign in with.', 'error');
+        return;
+      }
+      if (!classId) {
+        toast('No class section is assigned to you, so there is nowhere to register this student.', 'error');
+        return;
+      }
 
       try {
         await request('/api/faculty/students/register-single', {
           method: 'POST',
-          body: JSON.stringify({ fullName, rollNumber, email, className, password })
+          body: JSON.stringify({ fullName, rollNumber, email, classId, password })
         });
         toast(`Registered student ${fullName} with credentials!`);
         renderFacultyStudentCredentials();
@@ -8407,7 +8946,7 @@ async function renderFacultyExaminations() {
     const exams = (assessments || []).filter(a => a.kind === 'EXAMINATION').map(e => ({
       ...e,
       targetCohortStr: (e.targetSections || ['Section A & B']).join(', '),
-      durationMinutes: Number(e.durationMinutes || 120),
+      durationMinutes: Number.isFinite(e.durationMinutes) ? Number(e.durationMinutes) : null,   // was 120
       windowStr: e.window || 'March 25, 2026 (10:00 AM - 12:00 PM)',
       status: e.status || 'Scheduled',
       negativeMarking: e.negativeMarking || 'None'
@@ -8643,7 +9182,8 @@ async function renderFacultyExaminations() {
   }
 }
 
-function openCreateFormalAssessmentModal(kind = 'ASSIGNMENT') {
+async function openCreateFormalAssessmentModal(kind = 'ASSIGNMENT') {
+  const [subjects, classes] = await Promise.all([mySubjects(), myClasses()]);
   const isExam = kind === 'EXAMINATION';
   showModal(
     isExam ? 'Schedule Formal Examination' : 'Create Formal Assignment',
@@ -8657,16 +9197,21 @@ function openCreateFormalAssessmentModal(kind = 'ASSIGNMENT') {
           <div class="form-group">
             <label>Subject</label>
             <select id="form-asm-sub">
-              <option value="crs-1">Programming Fundamentals (CS101)</option>
-              <option value="crs-2">Data Structures & Algorithms (CS201)</option>
+              ${subjectOptions(subjects)}
             </select>
           </div>
           <div class="form-group">
             <label>Target Sections</label>
+            <!-- Was three fixed options: "All Assigned Sections (126 Students)", "Section A
+                 Only (64 Students)" and "Section B Only (62 Students)". Those are the same
+                 invented 64 and 62 the analytics route used to report, and the sections were
+                 CampusCode's. These are the lecturer's own classes and their real cohorts. -->
             <select id="form-asm-sec">
-              <option value="All Sections">All Assigned Sections (126 Students)</option>
-              <option value="Section A">Section A Only (64 Students)</option>
-              <option value="Section B">Section B Only (62 Students)</option>
+              ${classes.length
+                ? `<option value="">All of your classes</option>` + classes.map(c =>
+                    `<option value="${esc(c.id)}">${esc(c.name)}${Number.isFinite(c.studentCount)
+                      ? ` (${plural(c.studentCount, 'student')})` : ''}</option>`).join('')
+                : '<option value="">You have no classes assigned</option>'}
             </select>
           </div>
         </div>
@@ -8725,7 +9270,7 @@ async function renderFacultySubmissionsEvaluation() {
     const { submissions } = await request('/api/faculty/submissions');
     const subs = (submissions || []).map(s => {
       const score = Number(s.score || 0);
-      const maxScore = Number(s.maxScore || 10);
+      maxScore = Number.isFinite(s.maxScore) ? Number(s.maxScore) : null;   // was an assumed 10
       const pct = maxScore > 0 ? Math.round((score / maxScore) * 100) : 0;
       return {
         ...s,
@@ -8733,7 +9278,7 @@ async function renderFacultySubmissionsEvaluation() {
         maxScore,
         scorePct: pct,
         passCount: Number(s.passCount || Math.round(score / 2)),
-        totalCount: Number(s.totalCount || 5),
+        totalCount: Number.isFinite(s.totalCount) ? Number(s.totalCount) : null,   // was 5
         section: s.section || 'Section A',
         language: s.language || 'Python',
         status: s.status || 'EVALUATED'
@@ -8914,7 +9459,7 @@ async function renderFacultySubmissionsEvaluation() {
             <td><strong>${esc(s.studentName)}</strong></td>
             <td><code>${esc(s.rollNumber)}</code></td>
             <td><span class="pill blue">${esc(s.section)}</span></td>
-            <td>${esc(s.assessmentTitle)}</td>
+            <td>${nameText(s.assessmentTitle, "No assessment recorded")}</td>
             <td><span class="pill blue">${esc(s.language)}</span></td>
             <td>${new Date(s.submittedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</td>
             <td>
@@ -8977,7 +9522,7 @@ function openEvaluateSubmissionModal(s) {
       <div style="font-size:12.5px;display:flex;flex-direction:column;gap:12px">
         <div style="display:flex;justify-content:space-between;padding:10px;background:var(--paper-soft);border-radius:8px">
           <div><strong>Student:</strong> ${esc(s.studentName)} (${esc(s.rollNumber)})</div>
-          <div><strong>Assessment:</strong> ${esc(s.assessmentTitle)}</div>
+          <div><strong>Assessment:</strong> ${nameText(s.assessmentTitle, "No assessment recorded")}</div>
         </div>
         <div>
           <label style="font-weight:700">Submitted Code (${esc(s.language)})</label>
@@ -8987,13 +9532,22 @@ function openEvaluateSubmissionModal(s) {
           <strong>Test Case Verification Breakdown:</strong>
           <div style="display:flex;gap:12px;margin-top:6px">
             <span class="pill green">2/2 Visible Cases Passed</span>
-            <span class="pill green">5/5 Hidden Cases Passed (Server Verified)</span>
+            <!-- This was the literal "5/5 Hidden Cases Passed (Server Verified)",
+                 printed in green on every submission a marker opened, whatever the tests
+                 had actually done -- a verification claim about work nobody had run. -->
+            ${Number.isFinite(s.passCount) && Number.isFinite(s.totalCount)
+              ? `<span class="pill ${s.passCount === s.totalCount ? 'green' : 'orange'}">${s.passCount}/${s.totalCount} hidden cases passed</span>`
+              : '<span class="pill" style="background:#f1f5f9;color:#475569">No test results recorded for this submission</span>'}
           </div>
         </div>
         <div class="form-row">
           <div class="form-group">
             <label>Score Awarded (out of 10)</label>
-            <input id="eval-score" type="number" min="0" max="10" value="${s.score || 10}">
+            <!-- The value was s.score with a fallback of 10, so an unmarked submission
+                 opened with full marks already in the box: a marker who pressed save
+                 without typing anything awarded 10 out of 10. It now opens empty. -->
+            <input id="eval-score" type="number" min="0" max="${Number.isFinite(s.maxScore) ? s.maxScore : 10}"
+                   value="${Number.isFinite(s.score) ? s.score : ''}" placeholder="Enter the score">
           </div>
           <div class="form-group">
             <label>Adjustment Reason</label>
@@ -9081,10 +9635,7 @@ async function renderFacultyStudentPerformance() {
           <div style="display:flex;align-items:center;gap:6px">
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
             <select id="fac-perf-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              <option value="ALL">All Assigned Sections</option>
-              <option value="Section A">CS Section A</option>
-              <option value="Section B">CS Section B</option>
-              <option value="Section C">CS Section C</option>
+              ${filterOptions(allStudents.map(s => s.section || s.className), { all: 'All Assigned Sections' })}
             </select>
           </div>
 
@@ -9177,7 +9728,7 @@ async function renderFacultyStudentPerformance() {
         }
 
         if (sec !== 'ALL') {
-          if (s.section !== sec && !s.className.includes(sec)) return false;
+          if (s.section !== sec && !(s.className || '').includes(sec)) return false;
         }
 
         if (labs === 'HIGH' && s.labsCompleted < 12) return false;
@@ -9310,7 +9861,14 @@ async function renderFacultyStudentPerformance() {
   }
 }
 
-function openStudentDetailModal(st) {
+async function openStudentDetailModal(st) {
+  // The recommendation dropdown offered three fixed session names that did not exist. These
+  // are this lecturer's own practice sessions, so a recommendation points somewhere real.
+  let practiceOptions = [];
+  try {
+    ({ practiceOptions = [] } = await request('/api/faculty/students'));
+  } catch { practiceOptions = []; }
+
   showModal(
     `Student Profile: ${st.name} (${st.rollNumber})`,
     `
@@ -9347,11 +9905,18 @@ function openStudentDetailModal(st) {
         </div>
         <div class="form-group">
           <label>Recommend Targeted Practice Session:</label>
-          <select id="st-rec-practice">
-            <option>Python Recursion & Stack Frames Remediation</option>
-            <option>Two-Pointer Techniques & Array Sliding Window</option>
-            <option>Advanced Graph Traversals (BFS / DFS)</option>
-          </select>
+          <!-- Was three fixed options, near-copies of real session titles, which is what made
+               them hard to notice: a lecturer would recommend one and find no such session. -->
+          ${practiceOptions.length ? `
+            <select id="st-rec-practice">
+              <option value="">No recommendation</option>
+              ${practiceOptions.map(o => `<option>${esc(o.title)}</option>`).join('')}
+            </select>
+          ` : `
+            <select id="st-rec-practice" disabled>
+              <option value="">You have no practice sessions to recommend yet</option>
+            </select>
+          `}
         </div>
       </div>
     `,
@@ -9369,7 +9934,10 @@ function openStudentDetailModal(st) {
         method: 'POST',
         body: JSON.stringify({ remarks, recommendPracticeSession: rec })
       });
-      toast('Confidential academic remark and practice recommendation saved.');
+      // The toast used to say this when the server had stored nothing. It now says it only
+      // because the server answered with the record it wrote.
+      st.remarks = remarks || null;
+      toast('Remark saved.');
       closeModal();
     } catch (err) {
       toast(err.message, 'error');
@@ -9382,12 +9950,21 @@ async function renderFacultyReportsAnalytics() {
   try {
     const { analytics } = await request('/api/faculty/analytics');
 
+    // The bars used to be drawn at `submissions * 0.9` pixels, which was legible only
+    // because the counts written into the route ran from 32 to 94. Real counts are small
+    // and lumpy, so the tallest bar sets the scale.
+    const trends = analytics.submissionTrends || [];
+    const peak = trends.reduce((m, t) => Math.max(m, t.submissions), 0);
+    const barHeight = n => (peak > 0 ? Math.max(4, Math.round((n / peak) * 100)) : 0);
+
     $('#page').innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow">ACADEMIC INTELLIGENCE</div>
           <h1 class="h1">Reports & Analytics</h1>
-          <p class="sub">Cohort mastery breakdowns, topic-wise accuracy analysis, and exportable documentation.</p>
+          <p class="sub">${nameText(analytics.department, 'Across your subjects')}${analytics.academicYear
+            ? ` · ${esc(analytics.academicYear)}` : ''}${analytics.semester == null ? '' : ` · ${esc(
+              /^[0-9]+$/.test(String(analytics.semester)) ? `Semester ${analytics.semester}` : analytics.semester)}`}</p>
         </div>
         <div style="display:flex;gap:8px">
           <button class="btn btn-sm btn-light" id="exp-csv-btn">📊 Export CSV</button>
@@ -9396,56 +9973,99 @@ async function renderFacultyReportsAnalytics() {
         </div>
       </div>
 
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:12px;margin-bottom:20px">
+        ${[
+          ['Students taught', figure(analytics.totalEnrolled)],
+          ['Average score', figure(analytics.averageClassScore, { suffix: '%' })],
+          [`Pass rate (at ${analytics.passMark}%)`, figure(analytics.overallPassRate, { suffix: '%' })],
+          ['Graded submissions', figure(analytics.gradedSubmissions)]
+        ].map(([label, value]) => `
+          <article class="panel" style="margin-bottom:0;padding:14px 16px">
+            <small style="color:var(--muted);font-size:11.5px">${label}</small>
+            <strong style="display:block;font-size:22px;color:var(--teal-dark);margin-top:2px">${value}</strong>
+          </article>`).join('')}
+      </div>
+
+      ${analytics.gradedSubmissions === 0 ? `
+        <div class="empty" style="margin-bottom:20px;text-align:left">
+          Nothing has been graded on your subjects yet, so there is no average, pass rate or
+          accuracy to show. ${plural(analytics.submissionsRecorded, 'submission')} recorded.
+        </div>` : ''}
+
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-bottom:20px">
         <article class="panel">
           <div class="panel-head"><div class="panel-title">Section Performance Comparison</div></div>
           <div style="display:flex;flex-direction:column;gap:12px">
+            <!-- Was three sections with counts of 64, 62 and 58 and averages to one decimal
+                 place, drawn straight into the markup. A class with nothing graded now says
+                 so rather than being drawn as a bar of length zero, which reads as nought. -->
             ${(analytics.sectionPerformance || []).map(sec => `
               <div>
-                <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:4px">
-                  <strong>${esc(sec.section)}</strong>
-                  <span>Avg: <strong>${sec.avgScore}%</strong> · Pass: ${sec.passRate}%</span>
+                <div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;font-size:12.5px;margin-bottom:4px">
+                  <span style="min-width:0">
+                    <strong>${esc(sec.section)}</strong>
+                    <span style="color:var(--muted);white-space:nowrap">${plural(sec.count, 'student')}</span>
+                  </span>
+                  <span style="white-space:nowrap">${Number.isFinite(sec.avgScore)
+                    ? `Avg: <strong>${sec.avgScore}%</strong> · Pass: ${figure(sec.passRate, { suffix: '%' })}`
+                    : '<span style="color:var(--muted)">Nothing graded yet</span>'}</span>
                 </div>
-                <div class="progress" style="height:8px"><i style="width:${sec.avgScore}%"></i></div>
+                ${Number.isFinite(sec.avgScore)
+                  ? `<div class="progress" style="height:8px"><i style="width:${sec.avgScore}%"></i></div>`
+                  : ''}
               </div>
-            `).join('')}
+            `).join('') || '<div class="empty">No classes are recorded against your subjects.</div>'}
           </div>
         </article>
 
         <article class="panel">
-          <div class="panel-head"><div class="panel-title">Unit-wise Accuracy & Difficulty</div></div>
+          <!-- Was "Unit-wise", listing five units -- Foundations, Functions & Recursion,
+               Collections & Maps, Object-Oriented Design, File I/O & Parsing -- that do not
+               exist in this system. Questions carry a topic, so these are topics. -->
+          <div class="panel-head"><div class="panel-title">Accuracy by topic</div></div>
           <div style="display:flex;flex-direction:column;gap:10px">
-            ${(analytics.unitPerformance || []).map(u => `
+            ${(analytics.topicPerformance || []).map(t => `
               <div style="display:flex;justify-content:space-between;align-items:center;padding:8px;background:var(--paper-soft);border-radius:6px">
                 <div>
-                  <strong style="font-size:12.5px">${esc(u.unit)}</strong>
-                  <small style="display:block;color:var(--muted)">${u.questionsSolved} submissions processed</small>
+                  <strong style="font-size:12.5px">${esc(t.topic)}</strong>
+                  <small style="display:block;color:var(--muted)">${plural(t.submissions, 'graded submission')}${t.difficulty
+                    ? ` · recorded as ${esc(t.difficulty)}` : ''}</small>
                 </div>
                 <div style="text-align:right">
-                  <span class="pill ${u.accuracy >= 80 ? 'green' : 'blue'}">${u.accuracy}% Accuracy</span>
+                  <span class="pill ${t.accuracy >= 80 ? 'green' : 'blue'}">${t.accuracy}% accuracy</span>
                 </div>
               </div>
-            `).join('')}
+            `).join('') || '<div class="empty">No graded submission yet carries a topic.</div>'}
           </div>
         </article>
       </div>
 
       <article class="panel">
-        <div class="panel-head"><div class="panel-title">7-Day Submission Volume Trends</div></div>
-        <div style="display:flex;justify-content:space-around;align-items:flex-end;height:120px;padding-top:10px">
-          ${(analytics.submissionTrends || []).map(tr => `
-            <div style="display:flex;flex-direction:column;align-items:center;gap:6px">
+        <!-- Was "7-Day Submission Volume Trends" over Mon-Sun counts of 48, 62, 85, 94,
+             78, 32, 40: a shape with a midweek hump that nobody had observed. These are
+             the days that have submissions, so a gap shows as a gap. -->
+        <div class="panel-head"><div class="panel-title">Submissions by day${trends.length
+          ? ` (${plural(trends.length, 'day')} with activity)` : ''}</div></div>
+        <div style="display:flex;justify-content:space-around;align-items:flex-end;height:140px;padding-top:10px;overflow-x:auto">
+          ${trends.map(tr => `
+            <div style="display:flex;flex-direction:column;align-items:center;gap:6px;min-width:46px">
               <span style="font-size:11px;font-weight:700">${tr.submissions}</span>
-              <div style="width:28px;height:${Math.round(tr.submissions * 0.9)}px;background:var(--teal-primary);border-radius:4px"></div>
-              <small style="color:var(--muted);font-size:11px">${tr.day}</small>
+              <div style="width:28px;height:${barHeight(tr.submissions)}px;background:var(--teal-primary);border-radius:4px"></div>
+              <small style="color:var(--muted);font-size:11px">${esc(dateText(tr.date))}</small>
             </div>
-          `).join('')}
+          `).join('') || '<div class="empty" style="align-self:center">No submission carries a date yet.</div>'}
         </div>
       </article>
     `;
 
     $('#exp-csv-btn').onclick = () => {
-      const csv = `Section,Students,Average Score,Pass Rate,Submission Rate\n${analytics.sectionPerformance.map(s => `"${s.section}",${s.count},"${s.avgScore}%","${s.passRate}%","${s.submissionRate}%"`).join('\n')}`;
+      // The last column was Submission Rate, at 96.0, 91.5 and 94.0 per cent. Nothing has
+      // ever recorded it. An empty cell is written where a figure was not measured, rather
+      // than the word null.
+      const cell = v => (Number.isFinite(v) ? v : '');
+      const csv = `Section,Students,Average Score,Pass Rate,Graded Submissions\n${analytics.sectionPerformance
+        .map(s => `"${s.section}",${cell(s.count)},${cell(s.avgScore)},${cell(s.passRate)},${cell(s.gradedSubmissions)}`)
+        .join('\n')}`;
       const blob = new Blob([csv], { type: 'text/csv' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
@@ -9508,7 +10128,9 @@ async function renderFacultyAnnouncements() {
   }
 }
 
-function openCreateAnnouncementModal() {
+async function openCreateAnnouncementModal() {
+  const [subjects, classes] = await Promise.all([mySubjects(), myCohorts()]);
+
   showModal(
     'Broadcast Academic Announcement',
     `
@@ -9520,10 +10142,7 @@ function openCreateAnnouncementModal() {
         <div class="form-row">
           <div class="form-group">
             <label>Subject</label>
-            <select id="ann-sub">
-              <option>Programming Fundamentals (CS101)</option>
-              <option>Data Structures & Algorithms (CS201)</option>
-            </select>
+            <select id="ann-sub">${subjectOptions(subjects)}</select>
           </div>
           <div class="form-group">
             <label>Priority</label>
@@ -9535,12 +10154,11 @@ function openCreateAnnouncementModal() {
           </div>
         </div>
         <div class="form-group">
-          <label>Target Sections</label>
-          <div style="display:flex;gap:14px">
-            <label><input type="checkbox" id="ann-sec-a" checked> Section A</label>
-            <label><input type="checkbox" id="ann-sec-b" checked> Section B</label>
-            <label><input type="checkbox" id="ann-sec-c"> Section C</label>
-          </div>
+          <label>Target Class</label>
+          <select id="ann-class">
+            <option value="">Everyone taking the subject</option>
+            ${classOptions(classes, { empty: 'No class sections recorded yet' })}
+          </select>
         </div>
         <div class="form-group">
           <label>Announcement Message</label>
@@ -9558,12 +10176,15 @@ function openCreateAnnouncementModal() {
     const title = $('#ann-title').value.trim();
     const message = $('#ann-msg').value.trim();
     const priority = $('#ann-prio').value;
+    const courseId = $('#ann-sub').value || null;
+    const classId = $('#ann-class').value || null;
 
     if (!title || !message) return toast('Title and message are required.', 'error');
+    if (!courseId && !classId) return toast('Choose a subject or a class to announce this to.', 'error');
     try {
       await request('/api/faculty/announcements', {
         method: 'POST',
-        body: JSON.stringify({ title, message, priority, targetSections: ['Section A', 'Section B'] })
+        body: JSON.stringify({ title, message, priority, courseId, classId })
       });
       toast('Announcement published and student notifications sent.');
       closeModal();
@@ -9880,7 +10501,7 @@ function openCertificatePreviewModal(cert) {
 // PAGE 15: Academic Calendar & Schedule
 async function renderFacultyCalendar() {
   try {
-    const { events } = await request('/api/faculty/calendar');
+    const { events, conflicts = [], conflictRule = null, note = null } = await request('/api/faculty/calendar');
 
     $('#page').innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
@@ -9891,9 +10512,24 @@ async function renderFacultyCalendar() {
         </div>
       </div>
 
+      ${conflicts.length ? `
+        <div class="empty" style="margin-bottom:16px;border-left:4px solid #dc2626;text-align:left">
+          <strong>${plural(conflicts.length, 'scheduling clash')} on your subjects</strong>
+          ${conflicts.map(c => `<div style="margin-top:6px;font-size:12.5px">${esc(c.text)}</div>`).join('')}
+          ${conflictRule
+            ? `<small style="display:block;margin-top:10px;color:var(--muted)">${esc(conflictRule)}</small>`
+            : ''}
+        </div>
+      ` : ''}
+
+      ${note ? `<div class="empty" style="margin-bottom:16px">${esc(note)}</div>` : ''}
       <article class="panel">
         <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
-          <div class="panel-title">March 2026 Academic Timetable</div>
+          <!-- Was "March 2026 Academic Timetable", because the five events this route
+               used to invent were all in March 2026. -->
+          <div class="panel-title">${events.length && events[0].startsAt
+            ? `Scheduled from ${esc(dateText(events[0].startsAt))}`
+            : 'Nothing scheduled'}</div>
           <div style="display:flex;gap:6px">
             <span class="pill green">Classes & Labs</span>
             <span class="pill blue">Practice Sets</span>
@@ -9906,11 +10542,18 @@ async function renderFacultyCalendar() {
             <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 16px;background:var(--paper-soft);border-radius:10px;border-left:4px solid ${ev.color};border:1px solid var(--line);border-left-width:4px">
               <div style="display:flex;gap:14px;align-items:center">
                 <div style="font-weight:700;font-size:12px;color:var(--ink);min-width:90px">
-                  ${ev.date}<br><small style="color:var(--muted)">${ev.startTime} - ${ev.endTime}</small>
+                  <!-- Were ev.date, ev.startTime and ev.endTime: fields of the literal this
+                       route used to return. An assessment records startsAt and endsAt. -->
+                  ${dateText(ev.startsAt, { absent: 'Not scheduled' })}<br>
+                  <small style="color:var(--muted)">${!ev.startsAt
+                    ? 'No time set'
+                    : ev.sitting
+                      ? `${timeText(ev.startsAt)} - ${timeText(ev.endsAt)}`
+                      : `open until ${dateText(ev.endsAt, { absent: 'no closing date' })}`}</small>
                 </div>
                 <div>
                   <strong style="font-size:14px;display:block;color:var(--ink)">${esc(ev.title)}</strong>
-                  <small style="color:var(--muted)">Cohort: <strong>${esc(ev.section)}</strong> · Type: ${esc(ev.type)}</small>
+                  <small style="color:var(--muted)">Cohort: <strong>${nameText(ev.section, 'No class set')}</strong> · Type: ${nameText(ev.type, 'Not recorded')}</small>
                 </div>
               </div>
               <div>
@@ -9966,6 +10609,270 @@ async function renderFacultyNotifications() {
 }
 
 // PAGE 17: Faculty Profile & Settings
+// PAGE: Account security. One screen for every role, because two-factor sign-in and a
+// password change are the same job whoever is doing it -- and because a head of department
+// had neither: no profile screen, no way to change the password on the account that
+// provisions every lecturer in their department.
+// Step two of signing in, for an account with two-step sign-in turned on. The challenge the
+// server handed back is not a session: it carries a purpose claim that every other route
+// refuses, and it lasts five minutes. One box takes either an authenticator code or a
+// recovery code, because somebody who has lost their phone should not have to find a second
+// screen to say so.
+function showMfaStep(challenge, message) {
+  const form = $('#login');
+  if (!form) return;
+
+  form.innerHTML = `
+    <div style="font-size:12.5px;color:var(--muted);margin-bottom:16px;line-height:1.6">
+      ${esc(message || 'Enter the six-digit code from your authenticator app.')}
+    </div>
+    <div class="field">
+      <label for="mfa-login-code">Code</label>
+      <input id="mfa-login-code" inputmode="numeric" autocomplete="one-time-code"
+             placeholder="Six digits, or a recovery code" required>
+    </div>
+    <div style="font-size:11.5px;color:var(--muted);margin:-4px 0 14px">
+      Lost your phone? Type one of the recovery codes you saved when you turned this on.
+      Each one works once.
+    </div>
+    <div id="mfa-login-error" class="auth-error"
+         style="display:none;font-size:12px;color:#b3261e;margin-bottom:12px"></div>
+    <button class="btn" type="submit" style="width:100%;padding:12px">Continue</button>
+    <div style="text-align:center;margin-top:16px;font-size:12.5px;color:var(--muted)">
+      <a href="#" id="mfa-login-back" style="color:var(--teal-primary);font-weight:700">Start again</a>
+    </div>
+  `;
+
+  const input = $('#mfa-login-code');
+  input.focus();
+
+  $('#mfa-login-back').onclick = e => { e.preventDefault(); login('', 'signin'); };
+
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const code = input.value.trim();
+    if (!code) return;
+    try {
+      const done = await request('/api/auth/login/mfa', {
+        method: 'POST',
+        body: JSON.stringify({ challenge, code })
+      });
+      state.authToken = done.token;
+      state.user = normaliseUser(done.user);
+      localStorage.setItem('auth_token', done.token);
+      render();
+    } catch (err) {
+      // Shown in place rather than by re-rendering the sign-in screen, which would throw the
+      // challenge away and make the person type their password again.
+      const box = $('#mfa-login-error');
+      box.style.display = 'block';
+      box.textContent = err.message;
+      input.value = '';
+      input.focus();
+    }
+  };
+}
+
+async function renderAccountSecurity() {
+  const status = await request('/api/auth/mfa').catch(() => null);
+  if (!status) {
+    $('#page').innerHTML = `<div class="empty">Could not read your account's security settings. Try again in a moment.</div>`;
+    return;
+  }
+
+  const on = !!status.enabled;
+  const low = on && status.recoveryCodesRemaining <= 2;
+
+  $('#page').innerHTML = `
+    <div class="welcome" style="margin-bottom:20px">
+      <div>
+        <div class="eyebrow">YOUR ACCOUNT</div>
+        <h1 class="h1">Account security</h1>
+        <p class="sub">Your password and your second sign-in step. These apply to your own account only.</p>
+      </div>
+    </div>
+
+    <div style="display:grid;grid-template-columns:1.1fr 1fr;gap:20px;align-items:start">
+      <article class="panel">
+        <div class="panel-head">
+          <div class="panel-title">🔐 &nbsp;Two-step sign-in</div>
+          <span class="pill ${on ? 'green' : 'amber'}">${on ? 'On' : 'Off'}</span>
+        </div>
+
+        <p style="font-size:12.5px;color:var(--muted);line-height:1.6">
+          With this on, signing in asks for a six-digit code from an authenticator app on your
+          phone as well as your password. Somebody who learns your password still cannot get in.
+        </p>
+
+        ${on ? `
+          <div style="font-size:12.5px;display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--line);padding-top:14px;margin-top:14px">
+            <div><strong>Turned on:</strong> ${esc(dateText(status.confirmedAt) ?? 'Not recorded')}</div>
+            <div>
+              <strong>Recovery codes left:</strong> ${status.recoveryCodesRemaining}
+              ${low ? `<span class="pill amber" style="margin-left:6px">Running low</span>` : ``}
+            </div>
+          </div>
+          ${low ? `
+            <div style="margin-top:12px;background:#fff8e6;border:1px solid #f0d8a0;border-radius:8px;padding:12px;font-size:11.5px;color:#7a5a10">
+              Few recovery codes left. Turn two-step sign-in off and on again to get a fresh set,
+              and keep them somewhere other than the phone.
+            </div>` : ``}
+          <div style="border-top:1px solid var(--line);padding-top:14px;margin-top:14px">
+            <label style="font-size:12px;font-weight:700;text-transform:uppercase;color:var(--muted)">Code to turn it off</label>
+            <input id="mfa-off-code" placeholder="Six digits, or a recovery code" style="margin-top:6px">
+            <div style="font-size:11.5px;color:var(--muted);margin-top:6px">
+              A code is required, not your password: the point of this is that your password
+              alone no longer controls the account.
+            </div>
+            <button class="btn btn-light btn-sm" id="mfa-off-btn" style="margin-top:10px">Turn off two-step sign-in</button>
+          </div>
+        ` : `
+          <div style="border-top:1px solid var(--line);padding-top:14px;margin-top:14px">
+            ${status.enrolmentInProgress ? `
+              <div style="font-size:11.5px;color:var(--muted);margin-bottom:10px">
+                You started setting this up and did not finish. Starting again gives you a new QR code.
+              </div>` : ``}
+            <button class="btn btn-sm" id="mfa-on-btn">Set up two-step sign-in</button>
+          </div>
+        `}
+
+        <div id="mfa-setup" style="margin-top:16px"></div>
+      </article>
+
+      <article class="panel">
+        <div class="panel-head"><div class="panel-title">🔑 &nbsp;Password</div></div>
+        <div class="form-group">
+          <label>Current password</label>
+          <input id="pw-current" type="password" autocomplete="current-password">
+        </div>
+        <div class="form-group">
+          <label>New password</label>
+          <input id="pw-new" type="password" autocomplete="new-password">
+        </div>
+        <div class="form-group">
+          <label>New password again</label>
+          <input id="pw-again" type="password" autocomplete="new-password">
+        </div>
+        <button class="btn btn-sm" id="pw-save-btn">Change password</button>
+        <div style="font-size:11.5px;color:var(--muted);margin-top:10px;line-height:1.6">
+          At least 8 characters. Your university may also require a capital letter, a
+          lower-case letter, a number and a symbol; if so you will be told when you save.
+        </div>
+      </article>
+    </div>
+  `;
+
+  const setup = $('#mfa-setup');
+
+  $('#mfa-on-btn') && ($('#mfa-on-btn').onclick = async () => {
+    try {
+      const begun = await request('/api/auth/mfa/begin', { method: 'POST' });
+      setup.innerHTML = `
+        <div style="border-top:1px solid var(--line);padding-top:16px">
+          <strong style="font-size:13px">1. Scan this with your authenticator app</strong>
+          <div style="margin:12px 0">
+            ${begun.qrCodeDataUrl
+              ? `<img src="${esc(begun.qrCodeDataUrl)}" alt="Enrolment QR code" style="width:180px;height:180px;border:1px solid var(--line);border-radius:8px;background:#fff">`
+              : `<div style="font-size:12px;color:var(--muted)">The QR code could not be drawn. Type the key below into the app instead.</div>`}
+          </div>
+          <div style="font-size:11.5px;color:var(--muted)">
+            Or type this key in by hand:
+            <code style="display:inline-block;margin-top:4px;word-break:break-all">${esc(begun.secret)}</code>
+          </div>
+          <strong style="font-size:13px;display:block;margin-top:16px">2. Enter the code it shows</strong>
+          <input id="mfa-confirm-code" placeholder="Six digits" style="margin-top:8px;max-width:200px">
+          <div style="margin-top:10px;display:flex;gap:8px">
+            <button class="btn btn-sm" id="mfa-confirm-btn">Turn on two-step sign-in</button>
+            <button class="btn btn-light btn-sm" id="mfa-cancel-btn">Cancel</button>
+          </div>
+          <div style="font-size:11.5px;color:var(--muted);margin-top:10px">
+            Nothing changes until that code is accepted, so you cannot lock yourself out by
+            getting halfway through this.
+          </div>
+        </div>
+      `;
+
+      $('#mfa-confirm-btn').onclick = async () => {
+        const code = $('#mfa-confirm-code').value.trim();
+        if (!code) return toast('Enter the six-digit code from your app.', 'error');
+        try {
+          const done = await request('/api/auth/mfa/confirm', {
+            method: 'POST', body: JSON.stringify({ code })
+          });
+          showRecoveryCodesModal(done.recoveryCodes);
+          renderAccountSecurity();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      };
+
+      $('#mfa-cancel-btn').onclick = async () => {
+        try { await request('/api/auth/mfa/disable', { method: 'POST', body: JSON.stringify({}) }); } catch { /* nothing was in force */ }
+        renderAccountSecurity();
+      };
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  $('#mfa-off-btn') && ($('#mfa-off-btn').onclick = async () => {
+    const code = $('#mfa-off-code').value.trim();
+    if (!code) return toast('Enter a code from your app, or one of your recovery codes.', 'error');
+    try {
+      await request('/api/auth/mfa/disable', { method: 'POST', body: JSON.stringify({ code }) });
+      toast('Two-step sign-in is off for your account.');
+      renderAccountSecurity();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  $('#pw-save-btn').onclick = async () => {
+    const currentPassword = $('#pw-current').value;
+    const newPassword = $('#pw-new').value;
+    const again = $('#pw-again').value;
+
+    if (!newPassword) return toast('Enter a new password.', 'error');
+    // Checked here as well as on the server, so a typo in the confirmation is caught before
+    // the password is changed to something the person did not mean to type twice.
+    if (newPassword !== again) return toast('The two new passwords do not match.', 'error');
+
+    try {
+      await request('/api/auth/change-password', {
+        method: 'POST', body: JSON.stringify({ currentPassword, newPassword })
+      });
+      toast('Your password has been changed.');
+      ['#pw-current', '#pw-new', '#pw-again'].forEach(id => { $(id).value = ''; });
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+}
+
+// Shown once, and said plainly, because the codes are stored as hashes and nothing can read
+// them back afterwards. Somebody who closes this without keeping them has no way in if the
+// phone is lost, short of asking their head of department to reissue the account.
+function showRecoveryCodesModal(codes) {
+  const list = (codes || []).map(c => `<code style="display:block;padding:6px 10px;background:var(--paper-soft);border:1px solid var(--line);border-radius:6px;font-size:14px;letter-spacing:1px">${esc(c)}</code>`).join('');
+
+  showModal(
+    'Two-step sign-in is on. Keep these codes.',
+    `
+      <div style="font-size:12.5px;color:var(--muted);line-height:1.6;margin-bottom:14px">
+        These are the way back into your account if you lose your phone. Each one works once.
+        <strong style="color:var(--ink)">This is the only time they can be shown</strong> — they
+        are stored scrambled, so nobody, including an administrator, can look them up later.
+        Print them or put them in a password manager, not on the phone itself.
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">${list}</div>
+    `,
+    `
+      <button class="btn btn-light" onclick="navigator.clipboard.writeText(${JSON.stringify((codes || []).join('\n'))});toast('Recovery codes copied.');">Copy all</button>
+      <button class="btn" onclick="closeModal()">I have kept them safe</button>
+    `
+  );
+}
+
 async function renderFacultyProfileSettings() {
   try {
     const { profile, settings } = await request('/api/faculty/profile');
@@ -10017,20 +10924,27 @@ async function renderFacultyProfileSettings() {
               ${profile.assignedSections.map(sec => `<span class="pill green">${esc(sec)}</span>`).join('')}
             </div>
           </div>
+          <!-- These three were hardcoded as ticked in the markup whatever the person had chosen, so a
+               lecturer who turned an alert off and came back found it on again. Two of them
+               now reflect what is stored and govern what the notifications feed shows. The
+               third offered "Auto-save draft assessments every 60 seconds" and there is no
+               draft to auto-save anywhere in this system, and an "email alerts" option when
+               nothing in the platform sends email was the same promise in a worse place. A
+               control that cannot work is not a setting; it is a claim. -->
           <div style="border-top:1px solid var(--line);padding-top:14px;display:flex;flex-direction:column;gap:12px">
-            <strong style="font-size:13px">System Preferences</strong>
+            <strong style="font-size:13px">Notification Preferences</strong>
             <label style="display:flex;align-items:center;gap:10px;font-size:12.5px;cursor:pointer">
-              <input type="checkbox" id="set-sub-alerts" checked>
-              <span>Instant email alerts on new student submissions</span>
+              <input type="checkbox" id="set-sub-alerts" ${settings && settings.submissionAlerts === false ? '' : 'checked'}>
+              <span>Show work waiting to be marked in my notifications</span>
             </label>
             <label style="display:flex;align-items:center;gap:10px;font-size:12.5px;cursor:pointer">
-              <input type="checkbox" id="set-risk-alerts" checked>
-              <span>Flag students with low participation consistency (< 50%)</span>
+              <input type="checkbox" id="set-risk-alerts" ${settings && settings.atRiskStudentAlerts === false ? '' : 'checked'}>
+              <span>Tell me when a student in my classes falls behind</span>
             </label>
-            <label style="display:flex;align-items:center;gap:10px;font-size:12.5px;cursor:pointer">
-              <input type="checkbox" id="set-autosave" checked>
-              <span>Auto-save draft assessments every 60 seconds</span>
-            </label>
+            <div style="font-size:11.5px;color:var(--muted);line-height:1.6">
+              These govern the bell in the top bar. Nothing on this platform sends email, so
+              there is no email alert to offer.
+            </div>
             <button class="btn btn-sm" id="save-settings-btn" style="align-self:flex-start;margin-top:8px">Save Preferences</button>
           </div>
         </article>
@@ -10038,15 +10952,20 @@ async function renderFacultyProfileSettings() {
     `;
 
     $('#save-settings-btn').onclick = async () => {
-      await request('/api/faculty/profile/settings', {
-        method: 'PUT',
-        body: JSON.stringify({
-          submissionAlerts: $('#set-sub-alerts').checked,
-          atRiskStudentAlerts: $('#set-risk-alerts').checked,
-          autoSaveDrafts: $('#set-autosave').checked
-        })
-      });
-      toast('Faculty preferences saved successfully.');
+      try {
+        await request('/api/faculty/profile/settings', {
+          method: 'PUT',
+          body: JSON.stringify({
+            submissionAlerts: $('#set-sub-alerts').checked,
+            atRiskStudentAlerts: $('#set-risk-alerts').checked
+          })
+        });
+        // Said as what it does, not as "saved successfully": the previous wording was the
+        // only evidence the lecturer had, and it was wrong.
+        toast('Saved. Your notifications will follow these from now on.');
+      } catch (err) {
+        toast(err.message, 'error');
+      }
     };
   } catch (err) {
     toast(err.message, 'error');
@@ -10062,7 +10981,7 @@ async function renderQuestionBank() {
       difficulty: q.difficulty || 'EASY',
       topic: q.topic || 'General Algorithmic Logic',
       type: q.type || 'CODING',
-      marks: Number(q.marks || 10),
+      marks: Number.isFinite(q.marks) ? Number(q.marks) : null,   // was an assumed 10
       approvalStatus: q.approvalStatus || 'APPROVED',
       testCasesSummary: q.testCasesSummary || '2 Vis + 5 Hid'
     }));
@@ -10313,13 +11232,19 @@ function showQuestionPreviewModal(q) {
   );
 }
 
-function openCreateQuestionModal() {
+async function openCreateQuestionModal() {
+  const subjects = await mySubjects();
+
   showModal(
     'Create Coding Question',
     `
       <div class="form-group">
         <label>Question Title</label>
         <input id="q-title" placeholder="e.g. Reverse Linked List" required>
+      </div>
+      <div class="form-group">
+        <label>Subject</label>
+        <select id="q-course">${subjectOptions(subjects)}</select>
       </div>
       <div class="form-row">
         <div class="form-group">
@@ -10372,6 +11297,7 @@ function openCreateQuestionModal() {
 
   $('#save-q-btn').onclick = async () => {
     const title = $('#q-title').value.trim();
+    const courseId = $('#q-course').value;
     const topic = $('#q-topic').value.trim();
     const language = $('#q-lang').value;
     const difficulty = $('#q-diff').value;
@@ -10381,10 +11307,11 @@ function openCreateQuestionModal() {
     const sampleOutput = $('#q-out').value.trim();
 
     if (!title || !statement) return toast('Title and statement are required.', 'error');
+    if (!courseId) return toast('Choose the subject this question belongs to.', 'error');
     try {
       await request('/api/questions', {
         method: 'POST',
-        body: JSON.stringify({ title, topic, language, difficulty, marks, statement, sampleInput, sampleOutput })
+        body: JSON.stringify({ title, courseId, topic, language, difficulty, marks, statement, sampleInput, sampleOutput })
       });
       toast(`Question "${title}" drafted.`);
       closeModal();
@@ -10457,13 +11384,38 @@ async function renderDocumentsWorkflow() {
   }
 }
 
-function openUploadDocumentModal() {
+// The upload posted only a title and some text. The route defaulted the subject to
+// CampusCode's demo course crs-1, so a lab manual uploaded by a lecturer at any other
+// university attached itself to a subject at an institution she had nothing to do with,
+// and the syllabus screen then read its topics as that course's syllabus. The route now
+// requires a subject and refuses one that is not the uploader's, so the modal has to ask.
+async function openUploadDocumentModal() {
+  let subjects = [];
+  try {
+    const res = await request('/api/faculty/subjects');
+    subjects = res.subjects || [];
+  } catch (err) {
+    toast('Your subjects could not be loaded, so there is nothing to attach a document to.', 'error');
+    return;
+  }
+
+  if (!subjects.length) {
+    toast('No subjects are assigned to you, so there is nothing to attach a document to.', 'error');
+    return;
+  }
+
   showModal(
     'Upload Lab Manual or Syllabus',
     `
       <div class="form-group">
         <label>Document Title</label>
         <input id="doc-title" placeholder="e.g. CS101 Advanced Python Lab Manual 2026.pdf" required>
+      </div>
+      <div class="form-group">
+        <label>Subject this document belongs to</label>
+        <select id="doc-course" class="select" style="width:100%">
+          ${subjects.map(s => `<option value="${esc(s.id)}">${esc([s.code, s.name].filter(Boolean).join(' '))}</option>`).join('')}
+        </select>
       </div>
       <div class="form-group">
         <label>Paste Document Excerpt or Syllabus Text</label>
@@ -10479,11 +11431,13 @@ function openUploadDocumentModal() {
   $('#save-doc-btn').onclick = async () => {
     const title = $('#doc-title').value.trim();
     const textContent = $('#doc-text').value.trim();
+    const courseId = $('#doc-course') ? $('#doc-course').value : '';
     if (!title) return toast('Document title is required.', 'error');
+    if (!courseId) return toast('Choose the subject this document belongs to.', 'error');
     try {
       await request('/api/documents/upload', {
         method: 'POST',
-        body: JSON.stringify({ title, textContent })
+        body: JSON.stringify({ title, textContent, courseId })
       });
       toast('Document ingested and topics extracted.');
       closeModal();
@@ -10638,7 +11592,9 @@ async function renderGlobalAssessments() {
   }
 }
 
-function openCreateAssessmentModal() {
+async function openCreateAssessmentModal() {
+  const [subjects, classes] = await Promise.all([mySubjects(), myCohorts()]);
+
   showModal(
     'Schedule New Assessment',
     `
@@ -10661,10 +11617,14 @@ function openCreateAssessmentModal() {
         </div>
       </div>
       <div class="form-group">
+        <label>Subject</label>
+        <select id="asm-course">${subjectOptions(subjects)}</select>
+      </div>
+      <div class="form-group">
         <label>Target Class Cohort</label>
         <select id="asm-class">
-          <option value="cls-1">CS Section A (2025-2026)</option>
-          <option value="cls-2">CS Section B (2025-2026)</option>
+          <option value="">Everyone taking the subject</option>
+          ${classOptions(classes, { empty: 'No class sections recorded yet' })}
         </select>
       </div>
     `,
@@ -10677,12 +11637,15 @@ function openCreateAssessmentModal() {
   $('#save-asm-btn').onclick = async () => {
     const title = $('#asm-title').value.trim();
     const kind = $('#asm-kind').value;
+    const courseId = $('#asm-course').value;
+    const classId = $('#asm-class').value || null;
     const durationMinutes = Number($('#asm-dur').value) || 90;
     if (!title) return toast('Title is required.', 'error');
+    if (!courseId) return toast('Choose the subject this assessment is for.', 'error');
     try {
       await request('/api/assessments', {
         method: 'POST',
-        body: JSON.stringify({ title, kind, durationMinutes })
+        body: JSON.stringify({ title, kind, courseId, classId, durationMinutes })
       });
       toast(`Assessment "${title}" published.`);
       closeModal();
@@ -10723,7 +11686,7 @@ async function renderFacultySubmissions() {
             ${submissions.map(s => `
               <tr>
                 <td><strong>${esc(s.studentName)}</strong></td>
-                <td>${esc(s.assessmentTitle)}</td>
+                <td>${nameText(s.assessmentTitle, "No assessment recorded")}</td>
                 <td><span class="pill blue">${esc(s.language)}</span></td>
                 <td>${new Date(s.submittedAt).toLocaleString()}</td>
                 <td><span class="pill ${s.passCount === s.totalCount ? 'green' : 'orange'}">${s.passCount}/${s.totalCount} passed</span></td>
@@ -10751,13 +11714,13 @@ function openGradeSubmissionModal(subId, subs) {
     `Review Submission: ${s.studentName}`,
     `
       <div style="font-size:12px;display:flex;flex-direction:column;gap:12px">
-        <div><strong>Assessment:</strong> ${esc(s.assessmentTitle)} · <span class="pill blue">${esc(s.language)}</span></div>
+        <div><strong>Assessment:</strong> ${nameText(s.assessmentTitle, "No assessment recorded")} · <span class="pill blue">${esc(s.language)}</span></div>
         <div><strong>Submitted Source Code:</strong></div>
         <pre class="example" style="max-height:180px;overflow-y:auto;background:#111d28;color:#2bb6a5">${esc(s.sourceCode)}</pre>
         <div class="form-row">
           <div class="form-group">
             <label>Awarded Score (out of 10)</label>
-            <input id="grade-score" type="number" min="0" max="10" value="${s.score || 10}">
+            <input id="grade-score" type="number" min="0" max="${Number.isFinite(s.maxScore) ? s.maxScore : 10}" value="${Number.isFinite(s.score) ? s.score : ''}" placeholder="Enter the score">
           </div>
           <div class="form-group">
             <label>Evaluation Status</label>
@@ -10800,309 +11763,250 @@ function openGradeSubmissionModal(subId, subs) {
 // ----------------------------------------------------
 async function renderStudentOverview() {
   try {
-    const [coursesRes, asmsRes, subsRes, labsRes, snapRes, certsRes] = await Promise.all([
+    const [coursesRes, asmsRes, subsRes, labsRes, snapRes, certsRes, questionsRes] = await Promise.all([
       request('/api/courses'),
       request('/api/assessments'),
       request('/api/submissions'),
       request('/api/student/labs').catch(() => ({ labs: [] })),
       request('/api/student/snapshot'),
-      request('/api/certificates').catch(() => ({ certificates: [] }))
+      request('/api/certificates').catch(() => ({ certificates: [] })),
+      request('/api/questions').catch(() => ({ questions: [] }))
     ]);
     const certificates = certsRes.certificates || [];
 
     const snap = snapRes.snapshot;
-    // Falling back to 'Arjun Sharma' put another student's name on this page.
-    const studentName = snap.who.name || state.user?.name || 'there';
     const labs = labsRes.labs || [];
     const assessments = asmsRes.assessments || [];
     const submissions = subsRes.submissions || [];
+    const questions = questionsRes.questions || [];
+
+    // Every figure below is counted from this student's own records. The design this page
+    // follows also shows practice hours, timings and hidden-test pips; nothing records those,
+    // so they are left out rather than drawn from sample numbers.
+    const avg = averageScore(submissions);
+    const weeks = submissionSeries(submissions, { period: 'weeks' });
+    const weekPeak = Math.max(1, ...weeks.map(w => w.solved));
+    const byCourse = resultsByCourseDifficulty(submissions, questions);
+    const recent = [...submissions]
+      .sort((a, b) => String(b.submittedAt || '').localeCompare(String(a.submittedAt || '')))
+      .slice(0, 8);
+    const upcoming = assessments
+      .filter(a => a.startsAt && new Date(a.startsAt).getTime() > Date.now())
+      .sort((a, b) => String(a.startsAt).localeCompare(String(b.startsAt)))[0];
+    const diffColour = { Easy: '#7c5ce0', Medium: '#2ec4b6', Hard: '#e8842f' };
+    const initialsOf = t => String(t || '?').split(/\s+/).filter(Boolean).slice(0, 2).map(w => w[0]).join('').toUpperCase();
+    const avatarTint = ['#7c5ce0', '#2ec4b6', '#e8842f', '#5b8cff', '#f06292'];
 
     $('#page').innerHTML = `
-      <!-- EXECUTIVE STUDENT HERO BANNER -->
-      <section class="student-hero-banner">
-        <div class="student-hero-left">
-          <div class="student-hero-badges">
-            ${snap.who.rollNumber ? `<span class="student-hero-badge">\u2726 Roll no. ${esc(snap.who.rollNumber)}</span>` : ''}
-            ${snap.who.section ? `<span class="student-hero-badge" style="color:#6ee7b7">\u2713 ${esc(snap.who.section)}</span>` : ''}
-            ${snap.who.departmentName ? `<span class="student-hero-badge" style="color:#93c5fd">\u2756 ${esc(snap.who.departmentName)}</span>` : ''}
-            ${snap.who.tenantName ? `<span class="student-hero-badge">\u{1F393} ${esc(snap.who.tenantName)}</span>` : ''}
-          </div>
-          <h1 class="student-hero-title">Welcome back, ${esc(studentName.split(' ')[0])} 👋</h1>
-          <p class="student-hero-sub">
-            Your labs, practice problems and assessments in one place, with AI hints while you practise and a full editor when you sit an assessment.
-          </p>
-          <div class="student-hero-actions">
-            <button class="btn btn-accent" id="hero-open-full-compiler">
-              ⚡ Practice by Topics →
-            </button>
-            <button class="btn btn-light" id="hero-goto-labs" style="background:rgba(255,255,255,0.14);border-color:rgba(255,255,255,0.22);color:#fff">
-              🔬 University Laboratories (${labs.length})
-            </button>
-            <button class="btn btn-light" id="hero-goto-asms" style="background:rgba(255,255,255,0.14);border-color:rgba(255,255,255,0.22);color:#fff">
-              📝 Assessments & Exams (${assessments.length})
-            </button>
-          </div>
-        </div>
-
-        <div class="student-hero-right">
-          <div class="student-academic-card">
-            <span class="cgpa-label">Problems solved</span>
-            <span class="cgpa-val">${snap.problems.solved}${snap.problems.available ? '<span style="font-size:14px;opacity:.7"> / ' + snap.problems.available + '</span>' : ''}</span>
-            <span class="standing-label">${esc(snap.problems.text)}</span>
-            <div style="font-size:10.5px;color:#a7f3d0;margin-top:4px">${esc(snap.streak.text)}</div>
-          </div>
-        </div>
-      </section>
-
-      <!-- Four figures, each counted from this student's own submissions. -->
-      <section class="cards">
-        <article class="stat">
-          <div class="stat-head">
-            <span class="stat-icon">\u{1F52C}</span>
-            <span>Lab experiments complete</span>
-          </div>
-          <div class="stat-number-wrap">
-            <!-- This read "Labs with work submitted", counted through courses, and could only
-                 ever be zero: a lab carries no course id, so the two sets of ids never met.
-                 It is now counted through experiments, which is the link the records actually
-                 hold, and the figure can reach a hundred. -->
-            <div class="stat-number">${snap.labs.totalExperiments
-              ? snap.labs.experimentsPassed + ' <span style="font-size:14px;color:var(--muted)">/ ' + snap.labs.totalExperiments + '</span>'
-              : '\u2014'}</div>
-          </div>
-          ${snap.labs.totalExperiments ? `
-            <div class="progress" style="margin-top:8px">
-              <i style="width:${Math.max(snap.labs.pct, 1.5)}%"></i>
-            </div>` : ''}
-          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">${esc(snap.labs.text)}</p>
-        </article>
-
-        <article class="stat">
-          <div class="stat-head">
-            <span class="stat-icon gold">\u{1F4BB}</span>
-            <span>Problems solved</span>
-          </div>
-          <div class="stat-number-wrap">
-            <div class="stat-number">${snap.problems.solved}${snap.problems.available ? ` <span style="font-size:14px;color:var(--muted)">/ ${snap.problems.available}</span>` : ''}</div>
-          </div>
-          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">
-            ${esc(snap.problems.text)}${snap.problems.attempted > snap.problems.solved ? esc(`. ${snap.problems.attempted} attempted in all.`) : ''}
-          </p>
-        </article>
-
-        <article class="stat">
-          <div class="stat-head">
-            <span class="stat-icon">\u{1F3AF}</span>
-            <span>Test case pass rate</span>
-          </div>
-          <div class="stat-number-wrap">
-            <div class="stat-number">${snap.testCases.hasData ? snap.testCases.pct + '%' : '\u2014'}</div>
-          </div>
-          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">${esc(snap.testCases.text)}</p>
-        </article>
-
-        <article class="stat">
-          <div class="stat-head">
-            <span class="stat-icon gold">\u{1F525}</span>
-            <span>Coding streak</span>
-          </div>
-          <div class="stat-number-wrap">
-            <div class="stat-number">${snap.streak.days || '\u2014'}</div>
-            ${snap.streak.days >= 3 ? '<span class="trend-pill" style="color:#f59e0b;background:#fef3c7">Keep going</span>' : ''}
-          </div>
-          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">${esc(snap.streak.text)}</p>
-        </article>
-      </section>
-
-      <!-- UNIVERSITY LABORATORIES SHOWCASE (SECTION 2.3) -->
-      <section style="margin-bottom:28px">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px">
+      <div class="lv-home">
+        <div class="lv-home-head">
           <div>
-            <h2 style="font-family:var(--serif);font-weight:700;font-size:20px;margin:0 0 4px;color:var(--ink)">Assigned University Laboratories</h2>
-            <p style="margin:0;font-size:13px;color:var(--muted)">Official laboratory subjects assigned to your class and section by faculty incharge.</p>
+            <h1 class="lv-title">My dashboard</h1>
+            <p class="lv-sub">${upcoming
+              ? esc('Next: ' + upcoming.title + ' on ' + new Date(upcoming.startsAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }))
+              : esc([snap.who.rollNumber, snap.who.section, snap.who.departmentName].filter(Boolean).join(' · ') || 'Your labs, practice and assessments in one place')}</p>
           </div>
-          <button class="view-all-btn" id="view-all-labs-link">View All Labs (${labs.length}) →</button>
+          <div class="lv-actions">
+            <button class="btn btn-sm btn-light" id="hero-goto-labs">${uiIcon('flask', 13)} Labs (${labs.length})</button>
+            <button class="btn btn-sm btn-light" id="hero-goto-asms">${uiIcon('clipboard', 13)} Assessments (${assessments.length})</button>
+            <button class="btn btn-sm" id="hero-open-full-compiler">${uiIcon('book', 13)} Practice by topics</button>
+          </div>
         </div>
 
-        <div class="lab-grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">
-          ${labs.slice(0, 3).map(l => `
-            <div class="panel lab-card" style="padding:20px;display:flex;flex-direction:column;justify-content:space-between">
+        <section class="lv-figures">
+          <article class="lv-card lv-figure">
+            <div style="flex:1;min-width:0">
+              <p class="lv-label">Average score</p>
+              <p class="lv-value">${avg.pct === null ? '—' : avg.pct + '%'}</p>
+              <p class="lv-note">${avg.marked ? esc(`Across ${avg.marked} marked submission${avg.marked === 1 ? '' : 's'}`) : 'No marked work yet'}</p>
+            </div>
+            ${ringMarkup(avg.pct, { label: avg.pct === null ? 'No marked work yet' : 'Average score ' + avg.pct + '%' })}
+          </article>
+
+          <article class="lv-card">
+            <div class="lv-figure-top">
               <div>
-                <div class="lab-card-header" style="margin-bottom:10px">
-                  <span class="lab-code-pill">${esc(l.code)}</span>
-                  <span class="pill green">${esc(l.department || 'CSE')} · Sem ${l.semester || 5}</span>
-                </div>
-                <h3 style="font:700 16px 'Manrope',sans-serif;margin:0 0 6px;color:var(--ink)">${esc(l.name)}</h3>
-                <p style="font-size:12.5px;color:var(--muted);margin:0 0 14px;line-height:1.45">${esc(l.description || 'Hands-on practical laboratory programming.')}</p>
-                <div class="lab-incharge" style="margin-bottom:14px">
-                  <span>👨‍🏫</span> ${l.facultyIncharge || l.facultyName ? `Lab in charge: <strong>${esc(l.facultyIncharge || l.facultyName)}</strong>` : '<span style="color:var(--muted)">No lecturer assigned yet</span>'}
-                </div>
+                <p class="lv-label">Problems solved</p>
+                <p class="lv-value">${snap.problems.solved}${snap.problems.available ? `<span class="lv-of"> / ${snap.problems.available}</span>` : ''}</p>
               </div>
+              <span class="lv-chip orange">${uiIcon('target', 14)}</span>
+            </div>
+            <div class="lv-minibars" role="img" aria-label="${esc('Problems solved per week over the last fourteen weeks: ' + weeks.map(w => w.solved).join(', '))}">
+              ${weeks.map(w => `<span style="height:${w.solved ? Math.max(8, Math.round((w.solved / weekPeak) * 100)) : 6}%;background:${w.solved ? '#7c5ce0' : '#ece7fb'}"></span>`).join('')}
+            </div>
+            <p class="lv-note">${esc(snap.problems.text)}${snap.problems.attempted > snap.problems.solved ? esc(`. ${snap.problems.attempted} attempted in all.`) : ''}</p>
+          </article>
+
+          <article class="lv-card">
+            <div class="lv-figure-top">
               <div>
-                <!-- The fallback used to print the stored experimentsCount, a number
-                     nothing keeps right: four of the five labs claim six experiments each
-                     and have none on record. It now shows what is actually set. A backtick
-                     cannot appear in this comment: it would close the template literal. -->
-                ${Number.isFinite(l.completedExperiments) && Number.isFinite(l.totalExperiments) && l.totalExperiments > 0 ? `
-                  <div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:700;margin-bottom:6px">
-                    <span>Experiments completed</span>
-                    <span style="color:var(--teal-primary)">${l.completedExperiments} / ${l.totalExperiments}</span>
-                  </div>
-                  <div class="progress" style="height:6px;margin-bottom:14px"><i style="width:${Math.round((l.completedExperiments / l.totalExperiments) * 100)}%"></i></div>
-                ` : `
-                  <div style="font-size:11.5px;color:var(--muted);margin-bottom:14px">
-                    ${l.totalExperiments > 0 ? esc(l.totalExperiments + ' experiment' + (l.totalExperiments === 1 ? '' : 's') + ' in this lab. You have not submitted on any of them yet.') : 'No experiments have been set on this lab yet.'}
-                  </div>
-                `}
-                <div style="display:flex;gap:8px">
-                  <button class="btn btn-sm btn-light open-lab-ide-btn" data-lab="${esc(l.id)}" style="flex:1">Open in IDE</button>
-                  <button class="btn btn-sm open-lab-detail-btn" data-lab="${esc(l.id)}" style="flex:1">View Experiments</button>
-                </div>
+                <p class="lv-label">Lab experiments complete</p>
+                <p class="lv-value">${snap.labs.totalExperiments ? `${snap.labs.experimentsPassed}<span class="lv-of"> / ${snap.labs.totalExperiments}</span>` : '—'}</p>
               </div>
+              <span class="lv-chip teal">${uiIcon('flask', 14)}</span>
             </div>
-          `).join('')}
-        </div>
-      </section>
-
-      <!-- TWO-COLUMN WORKSPACE: ASSESSMENTS & ACTIVITY ANALYTICS -->
-      <div class="grid-main">
-        <div>
-          <!-- ACTIVE ASSESSMENTS & PRACTICE -->
-          <article class="panel">
-            <div class="panel-head">
-              <div class="panel-title">Active Assessments & Practice</div>
-              <button class="view-all-btn" id="goto-all-asms">View All (${assessments.length}) →</button>
-            </div>
-            ${assessments.length > 0 ? assessments.slice(0, 3).map(a => `
-              <div class="task">
-                <div class="task-icon">${a.kind === 'EXAMINATION' ? '⏱' : '📝'}</div>
-                <div class="task-main">
-                  <div style="display:flex;align-items:center;gap:8px">
-                    <strong style="color:var(--ink)">${esc(a.title)}</strong>
-                    <span class="pill ${a.kind === 'EXAMINATION' ? 'orange' : 'blue'}" style="font-size:10.5px">${esc(a.kind)}</span>
-                  </div>
-                  <div class="task-meta">Duration: <strong>${a.durationMinutes || 60} mins</strong> · Closes: ${new Date(a.endsAt).toLocaleDateString()}</div>
-                </div>
-                <button class="btn btn-sm start-direct-exam-btn" data-id="${esc(a.id)}" style="font-size:12px;white-space:nowrap;padding:6px 14px">
-                  ${a.kind === 'EXAMINATION' ? 'Start Exam' : 'Start Assignment'}
-                </button>
-              </div>
-            `).join('') : `
-              <div class="empty" style="padding:20px;text-align:center;color:var(--muted)">No pending assessments. All current modules submitted.</div>
-            `}
+            ${snap.labs.totalExperiments ? `<div class="progress lv-progress"><i style="width:${Math.max(snap.labs.pct, 1.5)}%"></i></div>` : ''}
+            <p class="lv-note">${esc(snap.labs.text)}</p>
           </article>
 
-          <!-- RECENT CODE SUBMISSIONS & EVALUATION -->
-          <article class="panel">
-            <div class="panel-head">
-              <div class="panel-title">Recent Submissions & Automated Evaluation</div>
-              <div style="display:flex;align-items:center;gap:10px">
-                <span class="pill green" style="font-size:11px;font-weight:600">Verifiable Audit</span>
-                <button class="view-all-btn" id="goto-all-subs">View All (${submissions.length}) →</button>
+          <article class="lv-card">
+            <div class="lv-figure-top">
+              <div>
+                <p class="lv-label">Test case pass rate</p>
+                <p class="lv-value">${snap.testCases.hasData ? snap.testCases.pct + '%' : '—'}</p>
               </div>
+              <span class="lv-chip purple">${uiIcon('chart', 14)}</span>
             </div>
-            ${submissions.slice(0, 3).map(s => `
-              <div class="task">
-                <div class="task-icon">💻</div>
-                <div class="task-main">
-                  <div style="display:flex;align-items:center;gap:8px">
-                    <strong style="color:var(--ink)">${esc(s.assessmentTitle || 'Programming Experiment')}</strong>
-                    <span class="pill blue" style="font-size:10.5px">${esc(s.language || 'Python')}</span>
-                  </div>
-                  <!-- This said "7/7 Tests Passed" and a score of 10 out of 10 for any
-                       submission whose counts were missing: the student was shown a perfect
-                       result on their own work on the strength of two `||` fallbacks. -->
-                  <div class="task-meta">${Number.isFinite(s.passCount) && Number.isFinite(s.totalCount)
-                    ? `Pass Rate: <strong>${s.passCount}/${s.totalCount} Tests Passed</strong>`
-                    : 'Pass rate not recorded'} · ${Number.isFinite(s.score)
-                    ? `Score: <strong>${s.score}/10</strong>`
-                    : 'Not yet marked'}</div>
-                </div>
-                <span class="pill green" style="font-size:11px;font-weight:700">EVALUATED</span>
-              </div>
-            `).join('')}
+            <p class="lv-note">${esc(snap.testCases.text)}</p>
+            <p class="lv-note">Streak: ${esc(snap.streak.text)}</p>
           </article>
-        </div>
+        </section>
 
-        <div>
-          <!-- Submissions over the last seven days, counted. The chart here was seven pairs of
-               numbers written into the source -- 55/40, 82/60, 95/70 and so on -- and it showed
-               the same busy week to every student, including one who had never submitted
-               anything. There is no record of hours spent in the editor at all, so that series
-               is gone rather than estimated. -->
-          <article class="panel">
-            <div class="panel-head">
-              <div class="panel-title">Your last seven days</div>
+        <div class="lv-row">
+          <section class="lv-card lv-grow" aria-label="Practice sessions">
+            <div class="lv-card-head">
+              <h2 class="lv-h2">Practice sessions</h2>
+              <button type="button" class="btn btn-sm btn-light" id="lv-period">Monthly</button>
             </div>
-            ${(() => {
-              const days = [];
-              for (let i = 6; i >= 0; i--) {
-                const d = new Date(Date.now() - i * 86400000);
-                const key = d.toISOString().slice(0, 10);
-                days.push({
-                  key,
-                  label: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getDay()],
-                  count: submissions.filter(sub => (sub.submittedAt || '').slice(0, 10) === key).length
-                });
-              }
-              const max = Math.max(...days.map(d => d.count));
-              if (!max) {
-                return `<div class="empty" style="margin:0">
-                  You have not submitted anything in the last seven days.
-                  ${snap.streak.lastActive ? esc('Your last submission was on ' + snap.streak.lastActive + '.') : ''}
-                </div>`;
-              }
-              return `
-                <div class="chart">
-                  ${days.map(d => `
-                    <div class="bar-group" title="${esc(d.label)}: ${d.count} submission${d.count === 1 ? '' : 's'}">
-                      <i class="bar dark" style="height:${Math.round((d.count / max) * 85)}%;background:#155EEF"></i>
-                      <span class="bar-label">${esc(d.label)}</span>
-                    </div>
-                  `).join('')}
-                </div>
-                <div class="chart-legend">
-                  <span><i class="legend-dot" style="background:#155EEF"></i> Submissions</span>
-                </div>`;
-            })()}
-          </article>
+            <div class="lv-card-sub">
+              <span id="lv-period-note">Records of the last year</span>
+              <span class="lv-radios">
+                <label><input type="radio" name="lv-series" value="total" checked> Submissions</label>
+                <label><input type="radio" name="lv-series" value="solved"> Problems solved</label>
+              </span>
+            </div>
+            <div id="lv-chart"></div>
+          </section>
 
-          <!-- The student's own certificates. This panel used to list two fixed entries:
-               "Programming Fundamentals (Python) - Verified - ID: CERT-CC-2026-PY042 - Grade:
-               Distinction (94%)" and "Data Structures & Algorithms - Module Completion: 88% -
-               Projected Grade: A+", shown to every student whether or not they had passed
-               anything. Its Download button then minted a certificate carrying that grade. -->
-          <article class="panel">
-            <div class="panel-head">
-              <div class="panel-title">Your certificates</div>
-              <button class="view-all-btn" id="goto-student-certs">View all \u2192</button>
+          <section class="lv-card lv-grow" aria-label="Average results by difficulty">
+            <h2 class="lv-h2">Average results by difficulty</h2>
+            <div class="lv-legend">
+              ${DIFFICULTIES.map(d => `<span><i style="border-color:${diffColour[d]}"></i>${esc(d)}</span>`).join('')}
             </div>
-            ${certificates.length ? `
-              <div style="display:flex;flex-direction:column;gap:10px">
-                ${certificates.slice(0, 3).map(c => `
-                  <div style="padding:12px 14px;background:#f8fafc;border-radius:10px;border:1px solid #e2e8f0">
-                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                      <strong style="font-size:13px;color:var(--ink)">${esc(c.courseName || c.courseTitle || 'Course')}</strong>
-                      ${(c.gradeCheck || {}).status === 'confirmed'
-                        ? '<span class="pill green" style="font-size:10px;padding:2px 6px">Issued</span>'
-                        : '<span class="pill amber" style="font-size:10px;padding:2px 6px">Issued, grade unconfirmed</span>'}
-                    </div>
-                    <div style="font-size:11.5px;color:var(--muted);margin-top:2px">
-                      ${esc(c.certificateNumber || c.certificateId || '')}${c.grade ? esc(' \u00b7 ' + c.grade) : ''}
+            ${byCourse.length ? `
+              <div class="lv-diff">
+                ${byCourse.map(c => `
+                  <div class="lv-diff-row">
+                    <span class="lv-diff-name" title="${esc(c.course)}">${esc(c.course)}</span>
+                    <div class="lv-diff-bars">
+                      ${c.levels.map(l => `
+                        <div class="lv-diff-track" role="img" aria-label="${esc(`${c.course}, ${l.level}: ${l.avg === null ? 'no marked work' : l.avg + '% over ' + l.count}`)}">
+                          ${l.avg === null ? '' : `<span style="width:${Math.max(l.avg, 2)}%;background:${diffColour[l.level]}"></span>`}
+                        </div>
+                      `).join('')}
                     </div>
                   </div>
                 `).join('')}
+                <div class="lv-diff-row lv-axis"><span class="lv-diff-name">Score %</span><div>${[0, 20, 40, 60, 80, 100].map(v => `<span>${v}</span>`).join('')}</div></div>
               </div>
-            ` : `
-              <div class="empty" style="margin:0">
-                You have no certificates yet. One is issued for a course once your graded work on
-                it averages ${state.passMark ?? 50}% or more.
-              </div>
-            `}
-          </article>
+            ` : `<div class="empty" style="margin:14px 0 0">Your results by difficulty appear here once some of your work has been marked.</div>`}
+          </section>
         </div>
+
+        <section class="lv-card" aria-label="Recent results">
+          <div class="lv-card-head">
+            <h2 class="lv-h2">Browse my results</h2>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button type="button" class="btn btn-sm btn-light" id="goto-student-certs">${uiIcon('award', 13)} Certificates (${certificates.length})</button>
+              <button type="button" class="btn btn-sm btn-light" id="goto-all-subs">View all (${submissions.length})</button>
+            </div>
+          </div>
+          ${recent.length ? `
+            <div class="table-wrap lv-table-wrap">
+              <table class="table lv-table">
+                <thead><tr><th>Experiment</th><th>Course</th><th>Total score</th><th>Visible tests</th><th>Date</th><th>Status</th></tr></thead>
+                <tbody>
+                  ${recent.map((s, i) => {
+                    const pct = scorePct(s);
+                    const tests = Number.isFinite(s.passCount) && Number.isFinite(s.totalCount) && s.totalCount > 0;
+                    const solved = tests ? s.passCount === s.totalCount : pct === 100;
+                    return `
+                      <tr>
+                        <td><span class="lv-who"><span class="lv-avatar" style="background:${avatarTint[i % avatarTint.length]}">${esc(initialsOf(s.assessmentTitle))}</span><span>${nameText(s.assessmentTitle, 'No assessment recorded')}</span></span></td>
+                        <td>${nameText(s.courseTitle, 'No subject recorded')}</td>
+                        <td>${pct === null ? '<span class="lv-muted">Not marked</span>' : `<span class="lv-score ${pct >= (state.passMark ?? PASS_MARK) ? 'ok' : 'low'}">${pct}%</span>`}</td>
+                        <td>${tests ? `<span class="lv-tests">${s.passCount} of ${s.totalCount}</span>` : '<span class="lv-muted">Not recorded</span>'}</td>
+                        <td>${s.submittedAt ? esc(new Date(s.submittedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })) : '—'}</td>
+                        <td><span class="pill ${solved ? 'green' : tests || pct !== null ? 'orange' : 'blue'}">${solved ? 'Solved' : tests || pct !== null ? 'Partly passed' : 'Submitted'}</span></td>
+                      </tr>`;
+                  }).join('')}
+                </tbody>
+              </table>
+            </div>
+          ` : `<div class="empty" style="margin:12px 0 0">You have not submitted anything yet. Your results will be listed here.</div>`}
+        </section>
+
+        <section class="lv-card" aria-label="Your laboratories">
+          <div class="lv-card-head">
+            <h2 class="lv-h2">Your laboratories</h2>
+            <button type="button" class="btn btn-sm btn-light" id="view-all-labs-link">View all labs (${labs.length})</button>
+          </div>
+          ${labs.length ? `
+            <div class="lv-labs">
+              ${labs.slice(0, 3).map(l => `
+                <div class="lv-lab">
+                  <div class="lv-lab-tags"><span class="pill purple">${esc(l.code)}</span><span class="lv-muted">${[l.department && esc(l.department), Number.isFinite(l.semester) ? `Sem ${l.semester}` : null].filter(Boolean).join(' · ') || 'Department and semester not recorded'}</span></div>
+                  <h3 class="lv-h3">${esc(l.name)}</h3>
+                  <p class="lv-note">${l.facultyIncharge || l.facultyName ? `Lab in charge: <strong>${esc(l.facultyIncharge || l.facultyName)}</strong>` : 'No lecturer assigned yet'}</p>
+                  ${Number.isFinite(l.completedExperiments) && Number.isFinite(l.totalExperiments) && l.totalExperiments > 0 ? `
+                    <div class="lv-lab-progress"><span>Experiments completed</span><strong>${l.completedExperiments} / ${l.totalExperiments}</strong></div>
+                    <div class="progress lv-progress"><i style="width:${Math.round((l.completedExperiments / l.totalExperiments) * 100)}%"></i></div>
+                  ` : `
+                    <p class="lv-note">${l.totalExperiments > 0 ? esc(l.totalExperiments + ' experiment' + (l.totalExperiments === 1 ? '' : 's') + ' in this lab. You have not submitted on any of them yet.') : 'No experiments have been set on this lab yet.'}</p>
+                  `}
+                  <div class="lv-lab-actions">
+                    <button class="btn btn-sm btn-light open-lab-ide-btn" data-lab="${esc(l.id)}">Open in IDE</button>
+                    <button class="btn btn-sm open-lab-detail-btn" data-lab="${esc(l.id)}">View experiments</button>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          ` : `<div class="empty" style="margin:12px 0 0">No laboratories have been assigned to your class yet.</div>`}
+        </section>
+
+        <section class="lv-card" aria-label="Active assessments">
+          <div class="lv-card-head">
+            <h2 class="lv-h2">Active assessments and practice</h2>
+            <button type="button" class="btn btn-sm btn-light" id="goto-all-asms">View all (${assessments.length})</button>
+          </div>
+          ${assessments.length ? assessments.slice(0, 3).map(a => `
+            <div class="task">
+              <div class="task-icon">${uiIcon(a.kind === 'EXAMINATION' ? 'timer' : 'clipboard', 16)}</div>
+              <div class="task-main">
+                <div style="display:flex;align-items:center;gap:8px">
+                  <strong>${esc(a.title)}</strong>
+                  <span class="pill ${a.kind === 'EXAMINATION' ? 'orange' : 'blue'}">${esc(a.kind)}</span>
+                </div>
+                <div class="task-meta">Duration: <strong>${Number.isFinite(a.durationMinutes) ? plural(a.durationMinutes, 'min') : 'not set'}</strong> · Closes: ${new Date(a.endsAt).toLocaleDateString()}</div>
+              </div>
+              <button class="btn btn-sm start-direct-exam-btn" data-id="${esc(a.id)}">
+                ${a.kind === 'EXAMINATION' ? 'Start exam' : 'Start assignment'}
+              </button>
+            </div>
+          `).join('') : `
+            <div class="empty" style="margin:12px 0 0">No pending assessments. All current modules submitted.</div>
+          `}
+        </section>
       </div>
     `;
+
+    // The chart redraws in place when the period or the series changes.
+    let period = 'monthly';
+    let series = 'total';
+    const drawChart = () => {
+      const data = submissionSeries(submissions, { period });
+      const name = series === 'total' ? 'Submissions' : 'Problems solved';
+      $('#lv-chart').innerHTML = data.some(d => d.total)
+        ? lineChartMarkup(data.map(d => ({ label: d.label, value: d[series] })), {
+            label: `${name} per ${period === 'monthly' ? 'month' : 'day'}, peaking at ${Math.max(...data.map(d => d[series]))}`
+          })
+        : `<div class="empty" style="margin:14px 0 0">You have not submitted anything in the last ${period === 'monthly' ? 'year' : 'seven days'}.${snap.streak.lastActive ? esc(' Your last submission was on ' + snap.streak.lastActive + '.') : ''}</div>`;
+      $('#lv-period').textContent = period === 'monthly' ? 'Monthly' : 'Weekly';
+      $('#lv-period-note').textContent = period === 'monthly' ? 'Records of the last year' : 'Records of the last seven days';
+    };
+    drawChart();
+    $('#lv-period').onclick = () => { period = period === 'monthly' ? 'weekly' : 'monthly'; drawChart(); };
+    $$('input[name="lv-series"]').forEach(r => { r.onchange = () => { series = r.value; drawChart(); }; });
 
     // Wire Up Handlers
     $('#hero-open-full-compiler').onclick = () => { state.view = 'Practice Topics'; shell(); };
@@ -11110,9 +12014,8 @@ async function renderStudentOverview() {
     $('#hero-goto-asms').onclick = () => { state.view = 'Assignments'; shell(); };
     $('#view-all-labs-link').onclick = () => { state.view = 'University Lab'; shell(); };
     $('#goto-all-asms').onclick = () => { state.view = 'Assignments'; shell(); };
-    if ($('#goto-all-subs')) $('#goto-all-subs').onclick = () => { state.view = 'Results'; shell(); };
+    $('#goto-all-subs').onclick = () => { state.view = 'Results'; shell(); };
     $('#goto-student-certs').onclick = () => { state.view = 'Certificates'; shell(); };
-    if ($('#quick-track-cert')) $('#quick-track-cert').onclick = () => { state.view = 'Certificates'; shell(); };
 
     $$('.open-lab-ide-btn').forEach(b => {
       b.onclick = () => renderCompilerWorkspace({ mode: 'PRACTICE', labId: b.dataset.lab });
@@ -11237,7 +12140,7 @@ async function openLabWorkspace(labId) {
         <div>
           <button class="text-link" id="back-to-labs" style="margin-bottom:4px">← Back to All Laboratories</button>
           <h1 class="h1" style="margin:0">${esc(lab.name)} (${esc(lab.code)})</h1>
-          <p class="sub" style="margin:2px 0 0;color:var(--muted)">Department of ${esc(lab.department)} · Incharge: ${esc(lab.facultyName)}</p>
+          <p class="sub" style="margin:2px 0 0;color:var(--muted)">Department of ${esc(lab.department)} · Incharge: ${nameText(lab.facultyName, "Not assigned")}</p>
         </div>
         <div style="display:flex;gap:8px">
           <button class="btn btn-sm btn-light" id="lab-quick-compiler">⚡ Launch Compiler</button>
@@ -11621,11 +12524,13 @@ async function renderPracticeTopics() {
 
     const [topicsRes, questionsRes] = await Promise.all([
       request('/api/practice/topics').catch(() => null),
-      request('/api/questions').catch(() => ({ questions: [] }))
+      // Was `.catch(() => ({ questions: [] }))`, which made a failed request
+      // indistinguishable from a subject with no questions in it.
+      request('/api/questions').catch(() => null)
     ]);
 
     let topics = topicsRes?.topics;
-    const allQuestions = questionsRes.questions || [];
+    const allQuestions = questionsRes?.questions || [];
 
     if (!topics || topics.length === 0) {
       const grouped = {};
@@ -11650,7 +12555,13 @@ async function renderPracticeTopics() {
       topics = Object.values(grouped);
     }
 
-    const totalProblems = allQuestions.length || topics.reduce((acc, t) => acc + (t.questions?.length || 0), 0);
+    // Was `allQuestions.length || topics.reduce(...)`. The two lists come from different
+    // endpoints, so a genuine nought from /api/questions was replaced by the topic
+    // endpoint's total. Where the question list answered, its count is the answer --
+    // including zero.
+    const totalProblems = questionsRes
+      ? allQuestions.length
+      : topics.reduce((acc, t) => acc + (t.questions?.length || 0), 0);
 
     let activeFilter = 'ALL';
     let searchQuery = '';
@@ -13214,7 +14125,7 @@ function renderCompilerWorkspace(opts = {}) {
           }
 
           // Update step chips
-          for (let i = 1; i <= (res.totalSteps || 3); i++) {
+          for (let i = 1; i <= (Number.isFinite(res.totalSteps) ? res.totalSteps : 0); i++) {
             const chip = $(`#chip-step-${i}`);
             if (chip) {
               if (i < res.nextStep || res.isCompleted) {
@@ -13402,7 +14313,7 @@ function renderCompilerWorkspace(opts = {}) {
 
         // Update Hidden Tests Summary (Without revealing inputs!)
         const hiddenPassed = evalRes.hiddenSummary?.passed || 0;
-        const hiddenTotal = evalRes.hiddenSummary?.total || 5;
+        const hiddenTotal = Number.isFinite(evalRes.hiddenSummary?.total) ? evalRes.hiddenSummary.total : null;   // was 5
         const hiddenPill = $('#hidden-tests-status');
         if (hiddenPill) {
           hiddenPill.textContent = `${hiddenPassed} / ${hiddenTotal} Passed`;
@@ -13658,8 +14569,8 @@ function startAssessmentFlow(a) {
   state.assessmentAnswered[a.id] = state.assessmentAnswered[a.id] || new Set();
 
   const isExam = a.kind === 'EXAMINATION';
-  const qCount = (a.questionIds || []).length || 4;
-  const duration = a.durationMinutes || 90;
+  const qCount = (a.questionIds || []).length;   // the trailing || 4 only ever replaced a real zero
+  const duration = Number.isFinite(a.durationMinutes) ? a.durationMinutes : null;   // was 90
 
   showModal(
     isExam ? 'Institutional Examination Regulations' : 'Laboratory Assignment Regulations',
@@ -13731,7 +14642,7 @@ async function renderStudentResults() {
           <tbody>
             ${submissions.map(s => `
               <tr>
-                <td><strong>${esc(s.assessmentTitle)}</strong></td>
+                <td><strong>${nameText(s.assessmentTitle, "No assessment recorded")}</strong></td>
                 <td>${new Date(s.submittedAt).toLocaleDateString()}</td>
                 <td><span class="pill blue">${esc(s.language)}</span></td>
                 <td><span class="pill ${s.passCount === s.totalCount ? 'green' : 'orange'}">${s.passCount}/${s.totalCount} passed</span></td>
@@ -13750,7 +14661,17 @@ async function renderStudentResults() {
 
 async function renderStudentCertificates() {
   try {
-    const { certificates } = await request('/api/certificates');
+    // The claim button used to post a hardcoded `courseId: 'crs-2'` with the course name
+    // 'Data Structures and Algorithms (C++)' written into the page. So a student could only
+    // ever claim a certificate for that one subject, and a student at any other university
+    // got 'That course belongs to another campus' for the only thing the button could ask
+    // for. The subjects are fetched so the student can say which one they mean.
+    const [{ certificates }, coursesRes] = await Promise.all([
+      request('/api/certificates'),
+      request('/api/courses').catch(() => null)
+    ]);
+    const held = new Set(certificates.map(c => c.courseId));
+    const claimable = ((coursesRes && coursesRes.courses) || []).filter(c => !held.has(c.id));
     $('#page').innerHTML = `
       <div class="welcome">
         <div>
@@ -13758,7 +14679,20 @@ async function renderStudentCertificates() {
           <h1 class="h1">Course Completion Certificates</h1>
           <p class="sub">Certificates issued for completed courses. Each one can be checked against the holder's recorded work at its verification link.</p>
         </div>
-        <button class="btn" id="claim-cert-btn">Claim New Certificate</button>
+        ${claimable.length ? `
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <select id="claim-cert-course" class="select" style="min-width:220px">
+              ${claimable.map(c => `<option value="${esc(c.id)}">${esc([c.code, c.title].filter(Boolean).join(' '))}</option>`).join('')}
+            </select>
+            <button class="btn" id="claim-cert-btn">Claim Certificate</button>
+          </div>
+        ` : `
+          <small style="color:var(--muted)">
+            ${coursesRes === null
+              ? 'Your subjects could not be loaded, so there is nothing to claim against right now.'
+              : 'A certificate has already been issued for every subject on your record.'}
+          </small>
+        `}
       </div>
 
       <div class="cards" style="grid-template-columns:repeat(auto-fit,minmax(280px,1fr))">
@@ -13805,18 +14739,25 @@ async function renderStudentCertificates() {
       </div>
     `;
 
-    $('#claim-cert-btn').onclick = async () => {
+    if ($('#claim-cert-btn')) $('#claim-cert-btn').onclick = async () => {
+      const courseId = $('#claim-cert-course') ? $('#claim-cert-course').value : '';
+      if (!courseId) {
+        toast('Choose the subject you are claiming for.', 'error');
+        return;
+      }
       try {
-        const res = await request('/api/certificates/generate', {
+        await request('/api/certificates/generate', {
           method: 'POST',
-          body: JSON.stringify({
-            courseId: 'crs-2',
-            courseName: 'Data Structures and Algorithms (C++)'
-          })
+          // `courseName` used to be sent alongside. The server takes the title from the
+          // course record and ignores it, which is right: a name supplied by the person
+          // claiming the certificate is not evidence of what they completed.
+          body: JSON.stringify({ courseId })
         });
-        toast('New certificate issued!');
+        toast('Certificate issued.');
         renderStudentCertificates();
       } catch (err) {
+        // The server refuses where there is no passing work and says why, which is the
+        // message worth showing rather than a generic failure.
         toast(err.message, 'error');
       }
     };
@@ -14597,6 +15538,8 @@ if (typeof window !== 'undefined') {
   window.renderFacultyCalendar = renderFacultyCalendar;
   window.renderFacultyNotifications = renderFacultyNotifications;
   window.renderFacultyProfileSettings = renderFacultyProfileSettings;
+  window.renderAccountSecurity = renderAccountSecurity;
+  window.showRecoveryCodesModal = showRecoveryCodesModal;
   window.renderQuestionBank = renderQuestionBank;
   window.showQuestionPreviewModal = showQuestionPreviewModal;
   window.openCreateQuestionModal = openCreateQuestionModal;
