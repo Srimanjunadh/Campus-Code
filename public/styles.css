@@ -5883,3 +5883,21 @@ body.compiler-fullpage-mode .layout.ui-lavender .main { border-radius: 0 !import
 .lv-seat p { margin: 4px 0 0; font-size: 11px; color: var(--lv-ink-2); line-height: 1.4; }
 .lv-home > .lv-deep { flex: none; }
 .lv-select-table { min-width: 680px; }
+.lv-cell-bar { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+
+/* Lavender look, step 4: older faculty pages that keep their own markup get the same
+   header, filter and table treatment as the redesigned ones. */
+.layout.ui-lavender .welcome { margin-bottom: 14px !important; align-items: center !important; }
+.layout.ui-lavender .welcome .eyebrow { display: none !important; }
+.layout.ui-lavender .welcome .h1 { margin: 0 !important; font-size: 18px !important; font-weight: 600 !important; letter-spacing: 0; color: var(--lv-ink) !important; }
+.layout.ui-lavender .welcome .sub { margin: 2px 0 0 !important; font-size: 11.5px !important; }
+.layout.ui-lavender .panel select,
+.layout.ui-lavender .panel input:not([type="checkbox"]):not([type="radio"]) {
+  border: 1px solid var(--lv-line) !important; border-radius: 8px !important; background: #fff !important;
+  font-size: 12.5px !important; font-weight: 500 !important; color: var(--lv-ink) !important; box-shadow: none !important;
+}
+.layout.ui-lavender .panel select { height: 34px; }
+.layout.ui-lavender .panel label[style*="uppercase"] { font-size: 10.5px !important; font-weight: 600 !important; letter-spacing: 0.05em; color: var(--lv-muted) !important; }
+.layout.ui-lavender .panel { border-color: var(--lv-line-soft) !important; border-radius: 14px !important; box-shadow: none !important; }
+.layout.ui-lavender .pill.blue[style*="font-weight:700"] { font-weight: 600 !important; }
+.layout.ui-lavender code { background: var(--lv-tint); color: var(--lv-ink-2); border-radius: 5px; padding: 1px 5px; font-size: 11.5px; }

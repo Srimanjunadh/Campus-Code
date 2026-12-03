@@ -887,7 +887,8 @@ function shell() {
     {
       group: 'EVALUATION & RECORDS',
       items: [
-        { name: 'Submissions & Evaluation', icon: '📥', badge: '4 New', badgeClass: 'pending' },
+        // The badge here read "4 New" whatever was waiting; the count is on the dashboard instead.
+        { name: 'Submissions & Evaluation', icon: '📥' },
         { name: 'Vivas', icon: '🎙' },
         { name: 'Lab insights', icon: '💡', badge: 'AI', badgeClass: 'ai' },
         { name: 'Lab audit log', icon: '🧾' },
@@ -6088,7 +6089,7 @@ async function renderFacultyClasses() {
         totalLabs: Number.isFinite(s.totalLabs) ? s.totalLabs : null,
         streakDays: Number.isFinite(s.streakDays) ? s.streakDays : null,
         overallAvgScore: avg,
-        academicSupport: s.academicSupport || (avg < 50 ? 'CRITICAL' : (avg < 65 ? 'NEEDS_SUPPORT' : (avg < 85 ? 'ON_TRACK' : 'HONORS')))
+        academicSupport: s.academicSupport || (avg === null ? null : (avg < 50 ? 'CRITICAL' : (avg < 65 ? 'NEEDS_SUPPORT' : (avg < 85 ? 'ON_TRACK' : 'HONORS'))))
       };
     });
 
@@ -6268,6 +6269,7 @@ async function renderFacultyClasses() {
           if (streak === 'MED' && (s.streakDays < 3 || s.streakDays >= 7)) return false;
           if (streak === 'LOW' && s.streakDays >= 3) return false;
 
+          if (support !== 'ALL' && s.overallAvgScore === null) return false;
           if (support === 'CRITICAL' && s.overallAvgScore >= 50) return false;
           if (support === 'NEEDS_SUPPORT' && (s.overallAvgScore < 50 || s.overallAvgScore >= 65)) return false;
           if (support === 'ON_TRACK' && (s.overallAvgScore < 65 || s.overallAvgScore >= 85)) return false;
@@ -6305,7 +6307,9 @@ async function renderFacultyClasses() {
         tbody.innerHTML = filtered.map(st => {
           const pct = st.totalLabs > 0 ? Math.round((st.labsCompleted / st.totalLabs) * 100) : null;
           let badgeHtml = '';
-          if (st.overallAvgScore >= 85) {
+          if (st.overallAvgScore === null) {
+            badgeHtml = '<span class="pill grey">Not graded yet</span>';
+          } else if (st.overallAvgScore >= 85) {
             badgeHtml = '<span class="pill green" style="background:#e6f9f0;color:#0e704a;border:1px solid #a3e6be;font-weight:700">🌟 Honors</span>';
           } else if (st.overallAvgScore >= 65) {
             badgeHtml = '<span class="pill blue" style="background:#eaf2ff;color:#1e40af;border:1px solid #bfdbfe;font-weight:700">📘 On Track</span>';
@@ -6328,10 +6332,10 @@ async function renderFacultyClasses() {
               </td>
               <td>
                 <span style="font-weight:700;${st.streakDays >= 7 ? 'color:#c2410c' : ''}">
-                  🔥 ${st.streakDays}d
+                  ${Number.isFinite(st.streakDays) ? `🔥 ${st.streakDays}d` : '—'}
                 </span>
               </td>
-              <td><strong style="color:var(--teal-primary)">${st.overallAvgScore}%</strong></td>
+              <td><strong style="color:var(--teal-primary)">${Number.isFinite(st.overallAvgScore) ? st.overallAvgScore + '%' : '—'}</strong></td>
               <td>${badgeHtml}</td>
               <td>
                 <button class="btn btn-sm btn-light view-student-btn" data-id="${esc(st.id)}" style="padding:4px 10px;font-size:11px">Inspect</button>
@@ -7010,7 +7014,9 @@ async function renderFacultyAIQuestionBank() {
           </td>
           <td><span class="pill purple" style="font-weight:700">${esc(item.type || 'CODING')}</span></td>
           <td><strong>${item.marks} pts</strong></td>
-          <td><span style="font-size:11.5px;color:var(--muted)">2 Vis + 5 Hid</span></td>
+          <td><span style="font-size:11.5px;color:var(--muted)">${Array.isArray(item.testCases) && item.testCases.length
+            ? `${item.testCases.filter(t => !t.hidden).length} visible + ${item.testCases.filter(t => t.hidden).length} hidden`
+            : 'None recorded'}</span></td>
           <td><span class="pill green" style="font-weight:700">${esc(item.status || 'APPROVED')}</span></td>
           <td>
             <div style="display:flex;gap:6px">
@@ -7608,188 +7614,153 @@ async function openCreatePracticeWizard() {
 // PAGE 8: Assignments (AI Mentor STRICTLY DISABLED)
 async function renderFacultyAssignments() {
   try {
-    const { assessments } = await request('/api/faculty/assessments');
-    const assignments = (assessments || []).filter(a => a.kind === 'ASSIGNMENT').map(a => ({
-      ...a,
-      submissionsCount: Number.isFinite(a.submissionsCount) ? Number(a.submissionsCount) : null,   // was 28
-      targetStudentsCount: Number.isFinite(a.targetStudentsCount) ? Number(a.targetStudentsCount) : null,   // was 126
-      pendingReviewCount: Number(a.pendingReviewCount ?? 4),
-      averageScore: Number.isFinite(a.averageScore) ? Number(a.averageScore) : null,   // was 84
-      targetCohortStr: (a.targetSections || [a.className || 'CS Section A']).join(', ')
-    }));
+    const [{ assessments }, subRes, subjects, classes] = await Promise.all([
+      request('/api/faculty/assessments'),
+      request('/api/faculty/submissions').catch(() => ({ submissions: [] })),
+      mySubjects(),
+      myClasses()
+    ]);
+    const submissions = subRes.submissions || [];
+    const now = Date.now();
+    // Counted from this lecturer's own submissions. The fallbacks that were here -- 4 pending
+    // reviews on every assignment and a cohort of "CS Section A" -- are gone, and an
+    // assignment with no class set has no cohort to measure against rather than 126.
+    const assignments = (assessments || []).filter(a => a.kind === 'ASSIGNMENT').map(a => {
+      const cls = classes.find(c => c.id === a.classId);
+      const subject = subjects.find(c => c.id === a.courseId);
+      const mine = submissions.filter(s => s.assessmentId === a.id);
+      const graded = mine
+        .map(s => (Number.isFinite(s.score) && s.maxScore > 0 ? (s.score / s.maxScore) * 100 : null))
+        .filter(v => v !== null);
+      return {
+        ...a,
+        phase: examPhase(a, now),
+        subjectCode: subject ? subject.code : null,
+        submissionsCount: new Set(mine.map(s => s.userId)).size,
+        targetStudentsCount: cls && Number.isFinite(cls.studentCount) ? cls.studentCount : null,
+        pendingReviewCount: mine.filter(s => s.status !== 'EVALUATED').length,
+        averageScore: graded.length ? Math.round(graded.reduce((t, v) => t + v, 0) / graded.length) : null,
+        targetCohortStr: cls ? cls.name : ((a.targetSections || []).join(', ') || 'All of your classes')
+      };
+    });
+    const phaseStyle = { Draft: 'grey', Scheduled: 'blue', Live: 'purple', Completed: 'green' };
 
     $('#page').innerHTML = `
-      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
-        <div>
-          <div class="eyebrow">FORMAL ASSESSMENTS</div>
-          <h1 class="h1">Course Assignments</h1>
-          <p class="sub">Formal graded coursework. <strong>AI Mentor is strictly disabled by backend security policy.</strong></p>
+      <div class="lv-home">
+        <div class="lv-home-head">
+          <div>
+            <h1 class="lv-title">Assignments</h1>
+            <p class="lv-sub">Formal graded coursework. The AI mentor is switched off for these by the server.</p>
+          </div>
+          <button class="btn btn-sm" id="create-asm-btn">${uiIcon('clipboard', 13)} Create assignment</button>
         </div>
-        <button class="btn" id="create-asm-btn">＋ &nbsp;Create Formal Assignment</button>
+
+        <section class="lv-fkpis">
+          ${[
+            ['ASSIGNMENTS', String(assignments.length), plural(assignments.filter(a => a.phase === 'Live').length, 'open now', 'open now')],
+            ['SUBMISSIONS', String(assignments.reduce((t, a) => t + a.submissionsCount, 0)), 'From different students'],
+            ['TO REVIEW', String(assignments.reduce((t, a) => t + a.pendingReviewCount, 0)), 'Waiting on you'],
+            ['AVERAGE SCORE', (() => {
+              const v = assignments.map(a => a.averageScore).filter(x => x !== null);
+              return v.length ? Math.round(v.reduce((t, x) => t + x, 0) / v.length) + '%' : '—';
+            })(), 'Across assignments with marks']
+          ].map(([label, value, note]) => `
+            <div class="lv-card lv-fkpi"><p class="lv-flabel">${esc(label)}</p><p class="lv-fvalue">${esc(value)}</p><p class="lv-fnote">${esc(note)}</p></div>
+          `).join('')}
+        </section>
+
+        <div class="lv-toolbar">
+          <label class="lv-search"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg><input type="search" id="asm-search" aria-label="Search assignments" placeholder="Search assignment title..."></label>
+          <div class="lv-chips">
+            <span class="pill purple" id="asm-counter"></span>
+            <select id="asm-cohort-filter" class="lv-select" aria-label="Class">
+              ${filterOptions(assignments.map(x => x.targetCohortStr), { all: 'All classes' })}
+            </select>
+            <select id="asm-review-filter" class="lv-select" aria-label="Review status">
+              <option value="ALL">All review states</option>
+              <option value="PENDING">Has work to review</option>
+              <option value="COMPLETED">Fully evaluated</option>
+            </select>
+            <select id="asm-score-filter" class="lv-select" aria-label="Average score">
+              <option value="ALL">All averages</option>
+              <option value="HIGH">80% and above</option>
+              <option value="MED">60% to 79%</option>
+              <option value="LOW">Below 60%</option>
+            </select>
+            <select id="asm-sort" class="lv-select" aria-label="Sort">
+              <option value="DEADLINE">Closing soonest</option>
+              <option value="SCORE_DESC">Highest average</option>
+              <option value="SCORE_ASC">Lowest average</option>
+              <option value="SUBS_DESC">Most submissions</option>
+              <option value="TITLE_ASC">Title (A to Z)</option>
+            </select>
+            <button class="btn btn-sm btn-light" id="asm-reset-btn">Reset</button>
+          </div>
+        </div>
+
+        <article class="lv-card lv-flush">
+          <div class="table-wrap lv-table-wrap" style="margin:0">
+            <table class="table lv-select-table">
+              <thead><tr><th>Assignment</th><th>Class</th><th>Closes</th><th>Submitted</th><th>To review</th><th>Average</th><th>Status</th><th></th></tr></thead>
+              <tbody id="asm-tbody"></tbody>
+            </table>
+          </div>
+        </article>
       </div>
-
-      <!-- FILTER TOOLBAR -->
-      <article class="panel" style="margin-bottom:16px;padding:16px 20px;background:#ffffff">
-        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px">
-          <div style="flex:1;min-width:260px;position:relative">
-            <span style="position:absolute;left:11px;top:50%;transform:translateY(-50%);font-size:14px;color:var(--muted)">🔍</span>
-            <input id="asm-search" placeholder="Search assignment title…" style="width:100%;padding:9px 12px 9px 34px;border:1px solid var(--line);border-radius:8px;font-size:12.5px;background:#fbfdfc;outline:none">
-          </div>
-          <div style="display:flex;align-items:center;gap:10px">
-            <span class="pill blue" id="asm-counter" style="font-weight:700">Showing ${assignments.length} of ${assignments.length} Assignments</span>
-            <button class="btn btn-sm btn-light" id="asm-reset-btn" style="padding:7px 12px;font-size:12px;font-weight:600">↺ Reset Filters</button>
-          </div>
-        </div>
-
-        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-          <!-- COHORT FILTER -->
-          <div style="display:flex;align-items:center;gap:6px">
-            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Cohort / Section:</label>
-            <select id="asm-cohort-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              <!-- Was a fixed list of section names, which were CampusCode's. -->
-              ${filterOptions(assignments.map(x => x.targetCohortStr), { all: 'All Cohorts' })}
-            </select>
-          </div>
-
-          <!-- REVIEW STATUS FILTER -->
-          <div style="display:flex;align-items:center;gap:6px">
-            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Review Status:</label>
-            <select id="asm-review-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              <option value="ALL">All Statuses</option>
-              <option value="PENDING">Pending Review (> 0)</option>
-              <option value="COMPLETED">Fully Evaluated</option>
-            </select>
-          </div>
-
-          <!-- AVERAGE SCORE FILTER -->
-          <div style="display:flex;align-items:center;gap:6px">
-            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Average Score:</label>
-            <select id="asm-score-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              <option value="ALL">All Scores</option>
-              <option value="HIGH">High (≥ 80%) 🟢</option>
-              <option value="MED">Moderate (60% – 79%) 🔵</option>
-              <option value="LOW">Needs Support (&lt; 60%) 🟠</option>
-            </select>
-          </div>
-
-          <!-- SORT BY -->
-          <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
-            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Sort By:</label>
-            <select id="asm-sort" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              <option value="SCORE_DESC">Highest Average Score 📈</option>
-              <option value="SCORE_ASC">Lowest Average Score ⚠️</option>
-              <option value="SUBS_DESC">Most Submissions</option>
-              <option value="TITLE_ASC">Title (A → Z)</option>
-            </select>
-          </div>
-        </div>
-      </article>
-
-      <article class="panel">
-        <div class="table-wrap">
-          <table class="table">
-            <thead>
-              <tr>
-                <th>Assignment Title</th>
-                <th>Target Cohort</th>
-                <th>Deadline</th>
-                <th>Submissions</th>
-                <th>Pending Review</th>
-                <th>Average Score</th>
-                <th>Action</th>
-              </tr>
-            </thead>
-            <tbody id="asm-tbody"></tbody>
-          </table>
-        </div>
-      </article>
     `;
 
-    if ($('#create-asm-btn')) {
-      $('#create-asm-btn').onclick = () => openCreateFormalAssessmentModal();
-    }
+    $('#create-asm-btn').onclick = () => openCreateFormalAssessmentModal();
 
     function renderAssignmentsTable() {
       const q = ($('#asm-search')?.value || '').toLowerCase().trim();
       const cohort = $('#asm-cohort-filter')?.value || 'ALL';
       const review = $('#asm-review-filter')?.value || 'ALL';
       const scoreTier = $('#asm-score-filter')?.value || 'ALL';
-      const sortBy = $('#asm-sort')?.value || 'SCORE_DESC';
+      const sortBy = $('#asm-sort')?.value || 'DEADLINE';
+      const avg = a => (a.averageScore === null ? -1 : a.averageScore);
 
-      let filtered = assignments.filter(a => {
+      const filtered = assignments.filter(a => {
         if (q && !(a.title || '').toLowerCase().includes(q)) return false;
-        if (cohort !== 'ALL' && !a.targetCohortStr.includes(cohort)) return false;
+        if (cohort !== 'ALL' && a.targetCohortStr !== cohort) return false;
         if (review === 'PENDING' && a.pendingReviewCount <= 0) return false;
         if (review === 'COMPLETED' && a.pendingReviewCount > 0) return false;
-
+        if (scoreTier !== 'ALL' && a.averageScore === null) return false;
         if (scoreTier === 'HIGH' && a.averageScore < 80) return false;
         if (scoreTier === 'MED' && (a.averageScore < 60 || a.averageScore >= 80)) return false;
         if (scoreTier === 'LOW' && a.averageScore >= 60) return false;
-
         return true;
       });
-
       filtered.sort((a, b) => {
-        if (sortBy === 'SCORE_DESC') return b.averageScore - a.averageScore;
-        if (sortBy === 'SCORE_ASC') return a.averageScore - b.averageScore;
+        if (sortBy === 'SCORE_DESC') return avg(b) - avg(a);
+        if (sortBy === 'SCORE_ASC') return avg(a) - avg(b);
         if (sortBy === 'SUBS_DESC') return b.submissionsCount - a.submissionsCount;
         if (sortBy === 'TITLE_ASC') return (a.title || '').localeCompare(b.title || '');
-        return 0;
+        return String(a.endsAt || '9999').localeCompare(String(b.endsAt || '9999'));
       });
 
-      const counter = $('#asm-counter');
-      if (counter) counter.textContent = `Showing ${filtered.length} of ${assignments.length} Assignments`;
-
+      $('#asm-counter').textContent = `Showing ${filtered.length} of ${assignments.length}`;
       const tbody = $('#asm-tbody');
-      if (!tbody) return;
-
-      if (filtered.length === 0) {
-        tbody.innerHTML = `
-          <tr>
-            <td colspan="7" style="text-align:center;padding:40px;color:var(--muted)">
-              No assignments match the selected filters.
-            </td>
-          </tr>
-        `;
+      if (!filtered.length) {
+        tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;padding:32px;color:var(--lv-muted)">${assignments.length ? 'No assignments match the selected filters.' : 'You have not set an assignment yet.'}</td></tr>`;
         return;
       }
-
       tbody.innerHTML = filtered.map(a => {
-        const subPct = Math.round((a.submissionsCount / a.targetStudentsCount) * 100);
-        const scoreGradient = a.averageScore >= 80 
-          ? 'linear-gradient(90deg, #059669, #10b981)' 
-          : (a.averageScore >= 60 ? 'linear-gradient(90deg, #0284c7, #38bdf8)' : 'linear-gradient(90deg, #ea580c, #f97316)');
-        const scoreColor = a.averageScore >= 80 ? '#059669' : (a.averageScore >= 60 ? '#0284c7' : '#ea580c');
-
+        const subPct = ratioPct(a.submissionsCount, a.targetStudentsCount);
         return `
           <tr>
-            <td><strong>${esc(a.title)}</strong></td>
-            <td><span class="pill blue" style="font-weight:700">${esc(a.targetCohortStr)}</span></td>
-            <td>${new Date(a.endsAt).toLocaleDateString()}</td>
+            <td><strong>${esc(a.title)}</strong>${a.subjectCode ? `<br><small class="lv-muted">${esc(a.subjectCode)}</small>` : ''}</td>
+            <td>${esc(a.targetCohortStr)}</td>
+            <td>${a.endsAt ? esc(dateText(a.endsAt)) : '<span class="lv-muted">No deadline</span>'}</td>
             <td>
-              <div style="display:flex;align-items:center;gap:10px;min-width:140px">
-                <div class="progress" style="width:75px;height:7px;background:#e2e8f0;border-radius:9999px;overflow:hidden">
-                  <i style="display:block;height:100%;width:${subPct}%;background:linear-gradient(90deg, #0d9488, #10b981);border-radius:9999px"></i>
-                </div>
-                <span style="font-size:11.5px;font-weight:700"><strong>${a.submissionsCount}</strong> / ${a.targetStudentsCount}</span>
+              <div class="lv-cell-bar">
+                ${subPct === null ? '' : `<div class="lv-diff-track" style="width:70px"><span style="width:${subPct}%;background:var(--lv-accent)"></span></div>`}
+                <span>${a.targetStudentsCount === null ? a.submissionsCount : `${a.submissionsCount} / ${a.targetStudentsCount}`}</span>
               </div>
             </td>
-            <td>
-              <span class="pill ${a.pendingReviewCount > 0 ? 'orange' : 'green'}" style="font-weight:700">
-                ${a.pendingReviewCount > 0 ? a.pendingReviewCount + ' pending' : '✓ Evaluated'}
-              </span>
-            </td>
-            <td>
-              <div style="display:flex;align-items:center;gap:10px;min-width:140px">
-                <div class="progress" style="width:85px;height:8px;background:#e2e8f0;border-radius:9999px;overflow:hidden">
-                  <i style="display:block;height:100%;width:${a.averageScore}%;background:${scoreGradient};border-radius:9999px"></i>
-                </div>
-                <strong style="font-size:12px;color:${scoreColor}">${a.averageScore}%</strong>
-              </div>
-            </td>
-            <td>
-              <button class="btn btn-sm btn-light track-asm-btn" data-id="${esc(a.id)}">Track Progress</button>
-            </td>
+            <td><span class="pill ${a.pendingReviewCount > 0 ? 'orange' : 'green'}">${a.pendingReviewCount > 0 ? a.pendingReviewCount + ' pending' : 'Evaluated'}</span></td>
+            <td>${a.averageScore === null ? '<span class="lv-muted">—</span>' : `<strong style="color:${a.averageScore >= PASS_MARK ? '#2f8f5b' : '#c2410c'}">${a.averageScore}%</strong>`}</td>
+            <td><span class="pill ${phaseStyle[a.phase]}">${esc(a.phase)}</span></td>
+            <td><button class="btn btn-sm btn-light track-asm-btn" data-id="${esc(a.id)}">Review</button></td>
           </tr>
         `;
       }).join('');
@@ -7803,23 +7774,17 @@ async function renderFacultyAssignments() {
     }
 
     function resetAsmFilters() {
-      if ($('#asm-search')) $('#asm-search').value = '';
-      if ($('#asm-cohort-filter')) $('#asm-cohort-filter').value = 'ALL';
-      if ($('#asm-review-filter')) $('#asm-review-filter').value = 'ALL';
-      if ($('#asm-score-filter')) $('#asm-score-filter').value = 'ALL';
-      if ($('#asm-sort')) $('#asm-sort').value = 'SCORE_DESC';
+      $('#asm-search').value = '';
+      ['#asm-cohort-filter', '#asm-review-filter', '#asm-score-filter'].forEach(sel => { $(sel).value = 'ALL'; });
+      $('#asm-sort').value = 'DEADLINE';
       renderAssignmentsTable();
     }
 
-    $('#asm-search')?.addEventListener('input', renderAssignmentsTable);
-    $('#asm-cohort-filter')?.addEventListener('change', renderAssignmentsTable);
-    $('#asm-review-filter')?.addEventListener('change', renderAssignmentsTable);
-    $('#asm-score-filter')?.addEventListener('change', renderAssignmentsTable);
-    $('#asm-sort')?.addEventListener('change', renderAssignmentsTable);
-    $('#asm-reset-btn')?.addEventListener('click', resetAsmFilters);
+    $('#asm-search').addEventListener('input', renderAssignmentsTable);
+    ['#asm-cohort-filter', '#asm-review-filter', '#asm-score-filter', '#asm-sort'].forEach(sel => $(sel).addEventListener('change', renderAssignmentsTable));
+    $('#asm-reset-btn').addEventListener('click', resetAsmFilters);
 
     renderAssignmentsTable();
-
   } catch (err) {
     toast(err.message, 'error');
   }
@@ -9398,111 +9363,88 @@ async function renderFacultyStudentPerformance() {
         totalLabs: Number.isFinite(s.totalLabs) ? s.totalLabs : null,
         streakDays: Number.isFinite(s.streakDays) ? s.streakDays : null,
         overallAvgScore: avg,
-        academicSupport: s.academicSupport || (avg < 50 ? 'CRITICAL' : (avg < 65 ? 'NEEDS_SUPPORT' : (avg < 85 ? 'ON_TRACK' : 'HONORS')))
+        academicSupport: s.academicSupport || (avg === null ? null : (avg < 50 ? 'CRITICAL' : (avg < 65 ? 'NEEDS_SUPPORT' : (avg < 85 ? 'ON_TRACK' : 'HONORS'))))
       };
     });
 
+    const standing = avg => (avg === null ? null : avg >= 85 ? 'HONORS' : avg >= 65 ? 'ON_TRACK' : avg >= 50 ? 'NEEDS_SUPPORT' : 'CRITICAL');
+    const STANDING = {
+      HONORS: ['Honors', 'green'], ON_TRACK: ['On track', 'blue'],
+      NEEDS_SUPPORT: ['Needs support', 'orange'], CRITICAL: ['Critical support', 'red']
+    };
+    const pctText = v => (Number.isFinite(v) ? v + '%' : '—');
+
     $('#page').innerHTML = `
-      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
-        <div>
-          <div class="eyebrow">STUDENT MONITORING &amp; SCOREBOARD</div>
-          <h1 class="h1">Student Performance Scoreboard</h1>
-          <p class="sub">Filter students across assigned sections, laboratory progress, coding streaks, and prioritize academic interventions.</p>
+      <div class="lv-home">
+        <div class="lv-home-head">
+          <div>
+            <h1 class="lv-title">Student performance</h1>
+            <p class="lv-sub">Every student in the classes you teach, with lab progress and marks. A student with nothing graded has no standing yet.</p>
+          </div>
         </div>
+
+        <section class="lv-fkpis">
+          ${[
+            ['STUDENTS', allStudents.length, 'In your classes'],
+            ['HONORS', allStudents.filter(s => standing(s.overallAvgScore) === 'HONORS').length, '85% and above'],
+            ['ON TRACK', allStudents.filter(s => standing(s.overallAvgScore) === 'ON_TRACK').length, '65% to 84%'],
+            ['NEED SUPPORT', allStudents.filter(s => ['NEEDS_SUPPORT', 'CRITICAL'].includes(standing(s.overallAvgScore))).length, 'Below 65%'],
+            ['NOT GRADED YET', allStudents.filter(s => s.overallAvgScore === null).length, 'No marked work']
+          ].map(([label, value, note]) => `
+            <div class="lv-card lv-fkpi"><p class="lv-flabel">${esc(label)}</p><p class="lv-fvalue">${esc(String(value))}</p><p class="lv-fnote">${esc(note)}</p></div>
+          `).join('')}
+        </section>
+
+        <div class="lv-toolbar">
+          <label class="lv-search"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg><input type="search" id="fac-perf-search" aria-label="Search students" placeholder="Name, roll number or email..."></label>
+          <div class="lv-chips">
+            <span class="pill purple" id="fac-perf-counter"></span>
+            <select id="fac-perf-sec-filter" class="lv-select" aria-label="Section">
+              ${filterOptions(allStudents.map(s => s.section || s.className), { all: 'All sections' })}
+            </select>
+            <select id="fac-perf-labs-filter" class="lv-select" aria-label="Labs completed">
+              <option value="ALL">All lab progress</option>
+              <option value="HIGH">12 or more labs</option>
+              <option value="MED">6 to 11 labs</option>
+              <option value="LOW">Fewer than 6 labs</option>
+            </select>
+            <select id="fac-perf-streak-filter" class="lv-select" aria-label="Streak">
+              <option value="ALL">All streaks</option>
+              <option value="HIGH">7 days or more</option>
+              <option value="MED">3 to 6 days</option>
+              <option value="LOW">0 to 2 days</option>
+            </select>
+            <select id="fac-perf-support-filter" class="lv-select" aria-label="Standing">
+              <option value="ALL">All standings</option>
+              <option value="CRITICAL">Critical support (below 50%)</option>
+              <option value="NEEDS_SUPPORT">Needs support (50% to 64%)</option>
+              <option value="ON_TRACK">On track (65% to 84%)</option>
+              <option value="HONORS">Honors (85% and above)</option>
+              <option value="NONE">Not graded yet</option>
+            </select>
+            <select id="fac-perf-sort" class="lv-select" aria-label="Sort">
+              <option value="SCORE_DESC">Highest overall</option>
+              <option value="SCORE_ASC">Lowest overall first</option>
+              <option value="STREAK_DESC">Longest streak</option>
+              <option value="LABS_DESC">Most labs done</option>
+              <option value="NAME_ASC">Name (A to Z)</option>
+              <option value="ROLL_ASC">Roll number</option>
+            </select>
+            <button class="btn btn-sm btn-light" id="fac-perf-reset-btn">Reset</button>
+          </div>
+        </div>
+
+        <article class="lv-card lv-flush">
+          <div class="table-wrap lv-table-wrap" style="margin:0">
+            <table class="table lv-select-table" style="min-width:900px">
+              <thead>
+                <tr><th>Student</th><th>Section</th><th>Labs done</th><th>Streak</th><th>Assignments</th><th>Exams</th><th>Overall</th><th>Standing</th><th></th></tr>
+              </thead>
+              <tbody id="fac-perf-tbody"></tbody>
+            </table>
+          </div>
+        </article>
       </div>
-
-      <!-- COMPREHENSIVE FILTER TOOLBAR -->
-      <article class="panel" style="margin-bottom:16px;padding:16px 20px;background:#ffffff">
-        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px">
-          <div style="flex:1;min-width:260px;position:relative">
-            <span style="position:absolute;left:11px;top:50%;transform:translateY(-50%);font-size:14px;color:var(--muted)">🔍</span>
-            <input id="fac-perf-search" placeholder="Search by student name, roll number, or email..." style="width:100%;padding:9px 12px 9px 34px;border:1px solid var(--line);border-radius:8px;font-size:12.5px;background:#fbfdfc;outline:none">
-          </div>
-          <div style="display:flex;align-items:center;gap:10px">
-            <span class="pill green" id="fac-perf-counter" style="font-weight:700">Showing ${allStudents.length} of ${allStudents.length} Students</span>
-            <button class="btn btn-sm btn-light" id="fac-perf-reset-btn" style="padding:7px 12px;font-size:12px;font-weight:600">↺ Reset Filters</button>
-          </div>
-        </div>
-
-        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-          <!-- SECTION FILTER -->
-          <div style="display:flex;align-items:center;gap:6px">
-            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
-            <select id="fac-perf-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              ${filterOptions(allStudents.map(s => s.section || s.className), { all: 'All Assigned Sections' })}
-            </select>
-          </div>
-
-          <!-- PRACTICED LABS FILTER -->
-          <div style="display:flex;align-items:center;gap:6px">
-            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Practiced Labs:</label>
-            <select id="fac-perf-labs-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              <option value="ALL">All Lab Progress</option>
-              <option value="HIGH">Completed ≥ 12 Labs (Mastered)</option>
-              <option value="MED">6 - 11 Labs (In Progress)</option>
-              <option value="LOW">&lt; 6 Labs (Lagging)</option>
-            </select>
-          </div>
-
-          <!-- DAILY STREAK FILTER -->
-          <div style="display:flex;align-items:center;gap:6px">
-            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Streak:</label>
-            <select id="fac-perf-streak-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              <option value="ALL">All Streaks</option>
-              <option value="HIGH">🔥 Active (≥ 7 Days)</option>
-              <option value="MED">🔥 Moderate (3 - 6 Days)</option>
-              <option value="LOW">Broken / Inactive (0 - 2 Days)</option>
-            </select>
-          </div>
-
-          <!-- ACADEMIC SUPPORT FILTER -->
-          <div style="display:flex;align-items:center;gap:6px">
-            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Academic Support:</label>
-            <select id="fac-perf-support-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              <option value="ALL">All Standings</option>
-              <option value="CRITICAL">🚨 Critical Support (&lt; 50%)</option>
-              <option value="NEEDS_SUPPORT">⚠️ Needs Support (50% - 64%)</option>
-              <option value="ON_TRACK">📘 On Track (65% - 84%)</option>
-              <option value="HONORS">🌟 Honors / High Performer (≥ 85%)</option>
-            </select>
-          </div>
-
-          <!-- SORT BY -->
-          <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
-            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Sort By:</label>
-            <select id="fac-perf-sort" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              <option value="SCORE_DESC">Highest Overall Score 📈</option>
-              <option value="SCORE_ASC">Lowest Score (Support Priority) ⚠️</option>
-              <option value="STREAK_DESC">Highest Streak 🔥</option>
-              <option value="LABS_DESC">Most Practiced Labs 💻</option>
-              <option value="NAME_ASC">Student Name (A → Z)</option>
-              <option value="ROLL_ASC">Roll Number 🏷️</option>
-            </select>
-          </div>
-        </div>
-      </article>
-
-      <article class="panel">
-        <div class="table-wrap">
-          <table class="table">
-            <thead>
-              <tr>
-                <th>Roll Number</th>
-                <th>Student Name</th>
-                <th>Section</th>
-                <th>Practiced Labs</th>
-                <th>Daily Streak</th>
-                <th>Assignment Avg</th>
-                <th>Exam Avg</th>
-                <th>Overall</th>
-                <th>Academic Standing</th>
-                <th>Action</th>
-              </tr>
-            </thead>
-            <tbody id="fac-perf-tbody"></tbody>
-          </table>
-        </div>
-      </article>
     `;
 
     function renderFacultyTable() {
@@ -9525,14 +9467,18 @@ async function renderFacultyStudentPerformance() {
           if (s.section !== sec && !(s.className || '').includes(sec)) return false;
         }
 
+        if (labs !== 'ALL' && s.labsCompleted === null) return false;
         if (labs === 'HIGH' && s.labsCompleted < 12) return false;
         if (labs === 'MED' && (s.labsCompleted < 6 || s.labsCompleted >= 12)) return false;
         if (labs === 'LOW' && s.labsCompleted >= 6) return false;
 
+        if (streak !== 'ALL' && s.streakDays === null) return false;
         if (streak === 'HIGH' && s.streakDays < 7) return false;
         if (streak === 'MED' && (s.streakDays < 3 || s.streakDays >= 7)) return false;
         if (streak === 'LOW' && s.streakDays >= 3) return false;
 
+        if (support === 'NONE') return s.overallAvgScore === null;
+        if (support !== 'ALL' && s.overallAvgScore === null) return false;
         if (support === 'CRITICAL' && s.overallAvgScore >= 50) return false;
         if (support === 'NEEDS_SUPPORT' && (s.overallAvgScore < 50 || s.overallAvgScore >= 65)) return false;
         if (support === 'ON_TRACK' && (s.overallAvgScore < 65 || s.overallAvgScore >= 85)) return false;
@@ -9542,10 +9488,11 @@ async function renderFacultyStudentPerformance() {
       });
 
       filtered.sort((a, b) => {
-        if (sortBy === 'SCORE_DESC') return b.overallAvgScore - a.overallAvgScore;
-        if (sortBy === 'SCORE_ASC') return a.overallAvgScore - b.overallAvgScore;
-        if (sortBy === 'STREAK_DESC') return b.streakDays - a.streakDays;
-        if (sortBy === 'LABS_DESC') return b.labsCompleted - a.labsCompleted;
+        const n = v => (Number.isFinite(v) ? v : -1);
+        if (sortBy === 'SCORE_DESC') return n(b.overallAvgScore) - n(a.overallAvgScore);
+        if (sortBy === 'SCORE_ASC') return (Number.isFinite(a.overallAvgScore) ? a.overallAvgScore : 1e9) - (Number.isFinite(b.overallAvgScore) ? b.overallAvgScore : 1e9);
+        if (sortBy === 'STREAK_DESC') return n(b.streakDays) - n(a.streakDays);
+        if (sortBy === 'LABS_DESC') return n(b.labsCompleted) - n(a.labsCompleted);
         if (sortBy === 'NAME_ASC') return a.fullName.localeCompare(b.fullName);
         if (sortBy === 'ROLL_ASC') return (a.rollNumber || '').localeCompare(b.rollNumber || '');
         return 0;
@@ -9553,8 +9500,8 @@ async function renderFacultyStudentPerformance() {
 
       const counterEl = $('#fac-perf-counter');
       if (counterEl) {
-        counterEl.textContent = `Showing ${filtered.length} of ${allStudents.length} Students`;
-        counterEl.className = filtered.length === 0 ? 'pill orange' : 'pill green';
+        counterEl.textContent = `Showing ${filtered.length} of ${allStudents.length}`;
+        counterEl.className = filtered.length === 0 ? 'pill orange' : 'pill purple';
       }
 
       const tbody = $('#fac-perf-tbody');
@@ -9563,8 +9510,7 @@ async function renderFacultyStudentPerformance() {
       if (filtered.length === 0) {
         tbody.innerHTML = `
           <tr>
-            <td colspan="10" style="text-align:center;padding:40px 20px;color:var(--muted)">
-              <div style="font-size:28px;margin-bottom:8px">🔍</div>
+            <td colspan="9" style="text-align:center;padding:40px 20px;color:var(--muted)">
               <strong style="font-size:14px;color:var(--ink)">No students match the selected filter criteria.</strong>
               <div style="margin-top:6px;font-size:12px">Try adjusting section, lab progress, or academic standing filters.</div>
               <button class="btn btn-sm btn-light" id="fac-perf-empty-reset" style="margin-top:12px">Clear All Filters</button>
@@ -9576,48 +9522,24 @@ async function renderFacultyStudentPerformance() {
       }
 
       tbody.innerHTML = filtered.map(st => {
-        const pct = st.totalLabs > 0 ? Math.round((st.labsCompleted / st.totalLabs) * 100) : null;
-        let badgeHtml = '';
-        if (st.overallAvgScore >= 85) {
-          badgeHtml = '<span class="pill green" style="background:#e6f9f0;color:#0e704a;border:1px solid #a3e6be;font-weight:700">🌟 Honors</span>';
-        } else if (st.overallAvgScore >= 65) {
-          badgeHtml = '<span class="pill blue" style="background:#eaf2ff;color:#1e40af;border:1px solid #bfdbfe;font-weight:700">📘 On Track</span>';
-        } else if (st.overallAvgScore >= 50) {
-          badgeHtml = '<span class="pill orange" style="background:#fff7ed;color:#c2410c;border:1px solid #fed7aa;font-weight:700">⚠️ Needs Support</span>';
-        } else {
-          badgeHtml = '<span class="pill red" style="background:#fef2f2;color:#b91c1c;border:1px solid #fecaca;font-weight:700">🚨 Critical Support</span>';
-        }
-
+        const pct = st.totalLabs > 0 && Number.isFinite(st.labsCompleted) ? Math.round((st.labsCompleted / st.totalLabs) * 100) : null;
+        const stand = STANDING[standing(st.overallAvgScore)];
         return `
           <tr>
-            <td><code>${esc(st.rollNumber)}</code></td>
+            <td><div class="lv-who"><span class="lv-initials">${esc(initials(st.fullName))}</span><span><strong>${esc(st.fullName)}</strong>${st.rollNumber ? `<br><small class="lv-muted">${esc(st.rollNumber)}</small>` : ''}</span></div></td>
+            <td>${st.section ? esc(st.section) : '<span class="lv-muted">—</span>'}</td>
             <td>
-              <div style="display:flex;align-items:center;gap:8px">
-                <div style="width:28px;height:28px;border-radius:50%;background:#e0f2fe;color:#0369a1;display:grid;place-items:center;font-weight:800;font-size:11px">
-                  ${esc(st.fullName.slice(0, 2).toUpperCase())}
-                </div>
-                <strong>${esc(st.fullName)}</strong>
+              <div class="lv-cell-bar">
+                ${pct === null ? '' : `<div class="lv-diff-track" style="width:64px"><span style="width:${pct}%;background:var(--lv-accent)"></span></div>`}
+                <span>${pct === null ? '<span class="lv-muted">No experiments set</span>' : `${st.labsCompleted}/${st.totalLabs}`}</span>
               </div>
             </td>
-            <td><span class="pill blue" style="font-weight:700">${esc(st.section)}</span></td>
-            <td>
-              <div style="display:flex;align-items:center;gap:8px">
-                <div class="progress" style="width:70px;height:6px"><i style="width:${pct}%"></i></div>
-                <span style="font-size:11.5px;font-weight:600">${st.totalLabs > 0 ? `${st.labsCompleted}/${st.totalLabs} (${pct}%)` : 'No lab experiments set'}</span>
-              </div>
-            </td>
-            <td>
-              <span style="display:inline-flex;align-items:center;gap:4px;font-weight:700;${st.streakDays >= 7 ? 'color:#c2410c;background:#fff7ed;padding:2px 8px;border-radius:6px;border:1px solid #fed7aa' : ''}">
-                🔥 ${st.streakDays}d
-              </span>
-            </td>
-            <td>${st.assignmentAvgScore}%</td>
-            <td>${st.examAvgScore}%</td>
-            <td><strong style="color:var(--teal-primary);font-size:13px">${st.overallAvgScore}%</strong></td>
-            <td>${badgeHtml}</td>
-            <td>
-              <button class="btn btn-sm btn-light inspect-st-btn" data-id="${esc(st.id)}" style="padding:4px 8px;font-size:11px">Profile</button>
-            </td>
+            <td>${Number.isFinite(st.streakDays) ? esc(plural(st.streakDays, 'day')) : '<span class="lv-muted">—</span>'}</td>
+            <td>${pctText(st.assignmentAvgScore)}</td>
+            <td>${pctText(st.examAvgScore)}</td>
+            <td><strong>${pctText(st.overallAvgScore)}</strong></td>
+            <td>${stand ? `<span class="pill ${stand[1]}">${stand[0]}</span>` : '<span class="pill grey">Not graded yet</span>'}</td>
+            <td><button class="btn btn-sm btn-light inspect-st-btn" data-id="${esc(st.id)}">Profile</button></td>
           </tr>
         `;
       }).join('');
@@ -10767,7 +10689,9 @@ async function renderQuestionBank() {
       type: q.type || 'CODING',
       marks: Number.isFinite(q.marks) ? Number(q.marks) : null,   // was an assumed 10
       approvalStatus: q.approvalStatus || 'APPROVED',
-      testCasesSummary: q.testCasesSummary || '2 Vis + 5 Hid'
+      // Was '2 Vis + 5 Hid' for every question, whatever tests it held.
+      testCasesSummary: q.testCasesSummary || (Array.isArray(q.testCases) && q.testCases.length
+        ? `${q.testCases.filter(t => !t.hidden).length} Vis + ${q.testCases.filter(t => t.hidden).length} Hid` : 'None recorded')
     }));
 
     const topics = Array.from(new Set(questions.map(q => q.topic))).filter(Boolean);

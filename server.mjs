@@ -10518,10 +10518,14 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         ...s,
         assessmentTitle: asm ? asm.title : null,
         assessmentKind: asm ? asm.kind : 'PRACTICE',
-        maxScore: 10,
-        section: s.section || 'Section A',
-        rollNumber: s.rollNumber || 'CS2026-042',
-        language: s.language || 'Python',
+        // These were filled with a maximum of 10, "Section A", roll number CS2026-042 and
+        // Python whenever the record lacked them, so a marker saw one invented student's
+        // details on any submission missing its own. They are now read from the submission,
+        // its student and the student's class, or left empty.
+        maxScore: Number.isFinite(Number(s.maxScore)) && s.maxScore !== null && s.maxScore !== '' ? Number(s.maxScore) : null,
+        section: s.section ?? ((dbStore.classes.find(c => c.id === (dbStore.users.find(u => u.id === s.userId) || {}).classId) || {}).name ?? null),
+        rollNumber: s.rollNumber ?? ((dbStore.users.find(u => u.id === s.userId) || {}).rollNumber ?? null),
+        language: s.language ?? null,
         status: s.status || 'EVALUATED'
       };
     });
