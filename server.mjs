@@ -60,6 +60,7 @@ import { audienceFor, notificationsFor } from './lib/audience.mjs';
 import { ownershipFor, rollNumberTaken, emailTaken } from './lib/ownership.mjs';
 import { syllabusFor } from './lib/curriculum.mjs';
 import { enforcePosture } from './lib/deployment-posture.mjs';
+import { createRateLimiter } from './lib/rate-limit.mjs';
 import { substantiateAll } from './lib/certificate-check.mjs';
 import { cohortFor, courseCompletion, deriveEnrolments, classesTeachingCourse } from './lib/enrolment.mjs';
 import { studentSnapshot, isSolved, labsAssignedTo, testCasePassRate, codingStreak } from './lib/student-progress.mjs';
@@ -123,18 +124,12 @@ const isDemoPassword = (pw) => DEMO_LOGIN_ENABLED && (pw === '1122' || pw === 'C
 // Running student code directly on this host is unsafe; only allowed when explicitly enabled outside production.
 const LOCAL_EXEC_ENABLED = process.env.ALLOW_LOCAL_CODE_EXECUTION === 'true' && !IS_PRODUCTION;
 
-// Minimal fixed-window rate limiter (per key, in memory).
-const rateBuckets = new Map();
-function rateLimited(key, limit, windowMs) {
-  const now = Date.now();
-  const bucket = rateBuckets.get(key);
-  if (!bucket || now - bucket.start > windowMs) {
-    rateBuckets.set(key, { start: now, count: 1 });
-    return false;
-  }
-  bucket.count += 1;
-  return bucket.count > limit;
-}
+// Fixed-window rate limiting, bounded. The version here kept a Map that nothing ever
+// removed from, and one of its keys is the text typed into the sign-in email box -- so its
+// size was set by whoever was posting to the sign-in route, and a few million distinct
+// addresses exhausted the process using the very component meant to blunt that.
+const rateLimiter = createRateLimiter();
+const rateLimited = (key, limit, windowMs) => rateLimiter.limited(key, limit, windowMs);
 
 // A DEMO_PASSWORD_HASH constant used to sit here, a bcrypt hash of '1122'. Nothing read it:
 // the demo accounts are let in by isDemoPassword above, which compares the string directly.
