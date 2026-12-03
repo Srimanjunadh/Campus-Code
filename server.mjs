@@ -68,6 +68,7 @@ import { seatState, placeStudent, fillFromWaitlist, setCapacity, waitlistOf } fr
 import { generateAnswerKey, chooseVersion, testsFor, keySummary, PROGRAM_LANGUAGE } from './lib/answer-key.mjs';
 import { questionCountFor, setQuestionCount, questionsPrompt, parseQuestions, markingPrompt, parseMarking, confirmMark, vivaStateFor } from './lib/viva-marks.mjs';
 import { practiceState, makeExam, examState, startAttempt as startLabExamAttempt, recordEvent as recordLabExamEvent, examMark, PRACTICE_MODES } from './lib/lab-exams.mjs';
+import { examinerOf, assignExaminers, finalMark, moderate, finalize } from './lib/external-examiner.mjs';
 
 // When this process came up, and how long its recent requests took. Both are needed because
 // the overview used to report "99.9% uptime" and "245 ms" without measuring either. A single
@@ -745,9 +746,13 @@ async function readBody(req) {
 }
 
 /** Faculty manage their own labs, a HOD their department's, a super admin any. */
+function labTenant(lab) {
+  return lab.tenantId ?? (dbStore.departments || []).find(d => d.id === lab.departmentId)?.tenantId ?? null;
+}
+
 function canManageLab(user, lab) {
   if (user.role === 'SUPER_ADMIN') return true;
-  const tenant = lab.tenantId ?? (dbStore.departments || []).find(d => d.id === lab.departmentId)?.tenantId ?? null;
+  const tenant = labTenant(lab);
   if (tenant && user.tenant_id && tenant !== user.tenant_id) return false;
   if (user.role === 'HOD') return lab.departmentId === user.department_id;
   return user.role === 'FACULTY' && lab.facultyId === user.id;
@@ -823,7 +828,23 @@ function examTests(experiment, user, exam) {
 
 function examResult(exam, attempt) {
   const runs = (dbStore.submissions || []).filter(s => s.labExamId === exam.id && s.userId === attempt.studentId);
-  return examMark(exam, runs);
+  return finalMark(examMark(exam, runs), attempt);
+}
+
+/** Every student's result in a lab exam, with their proctoring record. */
+function labExamResults(exam, lab) {
+  const titles = Object.fromEntries((dbStore.experiments || []).filter(e => e.labId === lab.id).map(e => [e.id, `${e.number}. ${e.title}`]));
+  return (dbStore.labExamAttempts || []).filter(a => a.examId === exam.id).map(a => {
+    const s = dbStore.users.find(u => u.id === a.studentId);
+    const events = {};
+    for (const e of a.events || []) events[e.type] = (events[e.type] || 0) + 1;
+    return { studentId: a.studentId, name: s?.fullName || '', rollNumber: s?.rollNumber || '', experiment: titles[a.experimentId] || '', startedAt: a.startedAt, ...examResult(exam, a), moderationReason: a.moderation?.reason || null, events };
+  }).sort((x, y) => String(x.rollNumber).localeCompare(String(y.rollNumber)));
+}
+
+/** Names of the examiners on an exam. */
+function examinerNames(exam) {
+  return (exam.examinerIds || []).map(id => dbStore.users.find(u => u.id === id)).filter(Boolean).map(u => ({ id: u.id, name: u.fullName, email: u.email }));
 }
 
 /** HOD of the department, faculty who teach the class (a lab or an assigned section), or a super admin. */
@@ -8127,19 +8148,15 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
     const lab = (dbStore.labs || []).find(l => l.id === params.id);
     if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
-    const titles = Object.fromEntries(labExperiments(lab).map(e => [e.id, `${e.number}. ${e.title}`]));
     const students = labStudents(lab);
     const practiceDone = students.filter(s => labPractice(lab, s).done).length;
     const exams = (dbStore.labExams || []).filter(x => x.labId === lab.id).sort((a, b) => a.startsAt.localeCompare(b.startsAt)).map(exam => ({
       ...exam,
-      results: (dbStore.labExamAttempts || []).filter(a => a.examId === exam.id).map(a => {
-        const s = students.find(u => u.id === a.studentId) || dbStore.users.find(u => u.id === a.studentId);
-        const events = {};
-        for (const e of a.events || []) events[e.type] = (events[e.type] || 0) + 1;
-        return { studentId: a.studentId, name: s?.fullName || '', rollNumber: s?.rollNumber || '', experiment: titles[a.experimentId] || '', startedAt: a.startedAt, ...examResult(exam, a), events };
-      })
+      examiners: examinerNames(exam),
+      results: labExamResults(exam, lab)
     }));
-    return json(res, 200, { practiceMode: lab.practiceMode || 'AUTO', students: students.length, practiceDone, exams });
+    const examinerChoices = dbStore.users.filter(u => u.role === 'EXTERNAL_EXAMINER' && isActive(u) && u.tenantId === labTenant(lab)).map(u => ({ id: u.id, name: u.fullName, email: u.email }));
+    return json(res, 200, { practiceMode: lab.practiceMode || 'AUTO', students: students.length, practiceDone, exams, examinerChoices });
   },
 
   'POST /api/faculty/labs/:id/exams': async (req, res, { params }) => {
@@ -8166,6 +8183,88 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     dbStore.labExams = dbStore.labExams.filter(x => x !== exam);
     recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_EXAM_CANCELLED', entityType: 'LAB', entityId: lab.id, details: `${exam.kind} exam on ${exam.startsAt} cancelled.` });
     return json(res, 200, { success: true });
+  },
+
+  'PUT /api/faculty/lab-exams/:id/examiners': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const exam = (dbStore.labExams || []).find(x => x.id === params.id);
+    const lab = exam && (dbStore.labs || []).find(l => l.id === exam.labId);
+    if (!exam || !lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Exam not found.' });
+    const { examinerIds } = await readBody(req);
+    const result = assignExaminers(exam, examinerIds, dbStore.users, labTenant(lab));
+    if (result.error) return json(res, 400, { error: result.error });
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_EXAMINERS_ASSIGNED', entityType: 'LAB_EXAM', entityId: exam.id, details: `Examiners for the external exam of ${lab.code || lab.id}: ${examinerNames(exam).map(e => e.name).join(', ') || 'none'}.` });
+    return json(res, 200, { examiners: examinerNames(exam) });
+  },
+
+  // External examiner: the external exams they are assigned to.
+  'GET /api/examiner/exams': async (req, res) => {
+    const user = await profile(req);
+    if (!user || user.role !== 'EXTERNAL_EXAMINER') return json(res, 403, { error: 'Only external examiners can see this.' });
+    const now = Date.now();
+    const exams = (dbStore.labExams || []).filter(x => examinerOf(x, user)).sort((a, b) => b.startsAt.localeCompare(a.startsAt)).map(exam => {
+      const lab = (dbStore.labs || []).find(l => l.id === exam.labId) || {};
+      const closed = now >= Date.parse(exam.endsAt);
+      return {
+        id: exam.id, labName: lab.name || lab.title || lab.code || '', labCode: lab.code || '', startsAt: exam.startsAt, endsAt: exam.endsAt,
+        durationMinutes: exam.durationMinutes, marks: exam.marks, partialMarks: exam.partialMarks, closed,
+        finalizedAt: exam.finalizedAt || null, students: labStudents(lab).length,
+        // Results are shown once the exam has closed, so nothing changes under the examiner's eyes.
+        results: closed ? labExamResults(exam, lab) : []
+      };
+    });
+    return json(res, 200, { exams });
+  },
+
+  'POST /api/examiner/lab-exams/:id/marks': async (req, res, { params }) => {
+    const user = await profile(req);
+    const exam = (dbStore.labExams || []).find(x => x.id === params.id);
+    if (!user || !exam || !examinerOf(exam, user)) return json(res, 404, { error: 'Exam not found.' });
+    const { studentId, mark, reason } = await readBody(req);
+    const attempt = (dbStore.labExamAttempts || []).find(a => a.examId === exam.id && a.studentId === studentId);
+    if (!attempt) return json(res, 404, { error: 'That student did not sit this exam.' });
+    const runs = (dbStore.submissions || []).filter(s => s.labExamId === exam.id && s.userId === studentId);
+    const auto = examMark(exam, runs);
+    const result = moderate({ exam, attempt, auto, mark, reason, examinerId: user.id });
+    if (result.error) return json(res, 400, { error: result.error });
+    const student = dbStore.users.find(u => u.id === studentId);
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: result.cleared ? 'LAB_EXAM_MARK_RESTORED' : 'LAB_EXAM_MARK_CHANGED', entityType: 'LAB_EXAM', entityId: exam.id, details: result.cleared ? `${student?.rollNumber || studentId}: back to the automatic mark ${auto.mark}/${exam.marks}.` : `${student?.rollNumber || studentId}: ${auto.mark} → ${result.moderation.mark}/${exam.marks}. Reason: ${result.moderation.reason}`, metadata: { studentId } });
+    return json(res, 200, { result: examResult(exam, attempt) });
+  },
+
+  'POST /api/examiner/lab-exams/:id/finalize': async (req, res, { params }) => {
+    const user = await profile(req);
+    const exam = (dbStore.labExams || []).find(x => x.id === params.id);
+    if (!user || !exam || !examinerOf(exam, user)) return json(res, 404, { error: 'Exam not found.' });
+    const result = finalize({ exam, examinerId: user.id });
+    if (result.error) return json(res, 400, { error: result.error });
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_EXAM_FINALIZED', entityType: 'LAB_EXAM', entityId: exam.id, details: `External exam marks finalised by ${user.fullName || user.email}.` });
+    return json(res, 200, { finalizedAt: result.finalizedAt });
+  },
+
+  // The audit log of the labs this person runs: faculty see their labs, the HOD their department.
+  'GET /api/lab-audit-logs': async (req, res, { query }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const asked = query?.get('labId');
+    const labs = (dbStore.labs || []).filter(l => canManageLab(user, l) && (!asked || l.id === asked));
+    if (asked && !labs.length) return json(res, 404, { error: 'Lab not found.' });
+    const labOf = new Map();
+    for (const lab of labs) {
+      labOf.set(lab.id, lab);
+      for (const e of dbStore.experiments || []) if (e.labId === lab.id) labOf.set(e.id, lab);
+      for (const x of dbStore.labExams || []) if (x.labId === lab.id) labOf.set(x.id, lab);
+      for (const x of dbStore.labSessions || []) if (x.labId === lab.id) labOf.set(x.id, lab);
+      for (const x of dbStore.syllabi || []) if (x.labId === lab.id) labOf.set(x.id, lab);
+    }
+    for (const v of dbStore.vivas || []) if (labOf.has(v.experimentId)) labOf.set(v.id, labOf.get(v.experimentId));
+    const search = query?.get('search')?.toLowerCase().trim();
+    const logs = (dbStore.auditLogs || []).filter(l => labOf.has(l.entityId))
+      .filter(l => !search || `${l.action} ${l.actor} ${l.details}`.toLowerCase().includes(search))
+      .slice(0, 300)
+      .map(l => { const lab = labOf.get(l.entityId); return { id: l.id, timestamp: l.timestamp, actor: l.actor, actorRole: l.actorRole, action: l.action, details: l.details, status: l.status, lab: lab.code || lab.name || lab.id }; });
+    return json(res, 200, { logs, labs: labs.map(l => ({ id: l.id, name: `${l.code ? `${l.code} ` : ''}${l.name || l.title || ''}`.trim() })) });
   },
 
   'GET /api/student/labs/:id/stages': async (req, res, { params }) => {
@@ -8205,7 +8304,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     if (attempt.created) {
       delete attempt.created;
       attempts.push(attempt);
-      recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_EXAM_STARTED', entityType: 'LAB_EXAM', entityId: exam.id, details: `Drew experiment ${attempt.experimentId}.` });
+      recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_EXAM_STARTED', entityType: 'LAB_EXAM', entityId: exam.id, details: `Drew experiment "${labExperiments(lab).find(e => e.id === attempt.experimentId)?.title || attempt.experimentId}".` });
     }
     return json(res, 200, { attempt: { examId: exam.id, experimentId: attempt.experimentId, expiresAt: attempt.expiresAt }, remainingSeconds: Math.max(0, Math.floor((Date.parse(attempt.expiresAt) - Date.now()) / 1000)) });
   },
