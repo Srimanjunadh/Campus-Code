@@ -85,7 +85,8 @@ after editing `public/app.js`.
 | `PUBLIC_BASE_URL` | Used in certificate verification links. |
 | `JUDGE0_URL`, `JUDGE0_AUTH_TOKEN` | The main code runner, a self-hosted Judge0 (`sandbox/JUDGE0.md`). |
 | `PISTON_URL`, `PISTON_BACKUP_URL`, `ONECOMPILER_API_KEY` | Fallback code runners, tried in that order. |
-| `GROQ_API_KEY`, `GROQ_MODEL` | AI tutor. |
+| `GROQ_API_KEY` | All AI features (Groq). |
+| `GROQ_MODEL`, `GROQ_FAST_MODEL`, `GROQ_VISION_MODEL` | Optional model overrides. Defaults: `openai/gpt-oss-120b` (main work), `openai/gpt-oss-20b` (student hints), `qwen/qwen3.8-27b` (scanned-page OCR). See `lib/ai-models.mjs`. |
 | `OCR_API_KEY`, `SARVAM_API_KEY` | Document extraction and speech. |
 | `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_ID` | Guardian notifications. |
 | `LTI_PRIVATE_KEY` | LTI 1.3 signing key. |

@@ -3950,9 +3950,8 @@ async function renderSuperAdminIntegrations() {
             <div class="form-group">
               <label>Model Identifier</label>
               <select id="cfg-groq-model">
-                <option value="llama-3.3-70b-versatile" ${groq.model === 'llama-3.3-70b-versatile' ? 'selected' : ''}>llama-3.3-70b-versatile (Recommended)</option>
-                <option value="llama-3.1-8b-instant" ${groq.model === 'llama-3.1-8b-instant' ? 'selected' : ''}>llama-3.1-8b-instant (Fast)</option>
-                <option value="mixtral-8x7b-32768" ${groq.model === 'mixtral-8x7b-32768' ? 'selected' : ''}>mixtral-8x7b-32768</option>
+                <option value="openai/gpt-oss-120b" ${groq.model === 'openai/gpt-oss-120b' ? 'selected' : ''}>openai/gpt-oss-120b (Recommended)</option>
+                <option value="openai/gpt-oss-20b" ${groq.model === 'openai/gpt-oss-20b' ? 'selected' : ''}>openai/gpt-oss-20b (Fast, lower cost)</option>
               </select>
             </div>
             <div class="form-group">
