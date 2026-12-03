@@ -10,6 +10,7 @@ import {
 } from './screens.mjs';
 import { renderFacultySyllabus } from './syllabus-screen.mjs';
 import { renderFacultyLabSessions } from './lab-sessions-screen.mjs';
+import { renderFacultyClassSeats } from './class-seats-screen.mjs';
 
 // The pure part of the rendering layer, moved out so it can be tested. This file had one
 // test for fourteen thousand lines, and every defect found in the last two rounds was in it.
@@ -473,9 +474,8 @@ async function login(error = '', mode = 'signin') {
 
             <div class="field">
               <label for="reg-class">Class Section</label>
-              <select id="reg-class" name="className" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:12px">
-                <option value="CS Section A">CS Section A</option>
-                <option value="CS Section B">CS Section B</option>
+              <select id="reg-class" name="classId" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:12px">
+                ${(regOptions.classes || []).map(c => `<option value="${esc(c.id)}">${esc(c.name)}${c.full ? ' (full, you will join the waitlist)' : (c.seatsLeft != null ? ` (${c.seatsLeft} seats left)` : '')}</option>`).join('')}
               </select>
             </div>
 
@@ -543,7 +543,7 @@ async function login(error = '', mode = 'signin') {
       const rollNumber = String(f.get('rollNumber')).trim().toUpperCase();
       const tenantId = String(f.get('tenantId'));
       const departmentId = String(f.get('departmentId'));
-      const className = String(f.get('className'));
+      const classId = String(f.get('classId'));
       const email = String(f.get('email')).trim().toLowerCase();
       const password = String(f.get('password'));
 
@@ -554,12 +554,12 @@ async function login(error = '', mode = 'signin') {
       try {
         const result = await request('/api/auth/register-student', {
           method: 'POST',
-          body: JSON.stringify({ fullName, rollNumber, tenantId, departmentId, className, email, password })
+          body: JSON.stringify({ fullName, rollNumber, tenantId, departmentId, classId, email, password })
         });
         state.authToken = result.token;
         state.user = normaliseUser(result.user);
         localStorage.setItem('auth_token', result.token);
-        toast('🎉 Welcome to CodeLab Campus! Registration successful.');
+        toast(result.seat?.status === 'WAITLISTED' ? `⏳ ${result.message}` : '🎉 Welcome to CodeLab Campus! Registration successful.');
         render();
       } catch (err) {
         login(err.message, 'register');
@@ -694,6 +694,7 @@ function shell() {
       items: [
         { name: 'Syllabus & Experiments', icon: '📄', badge: 'NEW', badgeClass: 'ai' },
         { name: 'Lab Sessions & Approvals', icon: '🗓️', badge: 'NEW', badgeClass: 'ai' },
+        { name: 'Class Seats & Waitlist', icon: '🪑', badge: 'NEW', badgeClass: 'ai' },
         { name: 'AI Question Bank', icon: '🧠', badge: 'AI', badgeClass: 'ai' }
       ]
     },
@@ -979,6 +980,7 @@ function loadCurrentView() {
     if (view === 'Student Credentials & Onboarding' || view === 'Student Credentials' || view === 'Student Onboarding') return renderFacultyStudentCredentials();
     if (view === 'Syllabus & Experiments') return renderFacultySyllabus();
     if (view === 'Lab Sessions & Approvals') return renderFacultyLabSessions();
+    if (view === 'Class Seats & Waitlist') return renderFacultyClassSeats();
     if (view === 'AI Question Bank') return renderFacultyAIQuestionBank();
     if (view === 'Lab Assignments') return renderFacultyLabAssignments();
     if (view === 'Live Lab') return renderFacultyLiveLab();
