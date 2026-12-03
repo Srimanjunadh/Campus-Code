@@ -2,6 +2,7 @@
 // Completed / Re-practice decisions. Passing the tests never completes an experiment;
 // only a faculty decision here does.
 import { esc } from './view-helpers.mjs';
+import { openLabRecord, downloadMarksSheet } from './lab-record-screen.mjs';
 
 const w = () => (typeof window !== 'undefined' ? window : {});
 const request = (...a) => w().request(...a);
@@ -296,6 +297,10 @@ async function load(labId) {
         <label style="font-size:12.5px;display:flex;gap:6px;align-items:center"><input id="ex-partial" type="checkbox" checked> Partial marks</label>
         <button class="btn" id="ex-add">Schedule exam</button>
       </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+        <button class="btn btn-sm btn-light" id="ex-marks-csv">Download internal marks (JNTUK, CSV)</button>
+        <small style="color:var(--muted)">R23 split: day-to-day 15 (experiments completed 10, viva 5) + internal lab exam 15 = 30 internal; external lab exam 70.</small>
+      </div>
       <p style="margin:0;font-size:12.5px;color:var(--muted)">The internal exam comes after the syllabus is complete (after the last lab session). The external exam comes after the internal exam and before the end semester exams. Each student draws one experiment and gets their own test cases. Each exam opens and closes by itself at the set time, for every student of the lab.</p>
       ${exams.exams.map(x => examBlock(x, exams.examinerChoices || [])).join('') || '<p style="margin:0;color:var(--muted)">No exams scheduled yet.</p>'}
     </div>
@@ -320,6 +325,12 @@ async function load(labId) {
 
     <div class="panel" style="display:grid;gap:12px">
       <div class="panel-title">Progress &amp; approvals</div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
+        <label style="display:grid;gap:4px;font-size:12.5px">Lab record of
+          <select id="lr-student">${info.students.map(s => `<option value="${esc(s.id)}">${esc(s.rollNumber)} ${esc(s.name)}</option>`).join('')}</select>
+        </label>
+        <button class="btn btn-sm btn-light" id="lr-open">Open lab record</button>
+      </div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
         <label style="display:grid;gap:4px;font-size:12.5px">Experiment to decide
           <select id="ls-dec-exp">${info.experiments.map(e => `<option value="${esc(e.id)}">${esc(expTitle[e.id])}</option>`).join('')}</select>
@@ -410,6 +421,8 @@ async function load(labId) {
     try { await request(`/api/faculty/lab-exams/${encodeURIComponent(b.dataset.id)}`, { method: 'DELETE' }); toast('Exam cancelled.', 'success'); load(labId); } catch (err) { toast(err.message, 'error'); }
   }; });
 
+  $('#ex-marks-csv').onclick = () => downloadMarksSheet(labId);
+  $('#lr-open').onclick = () => openLabRecord(labId, $('#lr-student').value);
   $('#sim-check').onclick = async () => {
     $('#sim-box').innerHTML = '<small style="color:var(--muted)">Comparing…</small>';
     try {

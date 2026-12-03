@@ -86,6 +86,7 @@ import { buildSyllabusDraft, applyFacultyEdits, confirmSyllabus, syllabusSummary
 import { makeSession, planWeekly, clashes, experimentStatus, decide, missedStudents } from './lib/lab-sessions.mjs';
 import { seatState, placeStudent, fillFromWaitlist, setCapacity, waitlistOf } from './lib/class-seats.mjs';
 import { generateAnswerKey, chooseVersion, testsFor, keySummary, PROGRAM_LANGUAGE } from './lib/answer-key.mjs';
+import { labRecord, marksRow, marksCsv } from './lib/lab-record.mjs';
 import { slotOf, slotText, setSlot as setChallengeSlot, windowFor, coveredExperiments, pickExperiments, buildProblem, challengeTests, challengeReady, problemView, FREEZE_MINUTES } from './lib/weekly-challenges.mjs';
 import { questionCountFor, setQuestionCount, questionsPrompt, parseQuestions, markingPrompt, parseMarking, confirmMark, vivaStateFor } from './lib/viva-marks.mjs';
 import { makeExam, examOrderError, examState, startAttempt as startLabExamAttempt, recordEvent as recordLabExamEvent, examMark } from './lib/lab-exams.mjs';
@@ -886,6 +887,21 @@ function labExamResults(exam, lab) {
     for (const e of a.events || []) events[e.type] = (events[e.type] || 0) + 1;
     return { studentId: a.studentId, name: s?.fullName || '', rollNumber: s?.rollNumber || '', experiment: titles[a.experimentId] || '', startedAt: a.startedAt, ...examResult(exam, a), moderationReason: a.moderation?.reason || null, events };
   }).sort((x, y) => String(x.rollNumber).localeCompare(String(y.rollNumber)));
+}
+
+/** A student's result in the lab's latest finished exam of a kind: a result, 'ABSENT', or null if none was held. */
+function examResultFor(lab, kind, student, now = Date.now()) {
+  const exam = (dbStore.labExams || []).filter(x => x.labId === lab.id && x.kind === kind && Date.parse(x.endsAt) <= now)
+    .sort((a, b) => b.startsAt.localeCompare(a.startsAt))[0];
+  if (!exam) return null;
+  const attempt = (dbStore.labExamAttempts || []).find(a => a.examId === exam.id && a.studentId === student.id);
+  return attempt ? examResult(exam, attempt) : 'ABSENT';
+}
+
+function recordFor(lab, student) {
+  const experiments = labExperiments(lab);
+  const statuses = Object.fromEntries(experiments.map(e => [e.id, labStatusFor(e, student).status]));
+  return labRecord({ lab, student, experiments, submissions: dbStore.submissions || [], vivas: (dbStore.vivas || []).filter(v => v.labId === lab.id), statuses });
 }
 
 const DRAFT_MAX_CHARS = 100_000;
@@ -9316,6 +9332,42 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       threshold, experiments,
       note: 'Similarity compares the shape of the code, so renaming variables does not hide it. A high figure is a reason to talk with the students, not proof that anyone copied: a short experiment with one natural answer gives high figures honestly.'
     });
+  },
+
+  // The lab record: a student's own, or any student of the lab for its faculty.
+  'GET /api/labs/:id/record': async (req, res, { params, query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab) return json(res, 404, { error: 'Lab not found.' });
+    let student;
+    if (user.role === 'STUDENT') {
+      if (!labsAssignedTo(user, [lab]).length) return json(res, 404, { error: 'Lab not found.' });
+      student = dbStore.users.find(u => u.id === user.id);
+    } else {
+      if (!canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+      student = labStudents(lab).find(u => u.id === query?.get('studentId'));
+    }
+    if (!student) return json(res, 404, { error: 'Student not found in this lab.' });
+    return json(res, 200, { record: recordFor(lab, student) });
+  },
+
+  // The JNTUK internal marks sheet for a lab, as rows and as a CSV file.
+  'GET /api/faculty/labs/:id/marks-sheet': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const experiments = labExperiments(lab);
+    const vivas = (dbStore.vivas || []).filter(v => v.labId === lab.id);
+    const rows = labStudents(lab).sort((a, b) => String(a.rollNumber).localeCompare(String(b.rollNumber))).map(student => marksRow({
+      student, experiments, vivas,
+      statuses: Object.fromEntries(experiments.map(e => [e.id, labStatusFor(e, student).status])),
+      internal: examResultFor(lab, 'INTERNAL', student),
+      external: examResultFor(lab, 'EXTERNAL', student)
+    }));
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'MARKS_SHEET_EXPORTED', entityType: 'LAB', entityId: lab.id, details: `Marks sheet for ${labName(lab)}, ${rows.length} students.` });
+    return json(res, 200, { rows, csv: marksCsv(rows, { lab }), fileName: `${(lab.code || lab.id).replace(/[^A-Za-z0-9_-]/g, '')}-internal-marks.csv` });
   },
 
   // Autosave of the coding workspace. A draft is the person's own and is never marked.

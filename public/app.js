@@ -18,6 +18,7 @@ import { renderVivaTake } from './viva-take-screen.mjs';
 import { stagesPanel, wireStages } from './lab-stages.mjs';
 import { renderStudentChallenges } from './challenges-screen.mjs';
 import { startAutosave } from './autosave.mjs';
+import { openLabRecord } from './lab-record-screen.mjs';
 const CHALLENGE_HEADING = 'Weekly coding challenge';
 import {
   navIcon, icon as uiIcon, groupStudentNav, greeting, averageScore, scorePct, submissionSeries,
@@ -11856,6 +11857,7 @@ async function openLabWorkspace(labId) {
       </div>
 
       ${stagesPanel(stages)}
+      ${stages ? '<div style="margin:-6px 0 14px"><button class="btn btn-sm btn-light" id="my-lab-record">My lab record (print or save as PDF)</button></div>' : ''}
 
       <!-- Laboratory Navigation Tabs -->
       <div class="terminal-tabs" style="margin-bottom:18px;border-radius:8px;border:1px solid var(--line);overflow:hidden">
@@ -12055,6 +12057,7 @@ async function openLabWorkspace(labId) {
     });
 
     $('#back-to-labs').onclick = () => renderStudentLabs();
+    if ($('#my-lab-record')) $('#my-lab-record').onclick = () => openLabRecord(labId);
     $('#lab-quick-compiler').onclick = () => renderCompilerWorkspace({ mode: 'PRACTICE', labId });
 
     $$('.run-exp-practice').forEach(b => {
