@@ -111,6 +111,31 @@
         }
       },
       "onError": "continueRegularOutput"
+    },
+    {
+      "id": "hm-email",
+      "name": "Email: Campus Code is down",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        680,
+        120
+      ],
+      "parameters": {
+        "fromEmail": "={{ $env.ALERT_FROM_EMAIL }}",
+        "toEmail": "={{ $env.ALERT_EMAIL }}",
+        "subject": "=Campus Code health check failed",
+        "emailFormat": "text",
+        "text": "=Campus Code did not pass its health check.\nURL: {{ $env.CAMPUS_BASE_URL }}\nHTTP status: {{ $json.statusCode || 'no response' }}\nDetail: {{ $json.error?.message || JSON.stringify($json.body).slice(0, 300) }}",
+        "options": {}
+      },
+      "credentials": {
+        "smtp": {
+          "id": "CampusCodeSmtp01",
+          "name": "Campus Code SMTP"
+        }
+      },
+      "onError": "continueRegularOutput"
     }
   ],
   "connections": {
@@ -141,6 +166,11 @@
         [
           {
             "node": "Alert: Campus Code is down",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Email: Campus Code is down",
             "type": "main",
             "index": 0
           }
