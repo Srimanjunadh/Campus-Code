@@ -1,0 +1,188 @@
+{
+  "id": "CcLabInsights0009",
+  "name": "Campus Code - Weekly lab insights",
+  "nodes": [
+    {
+      "id": "li-1",
+      "name": "Every Monday 8 AM",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "weeksInterval": 1,
+              "triggerAtDay": [
+                1
+              ],
+              "triggerAtHour": 8
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "li-2",
+      "name": "Run on demand",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "li-3",
+      "name": "Sign in to Campus Code",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CAMPUS_BASE_URL }}/api/auth/login",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ email: $env.CAMPUS_AUTOMATION_EMAIL, password: $env.CAMPUS_AUTOMATION_PASSWORD }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "li-4",
+      "name": "AI writes the weekly lab reports",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CAMPUS_BASE_URL }}/api/automation/lab-insights/weekly",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Sign in to Campus Code').item.json.token }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 600000
+        }
+      }
+    },
+    {
+      "id": "li-5",
+      "name": "One kind email per person",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// One kind email per person. The report was written by the app from the lab numbers.\nconst reports = $input.first().json.reports || [];\nconst base = $env.CAMPUS_BASE_URL;\nreturn reports.map(r => {\n  const lines = [`Dear ${r.name},`, '', 'Here is your weekly lab summary.', '', r.summary];\n  if (r.recommendations && r.recommendations.length) { lines.push('', 'Suggested next steps:'); r.recommendations.forEach((x, i) => lines.push(`${i + 1}. ${x}`)); }\n  if (r.notes && r.notes.length) { lines.push('', 'At a glance:'); r.notes.forEach(n => lines.push(`- ${n}`)); }\n  lines.push('', `Open the full dashboard: ${base}`, '', 'Thank you for everything you do for your students.', 'Campus Code');\n  return { json: { to: r.email, subject: 'Your weekly lab summary', text: lines.join('\\n') } };\n});"
+      }
+    },
+    {
+      "id": "li-6",
+      "name": "Email faculty, HODs and management",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "fromEmail": "={{ $env.ALERT_FROM_EMAIL }}",
+        "toEmail": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "text",
+        "text": "={{ $json.text }}",
+        "options": {}
+      },
+      "credentials": {
+        "smtp": {
+          "id": "CampusCodeSmtp01",
+          "name": "Campus Code SMTP"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Sign in to Campus Code": {
+      "main": [
+        [
+          {
+            "node": "AI writes the weekly lab reports",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI writes the weekly lab reports": {
+      "main": [
+        [
+          {
+            "node": "One kind email per person",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "One kind email per person": {
+      "main": [
+        [
+          {
+            "node": "Email faculty, HODs and management",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every Monday 8 AM": {
+      "main": [
+        [
+          {
+            "node": "Sign in to Campus Code",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run on demand": {
+      "main": [
+        [
+          {
+            "node": "Sign in to Campus Code",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Kolkata",
+    "errorWorkflow": ""
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}

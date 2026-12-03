@@ -110,6 +110,8 @@ test('an assigned external examiner reviews, changes with a reason, and finalise
   const run = await call(base, '/api/compiler/evaluate', { method: 'POST', token: student, body: { experimentId: started.data.attempt.experimentId, code: CODE_OK, labExamId: examId, mode: 'LAB_EXAM' } });
   assert.equal(run.data.scorePct, 100, JSON.stringify(run.data));
   await call(base, '/api/exam/log-activity', { method: 'POST', token: student, body: { assessmentId: `labexam:${examId}`, eventType: 'PASTE_ATTEMPT' } });
+  const progress = await call(base, '/api/faculty/labs/lab-1/progress', { token: fac });
+  assert.equal(progress.data.students.find(s => s.id === 'usr-student').statuses[started.data.attempt.experimentId], 'LOCKED', 'an exam run does not wait for a lab review');
 
   // While it runs, the examiner sees the exam but no results, and cannot change marks.
   let mine = await call(base, '/api/examiner/exams', { token: examiner });

@@ -29,7 +29,7 @@ const ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '
 export const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ENTITIES[c]);
 
 export const roleLabel = r =>
-  ({ SUPER_ADMIN: 'Super Admin', HOD: 'Department Head (HoD)', FACULTY: 'Faculty', STUDENT: 'Student', EXTERNAL_EXAMINER: 'External Examiner' })[r] || r;
+  ({ SUPER_ADMIN: 'Super Admin', HOD: 'Department Head (HoD)', FACULTY: 'Faculty', STUDENT: 'Student', EXTERNAL_EXAMINER: 'External Examiner', MANAGEMENT: 'Management' })[r] || r;
 
 /**
  * Whatever the server called it, a person has one name in this app. The sign-in response

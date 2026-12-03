@@ -69,6 +69,7 @@ import { generateAnswerKey, chooseVersion, testsFor, keySummary, PROGRAM_LANGUAG
 import { questionCountFor, setQuestionCount, questionsPrompt, parseQuestions, markingPrompt, parseMarking, confirmMark, vivaStateFor } from './lib/viva-marks.mjs';
 import { practiceState, makeExam, examState, startAttempt as startLabExamAttempt, recordEvent as recordLabExamEvent, examMark, PRACTICE_MODES } from './lib/lab-exams.mjs';
 import { examinerOf, assignExaminers, finalMark, moderate, finalize } from './lib/external-examiner.mjs';
+import { summariseLab, consolidate, ruleInsights, insightsPrompt, parseInsights } from './lib/lab-insights.mjs';
 
 // When this process came up, and how long its recent requests took. Both are needed because
 // the overview used to report "99.9% uptime" and "245 ms" without measuring either. A single
@@ -764,7 +765,8 @@ function labStatusFor(experiment, student) {
     experiment, student,
     sessions: dbStore.labSessions || [],
     approvals: dbStore.labApprovals || [],
-    submissions: dbStore.submissions || []
+    // Only lab-session work waits for a Completed / Re-practice decision; practice and exam runs do not.
+    submissions: (dbStore.submissions || []).filter(s => !s.stage || s.stage === 'LAB')
   });
 }
 
@@ -840,6 +842,50 @@ function labExamResults(exam, lab) {
     for (const e of a.events || []) events[e.type] = (events[e.type] || 0) + 1;
     return { studentId: a.studentId, name: s?.fullName || '', rollNumber: s?.rollNumber || '', experiment: titles[a.experimentId] || '', startedAt: a.startedAt, ...examResult(exam, a), moderationReason: a.moderation?.reason || null, events };
   }).sort((x, y) => String(x.rollNumber).localeCompare(String(y.rollNumber)));
+}
+
+/** One lab's dashboard numbers. */
+function labSnapshot(lab) {
+  const experiments = labExperiments(lab);
+  const students = labStudents(lab);
+  const statuses = Object.fromEntries(students.map(s => [s.id, Object.fromEntries(experiments.map(e => [e.id, labStatusFor(e, s).status]))]));
+  const expIds = new Set(experiments.map(e => e.id));
+  const examResults = (dbStore.labExams || []).filter(x => x.labId === lab.id).flatMap(exam =>
+    (dbStore.labExamAttempts || []).filter(a => a.examId === exam.id).map(a => {
+      const events = {};
+      for (const e of a.events || []) events[e.type] = (events[e.type] || 0) + 1;
+      return { kind: exam.kind, studentId: a.studentId, ...examResult(exam, a), events };
+    }));
+  return summariseLab({
+    lab, students, experiments, statuses,
+    keys: (dbStore.answerKeys || []).filter(k => expIds.has(k.experimentId)),
+    vivas: (dbStore.vivas || []).filter(v => v.labId === lab.id),
+    practiceDoneIds: students.filter(s => labPractice(lab, s).done).map(s => s.id),
+    examResults
+  });
+}
+
+/** The labs a person's dashboard covers, and who it is written for. */
+function dashboardScope(user) {
+  const labs = dbStore.labs || [];
+  if (user.role === 'FACULTY') return { audience: 'FACULTY', key: `faculty:${user.id}`, labs: labs.filter(l => l.facultyId === user.id) };
+  if (user.role === 'HOD') return { audience: 'HOD', key: `department:${user.department_id}`, labs: labs.filter(l => canManageLab(user, l)) };
+  if (user.role === 'MANAGEMENT') return { audience: 'MANAGEMENT', key: `college:${user.tenant_id}`, labs: labs.filter(l => user.tenant_id && labTenant(l) === user.tenant_id) };
+  if (user.role === 'SUPER_ADMIN') return { audience: 'MANAGEMENT', key: 'platform', labs };
+  return null;
+}
+
+/** An AI-written report for these labs, or null when the AI is off or fails. */
+async function aiLabReport(snaps, audience) {
+  const chat = createGroqChat();
+  if (!chat || !snaps.length) return null;
+  try { return parseInsights(await chat(insightsPrompt(snaps, audience))); } catch { return null; }
+}
+
+function saveInsightReport(key, audience, report) {
+  const entry = { id: `ins-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`, scopeKey: key, audience, ...report, createdAt: new Date().toISOString() };
+  dbStore.insightReports = [entry, ...(dbStore.insightReports || []).filter(r => r.scopeKey !== key)];
+  return entry;
 }
 
 /** Names of the examiners on an exam. */
@@ -4096,7 +4142,7 @@ const routes = {
     if (!email || !fullName || !role) return json(res, 400, { error: 'Email, full name, and role are required.' });
 
     // SECURITY ENFORCEMENT: Only Super Admin can assign SUPER_ADMIN or HOD roles
-    if (user.role !== 'SUPER_ADMIN' && ['SUPER_ADMIN', 'HOD'].includes(role)) {
+    if (user.role !== 'SUPER_ADMIN' && ['SUPER_ADMIN', 'HOD', 'MANAGEMENT'].includes(role)) {
       recordAuditLog({
         actorId: user.id,
         actorEmail: user.email,
@@ -8241,6 +8287,61 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     if (result.error) return json(res, 400, { error: result.error });
     recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_EXAM_FINALIZED', entityType: 'LAB_EXAM', entityId: exam.id, details: `External exam marks finalised by ${user.fullName || user.email}.` });
     return json(res, 200, { finalizedAt: result.finalizedAt });
+  },
+
+  // Lab dashboard: faculty see their labs, the HOD the department, management the college.
+  'GET /api/lab-dashboard': async (req, res) => {
+    const user = await profile(req);
+    const scope = user && dashboardScope(user);
+    if (!scope) return json(res, 403, { error: 'Forbidden.' });
+    const snaps = scope.labs.map(labSnapshot);
+    const groupBy = (field, name) => Object.values(snaps.reduce((acc, s) => {
+      const id = s[field] || 'none';
+      (acc[id] ||= { id, name: name(s), snaps: [] }).snaps.push(s);
+      return acc;
+    }, {})).map(g => ({ id: g.id, name: g.name, ...consolidate(g.snaps) }));
+    const deptName = id => (dbStore.departments || []).find(d => d.id === id)?.name || 'No department';
+    return json(res, 200, {
+      audience: scope.audience,
+      total: consolidate(snaps),
+      // Management sees how many students may need support, not who they are.
+      labs: snaps.map(s => ({ ...s, supportCount: s.support.length, support: scope.audience === 'MANAGEMENT' ? [] : s.support })),
+      byFaculty: scope.audience === 'FACULTY' ? [] : groupBy('facultyId', s => s.facultyName || 'Unassigned'),
+      byDepartment: scope.audience === 'MANAGEMENT' ? groupBy('departmentId', s => deptName(s.departmentId)) : [],
+      insights: ruleInsights(snaps, scope.audience),
+      aiReport: (dbStore.insightReports || []).find(r => r.scopeKey === scope.key) || null,
+      aiAvailable: Boolean(createGroqChat())
+    });
+  },
+
+  'POST /api/lab-dashboard/ai-report': async (req, res) => {
+    const user = await profile(req);
+    const scope = user && dashboardScope(user);
+    if (!scope) return json(res, 403, { error: 'Forbidden.' });
+    if (!createGroqChat()) return json(res, 503, { error: 'The AI is not set up yet. The notes on this page still work without it.' });
+    const report = await aiLabReport(scope.labs.map(labSnapshot), scope.audience);
+    if (!report) return json(res, 502, { error: 'The AI could not write the report just now. Please try again in a minute.' });
+    return json(res, 200, { aiReport: saveInsightReport(scope.key, scope.audience, report) });
+  },
+
+  // For the weekly n8n workflow: a report for each faculty member with labs and each HOD.
+  'POST /api/automation/lab-insights/weekly': async (req, res) => {
+    const user = await profile(req);
+    if (!user || user.role !== 'SUPER_ADMIN') return json(res, 403, { error: 'Forbidden.' });
+    const people = (dbStore.users || []).filter(u => isActive(u) && ['FACULTY', 'HOD', 'MANAGEMENT'].includes(u.role));
+    const reports = [];
+    for (const u of people) {
+      const scope = dashboardScope({ id: u.id, role: u.role, tenant_id: u.tenantId, department_id: u.departmentId });
+      if (!scope?.labs.length) continue;
+      const snaps = scope.labs.map(labSnapshot);
+      const notes = ruleInsights(snaps, scope.audience);
+      const ai = await aiLabReport(snaps, scope.audience);
+      const report = ai || { summary: notes.map(n => n.text).join(' '), recommendations: [] };
+      saveInsightReport(scope.key, scope.audience, { ...report, by: ai ? 'AI' : 'RULES' });
+      reports.push({ email: u.email, name: u.fullName, role: u.role, ...report, notes: notes.map(n => n.text), total: consolidate(snaps) });
+    }
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_INSIGHTS_WEEKLY', entityType: 'PLATFORM', details: `${reports.length} weekly lab report(s) prepared.` });
+    return json(res, 200, { reports });
   },
 
   // The audit log of the labs this person runs: faculty see their labs, the HOD their department.
