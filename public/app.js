@@ -12,6 +12,7 @@ import { renderFacultySyllabus } from './syllabus-screen.mjs';
 import { renderFacultyLabSessions } from './lab-sessions-screen.mjs';
 import { renderFacultyClassSeats } from './class-seats-screen.mjs';
 import { renderVivaTake } from './viva-take-screen.mjs';
+import { stagesPanel, wireStages } from './lab-stages.mjs';
 
 // The pure part of the rendering layer, moved out so it can be tested. This file had one
 // test for fourteen thousand lines, and every defect found in the last two rounds was in it.
@@ -11193,6 +11194,7 @@ async function renderStudentLabs() {
 async function openLabWorkspace(labId) {
   try {
     const data = await request(`/api/student/labs/${labId}`);
+    const stages = state.user?.role === 'STUDENT' ? await request(`/api/student/labs/${encodeURIComponent(labId)}/stages`).catch(() => null) : null;
     const lab = data.lab || {};
     const experiments = data.experiments || [];
     const submissions = data.submissions || [];
@@ -11209,6 +11211,8 @@ async function openLabWorkspace(labId) {
           <button class="btn btn-sm btn-light" id="lab-quick-compiler">⚡ Launch Compiler</button>
         </div>
       </div>
+
+      ${stagesPanel(stages)}
 
       <!-- Laboratory Navigation Tabs -->
       <div class="terminal-tabs" style="margin-bottom:18px;border-radius:8px;border:1px solid var(--line);overflow:hidden">
@@ -11244,7 +11248,7 @@ async function openLabWorkspace(labId) {
               COMPLETED: () => `<span class="pill green">✅ Completed</span>`,
               REPRACTICE: ls => `<span class="pill orange">🔁 Re-practice${ls.nextOpensAt ? `, next session ${esc(when(ls.nextOpensAt))}` : ''}</span>`
             };
-            const scheduleBadge = exp.labStatus ? LAB_BADGE[exp.labStatus.status](exp.labStatus) : isExpired
+            const scheduleBadge = exp.labStatus ? LAB_BADGE[exp.labStatus.status](exp.labStatus) + (exp.practiceOpen && exp.labStatus.status !== 'OPEN' ? ' <span class="pill blue">📝 Practice open</span>' : '') : isExpired
               ? `<span class="pill red">⛔ Closed (${new Date(exp.closeAt).toLocaleDateString([], { month: 'short', day: 'numeric' })})</span>`
               : (!isOpen
                 ? (exp.openAt
@@ -11412,6 +11416,11 @@ async function openLabWorkspace(labId) {
 
     $$('.run-exp-practice').forEach(b => {
       b.onclick = () => renderCompilerWorkspace({ questionId: b.dataset.qId, mode: 'PRACTICE', labId, experimentId: b.dataset.expId });
+    });
+
+    wireStages({
+      request, toast,
+      open: (attempt, remainingSeconds) => renderCompilerWorkspace({ mode: 'LAB_EXAM', labId, experimentId: attempt.experimentId, labExamId: attempt.examId, durationMinutes: remainingSeconds / 60 })
     });
 
     $$('.run-viva').forEach(b => {
@@ -11836,6 +11845,7 @@ function renderCompilerWorkspace(opts = {}) {
     topic = null,
     labId = null,
     experimentId = null,
+    labExamId = null,
     assessmentId = null,
     assessmentTitle = null,
     durationMinutes = 90,
@@ -11887,7 +11897,7 @@ function renderCompilerWorkspace(opts = {}) {
     request('/api/questions'),
     assessmentId ? request('/api/assessments') : null,
     // A syllabus experiment brings its own statement and the student's own test cases.
-    labId && experimentId ? request(`/api/student/labs/${encodeURIComponent(labId)}/experiments/${encodeURIComponent(experimentId)}`).catch(() => null) : null
+    labId && experimentId ? request(`/api/student/labs/${encodeURIComponent(labId)}/experiments/${encodeURIComponent(experimentId)}${labExamId ? `?labExamId=${encodeURIComponent(labExamId)}` : ''}`).catch(() => null) : null
   ];
 
   Promise.all(fetchPromises).then(([res, asmRes, labDetail]) => {
@@ -11897,7 +11907,13 @@ function renderCompilerWorkspace(opts = {}) {
       return;
     }
     const questions = res.questions || [];
-    const labQ = labDetail?.question?.id?.startsWith('exp:') ? { ...labDetail.question, problemDescription: labDetail.question.statement } : null;
+    const labQ = labDetail?.question?.id?.startsWith('exp:') ? {
+      ...labDetail.question,
+      problemDescription: labDetail.question.statement,
+      // The examples are the student's own visible test cases, not made-up ones.
+      example1: labDetail.question.testCases?.[0] ? { input: labDetail.question.testCases[0].input, output: labDetail.question.testCases[0].expected } : undefined,
+      example2: labDetail.question.testCases?.[1] ? { input: labDetail.question.testCases[1].input, output: labDetail.question.testCases[1].expected } : undefined
+    } : null;
     if (labQ) {
       questions.unshift(labQ);
       questionId = labQ.id;
@@ -11912,7 +11928,10 @@ function renderCompilerWorkspace(opts = {}) {
     const uniqueTopics = [...new Set(questions.map(item => item.topic).filter(Boolean))];
     const activeTopic = topic || null;
 
-    if (isExamMode) {
+    if (isExamMode && labQ) {
+      // A lab exam is the one experiment the student drew, nothing else.
+      filteredQuestions = [labQ];
+    } else if (isExamMode) {
       const targetQids = activeAssessment?.questionIds || assessmentQuestionIds || [];
       if (targetQids.length > 0) {
         filteredQuestions = targetQids.map(qid => questions.find(item => item.id === qid)).filter(Boolean);
@@ -12776,7 +12795,7 @@ function renderCompilerWorkspace(opts = {}) {
         if (isExamMode) {
           request('/api/exam/log-activity', {
             method: 'POST',
-            body: JSON.stringify({ assessmentId: assessmentId || 'EXAM', eventType: 'PASTE_ATTEMPT', details: 'Student attempted Ctrl+V in exam editor.' })
+            body: JSON.stringify({ assessmentId: labExamId ? `labexam:${labExamId}` : (assessmentId || 'EXAM'), eventType: 'PASTE_ATTEMPT', details: 'Student attempted Ctrl+V in exam editor.' })
           });
         }
       }
@@ -12823,7 +12842,7 @@ function renderCompilerWorkspace(opts = {}) {
       request('/api/exam/log-activity', {
         method: 'POST',
         body: JSON.stringify({
-          assessmentId: assessmentId || 'EXAM',
+          assessmentId: labExamId ? `labexam:${labExamId}` : (assessmentId || 'EXAM'),
           eventType: 'TAB_SWITCH',
           violationNumber: count,
           details: `Tab switch or window defocus detected (${triggerSource}). Violation ${count} of 3.`
@@ -13326,6 +13345,7 @@ function renderCompilerWorkspace(opts = {}) {
             mode,
             labId,
             experimentId,
+            labExamId,
             assessmentId
           })
         });

@@ -29,6 +29,22 @@ const REASON_TEXT = {
 };
 const pre = t => `<pre style="margin:0;white-space:pre-wrap;font-size:12px">${esc(t ?? '(no output)')}</pre>`;
 
+const EVENT_TEXT = { TAB_SWITCH: 'left the exam tab', PASTE_ATTEMPT: 'tried to paste', FULLSCREEN_EXIT: 'left full screen', COPY_ATTEMPT: 'tried to copy' };
+
+function examBlock(x) {
+  const future = Date.parse(x.startsAt) > Date.now();
+  const rows = x.results.map(r => {
+    const events = Object.entries(r.events).map(([k, n]) => `${n}× ${EVENT_TEXT[k] || k}`).join(', ');
+    return `<tr><td>${esc(r.rollNumber)} ${esc(r.name)}</td><td>${esc(r.experiment)}</td><td>${esc(r.bestPct)}%</td><td><strong>${esc(r.mark)}/${esc(r.outOf)}</strong></td><td>${events ? `<span class="pill orange">${esc(events)}</span>` : '<small style="color:var(--muted)">none</small>'}</td></tr>`;
+  }).join('');
+  return `<div style="border-top:1px solid var(--line);padding-top:10px;display:grid;gap:8px">
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${x.kind === 'INTERNAL' ? 'Internal' : 'External'} exam</strong>
+      <small style="color:var(--muted)">${esc(when(x.startsAt))} · ${esc(x.durationMinutes)} minutes · ${esc(x.marks)} marks${x.partialMarks ? ', partial marks' : ', all or nothing'}</small>
+      ${future ? `<button class="btn btn-sm btn-light ex-cancel" data-id="${esc(x.id)}">Cancel</button>` : ''}</div>
+    ${x.results.length ? `<div style="overflow-x:auto"><table class="table" style="width:100%"><thead><tr><th>Student</th><th>Experiment drawn</th><th>Best run</th><th>Mark</th><th>Proctoring</th></tr></thead><tbody>${rows}</tbody></table></div>` : ''}
+  </div>`;
+}
+
 function vivaRow(v) {
   const status = v.mark ? `<span class="pill green">Confirmed ${esc(v.mark.value)}/5</span>` : v.suggestedMark !== null ? `<span class="pill orange">Suggested ${esc(v.suggestedMark)}/5</span>` : '<span class="pill orange">Needs your mark</span>';
   const edit = v.mark ? '' : `<input type="number" class="vv-mark" data-id="${esc(v.id)}" min="0" max="5" step="0.5" value="${v.suggestedMark ?? ''}" style="width:60px">
@@ -100,13 +116,14 @@ export async function renderFacultyLabSessions() {
 
 async function load(labId) {
   const box = $('#ls-body');
-  let info, grid, keys, vivas;
+  let info, grid, keys, vivas, exams;
   try {
-    [info, grid, keys, vivas] = await Promise.all([
+    [info, grid, keys, vivas, exams] = await Promise.all([
       request(`/api/faculty/labs/${encodeURIComponent(labId)}/sessions`),
       request(`/api/faculty/labs/${encodeURIComponent(labId)}/progress`),
       request(`/api/faculty/labs/${encodeURIComponent(labId)}/answer-keys`),
-      request(`/api/faculty/labs/${encodeURIComponent(labId)}/vivas`)
+      request(`/api/faculty/labs/${encodeURIComponent(labId)}/vivas`),
+      request(`/api/faculty/labs/${encodeURIComponent(labId)}/exams`)
     ]);
   } catch (err) {
     box.innerHTML = `<div class="panel"><p style="margin:0;color:var(--muted)">${esc(err.message)}</p></div>`;
@@ -173,6 +190,33 @@ async function load(labId) {
     </div>
 
     <div class="panel" style="display:grid;gap:12px">
+      <div class="panel-title">Practice &amp; exams</div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+        <label style="font-size:12.5px">Practice
+          <select id="px-mode">
+            ${[['AUTO', 'Opens by itself after all lab sessions'], ['OPEN', 'Open now'], ['CLOSED', 'Closed']].map(([v, t]) => `<option value="${v}" ${exams.practiceMode === v ? 'selected' : ''}>${t}</option>`).join('')}
+          </select>
+        </label>
+        <button class="btn btn-sm btn-light" id="px-save">Save</button>
+        <small style="color:var(--muted)">${exams.practiceDone} of ${exams.students} students have finished practice.</small>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
+        <label style="display:grid;gap:4px;font-size:12.5px">Exam
+          <select id="ex-kind"><option value="INTERNAL">Internal</option><option value="EXTERNAL">External</option></select>
+        </label>
+        <label style="display:grid;gap:4px;font-size:12.5px">Starts <input id="ex-start" type="datetime-local"></label>
+        <label style="display:grid;gap:4px;font-size:12.5px">Length
+          <select id="ex-len"><option value="60">1 hour</option><option value="120">2 hours</option><option value="180" selected>3 hours</option></select>
+        </label>
+        <label style="display:grid;gap:4px;font-size:12.5px">Marks <input id="ex-marks" type="number" min="1" max="100" value="20" style="width:70px"></label>
+        <label style="font-size:12.5px;display:flex;gap:6px;align-items:center"><input id="ex-partial" type="checkbox" checked> Partial marks</label>
+        <button class="btn" id="ex-add">Schedule exam</button>
+      </div>
+      <p style="margin:0;font-size:12.5px;color:var(--muted)">Each student draws one experiment and gets their own test cases. The exam opens and closes by itself at the set time. The internal exam is only for students who finished practice; the external exam is for everyone.</p>
+      ${exams.exams.map(examBlock).join('') || '<p style="margin:0;color:var(--muted)">No exams scheduled yet.</p>'}
+    </div>
+
+    <div class="panel" style="display:grid;gap:12px">
       <div class="panel-title">Viva marks</div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
         <label style="font-size:12.5px">Questions per viva <input id="vv-count" type="number" min="5" max="10" value="${vivas.questionCount}" style="width:60px"></label>
@@ -219,6 +263,21 @@ async function load(labId) {
       toast(body.retry ? 'The AI will try again shortly.' : 'Saved. Students now get their test cases.', 'success');
       load(labId);
     } catch (err) { toast(err.message, 'error'); }
+  }; });
+
+  $('#px-save').onclick = async () => {
+    try { await request(`/api/faculty/labs/${encodeURIComponent(labId)}/practice`, { method: 'PUT', body: JSON.stringify({ mode: $('#px-mode').value }) }); toast('Practice setting saved.', 'success'); load(labId); } catch (err) { toast(err.message, 'error'); }
+  };
+  $('#ex-add').onclick = async () => {
+    if (!$('#ex-start').value) return toast('Choose when the exam starts.', 'error');
+    try {
+      await request(`/api/faculty/labs/${encodeURIComponent(labId)}/exams`, { method: 'POST', body: JSON.stringify({ kind: $('#ex-kind').value, startsAt: new Date($('#ex-start').value).toISOString(), durationMinutes: Number($('#ex-len').value), marks: Number($('#ex-marks').value), partialMarks: $('#ex-partial').checked }) });
+      toast('Exam scheduled. It opens by itself at that time.', 'success');
+      load(labId);
+    } catch (err) { toast(err.message, 'error'); }
+  };
+  $$('.ex-cancel').forEach(b => { b.onclick = async () => {
+    try { await request(`/api/faculty/lab-exams/${encodeURIComponent(b.dataset.id)}`, { method: 'DELETE' }); toast('Exam cancelled.', 'success'); load(labId); } catch (err) { toast(err.message, 'error'); }
   }; });
 
   $('#vv-count-save').onclick = async () => {
