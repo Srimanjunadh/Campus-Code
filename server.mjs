@@ -84,6 +84,9 @@ import { extractExperiments, OCR_PROMPT } from './lib/syllabus-extract.mjs';
 import { createGroqChat, ocrPage } from './lib/groq-chat.mjs';
 import { buildSyllabusDraft, applyFacultyEdits, confirmSyllabus, syllabusSummary } from './lib/syllabus-store.mjs';
 import { makeSession, planWeekly, clashes, experimentStatus, decide, missedStudents } from './lib/lab-sessions.mjs';
+import { parseTimetable, planFromTimetable, slotGroups, examSlots, collegeToday } from './lib/timetable.mjs';
+import { addLoadTestStudents } from './lib/load-test-seed.mjs';
+import { checkPassword } from './lib/password-check.mjs';
 import { seatState, placeStudent, fillFromWaitlist, setCapacity, waitlistOf } from './lib/class-seats.mjs';
 import { generateAnswerKey, chooseVersion, testsFor, keySummary, PROGRAM_LANGUAGE } from './lib/answer-key.mjs';
 import { labRecord, marksRow, marksCsv } from './lib/lab-record.mjs';
@@ -92,7 +95,7 @@ import { PREFIX as GLOBAL_PREFIX, snapshotProblems, publicProblem, boardForViewe
 import { readinessChecks } from './lib/readiness.mjs';
 import { slotOf, slotText, setSlot as setChallengeSlot, windowFor, coveredExperiments, pickExperiments, buildProblem, challengeTests, challengeReady, problemView, FREEZE_MINUTES } from './lib/weekly-challenges.mjs';
 import { questionCountFor, setQuestionCount, questionsPrompt, parseQuestions, markingPrompt, parseMarking, confirmMark, vivaStateFor } from './lib/viva-marks.mjs';
-import { makeExam, examOrderError, examState, startAttempt as startLabExamAttempt, recordEvent as recordLabExamEvent, examMark } from './lib/lab-exams.mjs';
+import { makeExam, examOrderError, examState, examIsFor, startAttempt as startLabExamAttempt, recordEvent as recordLabExamEvent, examMark } from './lib/lab-exams.mjs';
 import { examinerOf, assignExaminers, finalMark, moderate, finalize } from './lib/external-examiner.mjs';
 import { summariseLab, consolidate, ruleInsights, insightsPrompt, parseInsights } from './lib/lab-insights.mjs';
 
@@ -173,6 +176,13 @@ const rateLimitForget = (key) => rateLimiter.clear(key);
 // this object: everything mutates dbStore in place and the two persistence layers read it
 // from here, so only the seed moved, not the shape.
 const dbStore = seedData;
+
+// Load testing only: LOAD_TEST_STUDENTS=500 adds that many synthetic students in timetable
+// batches to the in-memory demo store. Never with a database, never in production.
+if (process.env.LOAD_TEST_STUDENTS && !process.env.DATABASE_URL && process.env.NODE_ENV !== 'production') {
+  const added = addLoadTestStudents(dbStore, { students: Number(process.env.LOAD_TEST_STUDENTS), batches: Number(process.env.LOAD_TEST_BATCHES) || 8 });
+  console.log(`Load test: added ${added.students} students in ${added.batches} batches to lab ${added.labId} (in memory only).`);
+}
 
 // ===========================================================================
 // LTI 1.3 — a college's Moodle or Canvas launching Campus Code
@@ -3273,7 +3283,7 @@ const routes = {
       // to bcrypt at boot (migratePlaintextPasswords below).
       const valid =
         isDemoPassword(strPassword) ||
-        (u.passwordHash && await bcrypt.compare(strPassword, u.passwordHash).catch(() => false));
+        (u.passwordHash && await checkPassword(strPassword, u.passwordHash));
 
       if (valid) {
         // The right password forgets the failures recorded against this account, so
@@ -7754,7 +7764,8 @@ const routes = {
 
     // Record submission
     const sub = {
-      id: `sub-${Date.now()}`,
+      // Date.now() alone collided when two students in a slot ran code in the same millisecond.
+      id: `sub-${Date.now()}-${randomBytes(4).toString('hex')}`,
       userId: user.id,
       studentName: user.fullName || user.name || 'Arjun Sharma',
       rollNumber: user.rollNumber || 'CS2026-042',
@@ -9620,13 +9631,14 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const students = labStudents(lab);
     const exams = (dbStore.labExams || []).filter(x => x.labId === lab.id).sort((a, b) => a.startsAt.localeCompare(b.startsAt)).map(exam => ({
       ...exam,
+      className: exam.classId ? ((dbStore.classes || []).find(c => c.id === exam.classId)?.name || exam.classId) : null,
       examiners: examinerNames(exam),
       results: labExamResults(exam, lab)
     }));
     const examinerChoices = dbStore.users.filter(u => u.role === 'EXTERNAL_EXAMINER' && isActive(u) && u.tenantId === labTenant(lab)).map(u => ({ id: u.id, name: u.fullName, email: u.email }));
     const reg = labRegulation(lab);
     return json(res, 200, {
-      students: students.length, exams, examinerChoices, endSemesterStartsAt: lab.endSemesterStartsAt || null,
+      students: students.length, exams, examinerChoices, endSemesterStartsAt: lab.endSemesterStartsAt || null, hasTimetable: Boolean(lab.timetable?.length),
       regulation: reg, regulationChoices: regulationsFor(labTenant(lab)).map(r => ({ id: r.id, name: r.name }))
     });
   },
@@ -9736,17 +9748,40 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
     if (!labExperiments(lab).length) return json(res, 400, { error: 'Confirm the syllabus first.' });
     const body = await readBody(req);
-    const result = makeExam({ lab, kind: body.kind, startsAt: body.startsAt, durationMinutes: body.durationMinutes, marks: body.marks, partialMarks: body.partialMarks !== false, createdBy: user.id });
-    if (result.error) return json(res, 400, { error: result.error });
-    const orderError = examOrderError(result.exam, { experiments: labExperiments(lab), sessions: dbStore.labSessions || [], exams: (dbStore.labExams || []).filter(x => x.labId === lab.id), endSemesterStartsAt: lab.endSemesterStartsAt || null });
-    if (orderError) return json(res, 400, { error: orderError });
-    const reg = labRegulation(lab);
-    if (result.exam.kind === 'INTERNAL' && (dbStore.labExams || []).filter(x => x.labId === lab.id && x.kind === 'INTERNAL').length >= reg.lab.internalExams) {
-      return json(res, 400, { error: `${reg.name} has ${reg.lab.internalExams} internal exam${reg.lab.internalExams === 1 ? '' : 's'} for a lab, and that many are already scheduled.` });
+    // Slot-wise: one exam per batch, each at that batch's own timetable slot, so only the
+    // batches timetabled at a time sit the exam then. Otherwise one exam, for one batch or
+    // for everyone.
+    let plan;
+    if (body.byTimetable) {
+      if (!lab.timetable?.length) return json(res, 400, { error: 'Upload the lab timetable first.' });
+      const placed = examSlots({ slots: lab.timetable, fromDate: body.fromDate, durationMinutes: body.durationMinutes });
+      if (placed.error) return json(res, 400, { error: placed.error });
+      plan = placed.slots;
+    } else {
+      if (body.classId && !(lab.enrolledClasses || []).includes(body.classId)) return json(res, 400, { error: 'Choose a batch enrolled in this lab.' });
+      plan = [{ classId: body.classId || null, startsAt: body.startsAt, durationMinutes: body.durationMinutes }];
     }
-    (dbStore.labExams ||= []).push(result.exam);
-    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_EXAM_SCHEDULED', entityType: 'LAB', entityId: lab.id, details: `${result.exam.kind} exam for ${lab.code || lab.id} on ${result.exam.startsAt}, ${result.exam.durationMinutes} minutes, ${result.exam.marks} marks.` });
-    return json(res, 201, { exam: result.exam });
+    const made = [];
+    const labExams = (dbStore.labExams || []).filter(x => x.labId === lab.id);
+    const reg = labRegulation(lab);
+    for (const p of plan) {
+      const result = makeExam({ lab, kind: body.kind, startsAt: p.startsAt, durationMinutes: p.durationMinutes, marks: body.marks, partialMarks: body.partialMarks !== false, classId: p.classId, createdBy: user.id });
+      if (result.error) return json(res, 400, { error: result.error });
+      const orderError = examOrderError(result.exam, { experiments: labExperiments(lab), sessions: (dbStore.labSessions || []).filter(s => s.labId === lab.id), exams: labExams, endSemesterStartsAt: lab.endSemesterStartsAt || null });
+      const batch = p.classId ? `${(dbStore.classes || []).find(c => c.id === p.classId)?.name || p.classId}: ` : '';
+      if (orderError) return json(res, 400, { error: batch + orderError });
+      // The regulation's number of internal exams counts per batch: a batch's exams, and the lab-wide ones.
+      const internals = labExams.filter(x => x.kind === 'INTERNAL' && (!x.classId || !result.exam.classId || x.classId === result.exam.classId)).length;
+      if (result.exam.kind === 'INTERNAL' && internals >= reg.lab.internalExams) {
+        return json(res, 400, { error: `${batch}${reg.name} has ${reg.lab.internalExams} internal exam${reg.lab.internalExams === 1 ? '' : 's'} for a lab, and that many are already scheduled.` });
+      }
+      made.push(result.exam);
+    }
+    (dbStore.labExams ||= []).push(...made);
+    for (const exam of made) {
+      recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_EXAM_SCHEDULED', entityType: 'LAB', entityId: lab.id, details: `${exam.kind} exam for ${lab.code || lab.id}${exam.classId ? ` (batch ${exam.classId})` : ''} on ${exam.startsAt}, ${exam.durationMinutes} minutes, ${exam.marks} marks.` });
+    }
+    return json(res, 201, { exam: made[0], exams: made });
   },
 
   'DELETE /api/faculty/lab-exams/:id': async (req, res, { params }) => {
@@ -9933,7 +9968,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const lab = (dbStore.labs || []).find(l => l.id === params.id);
     if (!lab || (user.role === 'STUDENT' && !labsAssignedTo(user, [lab]).length)) return json(res, 404, { error: 'Lab not found.' });
     const now = Date.now();
-    const exams = (dbStore.labExams || []).filter(x => x.labId === lab.id).sort((a, b) => a.startsAt.localeCompare(b.startsAt)).map(exam => {
+    const exams = (dbStore.labExams || []).filter(x => x.labId === lab.id && (user.role !== 'STUDENT' || examIsFor(x, user))).sort((a, b) => a.startsAt.localeCompare(b.startsAt)).map(exam => {
       const attempt = (dbStore.labExamAttempts || []).find(a => a.examId === exam.id && a.studentId === user.id);
       const state = examState(exam, { attempt, now });
       return {
@@ -9951,7 +9986,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     if (!user || user.role !== 'STUDENT') return json(res, 403, { error: 'Only students sit lab exams.' });
     const exam = (dbStore.labExams || []).find(x => x.id === params.id);
     const lab = exam && (dbStore.labs || []).find(l => l.id === exam.labId);
-    if (!exam || !lab || !labsAssignedTo(user, [lab]).length) return json(res, 404, { error: 'Exam not found.' });
+    if (!exam || !lab || !labsAssignedTo(user, [lab]).length || !examIsFor(exam, user)) return json(res, 404, { error: 'Exam not found.' });
     const attempts = (dbStore.labExamAttempts ||= []);
     const existing = attempts.find(a => a.examId === exam.id && a.studentId === user.id);
     const state = examState(exam, { attempt: existing });
@@ -10023,7 +10058,8 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const sessions = (dbStore.labSessions || []).filter(s => s.labId === lab.id).sort((a, b) => a.startsAt.localeCompare(b.startsAt));
     // Who missed an experiment's session and has no make-up yet, so faculty can plan one in a click.
     const missed = missedStudents({ experiments, sessions, students, submissions: dbStore.submissions || [] });
-    return json(res, 200, { lab: { id: lab.id, name: lab.name, code: lab.code }, sessions, experiments: experiments.map(e => ({ id: e.id, number: e.number, title: e.title })), classes, students, missed });
+    const timetable = lab.timetable?.length ? { uploadedAt: lab.timetableUploadedAt || null, slots: slotGroups(lab.timetable).map(g => ({ ...g, batches: g.classIds.map(id => classes.find(c => c.id === id)?.name || id) })) } : null;
+    return json(res, 200, { lab: { id: lab.id, name: lab.name, code: lab.code }, sessions, experiments: experiments.map(e => ({ id: e.id, number: e.number, title: e.title })), classes, students, missed, timetable });
   },
 
   'POST /api/faculty/labs/:id/sessions': async (req, res, { params }) => {
@@ -10061,6 +10097,33 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     dbStore.labSessions.push(...result.sessions);
     recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_SESSIONS_SCHEDULED', entityType: 'LAB', entityId: lab.id, details: `${result.sessions.length} ${mode.toLowerCase()} session(s) scheduled for ${lab.code || lab.id}.`, metadata: { sessionIds: result.sessions.map(s => s.id) } });
     return json(res, 201, { sessions: result.sessions });
+  },
+
+  // The uploaded timetable: one CSV row per batch and weekly slot. It makes every batch's
+  // sessions for the semester, so each slot opens the lab only for the batches in it.
+  'POST /api/faculty/labs/:id/timetable': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const experiments = labExperiments(lab);
+    if (!experiments.length) return json(res, 400, { error: 'Confirm the syllabus first. Its experiments are what the sessions open.' });
+    const { csv, fromDate } = await readBody(req);
+    const classes = (lab.enrolledClasses || []).map(id => ({ id, name: (dbStore.classes || []).find(c => c.id === id)?.name || id }));
+    const parsed = parseTimetable(csv, classes);
+    if (parsed.errors) return json(res, 400, { error: parsed.errors.slice(0, 5).join(' '), errors: parsed.errors });
+    dbStore.labSessions ||= [];
+    const result = planFromTimetable({ labId: lab.id, slots: parsed.slots, fromDate: fromDate || collegeToday(), experiments, existing: dbStore.labSessions.filter(s => s.labId === lab.id), createdBy: user.id });
+    if (result.error) return json(res, 400, { error: result.error });
+    for (const [i, session] of result.sessions.entries()) {
+      const hit = clashes(session, [...dbStore.labSessions, ...result.sessions.slice(0, i)]);
+      if (hit.length) return json(res, 409, { error: `${classes.find(c => c.id === session.classId)?.name || session.classId} already has a session on ${new Date(hit[0].startsAt).toUTCString()}. Cancel it or change the timetable.` });
+    }
+    dbStore.labSessions.push(...result.sessions);
+    lab.timetable = parsed.slots;
+    lab.timetableUploadedAt = new Date().toISOString();
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_TIMETABLE_UPLOADED', entityType: 'LAB', entityId: lab.id, details: `Timetable for ${lab.code || lab.id}: ${parsed.slots.length} weekly slot(s) for ${new Set(parsed.slots.map(s => s.classId)).size} batch(es); ${result.sessions.length} session(s) made.`, metadata: { sessionIds: result.sessions.map(s => s.id) } });
+    return json(res, 201, { sessions: result.sessions.length, slots: slotGroups(parsed.slots) });
   },
 
   'DELETE /api/faculty/lab-sessions/:id': async (req, res, { params }) => {

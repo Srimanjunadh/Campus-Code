@@ -2069,7 +2069,7 @@ function examBlock(x, choices = []) {
     return `<tr><td>${esc(r.rollNumber)} ${esc(r.name)}</td><td>${esc(r.experiment)}</td><td>${esc(r.bestPct)}%</td><td>${mark}</td><td>${events ? `<span class="pill orange">${esc(events)}</span>` : '<small style="color:var(--muted)">none</small>'}</td></tr>`;
   }).join("");
   return `<div style="border-top:1px solid var(--line);padding-top:10px;display:grid;gap:8px">
-    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${x.kind === "INTERNAL" ? "Internal" : "External"} exam</strong>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${x.kind === "INTERNAL" ? "Internal" : "External"} exam${x.className ? ` \xB7 ${esc(x.className)}` : ""}</strong>
       <small style="color:var(--muted)">${esc(when2(x.startsAt))} \xB7 ${esc(x.durationMinutes)} minutes \xB7 ${esc(x.marks)} marks${x.partialMarks ? ", partial marks" : ", all or nothing"}</small>
       ${future ? `<button class="btn btn-sm btn-light ex-cancel" data-id="${esc(x.id)}">Cancel</button>` : ""}</div>
     ${examinerPicker(x, choices)}
@@ -2166,12 +2166,25 @@ async function load2(labId) {
   const expTitle = Object.fromEntries(info.experiments.map((e) => [e.id, `${e.number}. ${e.title}`]));
   const className = Object.fromEntries(info.classes.map((c) => [c.id, c.name]));
   const now = Date.now();
+  const slotRows = info.timetable ? info.timetable.slots.map((g) => `<tr><td>${esc(g.day)}</td><td>${esc(g.start)} to ${esc(g.end)}</td><td>${g.batches.map(esc).join(", ")}</td></tr>`).join("") : "";
   box.innerHTML = `
     <div class="panel" style="display:grid;gap:10px">
       <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><div class="panel-title" style="margin:0">Ready for lab day?</div>
         <button class="btn btn-sm btn-light" id="rd-check">Run the checks</button></div>
       <small style="color:var(--muted)">Before a session or an exam: checks the syllabus, test cases, students, code runner (with a real test run), backup runner, AI and the database.</small>
       <div id="rd-box"></div>
+    </div>
+
+    <div class="panel" style="display:grid;gap:12px">
+      <div class="panel-title">Lab timetable</div>
+      <p style="margin:0;font-size:12.5px;color:var(--muted)">Paste the lab timetable, one row per batch and weekly slot: <code>batch, day, start, end</code>. Each batch gets one session per experiment at its own slots, so the lab opens only for the batches timetabled at that time. Batches: ${info.classes.map((c) => esc(c.name)).join(", ") || "none enrolled yet"}.</p>
+      ${slotRows ? `<table class="table" style="width:100%"><thead><tr><th>Day</th><th>Time</th><th>Batches</th></tr></thead><tbody>${slotRows}</tbody></table>` : ""}
+      <textarea id="tt-csv" rows="5" style="width:100%;font-family:monospace;font-size:12.5px" placeholder="batch,day,start,end&#10;${esc(info.classes[0]?.name || "Batch 1")},Mon,09:00,12:00&#10;${esc(info.classes[1]?.name || "Batch 2")},Mon,13:00,16:00"></textarea>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
+        <label style="display:grid;gap:4px;font-size:12.5px">Sessions start from <input id="tt-from" type="date"></label>
+        <label class="btn btn-sm btn-light" style="cursor:pointer">Load CSV file<input id="tt-file" type="file" accept=".csv,text/csv" style="display:none"></label>
+        <button class="btn" id="tt-upload">Make sessions from timetable</button>
+      </div>
     </div>
 
     <div class="panel" style="display:grid;gap:12px">
@@ -2242,7 +2255,11 @@ async function load2(labId) {
         <label style="display:grid;gap:4px;font-size:12.5px">Exam
           <select id="ex-kind"><option value="INTERNAL">Internal</option><option value="EXTERNAL">External</option></select>
         </label>
-        <label style="display:grid;gap:4px;font-size:12.5px">Starts <input id="ex-start" type="datetime-local"></label>
+        <label style="display:grid;gap:4px;font-size:12.5px">For
+          <select id="ex-who"><option value="ALL">Every student, at one time</option>${exams.hasTimetable ? '<option value="SLOTS" selected>Each batch in its own timetable slot</option>' : ""}${info.classes.map((c) => `<option value="${esc(c.id)}">${esc(c.name)} only</option>`).join("")}</select>
+        </label>
+        <label style="display:grid;gap:4px;font-size:12.5px" id="ex-start-wrap">Starts <input id="ex-start" type="datetime-local"></label>
+        <label style="display:grid;gap:4px;font-size:12.5px" id="ex-from-wrap">From date <input id="ex-from" type="date"></label>
         <label style="display:grid;gap:4px;font-size:12.5px">Length
           <select id="ex-len"><option value="60">1 hour</option><option value="120">2 hours</option><option value="180" selected>3 hours</option></select>
         </label>
@@ -2258,7 +2275,7 @@ async function load2(labId) {
         <button class="btn btn-sm btn-light" id="ex-marks-csv">Download marks sheet (CSV)</button>
       </div>
       <small style="color:var(--muted)">${esc(exams.regulation.name)}: ${esc(splitLine(exams.regulation))}</small>
-      <p style="margin:0;font-size:12.5px;color:var(--muted)">The internal exam comes after the syllabus is complete (after the last lab session). The external exam comes after the internal exam and before the end semester exams. Each student draws one experiment and gets their own test cases. Each exam opens and closes by itself at the set time, for every student of the lab.</p>
+      <p style="margin:0;font-size:12.5px;color:var(--muted)">The internal exam comes after the syllabus is complete (after the last lab session). The external exam comes after the internal exam and before the end semester exams. Each student draws one experiment and gets their own test cases. Each exam opens and closes by itself at the set time. A batch exam is only for that batch; slot-wise exams put each batch's exam at its first timetable slot on or after the date.</p>
       ${exams.exams.map((x) => examBlock(x, exams.examinerChoices || [])).join("") || '<p style="margin:0;color:var(--muted)">No exams scheduled yet.</p>'}
     </div>
 
@@ -2388,11 +2405,21 @@ async function load2(labId) {
       toast5(err.message, "error");
     }
   };
+  const syncExamWho = () => {
+    const slots = $3("#ex-who").value === "SLOTS";
+    $3("#ex-start-wrap").style.display = slots ? "none" : "grid";
+    $3("#ex-from-wrap").style.display = slots ? "grid" : "none";
+  };
+  $3("#ex-who").onchange = syncExamWho;
+  syncExamWho();
   $3("#ex-add").onclick = async () => {
-    if (!$3("#ex-start").value) return toast5("Choose when the exam starts.", "error");
+    const who = $3("#ex-who").value;
+    const slots = who === "SLOTS";
+    if (slots ? !$3("#ex-from").value : !$3("#ex-start").value) return toast5(slots ? "Choose the date the exams start from." : "Choose when the exam starts.", "error");
+    const when9 = slots ? { byTimetable: true, fromDate: $3("#ex-from").value } : { startsAt: new Date($3("#ex-start").value).toISOString(), classId: who === "ALL" ? null : who };
     try {
-      await request5(`/api/faculty/labs/${encodeURIComponent(labId)}/exams`, { method: "POST", body: JSON.stringify({ kind: $3("#ex-kind").value, startsAt: new Date($3("#ex-start").value).toISOString(), durationMinutes: Number($3("#ex-len").value), marks: Number($3("#ex-marks").value), partialMarks: $3("#ex-partial").checked }) });
-      toast5("Exam scheduled. It opens by itself at that time.", "success");
+      const made = await request5(`/api/faculty/labs/${encodeURIComponent(labId)}/exams`, { method: "POST", body: JSON.stringify({ kind: $3("#ex-kind").value, ...when9, durationMinutes: Number($3("#ex-len").value), marks: Number($3("#ex-marks").value), partialMarks: $3("#ex-partial").checked }) });
+      toast5(made.exams?.length > 1 ? `${made.exams.length} batch exams scheduled, each in its own slot. They open by themselves.` : "Exam scheduled. It opens by itself at that time.", "success");
       load2(labId);
     } catch (err) {
       toast5(err.message, "error");
@@ -2509,6 +2536,20 @@ async function load2(labId) {
       toast5("Students picked. Choose a start time, then Add to timetable.");
     };
   });
+  $3("#tt-file").onchange = async (e) => {
+    const f = e.target.files[0];
+    if (f) $3("#tt-csv").value = await f.text();
+  };
+  $3("#tt-upload").onclick = async () => {
+    if (!$3("#tt-csv").value.trim()) return toast5("Paste the timetable or load the CSV file first.", "error");
+    try {
+      const made = await request5(`/api/faculty/labs/${encodeURIComponent(labId)}/timetable`, { method: "POST", body: JSON.stringify({ csv: $3("#tt-csv").value, fromDate: $3("#tt-from").value || void 0 }) });
+      toast5(`${made.sessions} sessions made for ${made.slots.length} weekly slot${made.slots.length === 1 ? "" : "s"}.`, "success");
+      load2(labId);
+    } catch (err) {
+      toast5(err.message, "error");
+    }
+  };
   $3("#ls-add").onclick = async () => {
     const start = $3("#ls-start").value;
     if (!start) return toast5("Choose when the session starts.", "error");

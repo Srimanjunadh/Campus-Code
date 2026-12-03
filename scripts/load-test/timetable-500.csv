@@ -1,0 +1,10 @@
+batch,day,start,end
+# 500 students in 8 lab batches of about 63, two batches per lab slot.
+LT Batch 1,Mon,09:00,12:00
+LT Batch 2,Mon,09:00,12:00
+LT Batch 3,Mon,13:00,16:00
+LT Batch 4,Mon,13:00,16:00
+LT Batch 5,Tue,09:00,12:00
+LT Batch 6,Tue,09:00,12:00
+LT Batch 7,Tue,13:00,16:00
+LT Batch 8,Tue,13:00,16:00
