@@ -29,11 +29,26 @@ const REASON_TEXT = {
 };
 const pre = t => `<pre style="margin:0;white-space:pre-wrap;font-size:12px">${esc(t ?? '(no output)')}</pre>`;
 
+function vivaRow(v) {
+  const status = v.mark ? `<span class="pill green">Confirmed ${esc(v.mark.value)}/5</span>` : v.suggestedMark !== null ? `<span class="pill orange">Suggested ${esc(v.suggestedMark)}/5</span>` : '<span class="pill orange">Needs your mark</span>';
+  const edit = v.mark ? '' : `<input type="number" class="vv-mark" data-id="${esc(v.id)}" min="0" max="5" step="0.5" value="${v.suggestedMark ?? ''}" style="width:60px">
+      <input class="vv-note" data-id="${esc(v.id)}" placeholder="Reason, if you change the mark" style="width:220px">
+      <button class="btn btn-sm btn-light vv-save" data-id="${esc(v.id)}">Confirm</button>`;
+  return `<details style="border-top:1px solid var(--line);padding-top:8px">
+    <summary style="cursor:pointer;display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${esc(v.rollNumber)} ${esc(v.name)}</strong><small style="color:var(--muted)">${esc(v.experiment)} · ${v.answered} of ${v.asked} answered</small>${status}</summary>
+    <div style="display:grid;gap:8px;margin-top:8px">
+      ${v.feedback ? `<p style="margin:0;font-size:12.5px"><em>${esc(v.feedback)}</em></p>` : ''}
+      ${v.transcript.map((t, i) => `<div style="font-size:12.5px"><strong>${i + 1}. ${esc(t.q)}</strong>${t.score !== undefined ? ` <span class="pill">${esc(t.score)}</span>` : ''}<div style="color:var(--muted)">${esc(t.a || '(no answer)')}</div></div>`).join('')}
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${edit}</div>
+    </div>
+  </details>`;
+}
+
 function keyRow(e) {
   const k = e.key;
   const pill = { READY: 'green', NEEDS_FACULTY: 'orange', FAILED: 'red' }[k.status] || '';
   const build = ['NOT_STARTED', 'FAILED'].includes(k.status) ? `<button class="btn btn-sm btn-light ak-build" data-id="${esc(e.id)}">Prepare now</button>` : '';
-  const ready = k.status === 'READY' ? `<small style="color:var(--muted)">${k.caseCount} test cases · ${k.studentsAssigned} students have theirs</small>` : '';
+  const ready = k.status === 'READY' ? `<small style="color:var(--muted)">${k.caseCount} test cases · ${k.studentsAssigned} student${k.studentsAssigned === 1 ? '' : 's'} ha${k.studentsAssigned === 1 ? 's' : 've'} theirs</small>` : '';
   const head = `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${esc(e.number)}. ${esc(e.title)}</strong><span class="pill ${pill}">${esc(KEY_TEXT[k.status] || k.status)}</span>${ready}${build}</div>`;
   if (k.status !== 'NEEDS_FACULTY') {
     return `<div style="border-top:1px solid var(--line);padding-top:10px">${head}${k.error ? `<small style="color:var(--muted)">${esc(k.error)}</small>` : ''}</div>`;
@@ -85,12 +100,13 @@ export async function renderFacultyLabSessions() {
 
 async function load(labId) {
   const box = $('#ls-body');
-  let info, grid, keys;
+  let info, grid, keys, vivas;
   try {
-    [info, grid, keys] = await Promise.all([
+    [info, grid, keys, vivas] = await Promise.all([
       request(`/api/faculty/labs/${encodeURIComponent(labId)}/sessions`),
       request(`/api/faculty/labs/${encodeURIComponent(labId)}/progress`),
-      request(`/api/faculty/labs/${encodeURIComponent(labId)}/answer-keys`)
+      request(`/api/faculty/labs/${encodeURIComponent(labId)}/answer-keys`),
+      request(`/api/faculty/labs/${encodeURIComponent(labId)}/vivas`)
     ]);
   } catch (err) {
     box.innerHTML = `<div class="panel"><p style="margin:0;color:var(--muted)">${esc(err.message)}</p></div>`;
@@ -157,6 +173,17 @@ async function load(labId) {
     </div>
 
     <div class="panel" style="display:grid;gap:12px">
+      <div class="panel-title">Viva marks</div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+        <label style="font-size:12.5px">Questions per viva <input id="vv-count" type="number" min="5" max="10" value="${vivas.questionCount}" style="width:60px"></label>
+        <button class="btn btn-sm btn-light" id="vv-count-save">Save</button>
+        ${vivas.vivas.some(v => !v.mark && v.suggestedMark !== null) ? '<button class="btn btn-sm" id="vv-accept">Accept all suggested marks</button>' : ''}
+      </div>
+      <p style="margin:0;font-size:12.5px;color:var(--muted)">After a student passes all test cases, the AI asks about their own code and suggests a mark out of 5. Marks count only after you accept them. Open a row to read the answers.</p>
+      ${vivas.vivas.length ? vivas.vivas.map(vivaRow).join('') : '<p style="margin:0;color:var(--muted)">No vivas finished yet.</p>'}
+    </div>
+
+    <div class="panel" style="display:grid;gap:12px">
       <div class="panel-title">Progress &amp; approvals</div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
         <label style="display:grid;gap:4px;font-size:12.5px">Experiment to decide
@@ -192,6 +219,19 @@ async function load(labId) {
       toast(body.retry ? 'The AI will try again shortly.' : 'Saved. Students now get their test cases.', 'success');
       load(labId);
     } catch (err) { toast(err.message, 'error'); }
+  }; });
+
+  $('#vv-count-save').onclick = async () => {
+    try { await request(`/api/faculty/labs/${encodeURIComponent(labId)}/viva-settings`, { method: 'PUT', body: JSON.stringify({ questions: Number($('#vv-count').value) }) }); toast('Saved. New vivas will use this.', 'success'); } catch (err) { toast(err.message, 'error'); }
+  };
+  if ($('#vv-accept')) $('#vv-accept').onclick = async () => {
+    try { const { accepted } = await request(`/api/faculty/labs/${encodeURIComponent(labId)}/vivas/accept`, { method: 'POST' }); toast(`${accepted} viva mark${accepted === 1 ? '' : 's'} confirmed.`, 'success'); load(labId); } catch (err) { toast(err.message, 'error'); }
+  };
+  $$('.vv-save').forEach(b => { b.onclick = async () => {
+    const id = b.dataset.id;
+    const mark = $$('.vv-mark').find(i => i.dataset.id === id).value;
+    const note = $$('.vv-note').find(i => i.dataset.id === id).value;
+    try { await request(`/api/faculty/vivas/${encodeURIComponent(id)}/mark`, { method: 'POST', body: JSON.stringify({ mark: Number(mark), note }) }); toast('Mark confirmed.', 'success'); load(labId); } catch (err) { toast(err.message, 'error'); }
   }; });
 
   const syncMode = () => {
