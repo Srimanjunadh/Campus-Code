@@ -9,6 +9,7 @@
 // same functions app.js uses, they are covered by scripts/test-view-helpers.mjs, and reaching
 // through window meant this module could not be loaded outside a browser to be tested at all.
 import { esc, figure, ratioPct, plural, formatTimeAgo } from './view-helpers.mjs';
+import { ringMarkup, initials, tileColour, abbreviation } from './ui-theme.mjs';
 export { esc, figure, ratioPct, plural, formatTimeAgo };
 
 const w = () => (typeof window !== 'undefined' ? window : {});
@@ -675,19 +676,25 @@ export async function renderFacultyLiveLab(labId) {
       const list = mine.length ? mine : labs;
       if (list.length === 1) return renderFacultyLiveLab(list[0].id);
       page(`
-        ${header('LIVE LAB', 'Which lab are you taking?',
-          'The live view is only open while a lab is in session.')}
-        ${list.length ? `
-          <div class="cards" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr))">
-            ${list.map(l => `
-              <article class="panel">
-                <h2 style="font:700 16px Manrope;margin:0 0 6px">${esc(l.name)}</h2>
-                <p style="color:var(--muted);font-size:12.5px;margin:0 0 12px">${esc(l.code || '')}</p>
-                <button class="btn btn-sm lab-open" data-id="${esc(l.id)}">Open the live view</button>
-              </article>
-            `).join('')}
-          </div>
-        ` : empty('No labs are assigned to you.')}
+        <div class="lv-home">
+          <div class="lv-home-head"><div>
+            <h1 class="lv-title">Live monitor</h1>
+            <p class="lv-sub">Which lab are you taking? The live view is only open while a lab is in session.</p>
+          </div></div>
+          ${list.length ? `
+            <div class="lv-cards">
+              ${list.map(l => {
+                const tile = tileColour(l.code || l.name);
+                return `
+                <article class="lv-tile-card">
+                  <div class="lv-tile" style="height:90px;background:${tile}"><span class="lv-abbr" style="color:${tile}">${esc(abbreviation(l.name || l.code))}</span></div>
+                  <div class="lv-tile-head"><h2>${esc(l.name)}</h2>${l.code ? `<span class="pill purple">${esc(l.code)}</span>` : ''}</div>
+                  <button class="btn btn-sm lab-open" data-id="${esc(l.id)}">Open the live view</button>
+                </article>`;
+              }).join('')}
+            </div>
+          ` : empty('No labs are assigned to you.')}
+        </div>
       `);
       w().$$('.lab-open').forEach(b => { b.onclick = () => renderFacultyLiveLab(b.dataset.id); });
       return;
@@ -696,44 +703,57 @@ export async function renderFacultyLiveLab(labId) {
     const draw = async () => {
       const room = await request(`/api/labs/${encodeURIComponent(labId)}/live`);
       const c = room.counts || {};
+      const students = room.students || [];
+      const total = students.length;
+      const ahead = (c.passing ?? 0) + (c.done ?? 0);
+      const pct = total ? Math.round((ahead / total) * 100) : null;
+      const order = ['stuck', 'idle', 'not-started', 'working', 'passing', 'done'];
       page(`
-        ${header('LIVE LAB', room.labName || 'Live lab', room.headline || '',
-          '<button class="btn btn-light" id="lab-back">← Other labs</button>')}
-
-        <div class="cards" style="grid-template-columns:repeat(auto-fit,minmax(130px,1fr));margin-bottom:8px">
-          ${['stuck', 'idle', 'not-started', 'working', 'passing', 'done'].map(s => `
-            <article class="panel" style="text-align:center;padding:14px">
-              <div style="font:700 26px Manrope;color:var(--ink)">${esc(c[s] ?? 0)}</div>
-              <div style="font-size:11.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em">
-                ${esc(LAB_WORDS[s])}
-              </div>
-            </article>
-          `).join('')}
-        </div>
-
-        <div class="panel">
-          ${(room.students || []).length ? (room.students || []).map((r, i) => `
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;
-                        padding:12px 0${i ? ';border-top:1px solid #eef2f3' : ''}">
-              <div style="flex:1;min-width:200px">
-                <div style="font:700 14px Manrope">${esc(r.name)}
-                  ${r.rollNumber ? `<span style="font-weight:400;color:var(--muted)"> · ${esc(r.rollNumber)}</span>` : ''}
-                </div>
-                <div style="color:var(--muted);font-size:12.5px;margin-top:2px">${esc(r.because)}</div>
-              </div>
-              ${r.bestTests ? `
-                <div style="font-size:12.5px;color:var(--muted);white-space:nowrap">
-                  ${esc(r.bestTests.passed)} of ${esc(r.bestTests.of)} tests
-                </div>
-              ` : ''}
-              <span class="pill ${LAB_PILL[r.state] || 'blue'}">${esc(LAB_WORDS[r.state] || r.state)}</span>
+        <div class="lv-home">
+          <div class="lv-home-head">
+            <div>
+              <h1 class="lv-title">Live monitor</h1>
+              <p class="lv-sub">${esc(room.labName || 'Live lab')}</p>
             </div>
-          `).join('') : empty('Nobody is enrolled in this lab.')}
-        </div>
+            <button class="btn btn-sm btn-light" id="lab-back">Other labs</button>
+          </div>
 
-        ${note('<strong>What your students are told:</strong> ' + esc(room.studentsAreToldThis || '') +
-          '<br><br>This view covers work since ' + esc(when(room.sessionFrom)) +
-          '. Earlier work is not part of this session.')}
+          <article class="lv-deep">
+            ${ringMarkup(pct, { size: 80, dark: true, label: pct === null ? 'Nobody enrolled' : pct + '% passing or finished' })}
+            <div class="lv-deep-body">
+              <p class="lv-deep-tag">LIVE NOW</p>
+              <p class="lv-deep-title">${esc(room.labName || 'Live lab')}</p>
+              <p class="lv-deep-meta">${esc(room.headline || '')}</p>
+              <p class="lv-deep-meta">${esc(plural(total, 'student'))} · ${esc(String(ahead))} passing or finished · refreshes every 20 seconds</p>
+            </div>
+          </article>
+
+          <div class="lv-states">
+            ${order.map(st => `
+              <div class="lv-card lv-state"><i class="lv-state-dot ${st}"></i><span>${esc(LAB_WORDS[st])}</span><strong>${esc(c[st] ?? 0)}</strong></div>
+            `).join('')}
+          </div>
+
+          <article class="lv-card">
+            <div class="lv-card-head"><h2 class="lv-h2">Seats</h2><span class="lv-muted">Stuck and quiet students first</span></div>
+            ${total ? `
+              <div class="lv-seats">
+                ${[...students].sort((x, y) => order.indexOf(x.state) - order.indexOf(y.state)).map(r => `
+                  <div class="lv-seat ${esc(r.state)}" title="${esc(r.because || '')}">
+                    <div class="lv-seat-top"><span class="lv-initials">${esc(initials(r.name))}</span><span class="pill ${LAB_PILL[r.state] || 'blue'}">${esc(LAB_WORDS[r.state] || r.state)}</span></div>
+                    <strong>${esc(r.name)}</strong>
+                    <small>${esc([r.rollNumber, r.bestTests ? `${r.bestTests.passed} of ${r.bestTests.of} tests` : null].filter(Boolean).join(' · '))}</small>
+                    <p>${esc(r.because || '')}</p>
+                  </div>
+                `).join('')}
+              </div>
+            ` : empty('Nobody is enrolled in this lab.')}
+          </article>
+
+          ${note('<strong>What your students are told:</strong> ' + esc(room.studentsAreToldThis || '') +
+            '<br><br>This view covers work since ' + esc(when(room.sessionFrom)) +
+            '. Earlier work is not part of this session.')}
+        </div>
       `);
 
       const back = w().$('#lab-back');
