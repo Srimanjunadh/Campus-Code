@@ -62,7 +62,9 @@ const ALLOWED = new Map([
   ['POST /api/integrations/test-compiler', 'probes the compiler and reports the result; stores no setting'],
   ['POST /api/integrations/test-database', 'probes the database connection; stores no setting'],
   ['POST /api/execute', 'runs a snippet and returns its output; a run is not a submission'],
-  ['POST /api/ai/tts', 'returns synthesised audio for text it was given']
+  ['POST /api/ai/tts', 'returns synthesised audio for text it was given'],
+  ['POST /api/faculty/syllabus/ocr-page', 'reads text off an image and returns it; the syllabus is stored by a later step'],
+  ['POST /api/lab-dashboard/ai-report', 'writes a report from records it reads and returns it; nothing about it is kept']
 ]);
 
 test('no write route answers success without storing anything', () => {

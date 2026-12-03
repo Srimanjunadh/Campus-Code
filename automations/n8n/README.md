@@ -1,6 +1,6 @@
 # Campus Code n8n workflows
 
-Seven importable workflows that connect n8n to the Campus Code API. Import each JSON file in n8n (Workflows > Import from file), add the credentials below, then activate it.
+Eight importable workflows that connect n8n to the Campus Code API. Import each JSON file in n8n (Workflows > Import from file), add the credentials below, then activate it.
 
 | File | Trigger | What it does | Campus Code routes |
 | --- | --- | --- | --- |
@@ -11,6 +11,8 @@ Seven importable workflows that connect n8n to the Campus Code API. Import each 
 | `05-pending-questions-reminder.json` | Weekdays 9 AM | Emails faculty a count, by topic, of questions waiting for approval | `POST /api/auth/login`, `GET /api/questions` |
 | `06-student-csv-import.json` | n8n form | Upload a CSV of students and import them into a university | `POST /api/auth/login`, `POST /api/users/import-csv` |
 | `07-at-risk-student-alerts.json` | Mondays 8 AM | E-mails each department the students who have gone quiet or are falling behind, with the figures behind each one | `POST /api/auth/login`, `GET /api/engagement/at-risk` |
+| `08-build-lab-test-cases.json` | Every 15 minutes | Has the AI build the hidden answer key and test cases for newly confirmed syllabus experiments (up to 5 per run), and sends faculty one kind note when the AI's three answer programs disagree | `POST /api/auth/login`, `GET /api/automation/answer-keys/pending`, `POST /api/faculty/experiments/:id/answer-key/generate` |
+| `09-weekly-lab-insights.json` | Every Monday, 8 AM | Writes a short, kind lab report for each faculty member (their labs), each HOD (the department) and management (the college), with AI recommendations, and emails it | `POST /api/auth/login`, `POST /api/automation/lab-insights/weekly` |
 
 All times use the Asia/Kolkata time zone (set in each workflow's settings).
 

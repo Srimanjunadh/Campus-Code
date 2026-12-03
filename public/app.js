@@ -8,6 +8,14 @@ import {
   renderStudentGuardians, renderFacultyGuardians,
   renderFacultyLiveLab, labObservationBanner
 } from './screens.mjs';
+import { renderFacultySyllabus } from './syllabus-screen.mjs';
+import { renderFacultyLabSessions } from './lab-sessions-screen.mjs';
+import { renderExaminerExams } from './examiner-screen.mjs';
+import { renderLabAuditLog } from './lab-audit-screen.mjs';
+import { renderLabDashboard } from './lab-dashboard-screen.mjs';
+import { renderFacultyClassSeats } from './class-seats-screen.mjs';
+import { renderVivaTake } from './viva-take-screen.mjs';
+import { stagesPanel, wireStages } from './lab-stages.mjs';
 
 // The pure part of the rendering layer, moved out so it can be tested. This file had one
 // test for fourteen thousand lines, and every defect found in the last two rounds was in it.
@@ -133,7 +141,10 @@ const state = {
       'Account security'
     ],
     HOD: ['Overview', 'Faculty', 'Courses', 'Classes', 'Students', 'Assessments',
-      'Live Lab', 'Vivas', 'Family Updates', 'Department reports', 'Account security'],
+      'Live Lab', 'Vivas', 'Family Updates', 'Department reports', 'Lab dashboard',
+      'Lab audit log', 'Account security'],
+    EXTERNAL_EXAMINER: ['External exams', 'Account security'],
+    MANAGEMENT: ['Lab dashboard', 'Account security'],
     FACULTY: [
       'Dashboard',
       'My Classes',
@@ -567,10 +578,11 @@ async function login(error = '', mode = 'signin') {
 
             <div class="field">
               <label for="reg-class">Class Section</label>
-              <!-- These two options were hard-coded CS Section A and CS Section B, which are
-                   classes of one particular university. A student at any other one was
-                   offered a section that does not exist on their campus. -->
-              <select id="reg-class" name="className" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:12px" disabled>
+              <!-- Two hard-coded options, CS Section A and CS Section B, used to sit here.
+                   They are classes of one particular university, so a student anywhere else
+                   was offered a section that does not exist on their campus. The list is now
+                   filled from the university they choose, with the seats left in each. -->
+              <select id="reg-class" name="classId" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:12px" disabled>
                 <option value="">Choose a university first</option>
               </select>
             </div>
@@ -668,7 +680,14 @@ async function login(error = '', mode = 'signin') {
           deptSelect.disabled = !depts.length;
 
           classSelect.innerHTML = classes.length
-            ? classes.map(c => `<option value="${esc(c.name)}">${esc(c.name)}</option>`).join('')
+            // The value is the class id, which is what decides the seat: a name alone
+            // cannot, since two universities may each have a Section A.
+            ? classes.map(c => {
+                const seats = c.full
+                  ? ' (full, you will join the waitlist)'
+                  : (c.seatsLeft != null ? ` (${c.seatsLeft} seats left)` : '');
+                return `<option value="${esc(c.id)}">${esc(c.name)}${seats}</option>`;
+              }).join('')
             : '<option value="">No class sections are listed for this university</option>';
           classSelect.disabled = !classes.length;
         } catch (_) {
@@ -685,7 +704,7 @@ async function login(error = '', mode = 'signin') {
       const rollNumber = String(f.get('rollNumber')).trim().toUpperCase();
       const tenantId = String(f.get('tenantId'));
       const departmentId = String(f.get('departmentId'));
-      const className = String(f.get('className'));
+      const classId = String(f.get('classId'));
       const email = String(f.get('email')).trim().toLowerCase();
       const password = String(f.get('password'));
 
@@ -696,12 +715,12 @@ async function login(error = '', mode = 'signin') {
       try {
         const result = await request('/api/auth/register-student', {
           method: 'POST',
-          body: JSON.stringify({ fullName, rollNumber, tenantId, departmentId, className, email, password })
+          body: JSON.stringify({ fullName, rollNumber, tenantId, departmentId, classId, email, password })
         });
         state.authToken = result.token;
         state.user = normaliseUser(result.user);
         localStorage.setItem('auth_token', result.token);
-        toast('🎉 Welcome to CodeLab Campus! Registration successful.');
+        toast(result.seat?.status === 'WAITLISTED' ? `⏳ ${result.message}` : '🎉 Welcome to CodeLab Campus! Registration successful.');
         render();
       } catch (err) {
         login(err.message, 'register');
@@ -816,7 +835,11 @@ function shell() {
     'Practice library': '💡',
     'Code playground': '⚡',
     'Results': '🏆',
-    'Certificates': '📜'
+    'Certificates': '📜',
+    'External exams': '🎓',
+    'Lab audit log': '🧾',
+    'Lab dashboard': '📈',
+    'Lab insights': '💡'
   };
 
   const isSuperAdmin = u.role === 'SUPER_ADMIN';
@@ -835,6 +858,9 @@ function shell() {
     {
       group: 'AI & CURRICULUM',
       items: [
+        { name: 'Syllabus & Experiments', icon: '📄', badge: 'NEW', badgeClass: 'ai' },
+        { name: 'Lab Sessions & Approvals', icon: '🗓️', badge: 'NEW', badgeClass: 'ai' },
+        { name: 'Class Seats & Waitlist', icon: '🪑', badge: 'NEW', badgeClass: 'ai' },
         { name: 'AI Question Bank', icon: '🧠', badge: 'AI', badgeClass: 'ai' }
       ]
     },
@@ -853,6 +879,8 @@ function shell() {
       items: [
         { name: 'Submissions & Evaluation', icon: '📥', badge: '4 New', badgeClass: 'pending' },
         { name: 'Vivas', icon: '🎙' },
+        { name: 'Lab insights', icon: '💡', badge: 'AI', badgeClass: 'ai' },
+        { name: 'Lab audit log', icon: '🧾' },
         { name: 'Student Performance', icon: '📈' },
         { name: 'Reports & Analytics', icon: '📊' },
         { name: 'Family Updates', icon: '👪' }
@@ -1113,7 +1141,15 @@ function loadCurrentView() {
     if (view === 'Live Lab') return renderFacultyLiveLab();
     if (view === 'Vivas') return renderFacultyVivas();
     if (view === 'Family Updates') return renderFacultyGuardians();
+    if (view === 'Lab audit log') return renderLabAuditLog();
+    if (view === 'Lab dashboard') return renderLabDashboard();
   }
+
+  // Management: the college lab dashboard.
+  if (role === 'MANAGEMENT') return renderLabDashboard();
+
+  // External examiner: only the external exams they are assigned to.
+  if (role === 'EXTERNAL_EXAMINER') return renderExaminerExams();
 
   // Faculty Views (16 Complete Professional Modules)
   if (role === 'FACULTY') {
@@ -1122,6 +1158,11 @@ function loadCurrentView() {
     if (view === 'My Subjects') return renderFacultySubjects();
     if (view === 'Academic Resources') return renderFacultyAcademicResources();
     if (view === 'Student Credentials & Onboarding' || view === 'Student Credentials' || view === 'Student Onboarding') return renderFacultyStudentCredentials();
+    if (view === 'Syllabus & Experiments') return renderFacultySyllabus();
+    if (view === 'Lab Sessions & Approvals') return renderFacultyLabSessions();
+    if (view === 'Lab audit log') return renderLabAuditLog();
+    if (view === 'Lab insights') return renderLabDashboard();
+    if (view === 'Class Seats & Waitlist') return renderFacultyClassSeats();
     if (view === 'AI Question Bank') return renderFacultyAIQuestionBank();
     if (view === 'Lab Assignments') return renderFacultyLabAssignments();
     if (view === 'Live Lab') return renderFacultyLiveLab();
@@ -2628,6 +2669,8 @@ function openRoleAssignmentModal(userId, name, currentRole) {
           <option value="STUDENT" ${currentRole === 'STUDENT' ? 'selected' : ''}>Student</option>
           <option value="FACULTY" ${currentRole === 'FACULTY' ? 'selected' : ''}>Faculty Member</option>
           <option value="HOD" ${currentRole === 'HOD' ? 'selected' : ''}>Department Head (HoD)</option>
+          <option value="EXTERNAL_EXAMINER" ${currentRole === 'EXTERNAL_EXAMINER' ? 'selected' : ''}>External Examiner</option>
+          <option value="MANAGEMENT" ${currentRole === 'MANAGEMENT' ? 'selected' : ''}>Management (principal, director)</option>
           <option value="SUPER_ADMIN" ${currentRole === 'SUPER_ADMIN' ? 'selected' : ''}>Super Administrator</option>
         </select>
       </div>
@@ -2673,6 +2716,8 @@ function openInviteUserModal(tenants, departments) {
             <option value="STUDENT">Student</option>
             <option value="FACULTY">Faculty</option>
             <option value="HOD">Department Head (HoD)</option>
+            <option value="EXTERNAL_EXAMINER">External Examiner</option>
+            <option value="MANAGEMENT">Management (principal, director)</option>
             <option value="SUPER_ADMIN">Super Administrator</option>
           </select>
         </div>
@@ -4991,9 +5036,15 @@ async function openHodProvisionFacultyModal(stats) {
       <div style="font-size:12.5px;color:var(--muted);margin-bottom:14px">
         Create an official instructor account with assigned subjects and class sections. Generates secure credentials passcard.
       </div>
-      <div class="form-group">
-        <label>Faculty Full Name</label>
-        <input id="hod-fac-name" placeholder="e.g. Dr. Sunita Rao" required>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Faculty Full Name</label>
+          <input id="hod-fac-name" placeholder="e.g. Dr. Sunita Rao" required>
+        </div>
+        <div class="form-group">
+          <label>Account type</label>
+          <select id="hod-fac-role"><option value="FACULTY">Faculty</option><option value="EXTERNAL_EXAMINER">External examiner (for external lab exams)</option></select>
+        </div>
       </div>
       <div class="form-row">
         <div class="form-group">
@@ -5031,6 +5082,7 @@ async function openHodProvisionFacultyModal(stats) {
     const email = $('#hod-fac-email').value.trim();
     const employeeId = $('#hod-fac-empid').value.trim();
     const password = $('#hod-fac-pwd').value.trim();
+    const role = $('#hod-fac-role').value;
     const assignedSections = [...$('#hod-fac-section').selectedOptions]
       .map(o => o.value).filter(Boolean);
 
@@ -5042,7 +5094,7 @@ async function openHodProvisionFacultyModal(stats) {
         body: JSON.stringify({
           fullName,
           email,
-          role: 'FACULTY',
+          role,
           employeeId: employeeId || 'EMP-FAC-' + Math.floor(100 + Math.random() * 900),
           // Blank asks the server to generate one. It used to default to a constant that
           // every account on the platform shared.
@@ -5051,11 +5103,11 @@ async function openHodProvisionFacultyModal(stats) {
         })
       });
 
-      toast(`Faculty account created for ${fullName}!`);
+      toast(`${role === 'FACULTY' ? 'Faculty' : 'External examiner'} account created for ${fullName}!`);
       showFacultyPasscardModal({
         fullName,
         email,
-        role: 'Faculty Instructor',
+        role: role === 'FACULTY' ? 'Faculty Instructor' : 'External Examiner',
         // The created account's own department, as the server recorded it, and this
         // deployment's own address -- not one department's name and a developer's port.
         department: res?.user?.departmentName ?? null,
@@ -12106,6 +12158,7 @@ async function renderStudentLabs() {
 async function openLabWorkspace(labId) {
   try {
     const data = await request(`/api/student/labs/${labId}`);
+    const stages = state.user?.role === 'STUDENT' ? await request(`/api/student/labs/${encodeURIComponent(labId)}/stages`).catch(() => null) : null;
     const lab = data.lab || {};
     const experiments = data.experiments || [];
     const submissions = data.submissions || [];
@@ -12122,6 +12175,8 @@ async function openLabWorkspace(labId) {
           <button class="btn btn-sm btn-light" id="lab-quick-compiler">⚡ Launch Compiler</button>
         </div>
       </div>
+
+      ${stagesPanel(stages)}
 
       <!-- Laboratory Navigation Tabs -->
       <div class="terminal-tabs" style="margin-bottom:18px;border-radius:8px;border:1px solid var(--line);overflow:hidden">
@@ -12149,10 +12204,20 @@ async function openLabWorkspace(labId) {
             const canAttemptPractice = isUnlocked && isOpen && !isExpired;
             const canAttemptExam = isUnlocked && isOpen && !isExpired && (exp.labExamUnlocked || isFacultyOrAdmin);
 
-            const scheduleBadge = isExpired
+            const when = t => new Date(t).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+            const LAB_BADGE = {
+              OPEN: ls => `<span class="pill green">🟢 Open now, until ${esc(when(ls.closesAt))}</span>`,
+              LOCKED: ls => `<span class="pill orange">🔒 ${ls.nextOpensAt ? `Opens ${esc(when(ls.nextOpensAt))}` : 'Opens in its lab session'}</span>`,
+              AWAITING_REVIEW: () => `<span class="pill blue">⏳ Submitted. Waiting for your faculty to review</span>`,
+              COMPLETED: () => `<span class="pill green">✅ Completed</span>`,
+              REPRACTICE: ls => `<span class="pill orange">🔁 Re-practice${ls.nextOpensAt ? `, next session ${esc(when(ls.nextOpensAt))}` : ''}</span>`
+            };
+            const scheduleBadge = exp.labStatus ? LAB_BADGE[exp.labStatus.status](exp.labStatus) + (exp.practiceOpen && exp.labStatus.status !== 'OPEN' ? ' <span class="pill blue">📝 Practice open</span>' : '') : isExpired
               ? `<span class="pill red">⛔ Closed (${new Date(exp.closeAt).toLocaleDateString([], { month: 'short', day: 'numeric' })})</span>`
               : (!isOpen
-                ? `<span class="pill orange">⏱ Scheduled (Opens ${new Date(exp.openAt).toLocaleDateString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })})</span>`
+                ? (exp.openAt
+                  ? `<span class="pill orange">⏱ Scheduled (Opens ${new Date(exp.openAt).toLocaleDateString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })})</span>`
+                  : `<span class="pill orange">🔒 Opens in its lab session</span>`)
                 : `<span class="pill green">🟢 Open until ${new Date(exp.closeAt).toLocaleDateString([], { month: 'short', day: 'numeric' })}</span>`);
 
             return `
@@ -12163,8 +12228,10 @@ async function openLabWorkspace(labId) {
                 <div style="flex:1;min-width:0">
                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
                     <strong style="font-size:14px;color:var(--ink)">${esc(exp.title)}</strong>
-                    <span class="badge ${exp.difficulty.toLowerCase()}">${esc(exp.difficulty)}</span>
+                    ${exp.difficulty ? `<span class="badge ${exp.difficulty.toLowerCase()}">${esc(exp.difficulty)}</span>` : ''}
                     ${scheduleBadge}
+                    ${exp.viva?.status === 'WAITING_FACULTY' ? '<span class="pill blue">🎤 Viva done, waiting for faculty</span>' : ''}
+                    ${exp.viva?.status === 'CONFIRMED' ? `<span class="pill green">🎤 Viva: ${esc(exp.viva.mark)}/${esc(exp.viva.outOf)}</span>` : ''}
                     ${!isUnlocked ? `<span class="pill orange" style="font-weight:700">🔒 Locked (Complete Exp #0${exp.prevRequiredExpNumber} first)</span>` : ''}
                     ${exp.status === 'SUBMITTED' ? `<span class="pill green" style="font-size:10px">Evaluated (${exp.marksAwarded}/${exp.marks} Marks)</span>` : ''}
                   </div>
@@ -12178,6 +12245,11 @@ async function openLabWorkspace(labId) {
                 </div>
 
                 <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                  ${['DUE', 'IN_PROGRESS'].includes(exp.viva?.status) ? `
+                    <button class="btn btn-sm run-viva" data-sub-id="${esc(exp.viva.submissionId || '')}" data-viva-id="${esc(exp.viva.vivaId || '')}">
+                      🎤 ${exp.viva.status === 'DUE' ? 'Take your viva' : 'Continue your viva'}
+                    </button>
+                  ` : ''}
                   <!-- Practice Session Button -->
                   ${canAttemptPractice ? `
                     <button class="btn btn-sm btn-light run-exp-practice" data-exp-id="${esc(exp.id)}" data-q-id="${esc(exp.questionId)}" title="Solve in interactive practice workspace with AI Mentor voice &amp; continuous monitoring">
@@ -12308,6 +12380,15 @@ async function openLabWorkspace(labId) {
 
     $$('.run-exp-practice').forEach(b => {
       b.onclick = () => renderCompilerWorkspace({ questionId: b.dataset.qId, mode: 'PRACTICE', labId, experimentId: b.dataset.expId });
+    });
+
+    wireStages({
+      request, toast,
+      open: (attempt, remainingSeconds) => renderCompilerWorkspace({ mode: 'LAB_EXAM', labId, experimentId: attempt.experimentId, labExamId: attempt.examId, durationMinutes: remainingSeconds / 60 })
+    });
+
+    $$('.run-viva').forEach(b => {
+      b.onclick = () => renderVivaTake({ submissionId: b.dataset.subId || null, vivaId: b.dataset.vivaId || null, onDone: () => openLabWorkspace(labId) });
     });
 
     $$('.run-exp-exam').forEach(b => {
@@ -12730,12 +12811,13 @@ function renderStudentPlayground() {
 }
 
 function renderCompilerWorkspace(opts = {}) {
-  const {
+  let {
     questionId = 'q-1',
     mode = 'PRACTICE',
     topic = null,
     labId = null,
     experimentId = null,
+    labExamId = null,
     assessmentId = null,
     assessmentTitle = null,
     durationMinutes = 90,
@@ -12783,18 +12865,32 @@ function renderCompilerWorkspace(opts = {}) {
 
   let currentLang = state.language || 'Python';
 
-  const fetchPromises = [request('/api/questions')];
-  if (assessmentId) {
-    fetchPromises.push(request('/api/assessments'));
-  }
+  const fetchPromises = [
+    request('/api/questions'),
+    assessmentId ? request('/api/assessments') : null,
+    // A syllabus experiment brings its own statement and the student's own test cases.
+    labId && experimentId ? request(`/api/student/labs/${encodeURIComponent(labId)}/experiments/${encodeURIComponent(experimentId)}${labExamId ? `?labExamId=${encodeURIComponent(labExamId)}` : ''}`).catch(() => null) : null
+  ];
 
-  Promise.all(fetchPromises).then(([res, asmRes]) => {
+  Promise.all(fetchPromises).then(([res, asmRes, labDetail]) => {
     // If student exited before questions loaded, cancel and stop voice immediately!
     if (thisSessionId !== activePracticeSessionId) {
       stopAllVoice();
       return;
     }
     const questions = res.questions || [];
+    const labQ = labDetail?.question?.id?.startsWith('exp:') ? {
+      ...labDetail.question,
+      problemDescription: labDetail.question.statement,
+      // The examples are the student's own visible test cases, not made-up ones.
+      example1: labDetail.question.testCases?.[0] ? { input: labDetail.question.testCases[0].input, output: labDetail.question.testCases[0].expected } : undefined,
+      example2: labDetail.question.testCases?.[1] ? { input: labDetail.question.testCases[1].input, output: labDetail.question.testCases[1].expected } : undefined
+    } : null;
+    if (labQ) {
+      questions.unshift(labQ);
+      questionId = labQ.id;
+      if (!labQ.testsReady) toast('Your test cases for this experiment are still being prepared. Please check back in a few minutes.');
+    }
     let activeAssessment = null;
     if (asmRes && asmRes.assessments) {
       activeAssessment = asmRes.assessments.find(x => x.id === assessmentId);
@@ -12804,7 +12900,10 @@ function renderCompilerWorkspace(opts = {}) {
     const uniqueTopics = [...new Set(questions.map(item => item.topic).filter(Boolean))];
     const activeTopic = topic || null;
 
-    if (isExamMode) {
+    if (isExamMode && labQ) {
+      // A lab exam is the one experiment the student drew, nothing else.
+      filteredQuestions = [labQ];
+    } else if (isExamMode) {
       const targetQids = activeAssessment?.questionIds || assessmentQuestionIds || [];
       if (targetQids.length > 0) {
         filteredQuestions = targetQids.map(qid => questions.find(item => item.id === qid)).filter(Boolean);
@@ -13668,7 +13767,7 @@ function renderCompilerWorkspace(opts = {}) {
         if (isExamMode) {
           request('/api/exam/log-activity', {
             method: 'POST',
-            body: JSON.stringify({ assessmentId: assessmentId || 'EXAM', eventType: 'PASTE_ATTEMPT', details: 'Student attempted Ctrl+V in exam editor.' })
+            body: JSON.stringify({ assessmentId: labExamId ? `labexam:${labExamId}` : (assessmentId || 'EXAM'), eventType: 'PASTE_ATTEMPT', details: 'Student attempted Ctrl+V in exam editor.' })
           });
         }
       }
@@ -13715,7 +13814,7 @@ function renderCompilerWorkspace(opts = {}) {
       request('/api/exam/log-activity', {
         method: 'POST',
         body: JSON.stringify({
-          assessmentId: assessmentId || 'EXAM',
+          assessmentId: labExamId ? `labexam:${labExamId}` : (assessmentId || 'EXAM'),
           eventType: 'TAB_SWITCH',
           violationNumber: count,
           details: `Tab switch or window defocus detected (${triggerSource}). Violation ${count} of 3.`
@@ -14218,6 +14317,7 @@ function renderCompilerWorkspace(opts = {}) {
             mode,
             labId,
             experimentId,
+            labExamId,
             assessmentId
           })
         });

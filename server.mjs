@@ -80,6 +80,16 @@ import { cohortFor, courseCompletion, deriveEnrolments, classesTeachingCourse } 
 import { studentSnapshot, isSolved, labsAssignedTo, testCasePassRate, codingStreak } from './lib/student-progress.mjs';
 import { temporaryPassword as temporaryPassword_ } from './lib/temporary-password.mjs';
 import { submissionPct } from './lib/grading-scale.mjs';
+import { extractExperiments, OCR_PROMPT } from './lib/syllabus-extract.mjs';
+import { createGroqChat, ocrPage } from './lib/groq-chat.mjs';
+import { buildSyllabusDraft, applyFacultyEdits, confirmSyllabus, syllabusSummary } from './lib/syllabus-store.mjs';
+import { makeSession, planWeekly, clashes, experimentStatus, decide } from './lib/lab-sessions.mjs';
+import { seatState, placeStudent, fillFromWaitlist, setCapacity, waitlistOf } from './lib/class-seats.mjs';
+import { generateAnswerKey, chooseVersion, testsFor, keySummary, PROGRAM_LANGUAGE } from './lib/answer-key.mjs';
+import { questionCountFor, setQuestionCount, questionsPrompt, parseQuestions, markingPrompt, parseMarking, confirmMark, vivaStateFor } from './lib/viva-marks.mjs';
+import { practiceState, makeExam, examState, startAttempt as startLabExamAttempt, recordEvent as recordLabExamEvent, examMark, PRACTICE_MODES } from './lib/lab-exams.mjs';
+import { examinerOf, assignExaminers, finalMark, moderate, finalize } from './lib/external-examiner.mjs';
+import { summariseLab, consolidate, ruleInsights, insightsPrompt, parseInsights } from './lib/lab-insights.mjs';
 
 // When this process came up, and how long its recent requests took. Both are needed because
 // the overview used to report "99.9% uptime" and "245 ms" without measuring either. A single
@@ -782,6 +792,175 @@ async function readBody(req) {
     });
     req.on('error', reject);
   });
+}
+
+/** Faculty manage their own labs, a HOD their department's, a super admin any. */
+function labTenant(lab) {
+  return lab.tenantId ?? (dbStore.departments || []).find(d => d.id === lab.departmentId)?.tenantId ?? null;
+}
+
+function canManageLab(user, lab) {
+  if (user.role === 'SUPER_ADMIN') return true;
+  const tenant = labTenant(lab);
+  if (tenant && user.tenant_id && tenant !== user.tenant_id) return false;
+  if (user.role === 'HOD') return lab.departmentId === user.department_id;
+  return user.role === 'FACULTY' && lab.facultyId === user.id;
+}
+
+/** Where a syllabus experiment stands for one student: only a running lab session opens it. */
+function labStatusFor(experiment, student) {
+  return experimentStatus({
+    experiment, student,
+    sessions: dbStore.labSessions || [],
+    approvals: dbStore.labApprovals || [],
+    // Only lab-session work waits for a Completed / Re-practice decision; practice and exam runs do not.
+    submissions: (dbStore.submissions || []).filter(s => !s.stage || s.stage === 'LAB')
+  });
+}
+
+/**
+ * The test cases a user runs against for a syllabus experiment, or null while its answer key
+ * is not ready. Students get their own pair plus the hidden cases; staff checking the
+ * experiment run every case and take no student's pair.
+ */
+function syllabusTests(experiment, user) {
+  const key = (dbStore.answerKeys || []).find(k => k.experimentId === experiment.id);
+  if (!key || key.status !== 'READY') return null;
+  if (user.role === 'STUDENT') return testsFor(key, user.id);
+  return { visible: key.cases.map((c, i) => ({ id: `${experiment.id}-tc${i + 1}`, input: c.input, expected: c.expected, hidden: false })), hidden: [] };
+}
+
+const answerKeyJobs = new Set();
+/** Build the answer key for one experiment with the AI. Stores a FAILED key on error so it can be retried. */
+async function buildAnswerKey(experiment, user) {
+  const chat = createGroqChat();
+  if (!chat) return { status: 503, error: 'The AI is not set up on this server (GROQ_API_KEY is missing), so answer keys cannot be built yet.' };
+  if (answerKeyJobs.has(experiment.id)) return { status: 409, error: 'This answer key is already being built.' };
+  answerKeyJobs.add(experiment.id);
+  try {
+    const run = async (code, stdin) => {
+      const r = await executeMultiLanguage(PROGRAM_LANGUAGE, code, stdin);
+      return { stdout: r.stdout, stderr: r.stderr, compileOutput: r.compile_output, status: r.status };
+    };
+    const previous = (dbStore.answerKeys || []).find(k => k.experimentId === experiment.id);
+    let result;
+    try { result = await generateAnswerKey({ experiment, chat, run }); } catch (err) { result = { error: `The AI could not be reached: ${err.message}` }; }
+    const key = result.key || {
+      id: `ak-${experiment.id}`, experimentId: experiment.id, labId: experiment.labId, status: 'FAILED', error: result.error,
+      attempts: (previous?.attempts || 0) + 1, cases: [], assigned: {}, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
+    };
+    dbStore.answerKeys = [...(dbStore.answerKeys || []).filter(k => k.experimentId !== experiment.id), key];
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'ANSWER_KEY_BUILT', entityType: 'EXPERIMENT', entityId: experiment.id, details: `Answer key for "${experiment.title}": ${key.status}${key.reason ? ` (${key.reason})` : ''}${key.error ? `: ${key.error}` : ''}.`, status: key.status === 'FAILED' ? 'FAILURE' : 'SUCCESS' });
+    return { key };
+  } finally {
+    answerKeyJobs.delete(experiment.id);
+  }
+}
+
+/** A student sees their viva mark only once faculty confirm it; the suggestion stays with staff. */
+function vivaForViewer(viva, user) {
+  if (user.role !== 'STUDENT' || !viva.marking) return viva;
+  const { suggestedMark, perQuestion, ...rest } = viva.marking;
+  return { ...viva, marking: { ...rest, perQuestion: (perQuestion || []).map(p => ({ feedback: p.feedback })) } };
+}
+
+/** Practice for one student in one lab. */
+function labPractice(lab, student) {
+  return practiceState({ lab, experiments: labExperiments(lab), sessions: dbStore.labSessions || [], student, submissions: dbStore.submissions || [] });
+}
+
+/** An exam uses its own pair of test cases for each student, different from the lab pair. */
+function examTests(experiment, user, exam) {
+  const key = (dbStore.answerKeys || []).find(k => k.experimentId === experiment.id);
+  if (!key || key.status !== 'READY') return null;
+  return testsFor(key, `${user.id}@${exam.id}`);
+}
+
+function examResult(exam, attempt) {
+  const runs = (dbStore.submissions || []).filter(s => s.labExamId === exam.id && s.userId === attempt.studentId);
+  return finalMark(examMark(exam, runs), attempt);
+}
+
+/** Every student's result in a lab exam, with their proctoring record. */
+function labExamResults(exam, lab) {
+  const titles = Object.fromEntries((dbStore.experiments || []).filter(e => e.labId === lab.id).map(e => [e.id, `${e.number}. ${e.title}`]));
+  return (dbStore.labExamAttempts || []).filter(a => a.examId === exam.id).map(a => {
+    const s = dbStore.users.find(u => u.id === a.studentId);
+    const events = {};
+    for (const e of a.events || []) events[e.type] = (events[e.type] || 0) + 1;
+    return { studentId: a.studentId, name: s?.fullName || '', rollNumber: s?.rollNumber || '', experiment: titles[a.experimentId] || '', startedAt: a.startedAt, ...examResult(exam, a), moderationReason: a.moderation?.reason || null, events };
+  }).sort((x, y) => String(x.rollNumber).localeCompare(String(y.rollNumber)));
+}
+
+/** One lab's dashboard numbers. */
+function labSnapshot(lab) {
+  const experiments = labExperiments(lab);
+  const students = labStudents(lab);
+  const statuses = Object.fromEntries(students.map(s => [s.id, Object.fromEntries(experiments.map(e => [e.id, labStatusFor(e, s).status]))]));
+  const expIds = new Set(experiments.map(e => e.id));
+  const examResults = (dbStore.labExams || []).filter(x => x.labId === lab.id).flatMap(exam =>
+    (dbStore.labExamAttempts || []).filter(a => a.examId === exam.id).map(a => {
+      const events = {};
+      for (const e of a.events || []) events[e.type] = (events[e.type] || 0) + 1;
+      return { kind: exam.kind, studentId: a.studentId, ...examResult(exam, a), events };
+    }));
+  return summariseLab({
+    lab, students, experiments, statuses,
+    keys: (dbStore.answerKeys || []).filter(k => expIds.has(k.experimentId)),
+    vivas: (dbStore.vivas || []).filter(v => v.labId === lab.id),
+    practiceDoneIds: students.filter(s => labPractice(lab, s).done).map(s => s.id),
+    examResults
+  });
+}
+
+/** The labs a person's dashboard covers, and who it is written for. */
+function dashboardScope(user) {
+  const labs = dbStore.labs || [];
+  if (user.role === 'FACULTY') return { audience: 'FACULTY', key: `faculty:${user.id}`, labs: labs.filter(l => l.facultyId === user.id) };
+  if (user.role === 'HOD') return { audience: 'HOD', key: `department:${user.department_id}`, labs: labs.filter(l => canManageLab(user, l)) };
+  if (user.role === 'MANAGEMENT') return { audience: 'MANAGEMENT', key: `college:${user.tenant_id}`, labs: labs.filter(l => user.tenant_id && labTenant(l) === user.tenant_id) };
+  if (user.role === 'SUPER_ADMIN') return { audience: 'MANAGEMENT', key: 'platform', labs };
+  return null;
+}
+
+/** An AI-written report for these labs, or null when the AI is off or fails. */
+async function aiLabReport(snaps, audience) {
+  const chat = createGroqChat();
+  if (!chat || !snaps.length) return null;
+  try { return parseInsights(await chat(insightsPrompt(snaps, audience))); } catch { return null; }
+}
+
+function saveInsightReport(key, audience, report) {
+  const entry = { id: `ins-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`, scopeKey: key, audience, ...report, createdAt: new Date().toISOString() };
+  dbStore.insightReports = [entry, ...(dbStore.insightReports || []).filter(r => r.scopeKey !== key)];
+  return entry;
+}
+
+/** Names of the examiners on an exam. */
+function examinerNames(exam) {
+  return (exam.examinerIds || []).map(id => dbStore.users.find(u => u.id === id)).filter(Boolean).map(u => ({ id: u.id, name: u.fullName, email: u.email }));
+}
+
+/** HOD of the department, faculty who teach the class (a lab or an assigned section), or a super admin. */
+function canManageClass(user, cls) {
+  if (user.role === 'SUPER_ADMIN') return true;
+  if (cls.tenantId && user.tenant_id && cls.tenantId !== user.tenant_id) return false;
+  if (user.role === 'HOD') return cls.departmentId === user.department_id;
+  if (user.role !== 'FACULTY') return false;
+  if ((dbStore.labs || []).some(l => l.facultyId === user.id && (l.enrolledClasses || []).includes(cls.id))) return true;
+  const me = dbStore.users.find(u => u.id === user.id);
+  return (me?.assignedSections || []).includes(cls.name);
+}
+
+/** The lab's current syllabus experiments, in order. */
+function labExperiments(lab) {
+  return (dbStore.experiments || []).filter(e => e.labId === lab.id && e.source === 'SYLLABUS' && e.status !== 'ARCHIVED').sort((a, b) => a.number - b.number);
+}
+
+/** Active students of the classes enrolled in the lab. */
+function labStudents(lab) {
+  const classes = lab.enrolledClasses || [];
+  return (dbStore.users || []).filter(u => isActive(u) && u.role === 'STUDENT' && classes.includes(u.classId));
 }
 
 function buildAuditEntry({ actorId, actorEmail, actorRole, action, entityType, entityId, details, status = 'SUCCESS', metadata = {} }) {
@@ -1598,15 +1777,26 @@ const routes = {
       .filter(d => d.active && (d.tenantId ?? d.tenant_id) === tenant.id)
       .map(d => ({ id: d.id, tenantId: tenant.id, name: d.name, code: d.code }));
 
+    // Seats left, so a student can see a full class before choosing it.
     const classes = dbStore.classes
-      .filter(c => (c.tenantId ?? c.tenant_id) === tenant.id)
-      .map(c => ({ id: c.id, tenantId: tenant.id, name: c.name, departmentId: c.departmentId ?? null }));
+      .filter(c => (c.tenantId ?? c.tenant_id) === tenant.id && c.active !== false)
+      .map(c => {
+        const seats = seatState(c, dbStore.users);
+        return {
+          id: c.id,
+          tenantId: tenant.id,
+          name: c.name,
+          departmentId: c.departmentId ?? null,
+          seatsLeft: seats.left,
+          full: seats.left === 0
+        };
+      });
 
     return json(res, 200, { universities, departments, classes });
   },
 
   'POST /api/auth/register-student': async (req, res) => {
-    const { fullName, rollNumber, email, password, tenantId, departmentId, className } = await readBody(req);
+    const { fullName, rollNumber, email, password, tenantId, departmentId, className, classId: askedClassId } = await readBody(req);
     if (!fullName || !rollNumber || !email || !password) {
       return json(res, 400, { error: 'Full name, roll number, email, and password are required.' });
     }
@@ -1669,32 +1859,40 @@ const routes = {
     // This route needs no sign-in. A person who posted a name and a password without naming a
     // university, department or section was enrolled at CampusCode, in its Computer Science
     // department, in its Section A -- and the section mapping resolved every name it did not
-    // recognise, including the empty string, to that same class. The department and section
-    // now have to exist, in the university the student chose.
+    // recognise, including the empty string, to that same class.
     //
     // The actor passed here is a platform-level one because this route has no signed-in user
-    // to scope against; the university is taken from the request and checked above.
+    // to scope against; the university is taken from the request and checked above. A class
+    // is required because the seat allocation below needs one: a full class puts the student
+    // on its waitlist rather than refusing them, which is a better answer than either.
     const signupPlace = ownershipFor(dbStore, {
       actor: { role: 'SUPER_ADMIN', tenant_id: null },
       tenantId: targetTenantId,
       departmentId,
-      className
+      classId: askedClassId,
+      className,
+      requireClass: true
     });
     if (!signupPlace.ok) return json(res, 400, { error: signupPlace.error });
     const targetDeptId = signupPlace.resolvedDepartmentId;
-    const classId = signupPlace.classId;
+
+    const cls = signupPlace.class;
+    if (cls.active === false) {
+      return json(res, 400, { error: `${cls.name} is not taking registrations. Choose your class from the list.` });
+    }
+    const passwordHash = await bcrypt.hash(strPassword, 10);
 
     const newStudent = {
       id: 'usr-stu-' + Date.now(),
       fullName: cleanName,
       email: cleanEmail,
       rollNumber: cleanRoll,
-      passwordHash: await bcrypt.hash(strPassword, 10),
+      passwordHash,
       role: 'STUDENT',
       tenantId: targetTenantId,
       departmentId: targetDeptId,
-      classId,
-      className: signupPlace.class ? signupPlace.class.name : null,
+      classId: null,
+      className: null,
       active: true,
       // Was 1. A student who has just signed up and written nothing has a streak of nought
       // days, and the screen that reads this showed every new account as already on one.
@@ -1703,7 +1901,15 @@ const routes = {
       createdAt: new Date().toISOString()
     };
 
+    // Free seats go to the waitlist first; then this student gets a seat or a place in line.
+    // No await between here and the insert, so two registrations cannot take the same seat.
+    const admitted = fillFromWaitlist(cls, dbStore.users);
+    const seat = placeStudent(cls, dbStore.users, newStudent);
+    const targetClass = cls.name;
     dbStore.users.unshift(newStudent);
+    for (const s of admitted) {
+      recordAuditLog({ actorRole: 'SYSTEM', action: 'WAITLIST_ADMITTED', entityType: 'CLASS', entityId: cls.id, details: `${s.fullName} (${s.rollNumber}) got a seat in ${cls.name}.`, metadata: { studentId: s.id } });
+    }
 
     recordAuditLog({
       actorId: newStudent.id,
@@ -1712,7 +1918,7 @@ const routes = {
       action: 'STUDENT_SELF_REGISTERED',
       entityType: 'AUTH',
       entityId: newStudent.id,
-      details: `Student ${newStudent.fullName} (${newStudent.rollNumber}) registered for ${targetTenant.name}${signupPlace.class ? `, ${signupPlace.class.name}` : ``}.`
+      details: `Student ${newStudent.fullName} (${newStudent.rollNumber}) registered for ${targetTenant.name} (${targetClass})${seat.placed === 'WAITLISTED' ? `, waitlist place ${seat.position}` : ''}.`
     });
 
     const token = await new SignJWT({ sub: newStudent.id, role: 'STUDENT' })
@@ -1733,7 +1939,10 @@ const routes = {
         departmentId: newStudent.departmentId,
         tenantName: targetTenant.name
       },
-      message: 'Student account registered successfully!'
+      seat: { status: seat.placed, className: cls.name, position: seat.position ?? null },
+      message: seat.placed === 'WAITLISTED'
+        ? `${cls.name} is full right now. You are number ${seat.position} on its waitlist, and you will get the next free seat.`
+        : 'Student account registered successfully!'
     });
   },
 
@@ -1953,13 +2162,33 @@ const routes = {
       });
     }
 
-    const question = dbStore.questions.find(q => q.id === submission.questionId) || null;
+    // A lab viva for a syllabus experiment: one per student per experiment, after passing.
+    const labExp = submission.experimentId && (dbStore.experiments || []).find(e => e.id === submission.experimentId && e.source === 'SYLLABUS');
+    const labOfExp = labExp && (dbStore.labs || []).find(l => l.id === labExp.labId);
+    if (labExp) {
+      const existing = dbStore.vivas.find(v => v.experimentId === labExp.id && v.studentId === student.id);
+      if (existing) return json(res, 200, { viva: vivaForViewer(existing, user), disclaimer: VIVA_DISCLAIMER });
+      if (Number(submission.scorePct) !== 100) return json(res, 409, { error: 'Pass all your test cases first. The viva comes right after.' });
+    }
+
+    const question = labExp ? { title: labExp.title } : (dbStore.questions.find(q => q.id === submission.questionId) || null);
     const language = VIVA_LANGUAGES[body.language] ? body.language : (student.vivaLanguage || 'en');
+    const count = labExp ? questionCountFor(labOfExp) : undefined;
     const plan = vivaQuestionsFor(
       { code: sourceCode, language: submission.language },
       question,
-      { language, seed: submission.id }
+      { language, seed: submission.id, ...(count ? { count } : {}) }
     );
+    // The AI asks about this student's own code; the built-in questions are the fallback.
+    if (labExp && language === 'en') {
+      const chat = createGroqChat();
+      if (chat) {
+        try {
+          const aiQuestions = parseQuestions(await chat(questionsPrompt({ experiment: labExp, code: sourceCode, count })), count);
+          if (aiQuestions) plan.questions = aiQuestions;
+        } catch { /* keep the built-in questions */ }
+      }
+    }
 
     const viva = {
       id: 'viva-' + randomBytes(6).toString('hex'),
@@ -1968,6 +2197,10 @@ const routes = {
       tenantId: student.tenantId,
       departmentId: student.departmentId,
       questionId: submission.questionId,
+      experimentId: labExp ? labExp.id : null,
+      labId: labExp ? labExp.labId : null,
+      marking: null,
+      mark: null,
       language: plan.language,
       speechLanguage: plan.speechLanguage,
       startedBy: user.id,
@@ -1982,7 +2215,7 @@ const routes = {
     };
 
     dbStore.vivas.push(viva);
-    return json(res, 201, { viva, disclaimer: VIVA_DISCLAIMER });
+    return json(res, 201, { viva: vivaForViewer(viva, user), disclaimer: VIVA_DISCLAIMER });
   },
 
   // One answer, as text. The browser does the listening; what arrives here is what it heard,
@@ -2012,7 +2245,7 @@ const routes = {
     );
 
     viva.answers = viva.answers.filter(a => a.questionId !== question.id);
-    viva.answers.push({ ...read, questionId: question.id, at: new Date().toISOString() });
+    viva.answers.push({ ...read, text: String(body.text || '').slice(0, 4000), questionId: question.id, at: new Date().toISOString() });
     return json(res, 200, { answered: viva.answers.length, of: viva.questions.length });
   },
 
@@ -2027,8 +2260,23 @@ const routes = {
     const student = dbStore.users.find(u => u.id === viva.studentId);
     if (!mayActForStudent(user, student)) return json(res, 403, { error: 'Not your viva.' });
 
+    if (viva.experimentId && viva.summary) return json(res, 409, { error: 'This viva has already finished.' });
     viva.summary = summariseViva(viva.answers);
     viva.finishedAt = new Date().toISOString();
+
+    // A lab viva gets a suggested mark out of 5. It counts only once faculty confirm it.
+    if (viva.experimentId) {
+      const exp = (dbStore.experiments || []).find(e => e.id === viva.experimentId);
+      const submission = dbStore.submissions.find(x => x.id === viva.submissionId);
+      const chat = createGroqChat();
+      viva.marking = { suggestedMark: null, perQuestion: [], feedback: '', by: null };
+      if (chat && exp) {
+        try {
+          const marking = parseMarking(await chat(markingPrompt({ experiment: exp, code: submission?.sourceCode || '', questions: viva.questions, answers: viva.answers })), viva.questions.length);
+          if (marking) viva.marking = { ...marking, by: 'AI' };
+        } catch { /* faculty mark it by hand */ }
+      }
+    }
 
     recordAuditLog({
       actorId: user.id, actorEmail: user.email, actorRole: user.role,
@@ -2037,7 +2285,7 @@ const routes = {
         `awaiting a lecturer. ${viva.answers.filter(a => a.answered).length} of ${viva.questions.length} answered.`
     });
 
-    return json(res, 200, { summary: viva.summary, disclaimer: VIVA_DISCLAIMER });
+    return json(res, 200, { summary: viva.summary, feedback: viva.marking?.feedback || '', disclaimer: VIVA_DISCLAIMER });
   },
 
   // A named lecturer confirming or overruling it. The only call here that makes anything final.
@@ -2090,7 +2338,7 @@ const routes = {
     const student = dbStore.users.find(u => u.id === viva.studentId);
     if (!mayActForStudent(user, student)) return json(res, 403, { error: 'Not your viva.' });
 
-    return json(res, 200, { viva, disclaimer: VIVA_DISCLAIMER });
+    return json(res, 200, { viva: vivaForViewer(viva, user), disclaimer: VIVA_DISCLAIMER });
   },
 
   // A student sees their own; a lecturer sees the ones they are responsible for.
@@ -2102,7 +2350,7 @@ const routes = {
     if (studentId) {
       const student = dbStore.users.find(u => u.id === studentId);
       if (!mayActForStudent(user, student)) return json(res, 403, { error: 'Not your student.' });
-      return json(res, 200, { vivas: dbStore.vivas.filter(v => v.studentId === studentId) });
+      return json(res, 200, { vivas: dbStore.vivas.filter(v => v.studentId === studentId).map(v => vivaForViewer(v, user)) });
     }
 
     const mine = dbStore.vivas.filter(v => {
@@ -2110,7 +2358,7 @@ const routes = {
       return mayActForStudent(user, student);
     });
     return json(res, 200, {
-      vivas: mine,
+      vivas: mine.map(v => vivaForViewer(v, user)),
       // What a lecturer is actually there to do: the ones waiting on them.
       awaitingYou: mine.filter(v => v.summary && !v.confirmed).length,
       disclaimer: VIVA_DISCLAIMER
@@ -4522,7 +4770,7 @@ const routes = {
     const initialPassword = password === false ? null : (generated ? temporaryPassword_() : String(password));
 
     // SECURITY ENFORCEMENT: Only Super Admin can assign SUPER_ADMIN or HOD roles
-    if (user.role !== 'SUPER_ADMIN' && ['SUPER_ADMIN', 'HOD'].includes(role)) {
+    if (user.role !== 'SUPER_ADMIN' && ['SUPER_ADMIN', 'HOD', 'MANAGEMENT'].includes(role)) {
       recordAuditLog({
         actorId: user.id,
         actorEmail: user.email,
@@ -7182,15 +7430,49 @@ const routes = {
   'POST /api/compiler/evaluate': async (req, res) => {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });
-    const { questionId, language = 'python', code = '', mode = 'PRACTICE', assessmentId = null, experimentId = null } = await readBody(req);
+    const { questionId, language = 'python', code = '', mode = 'PRACTICE', assessmentId = null, experimentId = null, labExamId = null } = await readBody(req);
     if (!code || !code.trim()) return json(res, 400, { error: 'Code cannot be empty.' });
 
-    let q = dbStore.questions.find(item => item.id === questionId);
-    if (!q) return json(res, 404, { error: 'Question not found.' });
+    // A syllabus experiment is checked against its AI answer key, not a question bank item.
+    const labExp = experimentId && (dbStore.experiments || []).find(e => e.id === experimentId);
+    let q = labExp?.source === 'SYLLABUS' ? null : dbStore.questions.find(item => item.id === questionId);
+    if (!q && labExp?.source !== 'SYLLABUS') return json(res, 404, { error: 'Question not found.' });
+
+    // A syllabus experiment takes work in its running lab session, in practice once practice
+    // is open, or in a lab exam the student is sitting. Each stage has its own test cases.
+    let labStage = null;
+    let labExam = null;
+    if (labExp?.source === 'SYLLABUS') {
+      let tests;
+      if (labExamId) {
+        labExam = (dbStore.labExams || []).find(x => x.id === labExamId && x.labId === labExp.labId);
+        const attempt = labExam && (dbStore.labExamAttempts || []).find(a => a.examId === labExam.id && a.studentId === user.id);
+        if (!attempt || attempt.experimentId !== labExp.id) return json(res, 403, { error: 'This is not the experiment you drew for this exam.' });
+        if (attempt.status === 'SUBMITTED' || Date.parse(attempt.expiresAt) <= Date.now()) return json(res, 403, { error: 'Your exam time is over, so this answer was not recorded.' });
+        labStage = labExam.kind;
+        tests = examTests(labExp, user, labExam);
+      } else if (user.role === 'STUDENT') {
+        const labStatus = labStatusFor(labExp, user);
+        const lab = (dbStore.labs || []).find(l => l.id === labExp.labId);
+        if (labStatus.open) labStage = 'LAB';
+        else if (lab && labPractice(lab, user).unlocked) labStage = 'PRACTICE';
+        else {
+          const message = labStatus.status === 'COMPLETED'
+            ? 'Your faculty have already marked this experiment as completed. You can practise it again once practice opens.'
+            : 'This experiment opens in its lab session. You can work on it then.';
+          return json(res, 403, { error: message, labStatus });
+        }
+        tests = syllabusTests(labExp, user);
+      } else {
+        tests = syllabusTests(labExp, user);
+      }
+      if (!tests) return json(res, 409, { error: 'The test cases for this experiment are still being prepared. Please try again in a few minutes.' });
+      q = { id: `exp:${labExp.id}`, title: labExp.title, antiCheatEnabled: false, testCases: [...tests.visible, ...tests.hidden] };
+    }
 
     // Graded work goes through the same gate as a submission: the right campus, a
     // published assessment, inside its window, and within the attempts allowed.
-    const graded = assessmentId !== null || ['ASSIGNMENT', 'EXAMINATION', 'EXAM', 'LAB_EXAM'].includes(mode);
+    const graded = labExp?.source !== 'SYLLABUS' && (assessmentId !== null || ['ASSIGNMENT', 'EXAMINATION', 'EXAM', 'LAB_EXAM'].includes(mode));
     if (graded) {
       const assessment = dbStore.assessments.find(x => x.id === assessmentId);
       const allowed = checkAttempt(dbStore, { user, assessment, question: q });
@@ -7277,6 +7559,8 @@ const routes = {
       questionTitle: q.title,
       assessmentId: assessmentId || null,
       experimentId: experimentId || null,
+      stage: labStage,
+      labExamId: labExam ? labExam.id : null,
       mode,
       language,
       sourceCode: code,
@@ -7867,12 +8151,31 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const submissions = (dbStore.submissions || []).filter(s => s.userId === user.id && experiments.some(e => e.id === s.experimentId));
 
     const now = new Date();
+    const practiceOpen = user.role === 'STUDENT' && labPractice(lab, user).unlocked;
     // Compute sequential unlock: Exp 1 is always unlocked. Exp N unlocks only if Exp N-1 is submitted.
     const enrichedExperiments = experiments.map((exp, idx) => {
       const prevExp = idx > 0 ? experiments[idx - 1] : null;
       const prevCompleted = prevExp ? submissions.some(s => s.experimentId === prevExp.id && s.score >= 5) : true;
       const isUnlocked = idx === 0 || prevCompleted;
 
+      // A syllabus experiment opens only while its timetabled lab session is running.
+      if (exp.source === 'SYLLABUS') {
+        const labStatus = labStatusFor(exp, user);
+        const canWork = labStatus.open || practiceOpen;
+        return {
+          ...exp,
+          isUnlocked: canWork,
+          prevRequiredExpNumber: null,
+          isOpen: canWork,
+          isExpired: false,
+          scheduleStatus: canWork ? 'OPEN' : 'NOT_STARTED',
+          practiceOpen,
+          labStatus,
+          viva: vivaStateFor({ experimentId: exp.id, studentId: user.id, submissions: dbStore.submissions, vivas: dbStore.vivas }),
+          practiceCompleted: false,
+          labExamUnlocked: false
+        };
+      }
       const isOpen = exp.openAt ? now >= new Date(exp.openAt) : true;
       const isExpired = exp.closeAt ? now > new Date(exp.closeAt) : false;
       const scheduleStatus = isExpired ? 'EXPIRED' : (!isOpen ? 'NOT_STARTED' : 'OPEN');
@@ -7899,7 +8202,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     });
   },
 
-  'GET /api/student/labs/:id/experiments/:expId': async (req, res, { params } = {}) => {
+  'GET /api/student/labs/:id/experiments/:expId': async (req, res, { params, query } = {}) => {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });
     const expId = params?.expId || req.params?.expId;
@@ -7914,13 +8217,32 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
 
     // And an experiment at another university is not this student's to open.
     if (!sameTenant(user, exp)) return json(res, 404, { error: 'That experiment was not found.' });
-    // Was `|| dbStore.questions[0]`, so an experiment pointing at a question that has been
-    // deleted showed the first question in the store -- another university's, and not the
-    // one the experiment is about.
+    if (exp.source === 'SYLLABUS') {
+      // The statement is the syllabus text; the student sees only their own 2 test cases.
+      const key = (dbStore.answerKeys || []).find(k => k.experimentId === exp.id);
+      const examId = query?.get('labExamId');
+      const exam = examId && (dbStore.labExams || []).find(x => x.id === examId);
+      const sitting = exam && (dbStore.labExamAttempts || []).some(a => a.examId === exam.id && a.studentId === user.id && a.experimentId === exp.id);
+      const tests = sitting ? examTests(exp, user, exam) : syllabusTests(exp, user);
+      return json(res, 200, {
+        experiment: exp,
+        question: {
+          id: `exp:${exp.id}`, title: exp.title, statement: exp.aim, latex: exp.latex || '', parts: exp.parts || [],
+          inputFormat: key?.spec?.inputFormat || '', outputFormat: key?.spec?.outputFormat || '',
+          testCases: tests ? tests.visible : [], hiddenTestCount: tests ? tests.hidden.length : 0,
+          testsReady: Boolean(tests), antiCheatEnabled: false
+        }
+      });
+    }
+
+    // Everything else points at a question in the bank. This was
+    // `|| dbStore.questions[0]`, so an experiment whose question had been deleted showed the
+    // first question in the store -- another university's, and not the one it is about.
     let question = dbStore.questions.find(q => q.id === exp.questionId);
     if (!question) {
       return json(res, 404, { error: 'The question for this experiment could not be found.' });
     }
+
     if (user.role === 'STUDENT' && question && question.antiCheatEnabled !== false) {
       question = generateStudentQuestionVariant(question, user);
     }
@@ -7946,6 +8268,12 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     };
     if (!dbStore.auditLogs) dbStore.auditLogs = [];
     dbStore.auditLogs.unshift(log);
+    // A lab exam keeps its own count of proctoring events per student.
+    if (String(assessmentId || '').startsWith('labexam:')) {
+      const examId = String(assessmentId).slice('labexam:'.length);
+      const attempt = (dbStore.labExamAttempts || []).find(a => a.examId === examId && a.studentId === user.id && a.status !== 'SUBMITTED');
+      if (attempt) recordLabExamEvent(attempt, eventType);
+    }
     return json(res, 201, { success: true, logId: log.id });
   },
 
@@ -8660,6 +8988,580 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         ...syllabus
       }
     });
+  },
+
+  // Syllabus upload -> experiments extracted word for word -> faculty review -> confirm.
+  // The browser reads the PDF (pdf.js) and sends page text; scanned pages come one at a
+  // time as images to the OCR route, which keeps each request well under the body limit.
+  'POST /api/faculty/syllabus/ocr-page': async (req, res) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const { image } = await readBody(req);
+    if (typeof image !== 'string' || !/^data:image\/(png|jpeg);base64,/.test(image)) return json(res, 400, { error: 'Send one page as a PNG or JPEG data URL.' });
+    const chat = createGroqChat();
+    if (!chat) return json(res, 503, { error: 'Text recognition needs GROQ_API_KEY to be set.' });
+    try {
+      return json(res, 200, { text: await ocrPage(chat, image, OCR_PROMPT) });
+    } catch (err) {
+      return json(res, 502, { error: `Text recognition failed: ${err.message}` });
+    }
+  },
+
+  'POST /api/faculty/syllabus/extract': async (req, res) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const { labId, pageTexts, fileName, university, regulation, ocrUsed } = await readBody(req);
+    const lab = (dbStore.labs || []).find(l => l.id === labId);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'That lab was not found among yours.' });
+    if (!Array.isArray(pageTexts) || !pageTexts.length) return json(res, 400, { error: 'No text was read from the PDF.' });
+
+    const rawText = pageTexts.map(t => String(t || '')).join('\n');
+    const chat = createGroqChat();
+    const extraction = await extractExperiments(rawText, { ai: chat, university, courseTitle: lab.name });
+    const draft = buildSyllabusDraft({ extraction, rawText, lab, meta: { fileName, university, regulation, pageCount: pageTexts.length, ocrUsed }, user });
+    if (!chat) draft.warnings.unshift('AI is not configured (GROQ_API_KEY), so only the built-in parser was used.');
+    (dbStore.syllabi ||= []).push(draft);
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'SYLLABUS_UPLOADED', entityType: 'SYLLABUS', entityId: draft.id, details: `${draft.fileName}: ${draft.experiments.length} experiments extracted for ${lab.code || lab.id}.` });
+    return json(res, 201, { syllabus: syllabusSummary(draft) });
+  },
+
+  'GET /api/faculty/labs/:id/syllabi': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'That lab was not found among yours.' });
+    const syllabi = (dbStore.syllabi || []).filter(s => s.labId === lab.id).map(syllabusSummary).reverse();
+    return json(res, 200, { lab: { id: lab.id, code: lab.code, name: lab.name }, syllabi });
+  },
+
+  'PUT /api/faculty/syllabus/:id': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const draft = (dbStore.syllabi || []).find(s => s.id === params.id);
+    const lab = draft && (dbStore.labs || []).find(l => l.id === draft.labId);
+    if (!draft || !lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Syllabus not found.' });
+    const { experiments } = await readBody(req);
+    const { error } = applyFacultyEdits(draft, experiments);
+    if (error) return json(res, 400, { error });
+    return json(res, 200, { syllabus: syllabusSummary(draft) });
+  },
+
+  'POST /api/faculty/syllabus/:id/confirm': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const draft = (dbStore.syllabi || []).find(s => s.id === params.id);
+    const lab = draft && (dbStore.labs || []).find(l => l.id === draft.labId);
+    if (!draft || !lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Syllabus not found.' });
+    const result = confirmSyllabus(dbStore, draft.id, user);
+    if (result.error) return json(res, result.status || 400, { error: result.error });
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'SYLLABUS_CONFIRMED', entityType: 'SYLLABUS', entityId: draft.id, details: `${result.created.length} experiments confirmed for ${lab.code || lab.id}.`, metadata: { archived: result.archived, removed: result.removed } });
+    return json(res, 200, { syllabus: syllabusSummary(result.syllabus), experiments: result.created.length, archived: result.archived });
+  },
+
+  // Hidden AI answer keys: built automatically (n8n), checked by faculty only on disagreement.
+  'GET /api/faculty/labs/:id/answer-keys': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const keys = dbStore.answerKeys || [];
+    return json(res, 200, { experiments: labExperiments(lab).map(e => ({ id: e.id, number: e.number, title: e.title, key: keySummary(keys.find(k => k.experimentId === e.id)) })) });
+  },
+
+  'POST /api/faculty/experiments/:id/answer-key/generate': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const exp = (dbStore.experiments || []).find(e => e.id === params.id && e.source === 'SYLLABUS' && e.status !== 'ARCHIVED');
+    const lab = exp && (dbStore.labs || []).find(l => l.id === exp.labId);
+    if (!exp || !lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Experiment not found.' });
+    const existing = (dbStore.answerKeys || []).find(k => k.experimentId === exp.id);
+    if (existing?.status === 'READY' && Object.keys(existing.assigned || {}).length) {
+      return json(res, 409, { error: 'Students already have test cases from this answer key, so it stays as it is.' });
+    }
+    const result = await buildAnswerKey(exp, user);
+    if (result.error) return json(res, result.status, { error: result.error });
+    return json(res, 200, { experimentId: exp.id, key: keySummary(result.key) });
+  },
+
+  'POST /api/faculty/experiments/:id/answer-key/choose': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const exp = (dbStore.experiments || []).find(e => e.id === params.id);
+    const lab = exp && (dbStore.labs || []).find(l => l.id === exp.labId);
+    const key = exp && (dbStore.answerKeys || []).find(k => k.experimentId === exp.id);
+    if (!exp || !lab || !key || !canManageLab(user, lab)) return json(res, 404, { error: 'Answer key not found.' });
+    const { version, retry } = await readBody(req);
+    if (retry) {
+      if (key.status === 'READY') return json(res, 409, { error: 'This answer key is already in use.' });
+      dbStore.answerKeys = dbStore.answerKeys.filter(k => k !== key);
+      recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'ANSWER_KEY_RETRY', entityType: 'EXPERIMENT', entityId: exp.id, details: `Faculty asked for a fresh answer key for "${exp.title}".` });
+      return json(res, 200, { key: keySummary(null) });
+    }
+    const result = chooseVersion(key, version, user);
+    if (result.error) return json(res, 400, { error: result.error });
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'ANSWER_KEY_CHOSEN', entityType: 'EXPERIMENT', entityId: exp.id, details: `Faculty chose version ${Number(version) + 1} for "${exp.title}".` });
+    return json(res, 200, { key: keySummary(key) });
+  },
+
+  // For the n8n workflow: experiments whose answer key still has to be built (or retried).
+  'GET /api/automation/answer-keys/pending': async (req, res) => {
+    const user = await profile(req);
+    if (!user || user.role !== 'SUPER_ADMIN') return json(res, 403, { error: 'Forbidden.' });
+    const keys = dbStore.answerKeys || [];
+    const pending = (dbStore.experiments || [])
+      .filter(e => e.source === 'SYLLABUS' && e.status !== 'ARCHIVED')
+      .filter(e => { const k = keys.find(x => x.experimentId === e.id); return !k || (k.status === 'FAILED' && (k.attempts || 0) < 3); })
+      .map(e => ({ id: e.id, labId: e.labId, title: e.title }));
+    const waiting = keys.filter(k => k.status === 'NEEDS_FACULTY').map(k => {
+      const e = (dbStore.experiments || []).find(x => x.id === k.experimentId);
+      const lab = e && (dbStore.labs || []).find(l => l.id === e.labId);
+      return { experimentId: k.experimentId, title: e?.title || '', lab: lab?.name || '', facultyEmail: lab?.facultyEmail || '', reason: k.reason };
+    });
+    return json(res, 200, { pending, waiting });
+  },
+
+  // Lab vivas: the AI suggests a mark out of 5; faculty confirm (one click for the whole lab).
+  'GET /api/faculty/labs/:id/vivas': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const titles = Object.fromEntries(labExperiments(lab).map(e => [e.id, `${e.number}. ${e.title}`]));
+    const vivas = dbStore.vivas.filter(v => v.labId === lab.id && v.summary).map(v => {
+      const s = dbStore.users.find(u => u.id === v.studentId);
+      return {
+        id: v.id, studentId: v.studentId, name: s?.fullName || '', rollNumber: s?.rollNumber || '', experiment: titles[v.experimentId] || '',
+        finishedAt: v.finishedAt, answered: v.answers.filter(a => a.answered).length, asked: v.questions.length,
+        suggestedMark: v.marking?.suggestedMark ?? null, feedback: v.marking?.feedback || '',
+        transcript: v.questions.map(q => ({ q: q.text, a: v.answers.find(a => a.questionId === q.id)?.text || '', ...(v.marking?.perQuestion?.[q.order - 1] || {}) })),
+        mark: v.mark
+      };
+    });
+    return json(res, 200, { questionCount: questionCountFor(lab), vivas });
+  },
+
+  'PUT /api/faculty/labs/:id/viva-settings': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const result = setQuestionCount(lab, (await readBody(req)).questions);
+    if (result.error) return json(res, 400, { error: result.error });
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'VIVA_SETTINGS_CHANGED', entityType: 'LAB', entityId: lab.id, details: `Vivas in ${lab.code || lab.id} now ask ${result.count} questions.` });
+    return json(res, 200, { questionCount: result.count });
+  },
+
+  'POST /api/faculty/vivas/:id/mark': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const viva = dbStore.vivas.find(v => v.id === params.id && v.labId);
+    const lab = viva && (dbStore.labs || []).find(l => l.id === viva.labId);
+    if (!viva || !lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Viva not found.' });
+    const { mark, note } = await readBody(req);
+    const result = confirmMark(viva, { lecturerId: user.id, mark, note });
+    if (result.error) return json(res, 400, { error: result.error });
+    viva.mark = { ...result.mark, lecturerName: user.fullName };
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'VIVA_MARK_CONFIRMED', entityType: 'VIVA', entityId: viva.id, details: `Viva mark ${viva.mark.value}/5${viva.mark.differsFromSuggested ? ` (suggested ${viva.marking.suggestedMark}): ${viva.mark.note}` : ''}.` });
+    return json(res, 200, { mark: viva.mark });
+  },
+
+  'POST /api/faculty/labs/:id/vivas/accept': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const waiting = dbStore.vivas.filter(v => v.labId === lab.id && v.summary && !v.mark && v.marking?.suggestedMark != null);
+    for (const v of waiting) v.mark = { ...confirmMark(v, { lecturerId: user.id, mark: v.marking.suggestedMark }).mark, lecturerName: user.fullName };
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'VIVA_MARKS_ACCEPTED', entityType: 'LAB', entityId: lab.id, details: `Accepted ${waiting.length} suggested viva mark(s) in ${lab.code || lab.id}.`, metadata: { vivaIds: waiting.map(v => v.id) } });
+    return json(res, 200, { accepted: waiting.length });
+  },
+
+  // After the lab sessions: practice, then the internal exam, then the external exam.
+  'PUT /api/faculty/labs/:id/practice': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const { mode } = await readBody(req);
+    if (!PRACTICE_MODES.includes(mode)) return json(res, 400, { error: 'Choose automatic, open now or closed.' });
+    lab.practiceMode = mode;
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_PRACTICE_MODE', entityType: 'LAB', entityId: lab.id, details: `Practice for ${lab.code || lab.id} set to ${mode}.` });
+    return json(res, 200, { practiceMode: mode });
+  },
+
+  'GET /api/faculty/labs/:id/exams': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const students = labStudents(lab);
+    const practiceDone = students.filter(s => labPractice(lab, s).done).length;
+    const exams = (dbStore.labExams || []).filter(x => x.labId === lab.id).sort((a, b) => a.startsAt.localeCompare(b.startsAt)).map(exam => ({
+      ...exam,
+      examiners: examinerNames(exam),
+      results: labExamResults(exam, lab)
+    }));
+    const examinerChoices = dbStore.users.filter(u => u.role === 'EXTERNAL_EXAMINER' && isActive(u) && u.tenantId === labTenant(lab)).map(u => ({ id: u.id, name: u.fullName, email: u.email }));
+    return json(res, 200, { practiceMode: lab.practiceMode || 'AUTO', students: students.length, practiceDone, exams, examinerChoices });
+  },
+
+  'POST /api/faculty/labs/:id/exams': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    if (!labExperiments(lab).length) return json(res, 400, { error: 'Confirm the syllabus first.' });
+    const body = await readBody(req);
+    const result = makeExam({ lab, kind: body.kind, startsAt: body.startsAt, durationMinutes: body.durationMinutes, marks: body.marks, partialMarks: body.partialMarks !== false, createdBy: user.id });
+    if (result.error) return json(res, 400, { error: result.error });
+    (dbStore.labExams ||= []).push(result.exam);
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_EXAM_SCHEDULED', entityType: 'LAB', entityId: lab.id, details: `${result.exam.kind} exam for ${lab.code || lab.id} on ${result.exam.startsAt}, ${result.exam.durationMinutes} minutes, ${result.exam.marks} marks.` });
+    return json(res, 201, { exam: result.exam });
+  },
+
+  'DELETE /api/faculty/lab-exams/:id': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const exam = (dbStore.labExams || []).find(x => x.id === params.id);
+    const lab = exam && (dbStore.labs || []).find(l => l.id === exam.labId);
+    if (!exam || !lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Exam not found.' });
+    if (Date.parse(exam.startsAt) <= Date.now()) return json(res, 409, { error: 'This exam has already started, so it stays on the record.' });
+    dbStore.labExams = dbStore.labExams.filter(x => x !== exam);
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_EXAM_CANCELLED', entityType: 'LAB', entityId: lab.id, details: `${exam.kind} exam on ${exam.startsAt} cancelled.` });
+    return json(res, 200, { success: true });
+  },
+
+  'PUT /api/faculty/lab-exams/:id/examiners': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const exam = (dbStore.labExams || []).find(x => x.id === params.id);
+    const lab = exam && (dbStore.labs || []).find(l => l.id === exam.labId);
+    if (!exam || !lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Exam not found.' });
+    const { examinerIds } = await readBody(req);
+    const result = assignExaminers(exam, examinerIds, dbStore.users, labTenant(lab));
+    if (result.error) return json(res, 400, { error: result.error });
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_EXAMINERS_ASSIGNED', entityType: 'LAB_EXAM', entityId: exam.id, details: `Examiners for the external exam of ${lab.code || lab.id}: ${examinerNames(exam).map(e => e.name).join(', ') || 'none'}.` });
+    return json(res, 200, { examiners: examinerNames(exam) });
+  },
+
+  // External examiner: the external exams they are assigned to.
+  'GET /api/examiner/exams': async (req, res) => {
+    const user = await profile(req);
+    if (!user || user.role !== 'EXTERNAL_EXAMINER') return json(res, 403, { error: 'Only external examiners can see this.' });
+    const now = Date.now();
+    const exams = (dbStore.labExams || []).filter(x => examinerOf(x, user)).sort((a, b) => b.startsAt.localeCompare(a.startsAt)).map(exam => {
+      const lab = (dbStore.labs || []).find(l => l.id === exam.labId) || {};
+      const closed = now >= Date.parse(exam.endsAt);
+      return {
+        id: exam.id, labName: lab.name || lab.title || lab.code || '', labCode: lab.code || '', startsAt: exam.startsAt, endsAt: exam.endsAt,
+        durationMinutes: exam.durationMinutes, marks: exam.marks, partialMarks: exam.partialMarks, closed,
+        finalizedAt: exam.finalizedAt || null, students: labStudents(lab).length,
+        // Results are shown once the exam has closed, so nothing changes under the examiner's eyes.
+        results: closed ? labExamResults(exam, lab) : []
+      };
+    });
+    return json(res, 200, { exams });
+  },
+
+  'POST /api/examiner/lab-exams/:id/marks': async (req, res, { params }) => {
+    const user = await profile(req);
+    const exam = (dbStore.labExams || []).find(x => x.id === params.id);
+    if (!user || !exam || !examinerOf(exam, user)) return json(res, 404, { error: 'Exam not found.' });
+    const { studentId, mark, reason } = await readBody(req);
+    const attempt = (dbStore.labExamAttempts || []).find(a => a.examId === exam.id && a.studentId === studentId);
+    if (!attempt) return json(res, 404, { error: 'That student did not sit this exam.' });
+    const runs = (dbStore.submissions || []).filter(s => s.labExamId === exam.id && s.userId === studentId);
+    const auto = examMark(exam, runs);
+    const result = moderate({ exam, attempt, auto, mark, reason, examinerId: user.id });
+    if (result.error) return json(res, 400, { error: result.error });
+    const student = dbStore.users.find(u => u.id === studentId);
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: result.cleared ? 'LAB_EXAM_MARK_RESTORED' : 'LAB_EXAM_MARK_CHANGED', entityType: 'LAB_EXAM', entityId: exam.id, details: result.cleared ? `${student?.rollNumber || studentId}: back to the automatic mark ${auto.mark}/${exam.marks}.` : `${student?.rollNumber || studentId}: ${auto.mark} → ${result.moderation.mark}/${exam.marks}. Reason: ${result.moderation.reason}`, metadata: { studentId } });
+    return json(res, 200, { result: examResult(exam, attempt) });
+  },
+
+  'POST /api/examiner/lab-exams/:id/finalize': async (req, res, { params }) => {
+    const user = await profile(req);
+    const exam = (dbStore.labExams || []).find(x => x.id === params.id);
+    if (!user || !exam || !examinerOf(exam, user)) return json(res, 404, { error: 'Exam not found.' });
+    const result = finalize({ exam, examinerId: user.id });
+    if (result.error) return json(res, 400, { error: result.error });
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_EXAM_FINALIZED', entityType: 'LAB_EXAM', entityId: exam.id, details: `External exam marks finalised by ${user.fullName || user.email}.` });
+    return json(res, 200, { finalizedAt: result.finalizedAt });
+  },
+
+  // Lab dashboard: faculty see their labs, the HOD the department, management the college.
+  'GET /api/lab-dashboard': async (req, res) => {
+    const user = await profile(req);
+    const scope = user && dashboardScope(user);
+    if (!scope) return json(res, 403, { error: 'Forbidden.' });
+    const snaps = scope.labs.map(labSnapshot);
+    const groupBy = (field, name) => Object.values(snaps.reduce((acc, s) => {
+      const id = s[field] || 'none';
+      (acc[id] ||= { id, name: name(s), snaps: [] }).snaps.push(s);
+      return acc;
+    }, {})).map(g => ({ id: g.id, name: g.name, ...consolidate(g.snaps) }));
+    const deptName = id => (dbStore.departments || []).find(d => d.id === id)?.name || 'No department';
+    return json(res, 200, {
+      audience: scope.audience,
+      total: consolidate(snaps),
+      // Management sees how many students may need support, not who they are.
+      labs: snaps.map(s => ({ ...s, supportCount: s.support.length, support: scope.audience === 'MANAGEMENT' ? [] : s.support })),
+      byFaculty: scope.audience === 'FACULTY' ? [] : groupBy('facultyId', s => s.facultyName || 'Unassigned'),
+      byDepartment: scope.audience === 'MANAGEMENT' ? groupBy('departmentId', s => deptName(s.departmentId)) : [],
+      insights: ruleInsights(snaps, scope.audience),
+      aiReport: (dbStore.insightReports || []).find(r => r.scopeKey === scope.key) || null,
+      aiAvailable: Boolean(createGroqChat())
+    });
+  },
+
+  'POST /api/lab-dashboard/ai-report': async (req, res) => {
+    const user = await profile(req);
+    const scope = user && dashboardScope(user);
+    if (!scope) return json(res, 403, { error: 'Forbidden.' });
+    if (!createGroqChat()) return json(res, 503, { error: 'The AI is not set up yet. The notes on this page still work without it.' });
+    const report = await aiLabReport(scope.labs.map(labSnapshot), scope.audience);
+    if (!report) return json(res, 502, { error: 'The AI could not write the report just now. Please try again in a minute.' });
+    return json(res, 200, { aiReport: saveInsightReport(scope.key, scope.audience, report) });
+  },
+
+  // For the weekly n8n workflow: a report for each faculty member with labs and each HOD.
+  'POST /api/automation/lab-insights/weekly': async (req, res) => {
+    const user = await profile(req);
+    if (!user || user.role !== 'SUPER_ADMIN') return json(res, 403, { error: 'Forbidden.' });
+    const people = (dbStore.users || []).filter(u => isActive(u) && ['FACULTY', 'HOD', 'MANAGEMENT'].includes(u.role));
+    const reports = [];
+    for (const u of people) {
+      const scope = dashboardScope({ id: u.id, role: u.role, tenant_id: u.tenantId, department_id: u.departmentId });
+      if (!scope?.labs.length) continue;
+      const snaps = scope.labs.map(labSnapshot);
+      const notes = ruleInsights(snaps, scope.audience);
+      const ai = await aiLabReport(snaps, scope.audience);
+      const report = ai || { summary: notes.map(n => n.text).join(' '), recommendations: [] };
+      saveInsightReport(scope.key, scope.audience, { ...report, by: ai ? 'AI' : 'RULES' });
+      reports.push({ email: u.email, name: u.fullName, role: u.role, ...report, notes: notes.map(n => n.text), total: consolidate(snaps) });
+    }
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_INSIGHTS_WEEKLY', entityType: 'PLATFORM', details: `${reports.length} weekly lab report(s) prepared.` });
+    return json(res, 200, { reports });
+  },
+
+  // The audit log of the labs this person runs: faculty see their labs, the HOD their department.
+  'GET /api/lab-audit-logs': async (req, res, { query }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const asked = query?.get('labId');
+    const labs = (dbStore.labs || []).filter(l => canManageLab(user, l) && (!asked || l.id === asked));
+    if (asked && !labs.length) return json(res, 404, { error: 'Lab not found.' });
+    const labOf = new Map();
+    for (const lab of labs) {
+      labOf.set(lab.id, lab);
+      for (const e of dbStore.experiments || []) if (e.labId === lab.id) labOf.set(e.id, lab);
+      for (const x of dbStore.labExams || []) if (x.labId === lab.id) labOf.set(x.id, lab);
+      for (const x of dbStore.labSessions || []) if (x.labId === lab.id) labOf.set(x.id, lab);
+      for (const x of dbStore.syllabi || []) if (x.labId === lab.id) labOf.set(x.id, lab);
+    }
+    for (const v of dbStore.vivas || []) if (labOf.has(v.experimentId)) labOf.set(v.id, labOf.get(v.experimentId));
+    const search = query?.get('search')?.toLowerCase().trim();
+    const logs = (dbStore.auditLogs || []).filter(l => labOf.has(l.entityId))
+      .filter(l => !search || `${l.action} ${l.actor} ${l.details}`.toLowerCase().includes(search))
+      .slice(0, 300)
+      .map(l => { const lab = labOf.get(l.entityId); return { id: l.id, timestamp: l.timestamp, actor: l.actor, actorRole: l.actorRole, action: l.action, details: l.details, status: l.status, lab: lab.code || lab.name || lab.id }; });
+    return json(res, 200, { logs, labs: labs.map(l => ({ id: l.id, name: `${l.code ? `${l.code} ` : ''}${l.name || l.title || ''}`.trim() })) });
+  },
+
+  'GET /api/student/labs/:id/stages': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || (user.role === 'STUDENT' && !labsAssignedTo(user, [lab]).length)) return json(res, 404, { error: 'Lab not found.' });
+    const practice = labPractice(lab, user);
+    const now = Date.now();
+    const exams = (dbStore.labExams || []).filter(x => x.labId === lab.id).sort((a, b) => a.startsAt.localeCompare(b.startsAt)).map(exam => {
+      const attempt = (dbStore.labExamAttempts || []).find(a => a.examId === exam.id && a.studentId === user.id);
+      const state = examState(exam, { practiceDone: practice.done, attempt, now });
+      return {
+        id: exam.id, kind: exam.kind, startsAt: exam.startsAt, endsAt: exam.endsAt, durationMinutes: exam.durationMinutes, marks: exam.marks, state,
+        experimentId: attempt && state === 'IN_PROGRESS' ? attempt.experimentId : null,
+        // Results appear once the exam window has closed for everyone.
+        result: attempt && now >= Date.parse(exam.endsAt) ? examResult(exam, attempt) : null
+      };
+    });
+    return json(res, 200, { practice, exams });
+  },
+
+  'POST /api/student/lab-exams/:id/start': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || user.role !== 'STUDENT') return json(res, 403, { error: 'Only students sit lab exams.' });
+    const exam = (dbStore.labExams || []).find(x => x.id === params.id);
+    const lab = exam && (dbStore.labs || []).find(l => l.id === exam.labId);
+    if (!exam || !lab || !labsAssignedTo(user, [lab]).length) return json(res, 404, { error: 'Exam not found.' });
+    const attempts = (dbStore.labExamAttempts ||= []);
+    const existing = attempts.find(a => a.examId === exam.id && a.studentId === user.id);
+    const state = examState(exam, { practiceDone: labPractice(lab, user).done, attempt: existing });
+    const messages = { NOT_ELIGIBLE: 'Finish practice for every experiment first. The internal exam opens for you after that.', UPCOMING: `This exam opens at ${exam.startsAt}.`, MISSED: 'This exam has closed.', SUBMITTED: 'You have already handed this exam in.' };
+    if (messages[state]) return json(res, 403, { error: messages[state] });
+    const result = startLabExamAttempt({ exam, student: user, experiments: labExperiments(lab), attempts });
+    if (result.error) return json(res, 400, { error: result.error });
+    const attempt = result.attempt;
+    if (attempt.created) {
+      delete attempt.created;
+      attempts.push(attempt);
+      recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_EXAM_STARTED', entityType: 'LAB_EXAM', entityId: exam.id, details: `Drew experiment "${labExperiments(lab).find(e => e.id === attempt.experimentId)?.title || attempt.experimentId}".` });
+    }
+    return json(res, 200, { attempt: { examId: exam.id, experimentId: attempt.experimentId, expiresAt: attempt.expiresAt }, remainingSeconds: Math.max(0, Math.floor((Date.parse(attempt.expiresAt) - Date.now()) / 1000)) });
+  },
+
+  'POST /api/student/lab-exams/:id/hand-in': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    const attempt = (dbStore.labExamAttempts || []).find(a => a.examId === params.id && a.studentId === user.id);
+    if (!attempt) return json(res, 404, { error: 'You have not started this exam.' });
+    if (attempt.status !== 'SUBMITTED') {
+      attempt.status = 'SUBMITTED';
+      attempt.submittedAt = new Date().toISOString();
+      recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_EXAM_HANDED_IN', entityType: 'LAB_EXAM', entityId: params.id, details: 'Handed in.' });
+    }
+    return json(res, 200, { status: attempt.status });
+  },
+
+  // Class seats: faculty set the class strength; a full class keeps a waitlist.
+  'GET /api/faculty/class-seats': async (req, res) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const classes = dbStore.classes.filter(c => c.active !== false && canManageClass(user, c)).map(c => {
+      for (const s of fillFromWaitlist(c, dbStore.users)) {
+        recordAuditLog({ actorRole: 'SYSTEM', action: 'WAITLIST_ADMITTED', entityType: 'CLASS', entityId: c.id, details: `${s.fullName} (${s.rollNumber}) got a seat in ${c.name}.`, metadata: { studentId: s.id } });
+      }
+      return {
+        id: c.id, name: c.name, ...seatState(c, dbStore.users),
+        waitlist: waitlistOf(dbStore.users, c.id).map((u, i) => ({ position: i + 1, id: u.id, name: u.fullName, rollNumber: u.rollNumber, since: u.waitlistedAt }))
+      };
+    });
+    return json(res, 200, { classes });
+  },
+
+  'PUT /api/faculty/classes/:id/seats': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const cls = dbStore.classes.find(c => c.id === params.id);
+    if (!cls || !canManageClass(user, cls)) return json(res, 404, { error: 'Class not found.' });
+    const { seats } = await readBody(req);
+    const before = cls.maxCapacity ?? null;
+    const result = setCapacity(cls, dbStore.users, seats);
+    if (result.error) return json(res, 400, { error: result.error });
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'CLASS_SEATS_CHANGED', entityType: 'CLASS', entityId: cls.id, details: `${cls.name}: seats ${before ?? 'unset'} → ${cls.maxCapacity}. ${result.moved.length} from the waitlist got a seat.`, metadata: { admitted: result.moved.map(s => s.id) } });
+    return json(res, 200, { class: { id: cls.id, name: cls.name, ...seatState(cls, dbStore.users) }, admitted: result.moved.length });
+  },
+
+  // Lab sessions: the timetable that opens one syllabus experiment at a time.
+  'GET /api/faculty/labs/:id/sessions': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const experiments = labExperiments(lab);
+    const classIds = lab.enrolledClasses || [];
+    const classes = classIds.map(id => ({ id, name: (dbStore.classes || []).find(c => c.id === id)?.name || id }));
+    const students = labStudents(lab).map(u => ({ id: u.id, name: u.fullName || u.email, rollNumber: u.rollNumber || '', classId: u.classId }));
+    const sessions = (dbStore.labSessions || []).filter(s => s.labId === lab.id).sort((a, b) => a.startsAt.localeCompare(b.startsAt));
+    return json(res, 200, { lab: { id: lab.id, name: lab.name, code: lab.code }, sessions, experiments: experiments.map(e => ({ id: e.id, number: e.number, title: e.title })), classes, students });
+  },
+
+  'POST /api/faculty/labs/:id/sessions': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const body = await readBody(req);
+    const mode = body.mode || 'SINGLE';
+    const experiments = labExperiments(lab);
+    if (!experiments.length) return json(res, 400, { error: 'Confirm the syllabus first. Its experiments are what the sessions open.' });
+    const classId = body.classId || null;
+    if (mode !== 'MAKEUP' && !(lab.enrolledClasses || []).includes(classId)) return json(res, 400, { error: 'Choose a class enrolled in this lab.' });
+
+    dbStore.labSessions ||= [];
+    let result;
+    if (mode === 'WEEKLY') {
+      result = planWeekly({ labId: lab.id, classId, firstStart: body.startsAt, durationMinutes: body.durationMinutes, experiments, existing: dbStore.labSessions, createdBy: user.id });
+    } else {
+      if (!experiments.some(e => e.id === body.experimentId)) return json(res, 400, { error: 'Choose an experiment from this lab.' });
+      let studentIds = [];
+      if (mode === 'MAKEUP') {
+        const allowed = new Set(labStudents(lab).map(u => u.id));
+        studentIds = Array.isArray(body.studentIds) ? body.studentIds.filter(id => allowed.has(id)) : [];
+      }
+      const one = makeSession({ labId: lab.id, classId: mode === 'MAKEUP' ? null : classId, experimentId: body.experimentId, startsAt: body.startsAt, durationMinutes: body.durationMinutes, kind: mode === 'MAKEUP' ? 'MAKEUP' : 'REGULAR', studentIds, createdBy: user.id });
+      result = one.error ? one : { sessions: [one.session] };
+    }
+    if (result.error) return json(res, 400, { error: result.error });
+
+    for (const [i, session] of result.sessions.entries()) {
+      const hit = clashes(session, [...dbStore.labSessions, ...result.sessions.slice(0, i)]);
+      if (hit.length) return json(res, 409, { error: `This overlaps another session on ${new Date(hit[0].startsAt).toUTCString()}. Pick another time.` });
+    }
+    dbStore.labSessions.push(...result.sessions);
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_SESSIONS_SCHEDULED', entityType: 'LAB', entityId: lab.id, details: `${result.sessions.length} ${mode.toLowerCase()} session(s) scheduled for ${lab.code || lab.id}.`, metadata: { sessionIds: result.sessions.map(s => s.id) } });
+    return json(res, 201, { sessions: result.sessions });
+  },
+
+  'DELETE /api/faculty/lab-sessions/:id': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const session = (dbStore.labSessions || []).find(s => s.id === params.id);
+    const lab = session && (dbStore.labs || []).find(l => l.id === session.labId);
+    if (!session || !lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Session not found.' });
+    if (Date.parse(session.startsAt) <= Date.now()) return json(res, 409, { error: 'This session has already started, so it stays on the record.' });
+    dbStore.labSessions = dbStore.labSessions.filter(s => s !== session);
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_SESSION_CANCELLED', entityType: 'LAB_SESSION', entityId: session.id, details: `Session on ${session.startsAt} cancelled.` });
+    return json(res, 200, { success: true });
+  },
+
+  'POST /api/faculty/lab-sessions/:id/extend': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const session = (dbStore.labSessions || []).find(s => s.id === params.id);
+    const lab = session && (dbStore.labs || []).find(l => l.id === session.labId);
+    if (!session || !lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Session not found.' });
+    const { minutes } = await readBody(req);
+    const add = Number(minutes);
+    if (![15, 30, 60].includes(add)) return json(res, 400, { error: 'Extend by 15, 30 or 60 minutes.' });
+    if (Date.parse(session.endsAt) <= Date.now()) return json(res, 409, { error: 'This session has already ended.' });
+    const longer = { ...session, endsAt: new Date(Date.parse(session.endsAt) + add * 60_000).toISOString() };
+    const hit = clashes(longer, dbStore.labSessions);
+    if (hit.length) return json(res, 409, { error: 'Extending would overlap the next session.' });
+    session.endsAt = longer.endsAt;
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_SESSION_EXTENDED', entityType: 'LAB_SESSION', entityId: session.id, details: `Extended by ${add} minutes.` });
+    return json(res, 200, { session });
+  },
+
+  'GET /api/faculty/labs/:id/progress': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const experiments = labExperiments(lab);
+    const rows = labStudents(lab).map(student => ({
+      id: student.id,
+      name: student.fullName || student.email,
+      rollNumber: student.rollNumber || '',
+      classId: student.classId,
+      statuses: Object.fromEntries(experiments.map(e => [e.id, labStatusFor(e, student).status]))
+    }));
+    return json(res, 200, { experiments: experiments.map(e => ({ id: e.id, number: e.number, title: e.title })), students: rows });
+  },
+
+  'POST /api/faculty/labs/:id/approvals': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const { experimentId, studentIds, decision, note } = await readBody(req);
+    if (!labExperiments(lab).some(e => e.id === experimentId)) return json(res, 400, { error: 'Choose an experiment from this lab.' });
+    const allowed = new Set(labStudents(lab).map(u => u.id));
+    if (!Array.isArray(studentIds) || studentIds.some(id => !allowed.has(id))) return json(res, 400, { error: 'Choose students from this lab.' });
+    const result = decide({ approvals: (dbStore.labApprovals ||= []), experimentId, studentIds, decision, by: user.id, note });
+    if (result.error) return json(res, 400, { error: result.error });
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: decision === 'COMPLETED' ? 'LAB_MARKED_COMPLETED' : 'LAB_MARKED_REPRACTICE', entityType: 'EXPERIMENT', entityId: experimentId, details: `${result.made.length} student(s) marked ${decision === 'COMPLETED' ? 'Completed' : 'Re-practice'}.`, metadata: { studentIds: result.made.map(a => a.studentId) } });
+    return json(res, 201, { made: result.made.length });
   },
 
   // PAGE 6: AI Question Bank & Generation

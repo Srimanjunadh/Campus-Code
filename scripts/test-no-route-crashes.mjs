@@ -177,7 +177,12 @@ test('no route answers a request by crashing', async () => {
       });
       answered++;
 
-      if (res.status >= 500) {
+      // 502 and 503 say "something I depend on did not answer", which is a decision about a
+      // request rather than a failure to make one. The AI routes answer 502 whenever no
+      // provider key is configured, which is the usual state in a test run and on a campus
+      // that has not bought one. 500 is still never acceptable: that is the shape a
+      // ReferenceError left behind by an edit takes, which is what this sweep is for.
+      if (res.status >= 500 && res.status !== 502 && res.status !== 503) {
         const text = await res.text().catch(() => '');
         crashes.push(`${method} ${path} as ${role} -> ${res.status} ${text.slice(0, 120)}`);
       }
@@ -201,6 +206,8 @@ test('the sweep above would notice a crash', async () => {
     headers: { Authorization: `Bearer ${tokens.SUPER_ADMIN}` }
   });
   assert.ok(res.status < 500, `an unknown path got ${res.status}`);
+  // And the narrowing above must not have made the sweep blind to a 500 proper.
+  assert.ok(![502, 503].includes(res.status));
   assert.equal(res.status, 404);
 
   // And a malformed body reaches a decision rather than a stack trace.
