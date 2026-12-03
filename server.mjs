@@ -63,6 +63,7 @@ import { submissionPct } from './lib/grading-scale.mjs';
 import { extractExperiments, OCR_PROMPT } from './lib/syllabus-extract.mjs';
 import { createGroqChat, ocrPage } from './lib/groq-chat.mjs';
 import { buildSyllabusDraft, applyFacultyEdits, confirmSyllabus, syllabusSummary } from './lib/syllabus-store.mjs';
+import { makeSession, planWeekly, clashes, experimentStatus, decide } from './lib/lab-sessions.mjs';
 
 // When this process came up, and how long its recent requests took. Both are needed because
 // the overview used to report "99.9% uptime" and "245 ms" without measuring either. A single
@@ -746,6 +747,27 @@ function canManageLab(user, lab) {
   if (tenant && user.tenant_id && tenant !== user.tenant_id) return false;
   if (user.role === 'HOD') return lab.departmentId === user.department_id;
   return user.role === 'FACULTY' && lab.facultyId === user.id;
+}
+
+/** Where a syllabus experiment stands for one student: only a running lab session opens it. */
+function labStatusFor(experiment, student) {
+  return experimentStatus({
+    experiment, student,
+    sessions: dbStore.labSessions || [],
+    approvals: dbStore.labApprovals || [],
+    submissions: dbStore.submissions || []
+  });
+}
+
+/** The lab's current syllabus experiments, in order. */
+function labExperiments(lab) {
+  return (dbStore.experiments || []).filter(e => e.labId === lab.id && e.source === 'SYLLABUS' && e.status !== 'ARCHIVED').sort((a, b) => a.number - b.number);
+}
+
+/** Active students of the classes enrolled in the lab. */
+function labStudents(lab) {
+  const classes = lab.enrolledClasses || [];
+  return (dbStore.users || []).filter(u => isActive(u) && u.role === 'STUDENT' && classes.includes(u.classId));
 }
 
 function recordAuditLog({ actorId, actorEmail, actorRole, action, entityType, entityId, details, status = 'SUCCESS', metadata = {} }) {
@@ -6369,6 +6391,18 @@ const routes = {
     let q = dbStore.questions.find(item => item.id === questionId);
     if (!q) return json(res, 404, { error: 'Question not found.' });
 
+    // A syllabus experiment takes work only while its lab session is running.
+    const labExp = experimentId && (dbStore.experiments || []).find(e => e.id === experimentId);
+    if (user.role === 'STUDENT' && labExp?.source === 'SYLLABUS') {
+      const labStatus = labStatusFor(labExp, user);
+      if (!labStatus.open) {
+        const message = labStatus.status === 'COMPLETED'
+          ? 'Your faculty have already marked this experiment as completed.'
+          : 'This experiment opens in its lab session. You can work on it then.';
+        return json(res, 403, { error: message, labStatus });
+      }
+    }
+
     // Graded work goes through the same gate as a submission: the right campus, a
     // published assessment, inside its window, and within the attempts allowed.
     const graded = assessmentId !== null || ['ASSIGNMENT', 'EXAMINATION', 'EXAM', 'LAB_EXAM'].includes(mode);
@@ -7036,8 +7070,22 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       const prevCompleted = prevExp ? submissions.some(s => s.experimentId === prevExp.id && s.score >= 5) : true;
       const isUnlocked = idx === 0 || prevCompleted;
 
-      // A syllabus experiment opens only in a scheduled lab session, never by default.
-      const isOpen = exp.openAt ? now >= new Date(exp.openAt) : exp.source !== 'SYLLABUS';
+      // A syllabus experiment opens only while its timetabled lab session is running.
+      if (exp.source === 'SYLLABUS') {
+        const labStatus = labStatusFor(exp, user);
+        return {
+          ...exp,
+          isUnlocked: labStatus.open,
+          prevRequiredExpNumber: null,
+          isOpen: labStatus.open,
+          isExpired: false,
+          scheduleStatus: labStatus.open ? 'OPEN' : 'NOT_STARTED',
+          labStatus,
+          practiceCompleted: false,
+          labExamUnlocked: false
+        };
+      }
+      const isOpen = exp.openAt ? now >= new Date(exp.openAt) : true;
       const isExpired = exp.closeAt ? now > new Date(exp.closeAt) : false;
       const scheduleStatus = isExpired ? 'EXPIRED' : (!isOpen ? 'NOT_STARTED' : 'OPEN');
 
@@ -7757,6 +7805,118 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     if (result.error) return json(res, result.status || 400, { error: result.error });
     recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'SYLLABUS_CONFIRMED', entityType: 'SYLLABUS', entityId: draft.id, details: `${result.created.length} experiments confirmed for ${lab.code || lab.id}.`, metadata: { archived: result.archived, removed: result.removed } });
     return json(res, 200, { syllabus: syllabusSummary(result.syllabus), experiments: result.created.length, archived: result.archived });
+  },
+
+  // Lab sessions: the timetable that opens one syllabus experiment at a time.
+  'GET /api/faculty/labs/:id/sessions': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const experiments = labExperiments(lab);
+    const classIds = lab.enrolledClasses || [];
+    const classes = classIds.map(id => ({ id, name: (dbStore.classes || []).find(c => c.id === id)?.name || id }));
+    const students = labStudents(lab).map(u => ({ id: u.id, name: u.fullName || u.email, rollNumber: u.rollNumber || '', classId: u.classId }));
+    const sessions = (dbStore.labSessions || []).filter(s => s.labId === lab.id).sort((a, b) => a.startsAt.localeCompare(b.startsAt));
+    return json(res, 200, { lab: { id: lab.id, name: lab.name, code: lab.code }, sessions, experiments: experiments.map(e => ({ id: e.id, number: e.number, title: e.title })), classes, students });
+  },
+
+  'POST /api/faculty/labs/:id/sessions': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const body = await readBody(req);
+    const mode = body.mode || 'SINGLE';
+    const experiments = labExperiments(lab);
+    if (!experiments.length) return json(res, 400, { error: 'Confirm the syllabus first. Its experiments are what the sessions open.' });
+    const classId = body.classId || null;
+    if (mode !== 'MAKEUP' && !(lab.enrolledClasses || []).includes(classId)) return json(res, 400, { error: 'Choose a class enrolled in this lab.' });
+
+    dbStore.labSessions ||= [];
+    let result;
+    if (mode === 'WEEKLY') {
+      result = planWeekly({ labId: lab.id, classId, firstStart: body.startsAt, durationMinutes: body.durationMinutes, experiments, existing: dbStore.labSessions, createdBy: user.id });
+    } else {
+      if (!experiments.some(e => e.id === body.experimentId)) return json(res, 400, { error: 'Choose an experiment from this lab.' });
+      let studentIds = [];
+      if (mode === 'MAKEUP') {
+        const allowed = new Set(labStudents(lab).map(u => u.id));
+        studentIds = Array.isArray(body.studentIds) ? body.studentIds.filter(id => allowed.has(id)) : [];
+      }
+      const one = makeSession({ labId: lab.id, classId: mode === 'MAKEUP' ? null : classId, experimentId: body.experimentId, startsAt: body.startsAt, durationMinutes: body.durationMinutes, kind: mode === 'MAKEUP' ? 'MAKEUP' : 'REGULAR', studentIds, createdBy: user.id });
+      result = one.error ? one : { sessions: [one.session] };
+    }
+    if (result.error) return json(res, 400, { error: result.error });
+
+    for (const [i, session] of result.sessions.entries()) {
+      const hit = clashes(session, [...dbStore.labSessions, ...result.sessions.slice(0, i)]);
+      if (hit.length) return json(res, 409, { error: `This overlaps another session on ${new Date(hit[0].startsAt).toUTCString()}. Pick another time.` });
+    }
+    dbStore.labSessions.push(...result.sessions);
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_SESSIONS_SCHEDULED', entityType: 'LAB', entityId: lab.id, details: `${result.sessions.length} ${mode.toLowerCase()} session(s) scheduled for ${lab.code || lab.id}.`, metadata: { sessionIds: result.sessions.map(s => s.id) } });
+    return json(res, 201, { sessions: result.sessions });
+  },
+
+  'DELETE /api/faculty/lab-sessions/:id': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const session = (dbStore.labSessions || []).find(s => s.id === params.id);
+    const lab = session && (dbStore.labs || []).find(l => l.id === session.labId);
+    if (!session || !lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Session not found.' });
+    if (Date.parse(session.startsAt) <= Date.now()) return json(res, 409, { error: 'This session has already started, so it stays on the record.' });
+    dbStore.labSessions = dbStore.labSessions.filter(s => s !== session);
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_SESSION_CANCELLED', entityType: 'LAB_SESSION', entityId: session.id, details: `Session on ${session.startsAt} cancelled.` });
+    return json(res, 200, { success: true });
+  },
+
+  'POST /api/faculty/lab-sessions/:id/extend': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const session = (dbStore.labSessions || []).find(s => s.id === params.id);
+    const lab = session && (dbStore.labs || []).find(l => l.id === session.labId);
+    if (!session || !lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Session not found.' });
+    const { minutes } = await readBody(req);
+    const add = Number(minutes);
+    if (![15, 30, 60].includes(add)) return json(res, 400, { error: 'Extend by 15, 30 or 60 minutes.' });
+    if (Date.parse(session.endsAt) <= Date.now()) return json(res, 409, { error: 'This session has already ended.' });
+    const longer = { ...session, endsAt: new Date(Date.parse(session.endsAt) + add * 60_000).toISOString() };
+    const hit = clashes(longer, dbStore.labSessions);
+    if (hit.length) return json(res, 409, { error: 'Extending would overlap the next session.' });
+    session.endsAt = longer.endsAt;
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_SESSION_EXTENDED', entityType: 'LAB_SESSION', entityId: session.id, details: `Extended by ${add} minutes.` });
+    return json(res, 200, { session });
+  },
+
+  'GET /api/faculty/labs/:id/progress': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const experiments = labExperiments(lab);
+    const rows = labStudents(lab).map(student => ({
+      id: student.id,
+      name: student.fullName || student.email,
+      rollNumber: student.rollNumber || '',
+      classId: student.classId,
+      statuses: Object.fromEntries(experiments.map(e => [e.id, labStatusFor(e, student).status]))
+    }));
+    return json(res, 200, { experiments: experiments.map(e => ({ id: e.id, number: e.number, title: e.title })), students: rows });
+  },
+
+  'POST /api/faculty/labs/:id/approvals': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const { experimentId, studentIds, decision, note } = await readBody(req);
+    if (!labExperiments(lab).some(e => e.id === experimentId)) return json(res, 400, { error: 'Choose an experiment from this lab.' });
+    const allowed = new Set(labStudents(lab).map(u => u.id));
+    if (!Array.isArray(studentIds) || studentIds.some(id => !allowed.has(id))) return json(res, 400, { error: 'Choose students from this lab.' });
+    const result = decide({ approvals: (dbStore.labApprovals ||= []), experimentId, studentIds, decision, by: user.id, note });
+    if (result.error) return json(res, 400, { error: result.error });
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: decision === 'COMPLETED' ? 'LAB_MARKED_COMPLETED' : 'LAB_MARKED_REPRACTICE', entityType: 'EXPERIMENT', entityId: experimentId, details: `${result.made.length} student(s) marked ${decision === 'COMPLETED' ? 'Completed' : 'Re-practice'}.`, metadata: { studentIds: result.made.map(a => a.studentId) } });
+    return json(res, 201, { made: result.made.length });
   },
 
   // PAGE 6: AI Question Bank & Generation
