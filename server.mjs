@@ -87,6 +87,7 @@ import { makeSession, planWeekly, clashes, experimentStatus, decide, missedStude
 import { seatState, placeStudent, fillFromWaitlist, setCapacity, waitlistOf } from './lib/class-seats.mjs';
 import { generateAnswerKey, chooseVersion, testsFor, keySummary, PROGRAM_LANGUAGE } from './lib/answer-key.mjs';
 import { labRecord, marksRow, marksCsv } from './lib/lab-record.mjs';
+import { PRESETS, DEFAULT_REGULATION_ID, cleanRegulation, combineInternal } from './lib/regulations.mjs';
 import { readinessChecks } from './lib/readiness.mjs';
 import { slotOf, slotText, setSlot as setChallengeSlot, windowFor, coveredExperiments, pickExperiments, buildProblem, challengeTests, challengeReady, problemView, FREEZE_MINUTES } from './lib/weekly-challenges.mjs';
 import { questionCountFor, setQuestionCount, questionsPrompt, parseQuestions, markingPrompt, parseMarking, confirmMark, vivaStateFor } from './lib/viva-marks.mjs';
@@ -890,13 +891,38 @@ function labExamResults(exam, lab) {
   }).sort((x, y) => String(x.rollNumber).localeCompare(String(y.rollNumber)));
 }
 
-/** A student's result in the lab's latest finished exam of a kind: a result, 'ABSENT', or null if none was held. */
-function examResultFor(lab, kind, student, now = Date.now()) {
-  const exam = (dbStore.labExams || []).filter(x => x.labId === lab.id && x.kind === kind && Date.parse(x.endsAt) <= now)
-    .sort((a, b) => b.startsAt.localeCompare(a.startsAt))[0];
-  if (!exam) return null;
-  const attempt = (dbStore.labExamAttempts || []).find(a => a.examId === exam.id && a.studentId === student.id);
-  return attempt ? examResult(exam, attempt) : 'ABSENT';
+/**
+ * A student's exam result for the marks sheet: a result, 'ABSENT', or null if none was held.
+ * External: the latest finished exam. Internal: the finished exams combined by the regulation.
+ */
+function examResultFor(lab, kind, student, reg, now = Date.now()) {
+  const held = (dbStore.labExams || []).filter(x => x.labId === lab.id && x.kind === kind && Date.parse(x.endsAt) <= now)
+    .sort((a, b) => a.startsAt.localeCompare(b.startsAt))
+    .map(exam => {
+      const attempt = (dbStore.labExamAttempts || []).find(a => a.examId === exam.id && a.studentId === student.id);
+      return attempt ? examResult(exam, attempt) : 'ABSENT';
+    });
+  if (kind === 'INTERNAL') return combineInternal(reg, held);
+  return held.length ? held[held.length - 1] : null;
+}
+
+/** The regulations a university can use: the built-in presets and its own. */
+/** Whose regulations a person manages: their own university, or any for a platform admin. */
+function regulationTenant(user, requested) {
+  if (user.role !== 'SUPER_ADMIN') return user.tenantId || null;
+  return (dbStore.tenants || []).some(t => t.id === requested) ? requested : user.tenantId || null;
+}
+
+function regulationsFor(tenantId) {
+  return [...PRESETS, ...(dbStore.regulations || []).filter(r => r.tenantId === tenantId)];
+}
+
+/** The regulation a lab follows: its own choice, else its university's default, else JNTUK R23. */
+function labRegulation(lab) {
+  const tenantId = labTenant(lab);
+  const list = regulationsFor(tenantId);
+  const tenant = (dbStore.tenants || []).find(t => t.id === tenantId);
+  return list.find(r => r.id === lab.regulationId) || list.find(r => r.id === tenant?.defaultRegulationId) || list.find(r => r.id === DEFAULT_REGULATION_ID);
 }
 
 function recordFor(lab, student) {
@@ -9387,7 +9413,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     return json(res, 200, { record: recordFor(lab, student) });
   },
 
-  // The JNTUK internal marks sheet for a lab, as rows and as a CSV file.
+  // A lab's marks sheet under its regulation, as rows and as a CSV file.
   'GET /api/faculty/labs/:id/marks-sheet': async (req, res, { params }) => {
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
@@ -9395,14 +9421,15 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
     const experiments = labExperiments(lab);
     const vivas = (dbStore.vivas || []).filter(v => v.labId === lab.id);
+    const reg = labRegulation(lab);
     const rows = labStudents(lab).sort((a, b) => String(a.rollNumber).localeCompare(String(b.rollNumber))).map(student => marksRow({
-      student, experiments, vivas,
+      student, experiments, vivas, reg, submissions: dbStore.submissions || [],
       statuses: Object.fromEntries(experiments.map(e => [e.id, labStatusFor(e, student).status])),
-      internal: examResultFor(lab, 'INTERNAL', student),
-      external: examResultFor(lab, 'EXTERNAL', student)
+      internal: examResultFor(lab, 'INTERNAL', student, reg),
+      external: examResultFor(lab, 'EXTERNAL', student, reg)
     }));
-    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'MARKS_SHEET_EXPORTED', entityType: 'LAB', entityId: lab.id, details: `Marks sheet for ${labName(lab)}, ${rows.length} students.` });
-    return json(res, 200, { rows, csv: marksCsv(rows, { lab }), fileName: `${(lab.code || lab.id).replace(/[^A-Za-z0-9_-]/g, '')}-internal-marks.csv` });
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'MARKS_SHEET_EXPORTED', entityType: 'LAB', entityId: lab.id, details: `Marks sheet for ${labName(lab)} under ${reg.name}, ${rows.length} students.` });
+    return json(res, 200, { regulation: reg.name, rows, csv: marksCsv(rows, { lab, reg }), fileName: `${(lab.code || lab.id).replace(/[^A-Za-z0-9_-]/g, '')}-marks.csv` });
   },
 
   // Autosave of the coding workspace. A draft is the person's own and is never marked.
@@ -9564,7 +9591,93 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       results: labExamResults(exam, lab)
     }));
     const examinerChoices = dbStore.users.filter(u => u.role === 'EXTERNAL_EXAMINER' && isActive(u) && u.tenantId === labTenant(lab)).map(u => ({ id: u.id, name: u.fullName, email: u.email }));
-    return json(res, 200, { students: students.length, exams, examinerChoices, endSemesterStartsAt: lab.endSemesterStartsAt || null });
+    const reg = labRegulation(lab);
+    return json(res, 200, {
+      students: students.length, exams, examinerChoices, endSemesterStartsAt: lab.endSemesterStartsAt || null,
+      regulation: reg, regulationChoices: regulationsFor(labTenant(lab)).map(r => ({ id: r.id, name: r.name }))
+    });
+  },
+
+  // Which regulation a lab's marks follow.
+  'PUT /api/faculty/labs/:id/regulation': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const { regulationId } = await readBody(req);
+    const reg = regulationsFor(labTenant(lab)).find(r => r.id === regulationId);
+    if (!reg) return json(res, 400, { error: 'Choose one of your university\'s regulations.' });
+    lab.regulationId = reg.id;
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_REGULATION_SET', entityType: 'LAB', entityId: lab.id, details: `${labName(lab)} follows ${reg.name}.` });
+    return json(res, 200, { regulation: reg });
+  },
+
+  // A university's regulations: the built-in presets and its own. Heads of department and
+  // platform admins manage them; faculty only choose one for a lab.
+  'GET /api/regulations': async (req, res, { query }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const tenantId = regulationTenant(user, query?.get('tenantId'));
+    const tenant = (dbStore.tenants || []).find(t => t.id === tenantId);
+    const used = new Set((dbStore.labs || []).filter(l => labTenant(l) === tenantId).map(l => labRegulation(l).id));
+    return json(res, 200, {
+      tenantId, defaultId: tenant?.defaultRegulationId || DEFAULT_REGULATION_ID,
+      regulations: regulationsFor(tenantId).map(r => ({ ...r, inUse: used.has(r.id) })),
+      tenants: user.role === 'SUPER_ADMIN' ? (dbStore.tenants || []).map(t => ({ id: t.id, name: t.name })) : []
+    });
+  },
+
+  'POST /api/regulations': async (req, res) => {
+    const user = await profile(req);
+    if (!user || !['HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const body = await readBody(req);
+    const tenantId = regulationTenant(user, body.tenantId);
+    if (!tenantId) return json(res, 400, { error: 'Choose the university.' });
+    const { regulation, error } = cleanRegulation(body);
+    if (error) return json(res, 400, { error });
+    const reg = { id: `reg-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`, tenantId, ...regulation, createdBy: user.id, createdAt: new Date().toISOString() };
+    (dbStore.regulations ||= []).push(reg);
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'REGULATION_CREATED', entityType: 'REGULATION', entityId: reg.id, details: `Regulation ${reg.name} added.` });
+    return json(res, 201, { regulation: reg });
+  },
+
+  'PUT /api/regulations/:id': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    if (PRESETS.some(r => r.id === params.id)) return json(res, 400, { error: 'A built-in regulation cannot be changed. Copy it and change the copy.' });
+    const reg = (dbStore.regulations || []).find(r => r.id === params.id && (user.role === 'SUPER_ADMIN' || r.tenantId === user.tenantId));
+    if (!reg) return json(res, 404, { error: 'Regulation not found.' });
+    const { regulation, error } = cleanRegulation(await readBody(req));
+    if (error) return json(res, 400, { error });
+    Object.assign(reg, regulation, { updatedBy: user.id, updatedAt: new Date().toISOString() });
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'REGULATION_UPDATED', entityType: 'REGULATION', entityId: reg.id, details: `Regulation ${reg.name} changed.` });
+    return json(res, 200, { regulation: reg });
+  },
+
+  'DELETE /api/regulations/:id': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const reg = (dbStore.regulations || []).find(r => r.id === params.id && (user.role === 'SUPER_ADMIN' || r.tenantId === user.tenantId));
+    if (!reg) return json(res, 404, { error: 'Regulation not found.' });
+    if ((dbStore.labs || []).some(l => labTenant(l) === reg.tenantId && labRegulation(l).id === reg.id)) return json(res, 409, { error: 'A lab still follows this regulation. Move the lab to another one first.' });
+    dbStore.regulations = dbStore.regulations.filter(r => r !== reg);
+    const tenant = (dbStore.tenants || []).find(t => t.id === reg.tenantId);
+    if (tenant?.defaultRegulationId === reg.id) delete tenant.defaultRegulationId;
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'REGULATION_DELETED', entityType: 'REGULATION', entityId: reg.id, details: `Regulation ${reg.name} removed.` });
+    return json(res, 200, { ok: true });
+  },
+
+  // The regulation a university's labs follow unless a lab chooses another.
+  'PUT /api/regulations/:id/default': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const tenantId = regulationTenant(user, (await readBody(req)).tenantId);
+    const tenant = (dbStore.tenants || []).find(t => t.id === tenantId);
+    const reg = tenant && regulationsFor(tenantId).find(r => r.id === params.id);
+    if (!reg) return json(res, 404, { error: 'Regulation not found.' });
+    tenant.defaultRegulationId = reg.id;
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'REGULATION_DEFAULT_SET', entityType: 'REGULATION', entityId: reg.id, details: `${tenant.name} labs follow ${reg.name} by default.` });
+    return json(res, 200, { defaultId: reg.id });
   },
 
   // When the end semester exams start: the external exam must finish before it.
@@ -9594,6 +9707,10 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     if (result.error) return json(res, 400, { error: result.error });
     const orderError = examOrderError(result.exam, { experiments: labExperiments(lab), sessions: dbStore.labSessions || [], exams: (dbStore.labExams || []).filter(x => x.labId === lab.id), endSemesterStartsAt: lab.endSemesterStartsAt || null });
     if (orderError) return json(res, 400, { error: orderError });
+    const reg = labRegulation(lab);
+    if (result.exam.kind === 'INTERNAL' && (dbStore.labExams || []).filter(x => x.labId === lab.id && x.kind === 'INTERNAL').length >= reg.lab.internalExams) {
+      return json(res, 400, { error: `${reg.name} has ${reg.lab.internalExams} internal exam${reg.lab.internalExams === 1 ? '' : 's'} for a lab, and that many are already scheduled.` });
+    }
     (dbStore.labExams ||= []).push(result.exam);
     recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_EXAM_SCHEDULED', entityType: 'LAB', entityId: lab.id, details: `${result.exam.kind} exam for ${lab.code || lab.id} on ${result.exam.startsAt}, ${result.exam.durationMinutes} minutes, ${result.exam.marks} marks.` });
     return json(res, 201, { exam: result.exam });
