@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import {
   navIcon, groupStudentNav, greeting, scorePct, averageScore, submissionSeries,
   resultsByCourseDifficulty, ringMarkup, lineChartMarkup,
-  assessmentStatus, tileColour, abbreviation, topicWeeks, attemptGrowth, heatColour
+  assessmentStatus, tileColour, abbreviation, topicWeeks, attemptGrowth, heatColour,
+  initials, sectionBars, examPhase
 } from '../public/ui-theme.mjs';
 
 const STUDENT_NAV = ['Overview', 'University Lab', 'Practice Topics', 'Practice Path', 'Contests',
@@ -146,4 +147,41 @@ test('attempt growth follows the order of attempts on each question', () => {
 
 test('an empty heat cell is not coloured as a low score', () => {
   assert.notEqual(heatColour(null), heatColour(0));
+});
+
+test('initials take the first and last name and drop a title', () => {
+  assert.equal(initials('Dr. R. Lakshmi'), 'RL');
+  assert.equal(initials('Prof. Anjali Singh'), 'AS');
+  assert.equal(initials('Manoj'), 'M');
+  assert.equal(initials(''), '?');
+  assert.equal(initials(null), '?');
+});
+
+test('section bars leave an ungraded section empty instead of drawing it at zero', () => {
+  const bars = sectionBars([
+    { section: 'CSE A', avgScore: 80, students: 30 },
+    { section: 'CSE B', avgScore: 40.4, students: 28 },
+    { section: 'CSE C', avgScore: null, students: 0 }
+  ]);
+  assert.deepEqual(bars.map(b => b.value), [80, 40, null]);
+  assert.deepEqual(bars.map(b => b.height), [100, 50, 0]);
+  assert.equal(bars[2].students, 0);
+  assert.deepEqual(sectionBars([]), []);
+  assert.deepEqual(sectionBars([{ section: 'X', avgScore: null }]).map(b => b.height), [0]);
+});
+
+test('the dark ring keeps the value and swaps only the colours', () => {
+  const svg = ringMarkup(40, { dark: true });
+  assert.match(svg, /#b79dff/);
+  assert.match(svg, />40%</);
+  assert.doesNotMatch(ringMarkup(40), /#b79dff/);
+});
+
+test('an exam is a draft until published, then scheduled, live or completed by its window', () => {
+  const now = Date.parse('2026-12-03T12:00:00Z');
+  assert.equal(examPhase({ published: false, startsAt: '2026-12-01T00:00:00Z' }, now), 'Draft');
+  assert.equal(examPhase({ published: true, startsAt: '2026-12-04T09:00:00Z' }, now), 'Scheduled');
+  assert.equal(examPhase({ published: true, startsAt: '2026-12-03T09:00:00Z', endsAt: '2026-12-03T15:00:00Z' }, now), 'Live');
+  assert.equal(examPhase({ published: true, endsAt: '2026-12-02T15:00:00Z' }, now), 'Completed');
+  assert.equal(examPhase({ published: true }, now), 'Live');
 });

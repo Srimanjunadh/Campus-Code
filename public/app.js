@@ -19,7 +19,8 @@ import { stagesPanel, wireStages } from './lab-stages.mjs';
 import {
   navIcon, icon as uiIcon, groupStudentNav, greeting, averageScore, scorePct, submissionSeries,
   resultsByCourseDifficulty, DIFFICULTIES, ringMarkup, lineChartMarkup,
-  tileColour, abbreviation, assessmentStatus, topicWeeks, attemptGrowth, heatColour
+  tileColour, abbreviation, assessmentStatus, topicWeeks, attemptGrowth, heatColour,
+  initials, sectionBars, examPhase
 } from './ui-theme.mjs';
 
 // The pure part of the rendering layer, moved out so it can be tested. This file had one
@@ -5886,281 +5887,163 @@ async function renderFacultyDashboard() {
   try {
     const data = await request('/api/faculty/dashboard');
     const s = data.summary || {};
-    const schedule = data.todaysSchedule || [];
     const activities = data.upcomingActivities || [];
     const recent = data.recentStudentActivity || [];
     const perf = data.performanceOverview || {};
+    const sections = perf.sectionComparison || [];
+    const bars = sectionBars(sections);
+    const next = activities[0] || null;
+    const nextPct = next ? ratioPct(next.submissionsCount, next.totalStudents) : null;
+    const attention = recent.filter(r => r.status === 'WARNING');
+    const kindLabel = k => ({ EXAMINATION: 'Examination', ASSIGNMENT: 'Assignment', PRACTICE: 'Practice' }[k] || 'Assessment');
+    const soon = d => Number.isFinite(Date.parse(d)) && Date.parse(d) - Date.now() < 2 * 86400000;
+
+    // Everything below is counted by /api/faculty/dashboard. The design's week-on-week
+    // deltas, minutes left and integrity flags are not recorded anywhere, so they are not shown.
+    const todo = [
+      [s.pendingSubmissions, 'Submissions to review', 'Marked work waiting on you', 'Submissions & Evaluation', '#fff3e6', '#b4532a'],
+      [s.questionsAwaitingApproval, 'Questions to approve', 'Generated questions in review', 'AI Question Bank', 'var(--lv-accent-soft)', 'var(--lv-accent-ink)'],
+      [s.upcomingExaminations, 'Upcoming examinations', 'Scheduled and published', 'Examinations', '#e3f7f4', '#11795f'],
+      [s.upcomingAssignments, 'Open assignments', 'Published with a future deadline', 'Assignments', '#eaf1ff', '#3b5fc4'],
+      [s.activePracticeSessions, 'Practice sets running', 'Published practice', 'Practice Sessions', 'var(--lv-tint)', 'var(--lv-ink-2)']
+    ];
 
     $('#page').innerHTML = `
-      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px;flex-wrap:wrap;gap:14px">
-        <div>
-          <div class="eyebrow" style="color:var(--teal-accent);font-weight:700">ACADEMIC TEACHING SUITE</div>
-          <h1 class="h1" style="margin:2px 0 6px">Faculty Dashboard</h1>
-          <p class="sub" style="margin:0;color:var(--muted)">Welcome back, ${esc(state.user.name)}. Academic Year 2025–2026 • Semester 2</p>
+      <div class="lv-home">
+        <div class="lv-home-head">
+          <div>
+            <h1 class="lv-title">Class overview</h1>
+            <p class="lv-sub">${(s.subjectCodes && s.subjectCodes.length) ? esc(s.subjectCodes.join(' · ')) : 'No subjects assigned'} · ${esc(plural(s.totalAssignedClasses || 0, 'class', 'classes'))}</p>
+          </div>
+          <div class="lv-actions">
+            <button class="btn btn-sm btn-light" id="dash-upload-syl">${uiIcon('file', 13)} Upload syllabus</button>
+            <button class="btn btn-sm btn-light" id="dash-gen-q">${uiIcon('brain', 13)} AI questions</button>
+            <button class="btn btn-sm btn-light" id="dash-create-prac">${uiIcon('code', 13)} Create practice</button>
+            <button class="btn btn-sm" id="dash-create-asm">${uiIcon('clipboard', 13)} Assignment or exam</button>
+          </div>
         </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button class="btn btn-sm btn-light" id="dash-upload-syl">📄 Upload Syllabus</button>
-          <button class="btn btn-sm btn-light" id="dash-gen-q">✨ AI Questions</button>
-          <button class="btn btn-sm" id="dash-create-prac">⚡ Create Practice</button>
-          <button class="btn btn-sm" id="dash-create-asm" style="background:#092c27">＋ Assignment / Exam</button>
-        </div>
-      </div>
 
-      <!-- 8 Summary Metric Cards -->
-      <div class="cards" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;margin-bottom:22px">
-        <article class="stat">
-          <div class="stat-head">Assigned Classes<span class="stat-icon">🏫</span></div>
-          <div class="stat-number">${figure(s.totalAssignedClasses)} <small style="font-size:12px;color:var(--muted)">(${plural(s.totalSections || 0, 'section')})</small></div>
-          <!-- Was the literal "B.Tech CSE & AIML", which is one university's programme
-               names shown to every lecturer on the platform. -->
-          <div class="stat-foot"><span class="positive">${s.totalAssignedClasses ? 'Assigned to you' : 'None assigned yet'}</span></div>
-        </article>
-        <article class="stat">
-          <div class="stat-head">Assigned Subjects<span class="stat-icon">📚</span></div>
-          <div class="stat-number">${figure(s.totalSubjects)}</div>
-          <!-- Was the literal "CS101, CS201" -- two course codes belonging to one
-               university, printed under every lecturer's subject count. The codes now come
-               from the subjects actually assigned, and say so when there are none. -->
-          <div class="stat-foot"><span>${(s.subjectCodes && s.subjectCodes.length)
-            ? esc(s.subjectCodes.join(', '))
-            : 'No subjects assigned'}</span></div>
-        </article>
-        <article class="stat">
-          <div class="stat-head">Total Students<span class="stat-icon">🎓</span></div>
-          <!-- A fallback of 126 here: a department with no student count reported 126. -->
-          <div class="stat-number">${Number.isFinite(s.totalStudents) ? s.totalStudents : '—'}</div>
-          <div class="stat-foot"><span class="positive">${s.totalStudents ? 'In the classes you teach' : 'No students assigned yet'}</span></div>
-        </article>
-        <article class="stat">
-          <div class="stat-head">Active Practice Sets<span class="stat-icon">💻</span></div>
-          <div class="stat-number">${figure(s.activePracticeSessions)}</div>
-          <div class="stat-foot">${s.activePracticeSessions
-            ? '<span class="pill green" style="font-size:10px">AI Mentor ON</span>'
-            : '<span style="color:var(--muted)">None running</span>'}</div>
-        </article>
-        <article class="stat">
-          <div class="stat-head">Upcoming Assignments<span class="stat-icon">📋</span></div>
-          <div class="stat-number">${figure(s.upcomingAssignments)}</div>
-          <div class="stat-foot"><span>${s.upcomingAssignments ? 'Published and open' : 'None scheduled'}</span></div>
-        </article>
-        <article class="stat">
-          <div class="stat-head">Upcoming Examinations<span class="stat-icon">⏱</span></div>
-          <div class="stat-number">${figure(s.upcomingExaminations)}</div>
-          <div class="stat-foot"><span style="color:${s.upcomingExaminations ? '#d97706' : 'var(--muted)'}">${s.upcomingExaminations ? 'Scheduled' : 'None scheduled'}</span></div>
-        </article>
-        <article class="stat">
-          <div class="stat-head">Pending Submissions<span class="stat-icon">📥</span></div>
-          <div class="stat-number" style="color:var(--teal-primary)">${figure(s.pendingSubmissions)}</div>
-          <div class="stat-foot"><span>${s.pendingSubmissions ? 'Awaiting evaluation' : 'Nothing waiting'}</span></div>
-        </article>
-        <article class="stat">
-          <div class="stat-head">Questions in Review<span class="stat-icon">🧩</span></div>
-          <div class="stat-number">${figure(s.questionsAwaitingApproval)}</div>
-          <div class="stat-foot"><span>${s.questionsAwaitingApproval ? 'Awaiting approval' : 'None waiting'}</span></div>
-        </article>
-      </div>
-
-      <!-- Main Dashboard Grid -->
-      <div class="grid-main" style="display:grid;grid-template-columns:1.8fr 1.2fr;gap:18px">
-        <div style="display:flex;flex-direction:column;gap:18px">
-          <!-- A. Today's Schedule -->
-          <article class="panel">
-            <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
-              <div class="panel-title" style="display:flex;align-items:center;gap:8px">
-                <span>📅</span> Today's Teaching Schedule
-              </div>
-              <span class="pill green">Semester 2 Active</span>
+        <section class="lv-fkpis">
+          ${[
+            ['ACTIVE STUDENTS', Number.isFinite(s.totalStudents) ? String(s.totalStudents) : '—', s.totalStudents ? `In ${plural(s.totalAssignedClasses || 0, 'class', 'classes')} you teach` : 'No students assigned yet'],
+            ['AVERAGE SCORE', Number.isFinite(perf.averageScore) ? perf.averageScore + '%' : '—', perf.gradedSubmissions ? `Across ${plural(perf.gradedSubmissions, 'graded submission')}` : 'Nothing graded yet'],
+            ['PASS RATE', Number.isFinite(perf.passRate) ? perf.passRate + '%' : '—', `At or above the ${PASS_MARK}% pass mark`],
+            ['TO REVIEW', Number.isFinite(s.pendingSubmissions) ? String(s.pendingSubmissions) : '—', s.pendingSubmissions ? 'Submissions awaiting you' : 'Nothing waiting'],
+            ['SUBJECTS', Number.isFinite(s.totalSubjects) ? String(s.totalSubjects) : '—', s.totalSubjects ? 'Assigned to you' : 'None assigned']
+          ].map(([label, value, note]) => `
+            <div class="lv-card lv-fkpi">
+              <p class="lv-flabel">${esc(label)}</p>
+              <p class="lv-fvalue">${esc(value)}</p>
+              <p class="lv-fnote">${esc(note)}</p>
             </div>
-            <div style="display:flex;flex-direction:column;gap:10px">
-              ${schedule.length ? '' : `
-                <div class="empty" style="margin:0">
-                  ${esc(data.todaysScheduleNote || 'Nothing is scheduled for today.')}
-                </div>
-              `}
-              ${schedule.map(sc => `
-                <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 14px;background:var(--paper-soft);border:1px solid var(--line);border-radius:10px">
-                  <div style="display:flex;gap:14px;align-items:center">
-                    <div style="background:${sc.status === 'LIVE' ? '#e6f7f4' : '#f0f4f8'};border:1px solid ${sc.status === 'LIVE' ? '#73d2c3' : '#cbd5e1'};padding:8px 12px;border-radius:8px;text-align:center;min-width:100px">
-                      <strong style="display:block;font-size:12px;color:var(--ink)">${esc(sc.time.split('-')[0])}</strong>
-                      <small style="font-size:10px;color:var(--muted)">${esc(sc.room)}</small>
-                    </div>
-                    <div>
-                      <strong style="font-size:14px;display:block;color:var(--ink)">${esc(sc.subject)} (${esc(sc.code)})</strong>
-                      <small style="color:var(--muted)">${nameText(sc.className, "No class")} · <strong>${esc(sc.section)}</strong> · ${sc.studentsCount} Students</small>
-                      <div style="font-size:11px;margin-top:2px;color:var(--teal-accent)">${esc(sc.sessionType)}</div>
-                    </div>
-                  </div>
-                  <div>
-                    <span class="pill ${sc.status === 'LIVE' ? 'green' : 'blue'}" style="font-weight:700">${esc(sc.status)}</span>
-                  </div>
-                </div>
-              `).join('')}
+          `).join('')}
+        </section>
+
+        <div class="lv-row">
+          <article class="lv-deep">
+            ${ringMarkup(nextPct, { size: 80, dark: true, label: nextPct === null ? 'No cohort to measure submissions against' : nextPct + '% submitted' })}
+            <div class="lv-deep-body">
+              <p class="lv-deep-tag">${next ? 'NEXT TO CLOSE' : 'NOTHING OPEN'}</p>
+              <p class="lv-deep-title">${next ? esc(next.title) : 'No assessment of yours is open right now'}</p>
+              <p class="lv-deep-meta">${next
+                ? esc([kindLabel(next.type), Number.isFinite(next.totalStudents) ? `${next.submissionsCount} of ${plural(next.totalStudents, 'student')} submitted` : plural(next.submissionsCount, 'submission'), 'closes ' + dateText(next.deadline, { withTime: true })].join(' · '))
+                : 'Publish an assignment, practice set or examination and it will show here.'}</p>
+              <div class="lv-deep-actions">
+                <button class="btn btn-sm" id="dash-open-live">${uiIcon('radio', 13)} Open live monitor</button>
+                <button class="btn btn-sm lv-ghost" id="goto-all-asms">All activities</button>
+              </div>
             </div>
           </article>
 
-          <!-- B. Upcoming Activities -->
-          <article class="panel">
-            <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
-              <div class="panel-title">⏳ Upcoming Academic Activities</div>
-              <button class="text-link" id="goto-all-asms">View All Activities →</button>
-            </div>
-            <div style="display:flex;flex-direction:column;gap:10px">
-              ${activities.length ? '' : `
-                <div class="empty" style="margin:0">
-                  No assignment, practice set or examination of yours is open with a closing
-                  date in the future.
-                </div>
-              `}
-              ${activities.map(act => `
-                <div style="padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--white)">
-                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-                    <div style="display:flex;gap:8px;align-items:center">
-                      <span class="pill ${act.type === 'EXAMINATION' ? 'orange' : (act.type === 'ASSIGNMENT' ? 'blue' : 'green')}">${esc(act.type)}</span>
-                      <strong style="color:var(--ink);font-size:13.5px">${esc(act.title)}</strong>
-                    </div>
-                    <small style="font-weight:600;color:${act.status === 'Due Soon' ? '#b91c1c' : 'var(--muted)'}">${esc(dateText(act.deadline, { withTime: true }))}</small>
-                  </div>
-                  <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--muted)">
-                    <span>${Number.isFinite(act.totalStudents)
-                      ? `Submissions: <strong>${act.submissionsCount}</strong> of ${plural(act.totalStudents, 'student')}${act.className ? ` in ${esc(act.className)}` : ''}`
-                      : `<strong>${plural(act.submissionsCount, 'submission')}</strong> \u00b7 no class is set on this assessment, so there is no cohort to measure against`}</span>
-                    ${(() => {
-                      const pct = ratioPct(act.submissionsCount, act.totalStudents);
-                      // No bar at all where there is no denominator. A bar needs a whole to be
-                      // a part of, and dividing by null gave Infinity% -- a full bar on an
-                      // assessment nobody had been set.
-                      return pct === null ? '' : `<div class="progress" style="width:140px;height:6px"><i style="width:${pct}%"></i></div>`;
-                    })()}
-                  </div>
-                </div>
+          <article class="lv-card lv-grow">
+            <h2 class="lv-h2">Pending on you</h2>
+            <ul class="lv-todo">
+              ${todo.map(([n, label, note, view, tint, ink]) => `
+                <li>
+                  <span class="lv-todo-n" style="background:${tint};color:${ink}">${Number.isFinite(n) ? n : '—'}</span>
+                  <span class="lv-todo-text"><strong>${esc(label)}</strong><small>${esc(note)}</small></span>
+                  <button class="text-link lv-goto" data-goto="${esc(view)}">Open</button>
+                </li>
               `).join('')}
-            </div>
+            </ul>
           </article>
+        </div>
 
-          <!-- D. Performance Overview -->
-          <article class="panel">
-            <div class="panel-head">
-              <div class="panel-title">📊 Cohort Performance Overview</div>
-              <button class="text-link" id="goto-analytics">Full Analytics Report →</button>
+        <div class="lv-row">
+          <article class="lv-card lv-grow" style="flex-basis:420px">
+            <div class="lv-card-head">
+              <h2 class="lv-h2">Average score by section</h2>
+              <button class="btn btn-sm btn-light" id="goto-analytics">${uiIcon('chart', 13)} Full analytics</button>
             </div>
-            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin-bottom:16px">
-              <div style="background:var(--paper-soft);padding:12px;border-radius:10px;text-align:center;border:1px solid var(--line)">
-                <small style="color:var(--muted);display:block">Average Score</small>
-                <!-- These four fell back to 78.4, 84.6, 91.2 and 93.8, so a cohort with
-                     no graded work showed a 78.4% average and a 91.2% pass rate. Nothing
-                     counts a completion rate, a submission rate against an expected total,
-                     or practice participation, so the server returns null for those three
-                     and they show as absent rather than as a figure.
-                     NB: no backticks in a comment inside a template literal -- they close
-                     the literal, and the rest of the page silently stops rendering. -->
-                <strong style="font-size:22px;color:var(--teal-primary)">${figure(perf.averageScore, { suffix: '%' })}</strong>
-              </div>
-              <div style="background:var(--paper-soft);padding:12px;border-radius:10px;text-align:center;border:1px solid var(--line)">
-                <small style="color:var(--muted);display:block">Completion Rate</small>
-                <strong style="font-size:22px;color:var(--ink)">${figure(perf.completionPct, { suffix: '%' })}</strong>
-              </div>
-              <div style="background:var(--paper-soft);padding:12px;border-radius:10px;text-align:center;border:1px solid var(--line)">
-                <small style="color:var(--muted);display:block">Pass Rate</small>
-                <strong style="font-size:22px;color:#10b981">${figure(perf.passRate, { suffix: '%' })}</strong>
-              </div>
-              <div style="background:var(--paper-soft);padding:12px;border-radius:10px;text-align:center;border:1px solid var(--line)">
-                <small style="color:var(--muted);display:block">Submission Rate</small>
-                <strong style="font-size:22px;color:var(--ink)">${figure(perf.submissionRate, { suffix: '%' })}</strong>
-              </div>
-            </div>
-            <table class="table">
-              <thead>
-                <tr>
-                  <th>Section</th>
-                  <th>Students</th>
-                  <th>Average Score</th>
-                  <!-- Was "Submission Rate". Nothing counts an expected total to divide
-                       by, so the column shows how many submissions were graded instead. -->
-                  <th>Graded</th>
-                  <th>Pass Rate</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${(perf.sectionComparison || []).length ? '' : `
-                  <tr><td colspan="6" style="color:var(--muted);padding:14px">
-                    No class sections are assigned to you, so there is nothing to compare.
-                  </td></tr>
-                `}
-                ${(perf.sectionComparison || []).map(sec => `
-                  <tr>
-                    <td><strong>${esc(sec.section)}</strong></td>
-                    <td>${sec.students}</td>
-                    <!-- These three printed the value straight into the cell, so a
-                         section with nothing graded read "null%", "undefined%", "null%". -->
-                    <td><strong>${figure(sec.avgScore, { suffix: '%' })}</strong></td>
-                    <td>${figure(sec.gradedSubmissions)}</td>
-                    <td>${Number.isFinite(sec.passRate)
-                      ? `<span class="pill ${sec.passRate >= PASS_MARK ? 'green' : 'orange'}">${sec.passRate}%</span>`
-                      : figure(null)}</td>
-                  </tr>
+            ${bars.length ? `
+              <div class="lv-bars">
+                ${bars.map(b => `
+                  <div class="lv-bar"><span class="lv-bar-v">${b.value === null ? '—' : b.value + '%'}</span><span class="lv-bar-c" style="height:${b.height}%;background:${b.value !== null && b.value < PASS_MARK ? '#c9bcf5' : 'var(--lv-accent)'}"></span></div>
                 `).join('')}
-              </tbody>
-            </table>
+              </div>
+              <div class="lv-bar-labels">
+                ${bars.map((b, i) => {
+                  const sec = sections[i];
+                  return `<span><strong>${esc(b.label)}</strong>${esc([b.students === null ? null : plural(b.students, 'student'), Number.isFinite(sec.passRate) ? `pass ${sec.passRate}%` : 'nothing graded'].filter(Boolean).join(' · '))}</span>`;
+                }).join('')}
+              </div>
+            ` : `<div class="empty" style="margin-top:12px">No class sections are assigned to you, so there is nothing to compare.</div>`}
+          </article>
+
+          <article class="lv-card lv-grow" style="flex-basis:300px">
+            <h2 class="lv-h2">Needs attention</h2>
+            <p class="lv-sub">Recent submissions below the ${PASS_MARK}% pass mark</p>
+            ${attention.length ? `
+              <ul class="lv-people">
+                ${attention.map(r => `
+                  <li>
+                    <span class="lv-initials">${esc(initials(r.studentName))}</span>
+                    <span class="lv-todo-text"><strong>${nameText(r.studentName, 'Unnamed student')}</strong><small>${esc([r.rollNumber, r.action].filter(Boolean).join(' · '))}</small></span>
+                    <span class="lv-risk">${Number.isFinite(r.scorePct) ? r.scorePct + '%' : '—'}</span>
+                  </li>
+                `).join('')}
+              </ul>
+            ` : `<div class="empty" style="margin-top:10px">${recent.length ? 'None of the recent submissions is below the pass mark.' : 'No work has been submitted to your assessments yet.'}</div>`}
+            <button class="text-link" id="goto-all-subs" style="margin-top:10px">Review all submissions</button>
           </article>
         </div>
 
-        <!-- Right Column: Recent Activity & Quick Actions -->
-        <div style="display:flex;flex-direction:column;gap:18px">
-          <!-- E. Quick Actions -->
-          <article class="panel">
-            <div class="panel-head"><div class="panel-title">⚡ Faculty Quick Actions</div></div>
-            <div style="display:flex;flex-direction:column;gap:8px">
-              <button class="btn btn-light" id="qa-upload-syl" style="justify-content:flex-start;padding:10px 14px">
-                <span style="font-size:16px;margin-right:8px">📄</span> Upload Official Syllabus / Lab Manual
-              </button>
-              <button class="btn btn-light" id="qa-gen-q" style="justify-content:flex-start;padding:10px 14px">
-                <span style="font-size:16px;margin-right:8px">✨</span> Generate AI Questions from Syllabus
-              </button>
-              <button class="btn btn-light" id="qa-create-practice" style="justify-content:flex-start;padding:10px 14px">
-                <span style="font-size:16px;margin-right:8px">💻</span> Create Guided Practice Session
-              </button>
-              <button class="btn btn-light" id="qa-create-assignment" style="justify-content:flex-start;padding:10px 14px">
-                <span style="font-size:16px;margin-right:8px">📋</span> Create Graded Assignment
-              </button>
-              <button class="btn btn-light" id="qa-schedule-exam" style="justify-content:flex-start;padding:10px 14px">
-                <span style="font-size:16px;margin-right:8px">⏱</span> Schedule Proctored Examination
-              </button>
-              <button class="btn btn-light" id="qa-view-reports" style="justify-content:flex-start;padding:10px 14px">
-                <span style="font-size:16px;margin-right:8px">📊</span> Generate Comprehensive Reports
-              </button>
+        <article class="lv-card lv-flush">
+          <div class="lv-card-head lv-flush-head">
+            <h2 class="lv-h2">Open and coming up</h2>
+            <span class="lv-muted">${esc(data.todaysScheduleNote || '')}</span>
+          </div>
+          ${activities.length ? `
+            <div class="table-wrap lv-table-wrap" style="margin:0">
+              <table class="table">
+                <thead><tr><th>Activity</th><th>Closes</th><th>Class</th><th>Submissions</th><th>Status</th></tr></thead>
+                <tbody>
+                  ${activities.map(act => `
+                    <tr>
+                      <td><strong>${esc(act.title)}</strong><br><small class="lv-muted">${esc(kindLabel(act.type))}${act.subject ? ' · ' + esc(act.subject) : ''}</small></td>
+                      <td>${esc(dateText(act.deadline, { withTime: true }))}</td>
+                      <td>${act.className ? esc(act.className) : '<span class="lv-muted">No class set</span>'}</td>
+                      <td>${Number.isFinite(act.totalStudents) ? `${act.submissionsCount} of ${act.totalStudents}` : esc(String(act.submissionsCount))}</td>
+                      <td><span class="pill ${soon(act.deadline) ? 'orange' : 'green'}">${soon(act.deadline) ? 'Closes soon' : 'Open'}</span></td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
             </div>
-          </article>
+          ` : `<div class="empty" style="margin:12px 14px 14px">No assignment, practice set or examination of yours is open with a closing date in the future.</div>`}
+        </article>
 
-          <!-- C. Recent Student Activity -->
-          <article class="panel">
-            <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
-              <div class="panel-title">🔔 Recent Student Activity</div>
-              <button class="text-link" id="goto-all-subs">Review All →</button>
-            </div>
-            <div style="display:flex;flex-direction:column;gap:10px">
-              ${recent.length ? '' : `
-                <div class="empty" style="margin:0">
-                  No work has been submitted to your assessments yet.
-                </div>
-              `}
-              ${recent.map(r => `
-                <div style="display:flex;gap:10px;padding:10px;background:var(--paper-soft);border-radius:8px;border:1px solid var(--line);align-items:center">
-                  <div style="width:34px;height:34px;border-radius:50%;background:${r.status === 'WARNING' ? '#fef3c7' : '#e4f3f0'};color:${r.status === 'WARNING' ? '#b45309' : 'var(--teal-primary)'};display:grid;place-items:center;font-weight:700">
-                    ${r.status === 'WARNING' ? '⚠️' : '✓'}
-                  </div>
-                  <div style="flex:1;min-width:0">
-                    <div style="display:flex;justify-content:space-between">
-                      <strong style="font-size:12.5px;color:var(--ink)">${esc(r.studentName)}</strong>
-                      <small style="color:var(--muted);font-size:10px">${esc(r.timestamp)}</small>
-                    </div>
-                    <div style="font-size:11.5px;color:var(--ink-secondary)">${esc(r.action)}</div>
-                    <small style="color:var(--muted)">${esc(r.section)} · Roll: ${esc(r.rollNumber)}</small>
-                  </div>
-                </div>
-              `).join('')}
-            </div>
-          </article>
-        </div>
+        <article class="lv-card">
+          <h2 class="lv-h2">Quick actions</h2>
+          <div class="lv-quick">
+            <button class="btn btn-sm btn-light" id="qa-upload-syl">${uiIcon('file', 13)} Upload syllabus or lab manual</button>
+            <button class="btn btn-sm btn-light" id="qa-gen-q">${uiIcon('brain', 13)} Generate questions from the syllabus</button>
+            <button class="btn btn-sm btn-light" id="qa-create-practice">${uiIcon('code', 13)} Create a practice session</button>
+            <button class="btn btn-sm btn-light" id="qa-create-assignment">${uiIcon('clipboard', 13)} Create a graded assignment</button>
+            <button class="btn btn-sm btn-light" id="qa-schedule-exam">${uiIcon('timer', 13)} Schedule an examination</button>
+            <button class="btn btn-sm btn-light" id="qa-view-reports">${uiIcon('chart', 13)} Reports</button>
+          </div>
+        </article>
       </div>
     `;
 
@@ -6169,6 +6052,8 @@ async function renderFacultyDashboard() {
     $('#dash-gen-q').onclick = () => { state.view = 'AI Question Bank'; shell(); };
     $('#dash-create-prac').onclick = () => { state.view = 'Practice Sessions'; shell(); };
     $('#dash-create-asm').onclick = () => { state.view = 'Assignments'; shell(); };
+    $('#dash-open-live').onclick = () => { state.view = 'Live Lab'; shell(); };
+    $$('.lv-goto').forEach(b => { b.onclick = () => { state.view = b.dataset.goto; shell(); }; });
     $('#qa-upload-syl').onclick = () => { state.view = 'Academic Resources'; shell(); };
     $('#qa-gen-q').onclick = () => { state.view = 'AI Question Bank'; shell(); };
     $('#qa-create-practice').onclick = () => { state.view = 'Practice Sessions'; shell(); };
@@ -8943,209 +8828,120 @@ function openPrintStudentCardsModal(students) {
 // PAGE 9: Examinations & Proctoring Monitoring
 async function renderFacultyExaminations() {
   try {
-    const { assessments } = await request('/api/faculty/assessments');
-    const exams = (assessments || []).filter(a => a.kind === 'EXAMINATION').map(e => ({
-      ...e,
-      targetCohortStr: (e.targetSections || ['Section A & B']).join(', '),
-      durationMinutes: Number.isFinite(e.durationMinutes) ? Number(e.durationMinutes) : null,   // was 120
-      windowStr: e.window || 'March 25, 2026 (10:00 AM - 12:00 PM)',
-      status: e.status || 'Scheduled',
-      negativeMarking: e.negativeMarking || 'None'
-    }));
-
-    // Derive cohorts for filter
-    const cohorts = Array.from(new Set(exams.map(e => e.targetCohortStr))).filter(Boolean);
+    const [{ assessments }, subRes, subjects, classes] = await Promise.all([
+      request('/api/faculty/assessments'),
+      request('/api/faculty/submissions').catch(() => ({ submissions: [] })),
+      mySubjects(),
+      myClasses()
+    ]);
+    const submissions = subRes.submissions || [];
+    const now = Date.now();
+    // The fallbacks that were here -- a window of "March 25, 2026 (10:00 AM - 12:00 PM)",
+    // a cohort of "Section A & B" and a status of "Scheduled" -- printed the same invented
+    // details on every examination that lacked them. Each is now read from the record or
+    // shown as not set, and the status is worked out from the window the server enforces.
+    const exams = (assessments || []).filter(a => a.kind === 'EXAMINATION').map(e => {
+      const cls = classes.find(c => c.id === e.classId);
+      const subject = subjects.find(c => c.id === e.courseId);
+      const takers = new Set(submissions.filter(s => s.assessmentId === e.id).map(s => s.userId));
+      const windowStr = e.startsAt || e.endsAt
+        ? [e.startsAt ? dateText(e.startsAt, { withTime: true }) : 'Open now', e.endsAt ? dateText(e.endsAt, { withTime: true }) : 'no closing time'].join(' to ')
+        : 'No window set';
+      return {
+        ...e,
+        phase: examPhase(e, now),
+        targetCohortStr: cls ? cls.name : ((e.targetSections || []).join(', ') || 'All of your classes'),
+        assigned: cls && Number.isFinite(cls.studentCount) ? cls.studentCount : null,
+        submitted: takers.size,
+        subjectCode: subject ? subject.code : null,
+        questionCount: Array.isArray(e.questionIds) ? e.questionIds.length : null,
+        durationMinutes: Number.isFinite(e.durationMinutes) ? Number(e.durationMinutes) : null,   // was 120
+        windowStr
+      };
+    });
+    const PHASES = ['All', 'Draft', 'Scheduled', 'Live', 'Completed'];
+    const phaseStyle = { Draft: 'grey', Scheduled: 'blue', Live: 'purple', Completed: 'green' };
+    let tab = 'All';
+    let selectedId = (exams.find(e => e.phase === 'Live') || exams[0] || {}).id || null;
 
     $('#page').innerHTML = `
-      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
-        <div>
-          <div class="eyebrow">HIGH-STAKES PROCTORING</div>
-          <h1 class="h1">Examinations & Telemetry</h1>
-          <p class="sub">Manage proctored midterm and final coding examinations with browser integrity monitoring.</p>
+      <div class="lv-home">
+        <div class="lv-home-head">
+          <div>
+            <h1 class="lv-title">Examinations</h1>
+            <p class="lv-sub">Proctored coding examinations for your subjects. The browser records tab switches, full-screen exits and pastes during an attempt.</p>
+          </div>
+          <button class="btn btn-sm" id="schedule-exam-btn">${uiIcon('timer', 13)} Schedule examination</button>
         </div>
-        <button class="btn" id="schedule-exam-btn" style="background:#b91c1c">⏱ &nbsp;Schedule Examination</button>
+
+        <div class="lv-tabs" role="tablist">
+          ${PHASES.map(p => `<button role="tab" class="lv-tab${p === tab ? ' on' : ''}" data-phase="${p}" aria-selected="${p === tab}">${p} <span>${p === 'All' ? exams.length : exams.filter(e => e.phase === p).length}</span></button>`).join('')}
+        </div>
+
+        <div class="lv-toolbar">
+          <label class="lv-search"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg><input type="search" id="exam-search" aria-label="Search examinations" placeholder="Search by title, class or window..."></label>
+          <div class="lv-chips">
+            <span class="pill purple" id="exam-counter"></span>
+            <select id="exam-sort" aria-label="Sort examinations" class="lv-select">
+              <option value="WINDOW">Sort by window</option>
+              <option value="TITLE_ASC">Title (A to Z)</option>
+              <option value="DURATION_DESC">Longest first</option>
+              <option value="DURATION_ASC">Shortest first</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="lv-row" style="align-items:flex-start">
+          <article class="lv-card lv-flush" style="flex:3 1 560px">
+            <div class="table-wrap lv-table-wrap" style="margin:0">
+              <table class="table lv-select-table">
+                <thead><tr><th>Examination</th><th>Window</th><th style="text-align:right">Assigned</th><th style="text-align:right">Submitted</th><th>Status</th><th></th></tr></thead>
+                <tbody id="exam-table-body"></tbody>
+              </table>
+            </div>
+          </article>
+          <aside class="lv-card" id="exam-side" style="flex:1 1 260px"></aside>
+        </div>
       </div>
-
-      <!-- Live Monitoring Telemetry Card -->
-      <article class="panel" style="margin-bottom:20px;border-left:4px solid #b91c1c">
-        <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
-          <div style="display:flex;align-items:center;gap:8px">
-            <span class="pill red">LIVE PROCTORING CONSOLE</span>
-            <strong>Active Examination Window Monitoring</strong>
-          </div>
-          <span style="font-size:12px;color:var(--muted)">Telemetric integrity logging enabled</span>
-        </div>
-        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin-bottom:14px">
-          <div style="background:var(--paper-soft);padding:12px;border-radius:8px">
-            <small style="color:var(--muted)">Proctored Candidates</small>
-            <strong style="display:block;font-size:18px">126 Students</strong>
-          </div>
-          <div style="background:var(--paper-soft);padding:12px;border-radius:8px">
-            <small style="color:var(--muted)">Integrity Flags</small>
-            <strong style="display:block;font-size:18px;color:#b91c1c">3 Tab Switches Logged</strong>
-          </div>
-          <div style="background:var(--paper-soft);padding:12px;border-radius:8px">
-            <small style="color:var(--muted)">Full-Screen Exits</small>
-            <strong style="display:block;font-size:18px;color:#d97706">1 Instance (Recorded)</strong>
-          </div>
-        </div>
-        <div style="font-size:11.5px;color:var(--muted)">
-          Note: Browser monitoring records visibility changes, blur events, and paste instances as integrity indicators for faculty review.
-        </div>
-      </article>
-
-      <!-- INTERACTIVE MULTI-CRITERIA FILTER TOOLBAR -->
-      <article class="panel" style="margin-bottom:16px;padding:16px 20px;background:#ffffff">
-        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px">
-          <div style="flex:1;min-width:260px;position:relative">
-            <span style="position:absolute;left:11px;top:50%;transform:translateY(-50%);font-size:14px;color:var(--muted)">🔍</span>
-            <input id="exam-search" placeholder="Search by exam title, cohort, or window…" style="width:100%;padding:9px 12px 9px 34px;border:1px solid var(--line);border-radius:8px;font-size:12.5px;background:#fbfdfc;outline:none">
-          </div>
-          <div style="display:flex;align-items:center;gap:10px">
-            <span class="pill green" id="exam-counter" style="font-weight:700">Showing ${exams.length} of ${exams.length} Examinations</span>
-            <button class="btn btn-sm btn-light" id="exam-reset-btn" style="padding:7px 12px;font-size:12px;font-weight:600">↺ Reset Filters</button>
-          </div>
-        </div>
-
-        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-          <!-- COHORT FILTER -->
-          <div style="display:flex;align-items:center;gap:6px">
-            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Cohort:</label>
-            <select id="exam-cohort-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
-              <option value="ALL">All Target Cohorts</option>
-              ${cohorts.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('')}
-            </select>
-          </div>
-
-          <!-- STATUS FILTER -->
-          <div style="display:flex;align-items:center;gap:6px">
-            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Status:</label>
-            <select id="exam-status-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
-              <option value="ALL">All Statuses</option>
-              <option value="Scheduled">Scheduled</option>
-              <option value="Live">Live / Active</option>
-              <option value="Completed">Completed</option>
-            </select>
-          </div>
-
-          <!-- DURATION FILTER -->
-          <div style="display:flex;align-items:center;gap:6px">
-            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Duration:</label>
-            <select id="exam-duration-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
-              <option value="ALL">All Durations</option>
-              <option value="<=60">Short (≤ 60 mins)</option>
-              <option value="90-120">Standard (90 – 120 mins)</option>
-              <option value=">120">Extended (&gt; 120 mins)</option>
-            </select>
-          </div>
-
-          <!-- SORT -->
-          <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
-            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Sort By:</label>
-            <select id="exam-sort" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
-              <option value="TITLE_ASC">Title (A → Z)</option>
-              <option value="DURATION_DESC">Duration (High → Low)</option>
-              <option value="DURATION_ASC">Duration (Low → High)</option>
-            </select>
-          </div>
-        </div>
-      </article>
-
-      <article class="panel">
-        <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
-          <div class="panel-title">Scheduled Examinations</div>
-          <span style="font-size:12px;color:var(--muted)">Proctored Environment Active</span>
-        </div>
-        <table class="table">
-          <thead>
-            <tr>
-              <th>Exam Title</th>
-              <th>Window</th>
-              <th>Duration</th>
-              <th>Target Cohort</th>
-              <th>Negative Marking</th>
-              <th>Status</th>
-              <th>Action</th>
-            </tr>
-          </thead>
-          <tbody id="exam-table-body">
-            <!-- Dynamically populated -->
-          </tbody>
-        </table>
-      </article>
     `;
 
-    function updateExamsTable() {
-      const q = ($('#exam-search')?.value || '').trim().toLowerCase();
-      const cohort = $('#exam-cohort-filter')?.value || 'ALL';
-      const status = $('#exam-status-filter')?.value || 'ALL';
-      const dur = $('#exam-duration-filter')?.value || 'ALL';
-      const sort = $('#exam-sort')?.value || 'TITLE_ASC';
+    function sideMarkup(e) {
+      if (!e) return `<p class="lv-flabel">SELECTED</p><div class="empty" style="margin-top:10px">Pick an examination to see its details.</div>`;
+      const pct = ratioPct(e.submitted, e.assigned);
+      return `
+        <p class="lv-flabel">SELECTED</p>
+        <h2 class="lv-h3">${esc(e.title)}</h2>
+        <p class="lv-sub">${esc([e.subjectCode, e.targetCohortStr].filter(Boolean).join(' · '))}</p>
+        <div class="lv-mini">
+          <div><span>Submitted</span><strong>${e.assigned === null ? esc(String(e.submitted)) : `${e.submitted}/${e.assigned}`}</strong></div>
+          <div><span>Duration</span><strong>${e.durationMinutes === null ? '—' : esc(plural(e.durationMinutes, 'min'))}</strong></div>
+          <div><span>Questions</span><strong>${e.questionCount === null ? '—' : e.questionCount}</strong></div>
+          <div><span>Marks</span><strong>${Number.isFinite(e.totalMarks) ? e.totalMarks : '—'}</strong></div>
+        </div>
+        ${pct === null ? '' : `<div class="lv-tile-progress" style="padding:0;margin-top:12px"><div><span style="width:${pct}%;background:var(--lv-accent)"></span></div><p>${pct}% of the class has submitted</p></div>`}
+        <p class="lv-note"><strong>Window:</strong> ${esc(e.windowStr)}</p>
+        <div class="lv-quick" style="flex-direction:column">
+          <button class="btn btn-sm preview-exam-btn" data-id="${esc(e.id)}">Preview environment</button>
+          <button class="btn btn-sm btn-light" id="exam-open-subs">${uiIcon('inbox', 13)} Open submissions</button>
+        </div>
+      `;
+    }
 
-      let filtered = exams.filter(e => {
-        if (q) {
-          const matchTitle = (e.title || '').toLowerCase().includes(q);
-          const matchCohort = (e.targetCohortStr || '').toLowerCase().includes(q);
-          const matchWindow = (e.windowStr || '').toLowerCase().includes(q);
-          if (!matchTitle && !matchCohort && !matchWindow) return false;
-        }
-
-        if (cohort !== 'ALL' && e.targetCohortStr !== cohort) return false;
-        if (status !== 'ALL' && e.status.toLowerCase() !== status.toLowerCase()) return false;
-
-        if (dur === '<=60' && e.durationMinutes > 60) return false;
-        if (dur === '90-120' && (e.durationMinutes < 90 || e.durationMinutes > 120)) return false;
-        if (dur === '>120' && e.durationMinutes <= 120) return false;
-
-        return true;
-      });
-
-      if (sort === 'TITLE_ASC') {
-        filtered.sort((a, b) => (a.title || '').localeCompare(b.title || ''));
-      } else if (sort === 'DURATION_DESC') {
-        filtered.sort((a, b) => b.durationMinutes - a.durationMinutes);
-      } else if (sort === 'DURATION_ASC') {
-        filtered.sort((a, b) => a.durationMinutes - b.durationMinutes);
-      }
-
-      const counter = $('#exam-counter');
-      if (counter) counter.textContent = `Showing ${filtered.length} of ${exams.length} Examinations`;
-
-      const tbody = $('#exam-table-body');
-      if (!tbody) return;
-
-      if (filtered.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;padding:24px;color:var(--muted)">No examinations match the applied filter criteria.</td></tr>`;
-        return;
-      }
-
-      tbody.innerHTML = filtered.map(e => `
-        <tr>
-          <td><strong>${esc(e.title)}</strong></td>
-          <td>${esc(e.windowStr)}</td>
-          <td><strong>${e.durationMinutes} mins</strong></td>
-          <td><span class="pill blue">${esc(e.targetCohortStr)}</span></td>
-          <td><span class="pill ${e.negativeMarking === 'None' ? 'gray' : 'orange'}">${esc(e.negativeMarking)}</span></td>
-          <td><span class="pill ${e.status === 'Live' ? 'green' : 'orange'}">${esc(e.status)}</span></td>
-          <td>
-            <button class="btn btn-sm btn-light preview-exam-btn" data-id="${esc(e.id)}">Preview Environment</button>
-          </td>
-        </tr>
-      `).join('');
-
+    function wirePreview() {
       $$('.preview-exam-btn').forEach(b => {
-        b.onclick = () => {
+        b.onclick = ev => {
+          ev.stopPropagation();
           const ex = exams.find(x => x.id === b.dataset.id);
           if (ex) {
             showModal(
               `Examination Environment: ${ex.title}`,
               `<div style="line-height:1.6">
                 <p><strong>Window:</strong> ${esc(ex.windowStr)}</p>
-                <p><strong>Duration:</strong> ${ex.durationMinutes} minutes</p>
+                <p><strong>Duration:</strong> ${ex.durationMinutes === null ? 'Not set' : esc(plural(ex.durationMinutes, 'minute'))}</p>
                 <p><strong>Target Cohort:</strong> ${esc(ex.targetCohortStr)}</p>
                 <p><strong>Browser Lockdown:</strong> Full-screen enforcement, clipboard paste disablement, and tab blur monitoring active.</p>
                 <div style="background:#fef2f2;border:1px solid #fecaca;padding:12px;border-radius:8px;margin-top:14px;color:#991b1b">
-                  ⚠️ <em>Notice: Once the candidate enters the exam environment, web developer tools and split screens are strictly quarantined.</em>
+                  <em>Notice: Once the candidate enters the exam environment, web developer tools and split screens are strictly quarantined.</em>
                 </div>
               </div>`,
               `<button class="btn" onclick="closeModal()">Close Preview</button>`
@@ -9153,28 +8949,55 @@ async function renderFacultyExaminations() {
           }
         };
       });
+      const subsBtn = $('#exam-open-subs');
+      if (subsBtn) subsBtn.onclick = () => { state.view = 'Submissions & Evaluation'; shell(); };
     }
 
-    // Attach listeners
-    ['#exam-search', '#exam-cohort-filter', '#exam-status-filter', '#exam-duration-filter', '#exam-sort'].forEach(sel => {
-      const el = $(sel);
-      if (el) {
-        el.oninput = updateExamsTable;
-        el.onchange = updateExamsTable;
-      }
-    });
+    function updateExamsTable() {
+      const q = ($('#exam-search')?.value || '').trim().toLowerCase();
+      const sort = $('#exam-sort')?.value || 'WINDOW';
+      const filtered = exams.filter(e => {
+        if (tab !== 'All' && e.phase !== tab) return false;
+        if (q && ![e.title, e.targetCohortStr, e.windowStr, e.subjectCode].some(v => String(v || '').toLowerCase().includes(q))) return false;
+        return true;
+      });
+      const dur = e => (e.durationMinutes === null ? -1 : e.durationMinutes);
+      if (sort === 'TITLE_ASC') filtered.sort((a, b) => (a.title || '').localeCompare(b.title || ''));
+      else if (sort === 'DURATION_DESC') filtered.sort((a, b) => dur(b) - dur(a));
+      else if (sort === 'DURATION_ASC') filtered.sort((a, b) => dur(a) - dur(b));
+      else filtered.sort((a, b) => String(b.startsAt || b.endsAt || '').localeCompare(String(a.startsAt || a.endsAt || '')));
 
-    const resetBtn = $('#exam-reset-btn');
-    if (resetBtn) {
-      resetBtn.onclick = () => {
-        if ($('#exam-search')) $('#exam-search').value = '';
-        if ($('#exam-cohort-filter')) $('#exam-cohort-filter').value = 'ALL';
-        if ($('#exam-status-filter')) $('#exam-status-filter').value = 'ALL';
-        if ($('#exam-duration-filter')) $('#exam-duration-filter').value = 'ALL';
-        if ($('#exam-sort')) $('#exam-sort').value = 'TITLE_ASC';
+      $('#exam-counter').textContent = `Showing ${filtered.length} of ${exams.length}`;
+      const tbody = $('#exam-table-body');
+      tbody.innerHTML = filtered.length ? filtered.map(e => `
+        <tr class="lv-pick${e.id === selectedId ? ' on' : ''}" data-id="${esc(e.id)}" tabindex="0">
+          <td><strong>${esc(e.title)}</strong><br><small class="lv-muted">${esc([e.subjectCode, e.questionCount === null ? null : plural(e.questionCount, 'question')].filter(Boolean).join(' · ') || 'No subject recorded')}</small></td>
+          <td>${esc(e.windowStr)}</td>
+          <td style="text-align:right">${e.assigned === null ? '<span class="lv-muted">—</span>' : e.assigned}</td>
+          <td style="text-align:right">${e.submitted}</td>
+          <td><span class="pill ${phaseStyle[e.phase]}">${esc(e.phase)}</span></td>
+          <td><button class="btn btn-sm btn-light preview-exam-btn" data-id="${esc(e.id)}">Preview</button></td>
+        </tr>
+      `).join('') : `<tr><td colspan="6" style="text-align:center;padding:24px;color:var(--lv-muted)">${exams.length ? 'No examinations match the search or tab.' : 'You have not scheduled an examination yet.'}</td></tr>`;
+
+      $('#exam-side').innerHTML = sideMarkup(exams.find(e => e.id === selectedId));
+      $$('#exam-table-body .lv-pick').forEach(row => {
+        const pick = () => { selectedId = row.dataset.id; updateExamsTable(); };
+        row.onclick = pick;
+        row.onkeydown = ev => { if (ev.key === 'Enter') pick(); };
+      });
+      wirePreview();
+    }
+
+    $$('.lv-tab').forEach(b => {
+      b.onclick = () => {
+        tab = b.dataset.phase;
+        $$('.lv-tab').forEach(x => { x.classList.toggle('on', x === b); x.setAttribute('aria-selected', String(x === b)); });
         updateExamsTable();
       };
-    }
+    });
+    $('#exam-search').oninput = updateExamsTable;
+    $('#exam-sort').onchange = updateExamsTable;
 
     updateExamsTable();
     $('#schedule-exam-btn').onclick = () => openCreateFormalAssessmentModal('EXAMINATION');
@@ -9269,246 +9092,216 @@ async function openCreateFormalAssessmentModal(kind = 'ASSIGNMENT') {
 async function renderFacultySubmissionsEvaluation() {
   try {
     const { submissions } = await request('/api/faculty/submissions');
+    const num = v => (v === null || v === undefined || v === '' ? null : (Number.isFinite(Number(v)) ? Number(v) : null));
     const subs = (submissions || []).map(s => {
-      const score = Number(s.score || 0);
-      maxScore = Number.isFinite(s.maxScore) ? Number(s.maxScore) : null;   // was an assumed 10
-      const pct = maxScore > 0 ? Math.round((score / maxScore) * 100) : 0;
+      const score = num(s.score);
+      const maxScore = num(s.maxScore);   // was an assumed 10
+      // passCount fell back to half the score, which made up a test result for work
+      // whose tests had not been recorded. Both counts are now read or left empty.
+      const passCount = num(s.passCount);
+      const totalCount = num(s.totalCount);   // was 5
       return {
         ...s,
         score,
         maxScore,
-        scorePct: pct,
-        passCount: Number(s.passCount || Math.round(score / 2)),
-        totalCount: Number.isFinite(s.totalCount) ? Number(s.totalCount) : null,   // was 5
-        section: s.section || 'Section A',
-        language: s.language || 'Python',
+        scorePct: score !== null && maxScore > 0 ? Math.round((score / maxScore) * 100) : null,
+        passCount,
+        totalCount,
         status: s.status || 'EVALUATED'
       };
     });
-
     const assessments = Array.from(new Set(subs.map(s => s.assessmentTitle))).filter(Boolean);
-    const sections = Array.from(new Set(subs.map(s => s.section))).filter(Boolean);
-    const languages = Array.from(new Set(subs.map(s => s.language))).filter(Boolean);
+    const reviewed = subs.filter(s => s.status === 'EVALUATED').length;
+    let selectedId = (subs.find(s => s.status !== 'EVALUATED') || subs[0] || {}).id || null;
+    let shown = [];
 
     $('#page').innerHTML = `
-      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
-        <div>
-          <div class="eyebrow">GRADING & FEEDBACK</div>
-          <h1 class="h1">Submissions & Evaluation</h1>
-          <p class="sub">Review automated test cases, inspect student code, and provide pedagogical remarks.</p>
-        </div>
-      </div>
-
-      <!-- INTERACTIVE MULTI-CRITERIA FILTER TOOLBAR -->
-      <article class="panel" style="margin-bottom:16px;padding:16px 20px;background:#ffffff">
-        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px">
-          <div style="flex:1;min-width:260px;position:relative">
-            <span style="position:absolute;left:11px;top:50%;transform:translateY(-50%);font-size:14px;color:var(--muted)">🔍</span>
-            <input id="sub-search" placeholder="Search by student name, roll number, or assessment…" style="width:100%;padding:9px 12px 9px 34px;border:1px solid var(--line);border-radius:8px;font-size:12.5px;background:#fbfdfc;outline:none">
+      <div class="lv-home">
+        <div class="lv-home-head">
+          <div>
+            <h1 class="lv-title">Review and grading</h1>
+            <p class="lv-sub">${subs.length ? `${reviewed} of ${plural(subs.length, 'submission')} reviewed` : 'Nothing has been submitted to your assessments yet.'}</p>
           </div>
-          <div style="display:flex;align-items:center;gap:10px">
-            <span class="pill green" id="sub-counter" style="font-weight:700">Showing ${subs.length} of ${subs.length} Submissions</span>
-            <button class="btn btn-sm btn-light" id="sub-reset-btn" style="padding:7px 12px;font-size:12px;font-weight:600">↺ Reset Filters</button>
-          </div>
+          ${subs.length ? `<div class="lv-tile-progress" style="width:220px;padding:0"><div><span style="width:${Math.round((reviewed / subs.length) * 100)}%;background:var(--lv-accent)"></span></div></div>` : ''}
         </div>
 
-        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-          <!-- ASSESSMENT FILTER -->
-          <div style="display:flex;align-items:center;gap:6px">
-            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Assessment:</label>
-            <select id="sub-asm-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff;max-width:200px">
-              <option value="ALL">All Assessments</option>
+        <div class="lv-toolbar">
+          <label class="lv-search"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg><input type="search" id="sub-search" aria-label="Search submissions" placeholder="Search name, roll number or assessment..."></label>
+          <div class="lv-chips">
+            <select id="sub-asm-filter" class="lv-select" aria-label="Assessment" style="max-width:220px">
+              <option value="ALL">All assessments</option>
               ${assessments.map(a => `<option value="${esc(a)}">${esc(a)}</option>`).join('')}
             </select>
-          </div>
-
-          <!-- SECTION FILTER -->
-          <div style="display:flex;align-items:center;gap:6px">
-            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
-            <select id="sub-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
-              <option value="ALL">All Sections</option>
-              ${sections.map(sec => `<option value="${esc(sec)}">${esc(sec)}</option>`).join('')}
-            </select>
-          </div>
-
-          <!-- LANGUAGE FILTER -->
-          <div style="display:flex;align-items:center;gap:6px">
-            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Lang:</label>
-            <select id="sub-lang-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
-              <option value="ALL">All Languages</option>
-              ${languages.map(l => `<option value="${esc(l)}">${esc(l)}</option>`).join('')}
-            </select>
-          </div>
-
-          <!-- STATUS FILTER -->
-          <div style="display:flex;align-items:center;gap:6px">
-            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Status:</label>
-            <select id="sub-status-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
-              <option value="ALL">All Statuses</option>
+            <select id="sub-status-filter" class="lv-select" aria-label="Status">
+              <option value="ALL">All statuses</option>
               <option value="EVALUATED">Evaluated</option>
-              <option value="PENDING_REVIEW">Pending Review</option>
+              <option value="PENDING_REVIEW">Pending review</option>
             </select>
-          </div>
-
-          <!-- SCORE TIER FILTER -->
-          <div style="display:flex;align-items:center;gap:6px">
-            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Score:</label>
-            <select id="sub-score-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
-              <option value="ALL">All Scores</option>
-              <option value="PERFECT">Perfect (100%)</option>
-              <option value="HIGH">High (≥ 80%)</option>
-              <option value="AVERAGE">Average (60% – 79%)</option>
+            <select id="sub-score-filter" class="lv-select" aria-label="Score">
+              <option value="ALL">All scores</option>
+              <option value="PERFECT">Full marks</option>
+              <option value="HIGH">80% and above</option>
+              <option value="AVERAGE">60% to 79%</option>
               <option value="LOW">Below 60%</option>
             </select>
-          </div>
-
-          <!-- SORT -->
-          <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
-            <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Sort By:</label>
-            <select id="sub-sort" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
-              <option value="SCORE_DESC">Score (High → Low)</option>
-              <option value="SCORE_ASC">Score (Low → High)</option>
-              <option value="NAME_ASC">Student Name (A → Z)</option>
-              <option value="RECENT">Submitted Time (Recent First)</option>
+            <select id="sub-sort" class="lv-select" aria-label="Sort">
+              <option value="RECENT">Most recent first</option>
+              <option value="SCORE_DESC">Score, high to low</option>
+              <option value="SCORE_ASC">Score, low to high</option>
+              <option value="NAME_ASC">Student name</option>
             </select>
+            <button class="btn btn-sm btn-light" id="sub-reset-btn">Reset</button>
           </div>
         </div>
-      </article>
 
-      <article class="panel">
-        <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
-          <div class="panel-title">Student Evaluation Matrix</div>
-          <span style="font-size:12px;color:var(--muted)">Includes 2 visible + 5 hidden test verification</span>
+        <div class="lv-review">
+          <aside class="lv-card lv-queue">
+            <div class="lv-card-head"><p class="lv-flabel">QUEUE</p><span class="lv-muted" id="sub-counter"></span></div>
+            <ul id="sub-queue"></ul>
+          </aside>
+          <section id="sub-detail" class="lv-review-detail"></section>
         </div>
-        <table class="table">
-          <thead>
-            <tr>
-              <th>Student Name</th>
-              <th>Roll Number</th>
-              <th>Section</th>
-              <th>Assessment</th>
-              <th>Language</th>
-              <th>Submitted At</th>
-              <th style="min-width:180px">Score &amp; Status Bar</th>
-              <th>Status</th>
-              <th>Action</th>
-            </tr>
-          </thead>
-          <tbody id="sub-table-body">
-            <!-- Dynamically populated -->
-          </tbody>
-        </table>
-      </article>
+      </div>
     `;
+
+    function detailMarkup(s) {
+      if (!s) return `<div class="lv-card"><div class="empty">${subs.length ? 'Pick a submission from the queue.' : 'No work has been submitted to your assessments yet.'}</div></div>`;
+      const lines = String(s.sourceCode || '').split('\n');
+      const testPct = ratioPct(s.passCount, s.totalCount);
+      return `
+        <article class="lv-card">
+          <div class="lv-card-head">
+            <div>
+              <h2 class="lv-h3" style="margin:0">${nameText(s.studentName, 'Unnamed student')}${s.rollNumber ? ` · ${esc(s.rollNumber)}` : ''}</h2>
+              <p class="lv-sub">${esc([s.assessmentTitle || 'No assessment recorded', s.submittedAt ? 'submitted ' + dateText(s.submittedAt, { withTime: true }) : null, s.language].filter(Boolean).join(' · '))}</p>
+            </div>
+            <span class="pill ${s.status === 'EVALUATED' ? 'green' : 'orange'}">${s.status === 'EVALUATED' ? 'Evaluated' : 'Pending review'}</span>
+          </div>
+          <div class="lv-tile-progress" style="padding:0;margin-top:10px">
+            ${testPct === null
+              ? '<p>No test results are recorded for this submission.</p>'
+              : `<div><span style="width:${testPct}%;background:${s.passCount === s.totalCount ? '#2f8f5b' : '#e8842f'}"></span></div><p>${s.passCount} of ${plural(s.totalCount, 'test')} passing</p>`}
+          </div>
+        </article>
+
+        <div class="lv-row" style="align-items:flex-start">
+          <article class="lv-card lv-code-card" style="flex:2 1 420px">
+            <div class="lv-card-head"><h2 class="lv-h2">Submitted code</h2><span class="lv-muted">${plural(s.sourceCode ? lines.length : 0, 'line')}</span></div>
+            ${s.sourceCode
+              ? `<pre class="lv-code">${lines.map((l, i) => `<span class="lv-ln">${i + 1}</span>${esc(l)}`).join('\n')}</pre>`
+              : '<div class="empty" style="margin-top:10px">No code was submitted.</div>'}
+          </article>
+
+          <article class="lv-card" style="flex:1 1 260px">
+            <p class="lv-flabel">GRADE</p>
+            <div class="form-group" style="margin-top:10px">
+              <label for="eval-score">Score${Number.isFinite(s.maxScore) ? ` (out of ${s.maxScore})` : ''}</label>
+              <input id="eval-score" type="number" min="0" ${Number.isFinite(s.maxScore) ? `max="${s.maxScore}"` : ''} value="${Number.isFinite(s.score) ? s.score : ''}" placeholder="Enter the score">
+            </div>
+            <div class="form-group">
+              <label for="eval-reason">Reason for a change</label>
+              <input id="eval-reason" placeholder="Why the score was adjusted">
+            </div>
+            <div class="form-group">
+              <label for="eval-feedback">Comment to the student</label>
+              <textarea id="eval-feedback" rows="4" placeholder="What went well, and what to fix">${esc(s.feedback || '')}</textarea>
+            </div>
+            <div class="lv-quick" style="flex-direction:column">
+              <button class="btn btn-sm" id="save-eval-btn">Save and open the next</button>
+              <button class="btn btn-sm btn-light eval-sub-btn" data-id="${esc(s.id)}">Open in a window</button>
+            </div>
+          </article>
+        </div>
+      `;
+    }
+
+    function showDetail() {
+      const s = subs.find(x => x.id === selectedId);
+      $('#sub-detail').innerHTML = detailMarkup(s);
+      $$('.eval-sub-btn').forEach(b => {
+        b.onclick = () => {
+          const sub = subs.find(x => x.id === b.dataset.id);
+          if (sub) openEvaluateSubmissionModal(sub);
+        };
+      });
+      const save = $('#save-eval-btn');
+      if (save && s) {
+        save.onclick = async () => {
+          const raw = $('#eval-score').value;
+          if (raw === '') return toast('Enter a score first.', 'error');
+          try {
+            await request(`/api/faculty/submissions/${s.id}/evaluate`, {
+              method: 'POST',
+              body: JSON.stringify({ score: Number(raw), reason: $('#eval-reason').value.trim(), feedback: $('#eval-feedback').value.trim() })
+            });
+            toast('Evaluation and feedback saved to student record.');
+            const at = shown.findIndex(x => x.id === s.id);
+            const next = shown[at + 1] || null;
+            if (next) state.facultyReviewNext = next.id;
+            renderFacultySubmissionsEvaluation();
+          } catch (err) {
+            toast(err.message, 'error');
+          }
+        };
+      }
+    }
 
     function updateSubTable() {
       const q = ($('#sub-search')?.value || '').trim().toLowerCase();
       const asm = $('#sub-asm-filter')?.value || 'ALL';
-      const sec = $('#sub-sec-filter')?.value || 'ALL';
-      const lang = $('#sub-lang-filter')?.value || 'ALL';
       const status = $('#sub-status-filter')?.value || 'ALL';
       const scoreTier = $('#sub-score-filter')?.value || 'ALL';
-      const sort = $('#sub-sort')?.value || 'SCORE_DESC';
+      const sort = $('#sub-sort')?.value || 'RECENT';
+      const pct = s => (s.scorePct === null ? -1 : s.scorePct);
 
-      let filtered = subs.filter(s => {
-        if (q) {
-          const matchName = (s.studentName || '').toLowerCase().includes(q);
-          const matchRoll = (s.rollNumber || '').toLowerCase().includes(q);
-          const matchAsm = (s.assessmentTitle || '').toLowerCase().includes(q);
-          if (!matchName && !matchRoll && !matchAsm) return false;
-        }
-
+      shown = subs.filter(s => {
+        if (q && ![s.studentName, s.rollNumber, s.assessmentTitle].some(v => String(v || '').toLowerCase().includes(q))) return false;
         if (asm !== 'ALL' && s.assessmentTitle !== asm) return false;
-        if (sec !== 'ALL' && s.section !== sec) return false;
-        if (lang !== 'ALL' && s.language !== lang) return false;
         if (status !== 'ALL' && s.status !== status) return false;
-
+        if (scoreTier !== 'ALL' && s.scorePct === null) return false;
         if (scoreTier === 'PERFECT' && s.scorePct < 100) return false;
         if (scoreTier === 'HIGH' && (s.scorePct < 80 || s.scorePct >= 100)) return false;
         if (scoreTier === 'AVERAGE' && (s.scorePct < 60 || s.scorePct >= 80)) return false;
         if (scoreTier === 'LOW' && s.scorePct >= 60) return false;
-
         return true;
       });
+      if (sort === 'SCORE_DESC') shown.sort((a, b) => pct(b) - pct(a));
+      else if (sort === 'SCORE_ASC') shown.sort((a, b) => pct(a) - pct(b));
+      else if (sort === 'NAME_ASC') shown.sort((a, b) => (a.studentName || '').localeCompare(b.studentName || ''));
+      else shown.sort((a, b) => String(b.submittedAt || '').localeCompare(String(a.submittedAt || '')));
 
-      if (sort === 'SCORE_DESC') {
-        filtered.sort((a, b) => b.score - a.score);
-      } else if (sort === 'SCORE_ASC') {
-        filtered.sort((a, b) => a.score - b.score);
-      } else if (sort === 'NAME_ASC') {
-        filtered.sort((a, b) => (a.studentName || '').localeCompare(b.studentName || ''));
-      } else if (sort === 'RECENT') {
-        filtered.sort((a, b) => new Date(b.submittedAt) - new Date(a.submittedAt));
-      }
-
-      const counter = $('#sub-counter');
-      if (counter) counter.textContent = `Showing ${filtered.length} of ${subs.length} Submissions`;
-
-      const tbody = $('#sub-table-body');
-      if (!tbody) return;
-
-      if (filtered.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="9" style="text-align:center;padding:24px;color:var(--muted)">No submissions match the filter criteria.</td></tr>`;
-        return;
-      }
-
-      tbody.innerHTML = filtered.map(s => {
-        const barColor = s.scorePct >= 80 ? '#0f766e' : (s.scorePct >= 60 ? '#d97706' : '#b91c1c');
-        const badgeColor = s.scorePct >= 80 ? 'green' : (s.scorePct >= 60 ? 'orange' : 'red');
-        return `
-          <tr>
-            <td><strong>${esc(s.studentName)}</strong></td>
-            <td><code>${esc(s.rollNumber)}</code></td>
-            <td><span class="pill blue">${esc(s.section)}</span></td>
-            <td>${nameText(s.assessmentTitle, "No assessment recorded")}</td>
-            <td><span class="pill blue">${esc(s.language)}</span></td>
-            <td>${new Date(s.submittedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</td>
-            <td>
-              <div style="display:flex;align-items:center;gap:8px">
-                <div style="flex:1;height:8px;background:#e2e8f0;border-radius:4px;overflow:hidden;min-width:70px">
-                  <div style="width:${s.scorePct}%;height:100%;background:${barColor};border-radius:4px;transition:width 0.3s"></div>
-                </div>
-                <span class="pill ${badgeColor}" style="font-weight:700;font-size:11px">${s.score}/${s.maxScore} (${s.scorePct}%)</span>
-              </div>
-            </td>
-            <td><span class="pill ${s.status === 'EVALUATED' ? 'green' : 'orange'}">${esc(s.status)}</span></td>
-            <td>
-              <button class="btn btn-sm btn-light eval-sub-btn" data-id="${esc(s.id)}" style="padding:4px 8px;font-size:11px">Review &amp; Grade</button>
-            </td>
-          </tr>
-        `;
-      }).join('');
-
-      $$('.eval-sub-btn').forEach(b => {
+      $('#sub-counter').textContent = `${shown.length} of ${subs.length}`;
+      $('#sub-queue').innerHTML = shown.length ? shown.map(s => `
+        <li><button class="lv-q${s.id === selectedId ? ' on' : ''}" data-id="${esc(s.id)}">
+          <span class="lv-initials">${esc(initials(s.studentName))}</span>
+          <span class="lv-todo-text"><strong>${nameText(s.studentName, 'Unnamed student')}</strong><small>${esc([s.rollNumber, s.assessmentTitle].filter(Boolean).join(' · '))}</small></span>
+          <span class="lv-q-score ${s.scorePct === null ? '' : (s.scorePct >= PASS_MARK ? 'ok' : 'low')}">${s.scorePct === null ? '—' : s.scorePct + '%'}</span>
+          <i class="lv-dot ${s.status === 'EVALUATED' ? 'done' : 'wait'}" title="${s.status === 'EVALUATED' ? 'Evaluated' : 'Pending review'}"></i>
+        </button></li>
+      `).join('') : `<li class="lv-muted" style="padding:10px 4px">No submissions match.</li>`;
+      $$('#sub-queue .lv-q').forEach(b => {
         b.onclick = () => {
-          const sub = subs.find(s => s.id === b.dataset.id);
-          if (sub) openEvaluateSubmissionModal(sub);
+          selectedId = b.dataset.id;
+          $$('#sub-queue .lv-q').forEach(x => x.classList.toggle('on', x === b));
+          showDetail();
         };
       });
+      showDetail();
     }
 
-    // Attach listeners
-    ['#sub-search', '#sub-asm-filter', '#sub-sec-filter', '#sub-lang-filter', '#sub-status-filter', '#sub-score-filter', '#sub-sort'].forEach(sel => {
+    if (state.facultyReviewNext && subs.some(s => s.id === state.facultyReviewNext)) selectedId = state.facultyReviewNext;
+    state.facultyReviewNext = null;
+
+    ['#sub-search', '#sub-asm-filter', '#sub-status-filter', '#sub-score-filter', '#sub-sort'].forEach(sel => {
       const el = $(sel);
-      if (el) {
-        el.oninput = updateSubTable;
-        el.onchange = updateSubTable;
-      }
+      if (el) { el.oninput = updateSubTable; el.onchange = updateSubTable; }
     });
-
-    const resetBtn = $('#sub-reset-btn');
-    if (resetBtn) {
-      resetBtn.onclick = () => {
-        if ($('#sub-search')) $('#sub-search').value = '';
-        if ($('#sub-asm-filter')) $('#sub-asm-filter').value = 'ALL';
-        if ($('#sub-sec-filter')) $('#sub-sec-filter').value = 'ALL';
-        if ($('#sub-lang-filter')) $('#sub-lang-filter').value = 'ALL';
-        if ($('#sub-status-filter')) $('#sub-status-filter').value = 'ALL';
-        if ($('#sub-score-filter')) $('#sub-score-filter').value = 'ALL';
-        if ($('#sub-sort')) $('#sub-sort').value = 'SCORE_DESC';
-        updateSubTable();
-      };
-    }
+    $('#sub-reset-btn').onclick = () => {
+      $('#sub-search').value = '';
+      ['#sub-asm-filter', '#sub-status-filter', '#sub-score-filter'].forEach(sel => { $(sel).value = 'ALL'; });
+      $('#sub-sort').value = 'RECENT';
+      updateSubTable();
+    };
 
     updateSubTable();
   } catch (err) {
@@ -9532,7 +9325,7 @@ function openEvaluateSubmissionModal(s) {
         <div style="background:var(--paper-soft);padding:10px;border-radius:8px;border:1px solid var(--line)">
           <strong>Test Case Verification Breakdown:</strong>
           <div style="display:flex;gap:12px;margin-top:6px">
-            <span class="pill green">2/2 Visible Cases Passed</span>
+            <!-- "2/2 Visible Cases Passed" was printed here on every submission as well. -->
             <!-- This was the literal "5/5 Hidden Cases Passed (Server Verified)",
                  printed in green on every submission a marker opened, whatever the tests
                  had actually done -- a verification claim about work nobody had run. -->
@@ -9557,7 +9350,7 @@ function openEvaluateSubmissionModal(s) {
         </div>
         <div class="form-group">
           <label>Pedagogical Feedback to Student</label>
-          <textarea id="eval-feedback" rows="2">${esc(s.feedback || 'Excellent algorithm and clean code style!')}</textarea>
+          <textarea id="eval-feedback" rows="2">${esc(s.feedback || '')}</textarea>
         </div>
       </div>
     `,
@@ -9957,106 +9750,96 @@ async function renderFacultyReportsAnalytics() {
     const trends = analytics.submissionTrends || [];
     const peak = trends.reduce((m, t) => Math.max(m, t.submissions), 0);
     const barHeight = n => (peak > 0 ? Math.max(4, Math.round((n / peak) * 100)) : 0);
+    const sections = analytics.sectionPerformance || [];
+    const bars = sectionBars(sections.map(s => ({ section: s.section, avgScore: s.avgScore, students: s.count })));
+    const topics = analytics.topicPerformance || [];
 
     $('#page').innerHTML = `
-      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
-        <div>
-          <div class="eyebrow">ACADEMIC INTELLIGENCE</div>
-          <h1 class="h1">Reports & Analytics</h1>
-          <p class="sub">${nameText(analytics.department, 'Across your subjects')}${analytics.academicYear
-            ? ` · ${esc(analytics.academicYear)}` : ''}${analytics.semester == null ? '' : ` · ${esc(
-              /^[0-9]+$/.test(String(analytics.semester)) ? `Semester ${analytics.semester}` : analytics.semester)}`}</p>
+      <div class="lv-home">
+        <div class="lv-home-head">
+          <div>
+            <h1 class="lv-title">Class analytics</h1>
+            <p class="lv-sub">${nameText(analytics.department, 'Across your subjects')}${analytics.academicYear
+              ? ` · ${esc(analytics.academicYear)}` : ''}${analytics.semester == null ? '' : ` · ${esc(
+                /^[0-9]+$/.test(String(analytics.semester)) ? `Semester ${analytics.semester}` : analytics.semester)}`}</p>
+          </div>
+          <div class="lv-actions">
+            <button class="btn btn-sm btn-light" id="exp-csv-btn">${uiIcon('file', 13)} Export CSV</button>
+            <button class="btn btn-sm btn-light" id="exp-excel-btn">${uiIcon('file', 13)} Export Excel</button>
+            <button class="btn btn-sm" id="exp-pdf-btn">${uiIcon('receipt', 13)} Printable report</button>
+          </div>
         </div>
-        <div style="display:flex;gap:8px">
-          <button class="btn btn-sm btn-light" id="exp-csv-btn">📊 Export CSV</button>
-          <button class="btn btn-sm btn-light" id="exp-excel-btn">📗 Export Excel</button>
-          <button class="btn btn-sm" id="exp-pdf-btn">📄 Printable Report</button>
-        </div>
-      </div>
 
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:12px;margin-bottom:20px">
-        ${[
-          ['Students taught', figure(analytics.totalEnrolled)],
-          ['Average score', figure(analytics.averageClassScore, { suffix: '%' })],
-          [`Pass rate (at ${analytics.passMark}%)`, figure(analytics.overallPassRate, { suffix: '%' })],
-          ['Graded submissions', figure(analytics.gradedSubmissions)]
-        ].map(([label, value]) => `
-          <article class="panel" style="margin-bottom:0;padding:14px 16px">
-            <small style="color:var(--muted);font-size:11.5px">${label}</small>
-            <strong style="display:block;font-size:22px;color:var(--teal-dark);margin-top:2px">${value}</strong>
-          </article>`).join('')}
-      </div>
+        <section class="lv-fkpis">
+          ${[
+            ['STUDENTS TAUGHT', figure(analytics.totalEnrolled), 'In the classes on your subjects'],
+            ['AVERAGE SCORE', figure(analytics.averageClassScore, { suffix: '%' }), 'Across graded work'],
+            ['PASS RATE', figure(analytics.overallPassRate, { suffix: '%' }), `At or above ${esc(String(analytics.passMark))}%`],
+            ['GRADED SUBMISSIONS', figure(analytics.gradedSubmissions), `${plural(analytics.submissionsRecorded || 0, 'submission')} recorded`]
+          ].map(([label, value, note]) => `
+            <div class="lv-card lv-fkpi">
+              <p class="lv-flabel">${label}</p>
+              <p class="lv-fvalue">${value}</p>
+              <p class="lv-fnote">${note}</p>
+            </div>`).join('')}
+        </section>
 
-      ${analytics.gradedSubmissions === 0 ? `
-        <div class="empty" style="margin-bottom:20px;text-align:left">
-          Nothing has been graded on your subjects yet, so there is no average, pass rate or
-          accuracy to show. ${plural(analytics.submissionsRecorded, 'submission')} recorded.
-        </div>` : ''}
+        ${analytics.gradedSubmissions === 0 ? `
+          <div class="empty" style="text-align:left">
+            Nothing has been graded on your subjects yet, so there is no average, pass rate or
+            accuracy to show. ${plural(analytics.submissionsRecorded, 'submission')} recorded.
+          </div>` : ''}
 
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-bottom:20px">
-        <article class="panel">
-          <div class="panel-head"><div class="panel-title">Section Performance Comparison</div></div>
-          <div style="display:flex;flex-direction:column;gap:12px">
+        <div class="lv-row">
+          <article class="lv-card lv-grow" style="flex-basis:420px">
             <!-- Was three sections with counts of 64, 62 and 58 and averages to one decimal
                  place, drawn straight into the markup. A class with nothing graded now says
                  so rather than being drawn as a bar of length zero, which reads as nought. -->
-            ${(analytics.sectionPerformance || []).map(sec => `
-              <div>
-                <div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;font-size:12.5px;margin-bottom:4px">
-                  <span style="min-width:0">
-                    <strong>${esc(sec.section)}</strong>
-                    <span style="color:var(--muted);white-space:nowrap">${plural(sec.count, 'student')}</span>
-                  </span>
-                  <span style="white-space:nowrap">${Number.isFinite(sec.avgScore)
-                    ? `Avg: <strong>${sec.avgScore}%</strong> · Pass: ${figure(sec.passRate, { suffix: '%' })}`
-                    : '<span style="color:var(--muted)">Nothing graded yet</span>'}</span>
-                </div>
-                ${Number.isFinite(sec.avgScore)
-                  ? `<div class="progress" style="height:8px"><i style="width:${sec.avgScore}%"></i></div>`
-                  : ''}
+            <h2 class="lv-h2">Average score by section</h2>
+            ${bars.length ? `
+              <div class="lv-bars">
+                ${bars.map(b => `<div class="lv-bar"><span class="lv-bar-v">${b.value === null ? '—' : b.value + '%'}</span><span class="lv-bar-c" style="height:${b.height}%;background:${b.value !== null && b.value < analytics.passMark ? '#c9bcf5' : 'var(--lv-accent)'}"></span></div>`).join('')}
               </div>
-            `).join('') || '<div class="empty">No classes are recorded against your subjects.</div>'}
-          </div>
-        </article>
+              <div class="lv-bar-labels">
+                ${sections.map(sec => `<span><strong>${esc(sec.section)}</strong>${esc([plural(sec.count, 'student'), Number.isFinite(sec.passRate) ? `pass ${sec.passRate}%` : 'nothing graded yet'].join(' · '))}</span>`).join('')}
+              </div>
+            ` : '<div class="empty" style="margin-top:12px">No classes are recorded against your subjects.</div>'}
+          </article>
 
-        <article class="panel">
-          <!-- Was "Unit-wise", listing five units -- Foundations, Functions & Recursion,
-               Collections & Maps, Object-Oriented Design, File I/O & Parsing -- that do not
-               exist in this system. Questions carry a topic, so these are topics. -->
-          <div class="panel-head"><div class="panel-title">Accuracy by topic</div></div>
-          <div style="display:flex;flex-direction:column;gap:10px">
-            ${(analytics.topicPerformance || []).map(t => `
-              <div style="display:flex;justify-content:space-between;align-items:center;padding:8px;background:var(--paper-soft);border-radius:6px">
-                <div>
-                  <strong style="font-size:12.5px">${esc(t.topic)}</strong>
-                  <small style="display:block;color:var(--muted)">${plural(t.submissions, 'graded submission')}${t.difficulty
-                    ? ` · recorded as ${esc(t.difficulty)}` : ''}</small>
-                </div>
-                <div style="text-align:right">
-                  <span class="pill ${t.accuracy >= 80 ? 'green' : 'blue'}">${t.accuracy}% accuracy</span>
-                </div>
+          <article class="lv-card lv-grow" style="flex-basis:320px">
+            <!-- Was "Unit-wise", listing five units -- Foundations, Functions & Recursion,
+                 Collections & Maps, Object-Oriented Design, File I/O & Parsing -- that do not
+                 exist in this system. Questions carry a topic, so these are topics. -->
+            <h2 class="lv-h2">Accuracy by topic</h2>
+            ${topics.length ? `
+              <div class="lv-growth" style="margin-top:12px">
+                ${topics.map(t => `
+                  <div class="lv-growth-row" style="grid-template-columns:130px 1fr 44px">
+                    <span title="${esc(t.topic)}" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(t.topic)}<br><small class="lv-muted">${esc(plural(t.submissions, 'graded submission'))}${t.difficulty ? ' · ' + esc(t.difficulty) : ''}</small></span>
+                    <div class="lv-diff-track"><span style="width:${Math.max(0, Math.min(100, t.accuracy))}%;background:${heatColour(t.accuracy)}"></span></div>
+                    <strong>${t.accuracy}%</strong>
+                  </div>
+                `).join('')}
               </div>
-            `).join('') || '<div class="empty">No graded submission yet carries a topic.</div>'}
-          </div>
+            ` : '<div class="empty" style="margin-top:12px">No graded submission yet carries a topic.</div>'}
+          </article>
+        </div>
+
+        <article class="lv-card">
+          <!-- Was "7-Day Submission Volume Trends" over Mon-Sun counts of 48, 62, 85, 94,
+               78, 32, 40: a shape with a midweek hump that nobody had observed. These are
+               the days that have submissions, so a gap shows as a gap. -->
+          <h2 class="lv-h2">Submissions by day${trends.length ? ` <span class="lv-muted">(${plural(trends.length, 'day')} with activity)</span>` : ''}</h2>
+          ${trends.length ? `
+            <div class="lv-bars" style="overflow-x:auto">
+              ${trends.map(tr => `<div class="lv-bar" style="min-width:42px"><span class="lv-bar-v">${tr.submissions}</span><span class="lv-bar-c" style="height:${barHeight(tr.submissions)}%;max-width:28px;background:var(--lv-accent)"></span></div>`).join('')}
+            </div>
+            <div class="lv-bar-labels" style="overflow-x:auto">
+              ${trends.map(tr => `<span style="min-width:42px">${esc(dateText(tr.date))}</span>`).join('')}
+            </div>
+          ` : '<div class="empty" style="margin-top:12px">No submission carries a date yet.</div>'}
         </article>
       </div>
-
-      <article class="panel">
-        <!-- Was "7-Day Submission Volume Trends" over Mon-Sun counts of 48, 62, 85, 94,
-             78, 32, 40: a shape with a midweek hump that nobody had observed. These are
-             the days that have submissions, so a gap shows as a gap. -->
-        <div class="panel-head"><div class="panel-title">Submissions by day${trends.length
-          ? ` (${plural(trends.length, 'day')} with activity)` : ''}</div></div>
-        <div style="display:flex;justify-content:space-around;align-items:flex-end;height:140px;padding-top:10px;overflow-x:auto">
-          ${trends.map(tr => `
-            <div style="display:flex;flex-direction:column;align-items:center;gap:6px;min-width:46px">
-              <span style="font-size:11px;font-weight:700">${tr.submissions}</span>
-              <div style="width:28px;height:${barHeight(tr.submissions)}px;background:var(--teal-primary);border-radius:4px"></div>
-              <small style="color:var(--muted);font-size:11px">${esc(dateText(tr.date))}</small>
-            </div>
-          `).join('') || '<div class="empty" style="align-self:center">No submission carries a date yet.</div>'}
-        </div>
-      </article>
     `;
 
     $('#exp-csv-btn').onclick = () => {
