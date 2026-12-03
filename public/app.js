@@ -11,6 +11,7 @@ import {
 import { renderFacultySyllabus } from './syllabus-screen.mjs';
 import { renderFacultyLabSessions } from './lab-sessions-screen.mjs';
 import { renderFacultyClassSeats } from './class-seats-screen.mjs';
+import { renderVivaTake } from './viva-take-screen.mjs';
 
 // The pure part of the rendering layer, moved out so it can be tested. This file had one
 // test for fourteen thousand lines, and every defect found in the last two rounds was in it.
@@ -11261,6 +11262,8 @@ async function openLabWorkspace(labId) {
                     <strong style="font-size:14px;color:var(--ink)">${esc(exp.title)}</strong>
                     ${exp.difficulty ? `<span class="badge ${exp.difficulty.toLowerCase()}">${esc(exp.difficulty)}</span>` : ''}
                     ${scheduleBadge}
+                    ${exp.viva?.status === 'WAITING_FACULTY' ? '<span class="pill blue">🎤 Viva done, waiting for faculty</span>' : ''}
+                    ${exp.viva?.status === 'CONFIRMED' ? `<span class="pill green">🎤 Viva: ${esc(exp.viva.mark)}/${esc(exp.viva.outOf)}</span>` : ''}
                     ${!isUnlocked ? `<span class="pill orange" style="font-weight:700">🔒 Locked (Complete Exp #0${exp.prevRequiredExpNumber} first)</span>` : ''}
                     ${exp.status === 'SUBMITTED' ? `<span class="pill green" style="font-size:10px">Evaluated (${exp.marksAwarded}/${exp.marks} Marks)</span>` : ''}
                   </div>
@@ -11274,6 +11277,11 @@ async function openLabWorkspace(labId) {
                 </div>
 
                 <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                  ${['DUE', 'IN_PROGRESS'].includes(exp.viva?.status) ? `
+                    <button class="btn btn-sm run-viva" data-sub-id="${esc(exp.viva.submissionId || '')}" data-viva-id="${esc(exp.viva.vivaId || '')}">
+                      🎤 ${exp.viva.status === 'DUE' ? 'Take your viva' : 'Continue your viva'}
+                    </button>
+                  ` : ''}
                   <!-- Practice Session Button -->
                   ${canAttemptPractice ? `
                     <button class="btn btn-sm btn-light run-exp-practice" data-exp-id="${esc(exp.id)}" data-q-id="${esc(exp.questionId)}" title="Solve in interactive practice workspace with AI Mentor voice &amp; continuous monitoring">
@@ -11404,6 +11412,10 @@ async function openLabWorkspace(labId) {
 
     $$('.run-exp-practice').forEach(b => {
       b.onclick = () => renderCompilerWorkspace({ questionId: b.dataset.qId, mode: 'PRACTICE', labId, experimentId: b.dataset.expId });
+    });
+
+    $$('.run-viva').forEach(b => {
+      b.onclick = () => renderVivaTake({ submissionId: b.dataset.subId || null, vivaId: b.dataset.vivaId || null, onDone: () => openLabWorkspace(labId) });
     });
 
     $$('.run-exp-exam').forEach(b => {

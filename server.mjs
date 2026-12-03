@@ -66,6 +66,7 @@ import { buildSyllabusDraft, applyFacultyEdits, confirmSyllabus, syllabusSummary
 import { makeSession, planWeekly, clashes, experimentStatus, decide } from './lib/lab-sessions.mjs';
 import { seatState, placeStudent, fillFromWaitlist, setCapacity, waitlistOf } from './lib/class-seats.mjs';
 import { generateAnswerKey, chooseVersion, testsFor, keySummary, PROGRAM_LANGUAGE } from './lib/answer-key.mjs';
+import { questionCountFor, setQuestionCount, questionsPrompt, parseQuestions, markingPrompt, parseMarking, confirmMark, vivaStateFor } from './lib/viva-marks.mjs';
 
 // When this process came up, and how long its recent requests took. Both are needed because
 // the overview used to report "99.9% uptime" and "245 ms" without measuring either. A single
@@ -798,6 +799,13 @@ async function buildAnswerKey(experiment, user) {
   } finally {
     answerKeyJobs.delete(experiment.id);
   }
+}
+
+/** A student sees their viva mark only once faculty confirm it; the suggestion stays with staff. */
+function vivaForViewer(viva, user) {
+  if (user.role !== 'STUDENT' || !viva.marking) return viva;
+  const { suggestedMark, perQuestion, ...rest } = viva.marking;
+  return { ...viva, marking: { ...rest, perQuestion: (perQuestion || []).map(p => ({ feedback: p.feedback })) } };
 }
 
 /** HOD of the department, faculty who teach the class (a lab or an assigned section), or a super admin. */
@@ -1886,13 +1894,33 @@ const routes = {
       });
     }
 
-    const question = dbStore.questions.find(q => q.id === submission.questionId) || null;
+    // A lab viva for a syllabus experiment: one per student per experiment, after passing.
+    const labExp = submission.experimentId && (dbStore.experiments || []).find(e => e.id === submission.experimentId && e.source === 'SYLLABUS');
+    const labOfExp = labExp && (dbStore.labs || []).find(l => l.id === labExp.labId);
+    if (labExp) {
+      const existing = dbStore.vivas.find(v => v.experimentId === labExp.id && v.studentId === student.id);
+      if (existing) return json(res, 200, { viva: vivaForViewer(existing, user), disclaimer: VIVA_DISCLAIMER });
+      if (Number(submission.scorePct) !== 100) return json(res, 409, { error: 'Pass all your test cases first. The viva comes right after.' });
+    }
+
+    const question = labExp ? { title: labExp.title } : (dbStore.questions.find(q => q.id === submission.questionId) || null);
     const language = VIVA_LANGUAGES[body.language] ? body.language : (student.vivaLanguage || 'en');
+    const count = labExp ? questionCountFor(labOfExp) : undefined;
     const plan = vivaQuestionsFor(
       { code: sourceCode, language: submission.language },
       question,
-      { language, seed: submission.id }
+      { language, seed: submission.id, ...(count ? { count } : {}) }
     );
+    // The AI asks about this student's own code; the built-in questions are the fallback.
+    if (labExp && language === 'en') {
+      const chat = createGroqChat();
+      if (chat) {
+        try {
+          const aiQuestions = parseQuestions(await chat(questionsPrompt({ experiment: labExp, code: sourceCode, count })), count);
+          if (aiQuestions) plan.questions = aiQuestions;
+        } catch { /* keep the built-in questions */ }
+      }
+    }
 
     const viva = {
       id: 'viva-' + randomBytes(6).toString('hex'),
@@ -1901,6 +1929,10 @@ const routes = {
       tenantId: student.tenantId,
       departmentId: student.departmentId,
       questionId: submission.questionId,
+      experimentId: labExp ? labExp.id : null,
+      labId: labExp ? labExp.labId : null,
+      marking: null,
+      mark: null,
       language: plan.language,
       speechLanguage: plan.speechLanguage,
       startedBy: user.id,
@@ -1915,7 +1947,7 @@ const routes = {
     };
 
     dbStore.vivas.push(viva);
-    return json(res, 201, { viva, disclaimer: VIVA_DISCLAIMER });
+    return json(res, 201, { viva: vivaForViewer(viva, user), disclaimer: VIVA_DISCLAIMER });
   },
 
   // One answer, as text. The browser does the listening; what arrives here is what it heard,
@@ -1945,7 +1977,7 @@ const routes = {
     );
 
     viva.answers = viva.answers.filter(a => a.questionId !== question.id);
-    viva.answers.push({ ...read, questionId: question.id, at: new Date().toISOString() });
+    viva.answers.push({ ...read, text: String(body.text || '').slice(0, 4000), questionId: question.id, at: new Date().toISOString() });
     return json(res, 200, { answered: viva.answers.length, of: viva.questions.length });
   },
 
@@ -1960,8 +1992,23 @@ const routes = {
     const student = dbStore.users.find(u => u.id === viva.studentId);
     if (!mayActForStudent(user, student)) return json(res, 403, { error: 'Not your viva.' });
 
+    if (viva.experimentId && viva.summary) return json(res, 409, { error: 'This viva has already finished.' });
     viva.summary = summariseViva(viva.answers);
     viva.finishedAt = new Date().toISOString();
+
+    // A lab viva gets a suggested mark out of 5. It counts only once faculty confirm it.
+    if (viva.experimentId) {
+      const exp = (dbStore.experiments || []).find(e => e.id === viva.experimentId);
+      const submission = dbStore.submissions.find(x => x.id === viva.submissionId);
+      const chat = createGroqChat();
+      viva.marking = { suggestedMark: null, perQuestion: [], feedback: '', by: null };
+      if (chat && exp) {
+        try {
+          const marking = parseMarking(await chat(markingPrompt({ experiment: exp, code: submission?.sourceCode || '', questions: viva.questions, answers: viva.answers })), viva.questions.length);
+          if (marking) viva.marking = { ...marking, by: 'AI' };
+        } catch { /* faculty mark it by hand */ }
+      }
+    }
 
     recordAuditLog({
       actorId: user.id, actorEmail: user.email, actorRole: user.role,
@@ -1970,7 +2017,7 @@ const routes = {
         `awaiting a lecturer. ${viva.answers.filter(a => a.answered).length} of ${viva.questions.length} answered.`
     });
 
-    return json(res, 200, { summary: viva.summary, disclaimer: VIVA_DISCLAIMER });
+    return json(res, 200, { summary: viva.summary, feedback: viva.marking?.feedback || '', disclaimer: VIVA_DISCLAIMER });
   },
 
   // A named lecturer confirming or overruling it. The only call here that makes anything final.
@@ -2023,7 +2070,7 @@ const routes = {
     const student = dbStore.users.find(u => u.id === viva.studentId);
     if (!mayActForStudent(user, student)) return json(res, 403, { error: 'Not your viva.' });
 
-    return json(res, 200, { viva, disclaimer: VIVA_DISCLAIMER });
+    return json(res, 200, { viva: vivaForViewer(viva, user), disclaimer: VIVA_DISCLAIMER });
   },
 
   // A student sees their own; a lecturer sees the ones they are responsible for.
@@ -2035,7 +2082,7 @@ const routes = {
     if (studentId) {
       const student = dbStore.users.find(u => u.id === studentId);
       if (!mayActForStudent(user, student)) return json(res, 403, { error: 'Not your student.' });
-      return json(res, 200, { vivas: dbStore.vivas.filter(v => v.studentId === studentId) });
+      return json(res, 200, { vivas: dbStore.vivas.filter(v => v.studentId === studentId).map(v => vivaForViewer(v, user)) });
     }
 
     const mine = dbStore.vivas.filter(v => {
@@ -2043,7 +2090,7 @@ const routes = {
       return mayActForStudent(user, student);
     });
     return json(res, 200, {
-      vivas: mine,
+      vivas: mine.map(v => vivaForViewer(v, user)),
       // What a lecturer is actually there to do: the ones waiting on them.
       awaitingYou: mine.filter(v => v.summary && !v.confirmed).length,
       disclaimer: VIVA_DISCLAIMER
@@ -7155,6 +7202,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
           isExpired: false,
           scheduleStatus: labStatus.open ? 'OPEN' : 'NOT_STARTED',
           labStatus,
+          viva: vivaStateFor({ experimentId: exp.id, studentId: user.id, submissions: dbStore.submissions, vivas: dbStore.vivas }),
           practiceCompleted: false,
           labExamUnlocked: false
         };
@@ -7955,6 +8003,62 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       return { experimentId: k.experimentId, title: e?.title || '', lab: lab?.name || '', facultyEmail: lab?.facultyEmail || '', reason: k.reason };
     });
     return json(res, 200, { pending, waiting });
+  },
+
+  // Lab vivas: the AI suggests a mark out of 5; faculty confirm (one click for the whole lab).
+  'GET /api/faculty/labs/:id/vivas': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const titles = Object.fromEntries(labExperiments(lab).map(e => [e.id, `${e.number}. ${e.title}`]));
+    const vivas = dbStore.vivas.filter(v => v.labId === lab.id && v.summary).map(v => {
+      const s = dbStore.users.find(u => u.id === v.studentId);
+      return {
+        id: v.id, studentId: v.studentId, name: s?.fullName || '', rollNumber: s?.rollNumber || '', experiment: titles[v.experimentId] || '',
+        finishedAt: v.finishedAt, answered: v.answers.filter(a => a.answered).length, asked: v.questions.length,
+        suggestedMark: v.marking?.suggestedMark ?? null, feedback: v.marking?.feedback || '',
+        transcript: v.questions.map(q => ({ q: q.text, a: v.answers.find(a => a.questionId === q.id)?.text || '', ...(v.marking?.perQuestion?.[q.order - 1] || {}) })),
+        mark: v.mark
+      };
+    });
+    return json(res, 200, { questionCount: questionCountFor(lab), vivas });
+  },
+
+  'PUT /api/faculty/labs/:id/viva-settings': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const result = setQuestionCount(lab, (await readBody(req)).questions);
+    if (result.error) return json(res, 400, { error: result.error });
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'VIVA_SETTINGS_CHANGED', entityType: 'LAB', entityId: lab.id, details: `Vivas in ${lab.code || lab.id} now ask ${result.count} questions.` });
+    return json(res, 200, { questionCount: result.count });
+  },
+
+  'POST /api/faculty/vivas/:id/mark': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const viva = dbStore.vivas.find(v => v.id === params.id && v.labId);
+    const lab = viva && (dbStore.labs || []).find(l => l.id === viva.labId);
+    if (!viva || !lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Viva not found.' });
+    const { mark, note } = await readBody(req);
+    const result = confirmMark(viva, { lecturerId: user.id, mark, note });
+    if (result.error) return json(res, 400, { error: result.error });
+    viva.mark = { ...result.mark, lecturerName: user.fullName };
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'VIVA_MARK_CONFIRMED', entityType: 'VIVA', entityId: viva.id, details: `Viva mark ${viva.mark.value}/5${viva.mark.differsFromSuggested ? ` (suggested ${viva.marking.suggestedMark}): ${viva.mark.note}` : ''}.` });
+    return json(res, 200, { mark: viva.mark });
+  },
+
+  'POST /api/faculty/labs/:id/vivas/accept': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const waiting = dbStore.vivas.filter(v => v.labId === lab.id && v.summary && !v.mark && v.marking?.suggestedMark != null);
+    for (const v of waiting) v.mark = { ...confirmMark(v, { lecturerId: user.id, mark: v.marking.suggestedMark }).mark, lecturerName: user.fullName };
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'VIVA_MARKS_ACCEPTED', entityType: 'LAB', entityId: lab.id, details: `Accepted ${waiting.length} suggested viva mark(s) in ${lab.code || lab.id}.`, metadata: { vivaIds: waiting.map(v => v.id) } });
+    return json(res, 200, { accepted: waiting.length });
   },
 
   // Class seats: faculty set the class strength; a full class keeps a waitlist.
