@@ -64,6 +64,7 @@ import { extractExperiments, OCR_PROMPT } from './lib/syllabus-extract.mjs';
 import { createGroqChat, ocrPage } from './lib/groq-chat.mjs';
 import { buildSyllabusDraft, applyFacultyEdits, confirmSyllabus, syllabusSummary } from './lib/syllabus-store.mjs';
 import { makeSession, planWeekly, clashes, experimentStatus, decide } from './lib/lab-sessions.mjs';
+import { seatState, placeStudent, fillFromWaitlist, setCapacity, waitlistOf } from './lib/class-seats.mjs';
 
 // When this process came up, and how long its recent requests took. Both are needed because
 // the overview used to report "99.9% uptime" and "245 ms" without measuring either. A single
@@ -757,6 +758,17 @@ function labStatusFor(experiment, student) {
     approvals: dbStore.labApprovals || [],
     submissions: dbStore.submissions || []
   });
+}
+
+/** HOD of the department, faculty who teach the class (a lab or an assigned section), or a super admin. */
+function canManageClass(user, cls) {
+  if (user.role === 'SUPER_ADMIN') return true;
+  if (cls.tenantId && user.tenant_id && cls.tenantId !== user.tenant_id) return false;
+  if (user.role === 'HOD') return cls.departmentId === user.department_id;
+  if (user.role !== 'FACULTY') return false;
+  if ((dbStore.labs || []).some(l => l.facultyId === user.id && (l.enrolledClasses || []).includes(cls.id))) return true;
+  const me = dbStore.users.find(u => u.id === user.id);
+  return (me?.assignedSections || []).includes(cls.name);
 }
 
 /** The lab's current syllabus experiments, in order. */
@@ -1489,17 +1501,17 @@ const routes = {
       name: d.name,
       code: d.code
     }));
-    const classes = dbStore.classes.map(c => ({
-      id: c.id,
-      tenantId: c.tenantId,
-      name: c.name
-    }));
+    // Seats left, so a student can see a full class before choosing it.
+    const classes = dbStore.classes.filter(c => c.active !== false).map(c => {
+      const seats = seatState(c, dbStore.users);
+      return { id: c.id, tenantId: c.tenantId, departmentId: c.departmentId, name: c.name, seatsLeft: seats.left, full: seats.left === 0 };
+    });
 
     return json(res, 200, { universities, departments, classes });
   },
 
   'POST /api/auth/register-student': async (req, res) => {
-    const { fullName, rollNumber, email, password, tenantId, departmentId, className } = await readBody(req);
+    const { fullName, rollNumber, email, password, tenantId, departmentId, className, classId: askedClassId } = await readBody(req);
     if (!fullName || !rollNumber || !email || !password) {
       return json(res, 400, { error: 'Full name, roll number, email, and password are required.' });
     }
@@ -1548,27 +1560,40 @@ const routes = {
     }
 
     const targetDeptId = departmentId || 'dept-cs';
-    const targetClass = className || 'CS Section A';
-    const classId = targetClass.includes('Section B') ? 'cls-2' : 'cls-1';
+    // Older clients send only the class name; the class id is what decides the seat.
+    const legacyId = (className || 'CS Section A').includes('Section B') ? 'cls-2' : 'cls-1';
+    const cls = dbStore.classes.find(c => c.id === (askedClassId || legacyId));
+    if (!cls || cls.active === false || (cls.tenantId && cls.tenantId !== targetTenantId)) {
+      return json(res, 400, { error: 'Choose your class from the list.' });
+    }
+    const passwordHash = await bcrypt.hash(strPassword, 10);
 
     const newStudent = {
       id: 'usr-stu-' + Date.now(),
       fullName: cleanName,
       email: cleanEmail,
       rollNumber: cleanRoll,
-      passwordHash: await bcrypt.hash(strPassword, 10),
+      passwordHash,
       role: 'STUDENT',
       tenantId: targetTenantId,
       departmentId: targetDeptId,
-      classId,
-      className: targetClass,
+      classId: null,
+      className: null,
       active: true,
       streakDays: 1,
       progressPct: 0,
       createdAt: new Date().toISOString()
     };
 
+    // Free seats go to the waitlist first; then this student gets a seat or a place in line.
+    // No await between here and the insert, so two registrations cannot take the same seat.
+    const admitted = fillFromWaitlist(cls, dbStore.users);
+    const seat = placeStudent(cls, dbStore.users, newStudent);
+    const targetClass = cls.name;
     dbStore.users.unshift(newStudent);
+    for (const s of admitted) {
+      recordAuditLog({ actorRole: 'SYSTEM', action: 'WAITLIST_ADMITTED', entityType: 'CLASS', entityId: cls.id, details: `${s.fullName} (${s.rollNumber}) got a seat in ${cls.name}.`, metadata: { studentId: s.id } });
+    }
 
     recordAuditLog({
       actorId: newStudent.id,
@@ -1577,7 +1602,7 @@ const routes = {
       action: 'STUDENT_SELF_REGISTERED',
       entityType: 'AUTH',
       entityId: newStudent.id,
-      details: `Student ${newStudent.fullName} (${newStudent.rollNumber}) registered for ${targetTenant.name} (${targetClass}).`
+      details: `Student ${newStudent.fullName} (${newStudent.rollNumber}) registered for ${targetTenant.name} (${targetClass})${seat.placed === 'WAITLISTED' ? `, waitlist place ${seat.position}` : ''}.`
     });
 
     const token = await new SignJWT({ sub: newStudent.id, role: 'STUDENT' })
@@ -1598,7 +1623,10 @@ const routes = {
         departmentId: newStudent.departmentId,
         tenantName: targetTenant.name
       },
-      message: 'Student account registered successfully!'
+      seat: { status: seat.placed, className: cls.name, position: seat.position ?? null },
+      message: seat.placed === 'WAITLISTED'
+        ? `${cls.name} is full right now. You are number ${seat.position} on its waitlist, and you will get the next free seat.`
+        : 'Student account registered successfully!'
     });
   },
 
@@ -7805,6 +7833,35 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     if (result.error) return json(res, result.status || 400, { error: result.error });
     recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'SYLLABUS_CONFIRMED', entityType: 'SYLLABUS', entityId: draft.id, details: `${result.created.length} experiments confirmed for ${lab.code || lab.id}.`, metadata: { archived: result.archived, removed: result.removed } });
     return json(res, 200, { syllabus: syllabusSummary(result.syllabus), experiments: result.created.length, archived: result.archived });
+  },
+
+  // Class seats: faculty set the class strength; a full class keeps a waitlist.
+  'GET /api/faculty/class-seats': async (req, res) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const classes = dbStore.classes.filter(c => c.active !== false && canManageClass(user, c)).map(c => {
+      for (const s of fillFromWaitlist(c, dbStore.users)) {
+        recordAuditLog({ actorRole: 'SYSTEM', action: 'WAITLIST_ADMITTED', entityType: 'CLASS', entityId: c.id, details: `${s.fullName} (${s.rollNumber}) got a seat in ${c.name}.`, metadata: { studentId: s.id } });
+      }
+      return {
+        id: c.id, name: c.name, ...seatState(c, dbStore.users),
+        waitlist: waitlistOf(dbStore.users, c.id).map((u, i) => ({ position: i + 1, id: u.id, name: u.fullName, rollNumber: u.rollNumber, since: u.waitlistedAt }))
+      };
+    });
+    return json(res, 200, { classes });
+  },
+
+  'PUT /api/faculty/classes/:id/seats': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const cls = dbStore.classes.find(c => c.id === params.id);
+    if (!cls || !canManageClass(user, cls)) return json(res, 404, { error: 'Class not found.' });
+    const { seats } = await readBody(req);
+    const before = cls.maxCapacity ?? null;
+    const result = setCapacity(cls, dbStore.users, seats);
+    if (result.error) return json(res, 400, { error: result.error });
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'CLASS_SEATS_CHANGED', entityType: 'CLASS', entityId: cls.id, details: `${cls.name}: seats ${before ?? 'unset'} → ${cls.maxCapacity}. ${result.moved.length} from the waitlist got a seat.`, metadata: { admitted: result.moved.map(s => s.id) } });
+    return json(res, 200, { class: { id: cls.id, name: cls.name, ...seatState(cls, dbStore.users) }, admitted: result.moved.length });
   },
 
   // Lab sessions: the timetable that opens one syllabus experiment at a time.
