@@ -42,6 +42,21 @@ async function mySubjects({ refresh = false } = {}) {
   return subjectCache;
 }
 
+// A filter should offer what is actually in the list it filters.
+//
+// Several toolbars carried "Section A" to "Section E" as literals, and others named
+// CampusCode's classes outright ("CS Section A"). At any other university every option matched
+// nothing, and a section that did exist could not be picked. Deriving the list from the rows
+// on screen also means it cannot drift when a class is added or renamed.
+function filterOptions(values, { all = 'All', allValue = 'ALL' } = {}) {
+  const distinct = [...new Set(
+    values.flat().flatMap(v => String(v ?? '').split(',')).map(v => v.trim()).filter(Boolean)
+  )].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+
+  return `<option value="${esc(allValue)}">${esc(all)}</option>`
+    + distinct.map(v => `<option value="${esc(v)}">${esc(v)}</option>`).join('');
+}
+
 // The same problem for classes: pickers offered "CS Section A", "Section A Only (64
 // Students)" and so on, which name CampusCode's classes and carry counts nothing measured.
 let classCache = null;
@@ -4712,11 +4727,8 @@ async function renderHodFaculty() {
           <div style="display:flex;align-items:center;gap:6px">
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Assigned Section:</label>
             <select id="hod-fac-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              <option value="ALL">All Sections</option>
-              <option value="Section A">Section A</option>
-              <option value="Section B">Section B</option>
-              <option value="Section C">Section C</option>
-              <option value="Section D">Section D</option>
+              <!-- Was Section A to D as literals, which are CampusCode's. -->
+              ${filterOptions(faculty.map(f => f.assignedSectionsStr), { all: 'All Sections' })}
             </select>
           </div>
           <span class="pill blue" id="hod-fac-counter" style="font-weight:700">Showing ${faculty.length} of ${faculty.length} Instructors</span>
@@ -4989,12 +5001,8 @@ async function renderHodClasses() {
           <div style="display:flex;align-items:center;gap:6px">
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
             <select id="hod-cls-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              <option value="ALL">All Sections</option>
-              <option value="Section A">Section A</option>
-              <option value="Section B">Section B</option>
-              <option value="Section C">Section C</option>
-              <option value="Section D">Section D</option>
-              <option value="Section E">Section E</option>
+              <!-- Was Section A to E as literals. There is no Section E. -->
+              ${filterOptions(classes.map(c => c.name), { all: 'All Sections' })}
               <option value="Section F">Section F</option>
             </select>
           </div>
@@ -5243,10 +5251,8 @@ async function renderHodStudents() {
           <div style="display:flex;align-items:center;gap:6px">
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
             <select id="hod-stu-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              <option value="ALL">All Sections</option>
-              <option value="Section A">CS Section A</option>
-              <option value="Section B">CS Section B</option>
-              <option value="Section C">CS Section C</option>
+              <!-- Was a fixed list of section names, which were CampusCode's. -->
+              ${filterOptions(allStudents.map(s => s.className || s.section), { all: 'All Sections' })}
             </select>
           </div>
 
@@ -7072,11 +7078,8 @@ async function renderFacultyPracticeSessions() {
           <div style="display:flex;align-items:center;gap:6px">
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Cohort / Section:</label>
             <select id="practice-cohort-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              <option value="ALL">All Cohorts</option>
-              <option value="Section A">Section A</option>
-              <option value="Section B">Section B</option>
-              <option value="Section C">Section C</option>
-              <option value="Section D">Section D</option>
+              <!-- Was a fixed list of section names, which were CampusCode's. -->
+              ${filterOptions(practiceSets.map(p => p.targetSectionsStr), { all: 'All Cohorts' })}
             </select>
           </div>
 
@@ -7475,11 +7478,8 @@ async function renderFacultyAssignments() {
           <div style="display:flex;align-items:center;gap:6px">
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Cohort / Section:</label>
             <select id="asm-cohort-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              <option value="ALL">All Cohorts</option>
-              <option value="Section A">Section A</option>
-              <option value="Section B">Section B</option>
-              <option value="Section C">Section C</option>
-              <option value="Section D">Section D</option>
+              <!-- Was a fixed list of section names, which were CampusCode's. -->
+              ${filterOptions(assignments.map(x => x.targetCohortStr), { all: 'All Cohorts' })}
             </select>
           </div>
 
@@ -7735,11 +7735,8 @@ async function renderFacultyLabAssignments() {
           <div style="display:flex;align-items:center;gap:6px">
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Cohort / Section:</label>
             <select id="lab-asm-cohort-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              <option value="ALL">All Cohorts</option>
-              <option value="Section A">CS Section A</option>
-              <option value="Section B">CS Section B</option>
-              <option value="Section C">CS Section C</option>
-              <option value="Section D">CS Section D</option>
+              <!-- Was a fixed list of section names, which were CampusCode's. -->
+              ${filterOptions(labAssignments.map(x => x.className), { all: 'All Cohorts' })}
             </select>
           </div>
 
@@ -8206,10 +8203,8 @@ async function renderFacultyStudentCredentials() {
             <div style="display:flex;align-items:center;gap:6px">
               <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
               <select id="creds-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-                <option value="ALL">All Sections</option>
-                <option value="Section A">CS Section A</option>
-                <option value="Section B">CS Section B</option>
-                <option value="Section C">CS Section C</option>
+                <!-- Was a fixed list of section names, which were CampusCode's. -->
+                ${filterOptions(classes.map(c => c.name), { all: 'All Sections' })}
               </select>
             </div>
             <span class="pill green" id="creds-counter" style="font-weight:700">${students.length} Accounts Active</span>
