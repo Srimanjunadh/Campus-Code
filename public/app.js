@@ -1337,7 +1337,9 @@ async function renderSuperAdminUniversities() {
       <div class="cards" style="margin-bottom:20px">
         <article class="stat">
           <div class="stat-head">Monthly Revenue (MRR)<span class="stat-icon">💵</span></div>
-          <div class="stat-number">$${(summary.mrr || 36000).toLocaleString()} <span style="font-size:12px;color:var(--muted)">/mo</span></div>
+          <div class="stat-number">${Number.isFinite(summary.mrr)
+            ? `$${summary.mrr.toLocaleString()} <span style="font-size:12px;color:var(--muted)">/mo</span>`
+            : figure(null)}</div>
           <!-- This read summary.mrr with a fallback of 36000, so a platform with no revenue
                recorded reported an annual run rate of $432,000. A backtick cannot appear
                in this comment: it would close the template literal. -->
@@ -1348,7 +1350,7 @@ async function renderSuperAdminUniversities() {
         <article class="stat">
           <div class="stat-head">University Instances<span class="stat-icon">⚡</span></div>
           <div class="stat-number">
-            <span style="color:#10b981">${summary.activeInstances || 3} RUNNING</span>
+            <span style="color:#10b981">${figure(summary.activeInstances)} RUNNING</span>
             <span style="font-size:14px;color:#ef4444;margin-left:6px">${summary.stoppedInstances || 1} STOPPED</span>
           </div>
           <div class="stat-foot"><span>${summary.totalCampuses || tenants.length} Provisioned Campuses</span></div>
@@ -1367,17 +1369,25 @@ async function renderSuperAdminUniversities() {
             <div class="quota-bar-track" style="margin-top:6px">
               <div class="quota-bar-fill normal" style="width:${summary.facultySeats.utilizationPct}%"></div>
             </div>` : ''}
-            <span style="font-size:11px;color:var(--muted)">${summary.facultySeats?.utilizationPct || 81}% Global Utilization</span>
+            <span style="font-size:11px;color:var(--muted)">${Number.isFinite(summary.facultySeats?.utilizationPct)
+              ? `${summary.facultySeats.utilizationPct}% Global Utilization`
+              : 'Utilization not measured'}</span>
           </div>
         </article>
         <article class="stat">
           <div class="stat-head">Student License Quota<span class="stat-icon">🎓</span></div>
-          <div class="stat-number">${(summary.studentSeats?.used || 3200).toLocaleString()} <span style="font-size:14px;color:var(--muted)">/ ${(summary.studentSeats?.allocated || 3800).toLocaleString()}</span></div>
+          <!-- Fell back to 3,200 used of 3,800 allocated, so a platform with no seats
+               sold reported three thousand two hundred students. -->
+          <div class="stat-number">${Number.isFinite(summary.studentSeats?.used) && Number.isFinite(summary.studentSeats?.allocated)
+            ? `${summary.studentSeats.used.toLocaleString()} <span style="font-size:14px;color:var(--muted)">/ ${summary.studentSeats.allocated.toLocaleString()} Seats</span>`
+            : figure(null)}</div>
           <div class="stat-foot">
             <div class="quota-bar-track" style="margin-top:6px">
-              <div class="quota-bar-fill normal" style="width:${summary.studentSeats?.utilizationPct || 84}%"></div>
+              <div class="quota-bar-fill normal" style="width:${Number.isFinite(summary.studentSeats?.utilizationPct) ? summary.studentSeats.utilizationPct : 0}%"></div>
             </div>
-            <span style="font-size:11px;color:var(--muted)">${summary.studentSeats?.utilizationPct || 84}% Global Capacity</span>
+            <span style="font-size:11px;color:var(--muted)">${Number.isFinite(summary.studentSeats?.utilizationPct)
+              ? `${summary.studentSeats.utilizationPct}% Global Capacity`
+              : 'Capacity not measured'}</span>
           </div>
         </article>
       </div>
@@ -1416,11 +1426,11 @@ async function renderSuperAdminUniversities() {
               ${tenants.map(t => {
                 const isRunning = (t.instanceStatus || (t.active ? 'RUNNING' : 'STOPPED')) === 'RUNNING';
                 const facUsed = t.facultyCount || 0;
-                const facMax = t.maxFaculty || 50;
+                const facMax = Number.isFinite(t.maxFaculty) ? t.maxFaculty : null;
                 const facPct = Math.round((facUsed / facMax) * 100);
 
                 const stuUsed = t.studentsCount || 0;
-                const stuMax = t.maxStudents || 1000;
+                const stuMax = Number.isFinite(t.maxStudents) ? t.maxStudents : null;
                 const stuPct = Math.round((stuUsed / stuMax) * 100);
 
                 return `
@@ -3305,7 +3315,10 @@ function openEvaluateModal(sub) {
       <div class="form-row">
         <div class="form-group">
           <label>Assign Score (Marks)</label>
-          <input type="number" id="eval-score" value="${sub.score || 10}">
+          <!-- Same as the other evaluation box: an unmarked submission used to
+               open with full marks already filled in. -->
+          <input type="number" id="eval-score" placeholder="Enter the score"
+                 value="${Number.isFinite(sub.score) ? sub.score : ''}">
         </div>
       </div>
       <div class="form-group">
@@ -4412,10 +4425,15 @@ async function renderHodOverview() {
     const students = usersRes.users.filter(u => u.role === 'STUDENT');
     const faculty = usersRes.users.filter(u => u.role === 'FACULTY');
     const stats = hodRes?.stats || {};
-    const maxFac = stats.maxFaculty || 50;
-    const facQuotaPct = Math.round(((stats.tenantFacultyCount || faculty.length) / maxFac) * 100);
-    const maxStu = stats.maxStudents || 1000;
-    const stuQuotaPct = Math.round(((stats.tenantStudentCount || students.length) / maxStu) * 100);
+    // The ceilings were 50 and 1000, so a university with no seat allowance recorded
+    // was shown a utilisation percentage against a limit nobody had agreed to. With no
+    // ceiling there is no percentage, so these are null and the bars read as unknown.
+    const maxFac = Number.isFinite(stats.maxFaculty) ? stats.maxFaculty : null;
+    const usedFacCount = Number.isFinite(stats.tenantFacultyCount) ? stats.tenantFacultyCount : faculty.length;
+    const facQuotaPct = maxFac ? Math.round((usedFacCount / maxFac) * 100) : null;
+    const maxStu = Number.isFinite(stats.maxStudents) ? stats.maxStudents : null;
+    const usedStuCount = Number.isFinite(stats.tenantStudentCount) ? stats.tenantStudentCount : students.length;
+    const stuQuotaPct = maxStu ? Math.round((usedStuCount / maxStu) * 100) : null;
 
     $('#page').innerHTML = `
       <div class="welcome">
@@ -4585,9 +4603,12 @@ async function renderHodFaculty() {
       assignedSectionsStr: f.assignedSections ? f.assignedSections.join(', ') : 'CS Section A & B'
     }));
     const stats = hodRes?.stats || {};
-    const maxFac = stats.maxFaculty || 50;
-    const usedFac = stats.tenantFacultyCount || faculty.length;
-    const isFull = stats.isFacultyQuotaFull || (usedFac >= maxFac);
+    // Same invented ceiling of 50. With no limit recorded, a quota cannot be full,
+    // so isFull falls back to what the server says rather than to a comparison against a
+    // number this screen made up.
+    const maxFac = Number.isFinite(stats.maxFaculty) ? stats.maxFaculty : null;
+    const usedFac = Number.isFinite(stats.tenantFacultyCount) ? stats.tenantFacultyCount : faculty.length;
+    const isFull = stats.isFacultyQuotaFull === true || (maxFac !== null && usedFac >= maxFac);
 
     $('#page').innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
@@ -4863,7 +4884,7 @@ async function renderHodClasses() {
     const classes = (rawClasses || []).map(c => ({
       ...c,
       studentCount: Number(c.studentCount || 0),
-      maxCapacity: Number(c.maxCapacity || 70),
+      maxCapacity: Number.isFinite(c.maxCapacity) ? Number(c.maxCapacity) : null,   // was 70
       active: Boolean(c.active)
     }));
 
@@ -5569,44 +5590,53 @@ async function renderFacultyDashboard() {
       <div class="cards" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;margin-bottom:22px">
         <article class="stat">
           <div class="stat-head">Assigned Classes<span class="stat-icon">🏫</span></div>
-          <div class="stat-number">${s.totalAssignedClasses || 2} <small style="font-size:12px;color:var(--muted)">(${s.totalSections || 4} sections)</small></div>
-          <div class="stat-foot"><span class="positive">B.Tech CSE & AIML</span></div>
+          <div class="stat-number">${figure(s.totalAssignedClasses)} <small style="font-size:12px;color:var(--muted)">(${plural(s.totalSections || 0, 'section')})</small></div>
+          <!-- Was the literal "B.Tech CSE & AIML", which is one university's programme
+               names shown to every lecturer on the platform. -->
+          <div class="stat-foot"><span class="positive">${s.totalAssignedClasses ? 'Assigned to you' : 'None assigned yet'}</span></div>
         </article>
         <article class="stat">
           <div class="stat-head">Assigned Subjects<span class="stat-icon">📚</span></div>
-          <div class="stat-number">${s.totalSubjects || 2}</div>
-          <div class="stat-foot"><span>CS101, CS201</span></div>
+          <div class="stat-number">${figure(s.totalSubjects)}</div>
+          <!-- Was the literal "CS101, CS201" -- two course codes belonging to one
+               university, printed under every lecturer's subject count. The codes now come
+               from the subjects actually assigned, and say so when there are none. -->
+          <div class="stat-foot"><span>${(s.subjectCodes && s.subjectCodes.length)
+            ? esc(s.subjectCodes.join(', '))
+            : 'No subjects assigned'}</span></div>
         </article>
         <article class="stat">
           <div class="stat-head">Total Students<span class="stat-icon">🎓</span></div>
           <!-- A fallback of 126 here: a department with no student count reported 126. -->
           <div class="stat-number">${Number.isFinite(s.totalStudents) ? s.totalStudents : '—'}</div>
-          <div class="stat-foot"><span class="positive">Active enrollments</span></div>
+          <div class="stat-foot"><span class="positive">${s.totalStudents ? 'In the classes you teach' : 'No students assigned yet'}</span></div>
         </article>
         <article class="stat">
           <div class="stat-head">Active Practice Sets<span class="stat-icon">💻</span></div>
-          <div class="stat-number">${s.activePracticeSessions || 3}</div>
-          <div class="stat-foot"><span class="pill green" style="font-size:10px">AI Mentor ON</span></div>
+          <div class="stat-number">${figure(s.activePracticeSessions)}</div>
+          <div class="stat-foot">${s.activePracticeSessions
+            ? '<span class="pill green" style="font-size:10px">AI Mentor ON</span>'
+            : '<span style="color:var(--muted)">None running</span>'}</div>
         </article>
         <article class="stat">
           <div class="stat-head">Upcoming Assignments<span class="stat-icon">📋</span></div>
-          <div class="stat-number">${s.upcomingAssignments || 2}</div>
-          <div class="stat-foot"><span>Due in 7 days</span></div>
+          <div class="stat-number">${figure(s.upcomingAssignments)}</div>
+          <div class="stat-foot"><span>${s.upcomingAssignments ? 'Published and open' : 'None scheduled'}</span></div>
         </article>
         <article class="stat">
           <div class="stat-head">Upcoming Examinations<span class="stat-icon">⏱</span></div>
-          <div class="stat-number">${s.upcomingExaminations || 1}</div>
-          <div class="stat-foot"><span style="color:#d97706">Mid-Term Proctored</span></div>
+          <div class="stat-number">${figure(s.upcomingExaminations)}</div>
+          <div class="stat-foot"><span style="color:${s.upcomingExaminations ? '#d97706' : 'var(--muted)'}">${s.upcomingExaminations ? 'Scheduled' : 'None scheduled'}</span></div>
         </article>
         <article class="stat">
           <div class="stat-head">Pending Submissions<span class="stat-icon">📥</span></div>
-          <div class="stat-number" style="color:var(--teal-primary)">${s.pendingSubmissions || 4}</div>
-          <div class="stat-foot"><span>Awaiting evaluation</span></div>
+          <div class="stat-number" style="color:var(--teal-primary)">${figure(s.pendingSubmissions)}</div>
+          <div class="stat-foot"><span>${s.pendingSubmissions ? 'Awaiting evaluation' : 'Nothing waiting'}</span></div>
         </article>
         <article class="stat">
           <div class="stat-head">Questions in Review<span class="stat-icon">🧩</span></div>
-          <div class="stat-number">${s.questionsAwaitingApproval || 2}</div>
-          <div class="stat-foot"><span>AI Drafted</span></div>
+          <div class="stat-number">${figure(s.questionsAwaitingApproval)}</div>
+          <div class="stat-foot"><span>${s.questionsAwaitingApproval ? 'Awaiting approval' : 'None waiting'}</span></div>
         </article>
       </div>
 
@@ -5677,19 +5707,26 @@ async function renderFacultyDashboard() {
             <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin-bottom:16px">
               <div style="background:var(--paper-soft);padding:12px;border-radius:10px;text-align:center;border:1px solid var(--line)">
                 <small style="color:var(--muted);display:block">Average Score</small>
-                <strong style="font-size:22px;color:var(--teal-primary)">${perf.averageScore || 78.4}%</strong>
+                <!-- These four fell back to 78.4, 84.6, 91.2 and 93.8, so a cohort with
+                     no graded work showed a 78.4% average and a 91.2% pass rate. Nothing
+                     counts a completion rate, a submission rate against an expected total,
+                     or practice participation, so the server returns null for those three
+                     and they show as absent rather than as a figure.
+                     NB: no backticks in a comment inside a template literal -- they close
+                     the literal, and the rest of the page silently stops rendering. -->
+                <strong style="font-size:22px;color:var(--teal-primary)">${figure(perf.averageScore, { suffix: '%' })}</strong>
               </div>
               <div style="background:var(--paper-soft);padding:12px;border-radius:10px;text-align:center;border:1px solid var(--line)">
                 <small style="color:var(--muted);display:block">Completion Rate</small>
-                <strong style="font-size:22px;color:var(--ink)">${perf.completionPct || 84.6}%</strong>
+                <strong style="font-size:22px;color:var(--ink)">${figure(perf.completionPct, { suffix: '%' })}</strong>
               </div>
               <div style="background:var(--paper-soft);padding:12px;border-radius:10px;text-align:center;border:1px solid var(--line)">
                 <small style="color:var(--muted);display:block">Pass Rate</small>
-                <strong style="font-size:22px;color:#10b981">${perf.passRate || 91.2}%</strong>
+                <strong style="font-size:22px;color:#10b981">${figure(perf.passRate, { suffix: '%' })}</strong>
               </div>
               <div style="background:var(--paper-soft);padding:12px;border-radius:10px;text-align:center;border:1px solid var(--line)">
                 <small style="color:var(--muted);display:block">Submission Rate</small>
-                <strong style="font-size:22px;color:var(--ink)">${perf.submissionRate || 93.8}%</strong>
+                <strong style="font-size:22px;color:var(--ink)">${figure(perf.submissionRate, { suffix: '%' })}</strong>
               </div>
             </div>
             <table class="table">
@@ -5698,7 +5735,9 @@ async function renderFacultyDashboard() {
                   <th>Section</th>
                   <th>Students</th>
                   <th>Average Score</th>
-                  <th>Submission Rate</th>
+                  <!-- Was "Submission Rate". Nothing counts an expected total to divide
+                       by, so the column shows how many submissions were graded instead. -->
+                  <th>Graded</th>
                   <th>Pass Rate</th>
                 </tr>
               </thead>
@@ -5707,9 +5746,13 @@ async function renderFacultyDashboard() {
                   <tr>
                     <td><strong>${esc(sec.section)}</strong></td>
                     <td>${sec.students}</td>
-                    <td><strong>${sec.avgScore}%</strong></td>
-                    <td>${sec.submissionRate}%</td>
-                    <td><span class="pill green">${sec.passRate}%</span></td>
+                    <!-- These three printed the value straight into the cell, so a
+                         section with nothing graded read "null%", "undefined%", "null%". -->
+                    <td><strong>${figure(sec.avgScore, { suffix: '%' })}</strong></td>
+                    <td>${figure(sec.gradedSubmissions)}</td>
+                    <td>${Number.isFinite(sec.passRate)
+                      ? `<span class="pill ${sec.passRate >= PASS_MARK ? 'green' : 'orange'}">${sec.passRate}%</span>`
+                      : figure(null)}</td>
                   </tr>
                 `).join('')}
               </tbody>
@@ -6266,7 +6309,7 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = 'Overview') {
                   <tr>
                     <td><strong>${esc(q.title)}</strong></td>
                     <td><span class="pill ${q.difficulty === 'EASY' ? 'green' : 'orange'}">${esc(q.difficulty)}</span></td>
-                    <td>${q.marks || 10} pts</td>
+                    <td>${Number.isFinite(q.marks) ? `${q.marks} pts` : figure(null)}</td>
                     <td><button class="btn btn-sm btn-light" onclick="showQuestionPreviewModal(${JSON.stringify(q).replace(/"/g, '&quot;')})">Preview</button></td>
                   </tr>
                 `).join('')}
@@ -6484,7 +6527,9 @@ function openInspectResourceModal(doc) {
         <div style="background:var(--paper-soft);padding:14px;border-radius:10px;border:1px solid var(--line)">
           <strong style="display:block;margin-bottom:8px">Extracted Curriculum Architecture:</strong>
           <ul style="margin:0;padding-left:18px;line-height:1.6">
-            <li><strong>Units Identified:</strong> ${doc.unitsIdentified || 5} Units</li>
+            <li><strong>Units Identified:</strong> ${Number.isFinite(doc.unitsIdentified)
+            ? plural(doc.unitsIdentified, 'Unit')
+            : 'not extracted'}</li>
             <!-- A document whose extraction recorded no topics claimed 24 of them. -->
             <li><strong>Topics &amp; Concepts:</strong> ${Number.isFinite(doc.topicsIdentified)
               ? `${doc.topicsIdentified} granular concepts`
@@ -6509,7 +6554,7 @@ async function renderFacultyAIQuestionBank() {
     const { questions: rawQuestions } = await request('/api/questions');
     const questions = (rawQuestions || []).map(q => ({
       ...q,
-      marks: Number(q.marks || 10),
+      marks: Number.isFinite(q.marks) ? Number(q.marks) : null,   // was an assumed 10
       difficulty: String(q.difficulty || 'EASY').toUpperCase(),
       status: String(q.status || 'APPROVED').toUpperCase()
     }));
@@ -6833,11 +6878,11 @@ async function renderFacultyPracticeSessions() {
     const { assessments } = await request('/api/faculty/assessments');
     const practiceSets = (assessments || []).filter(a => a.kind === 'PRACTICE').map(p => ({
       ...p,
-      submissionsCount: Number(p.submissionsCount || 42),
-      targetStudentsCount: Number(p.targetStudentsCount || 64),
+      submissionsCount: Number.isFinite(p.submissionsCount) ? Number(p.submissionsCount) : null,   // was 42
+      targetStudentsCount: Number.isFinite(p.targetStudentsCount) ? Number(p.targetStudentsCount) : null,   // was 64
       published: Boolean(p.published),
-      durationMinutes: Number(p.durationMinutes || 60),
-      targetSectionsStr: (p.targetSections || ['CS Section A']).join(', ')
+      durationMinutes: Number.isFinite(p.durationMinutes) ? Number(p.durationMinutes) : null,   // was 60
+      targetSectionsStr: (p.targetSections || []).join(', ')   // was ['CS Section A'], one university's section
     }));
 
     $('#page').innerHTML = `
@@ -7236,10 +7281,10 @@ async function renderFacultyAssignments() {
     const { assessments } = await request('/api/faculty/assessments');
     const assignments = (assessments || []).filter(a => a.kind === 'ASSIGNMENT').map(a => ({
       ...a,
-      submissionsCount: Number(a.submissionsCount || 28),
-      targetStudentsCount: Number(a.targetStudentsCount || 126),
+      submissionsCount: Number.isFinite(a.submissionsCount) ? Number(a.submissionsCount) : null,   // was 28
+      targetStudentsCount: Number.isFinite(a.targetStudentsCount) ? Number(a.targetStudentsCount) : null,   // was 126
       pendingReviewCount: Number(a.pendingReviewCount ?? 4),
-      averageScore: Number(a.averageScore || 84),
+      averageScore: Number.isFinite(a.averageScore) ? Number(a.averageScore) : null,   // was 84
       targetCohortStr: (a.targetSections || [a.className || 'CS Section A']).join(', ')
     }));
 
@@ -7463,8 +7508,8 @@ async function renderFacultyLabAssignments() {
 
     const labAssignments = (rawAsm || []).map(a => ({
       ...a,
-      submissionsCount: Number(a.submissionsCount || 24),
-      targetStudentsCount: Number(a.targetStudentsCount || 64),
+      submissionsCount: Number.isFinite(a.submissionsCount) ? Number(a.submissionsCount) : null,   // was 24
+      targetStudentsCount: Number.isFinite(a.targetStudentsCount) ? Number(a.targetStudentsCount) : null,   // was 64
       className: a.className || 'CS Section A',
       courseCode: a.courseCode || 'CS101'
     }));
@@ -7496,8 +7541,13 @@ async function renderFacultyLabAssignments() {
         </div>
         <div class="stat-card" style="border-top:3px solid #f59e0b">
           <div class="stat-label">Enrolled Batches</div>
-          <div class="stat-val">${classes.length || 4}</div>
-          <div class="stat-sub">CS Section A, B, C, &amp; D</div>
+          <!-- classes.length is already a count, so the fallback of 4 only ever replaced
+               a true zero. The subtitle was the literal "CS Section A, B, C, & D", which
+               are one university's sections printed under every lecturer's batch count. -->
+          <div class="stat-val">${classes.length}</div>
+          <div class="stat-sub">${classes.length
+            ? esc(classes.map(c => c.name).filter(Boolean).join(', '))
+            : 'No class sections assigned'}</div>
         </div>
         <div class="stat-card" style="border-top:3px solid #8b5cf6">
           <div class="stat-label">Anti-Cheating Engine</div>
@@ -8435,7 +8485,7 @@ async function renderFacultyExaminations() {
     const exams = (assessments || []).filter(a => a.kind === 'EXAMINATION').map(e => ({
       ...e,
       targetCohortStr: (e.targetSections || ['Section A & B']).join(', '),
-      durationMinutes: Number(e.durationMinutes || 120),
+      durationMinutes: Number.isFinite(e.durationMinutes) ? Number(e.durationMinutes) : null,   // was 120
       windowStr: e.window || 'March 25, 2026 (10:00 AM - 12:00 PM)',
       status: e.status || 'Scheduled',
       negativeMarking: e.negativeMarking || 'None'
@@ -8753,7 +8803,7 @@ async function renderFacultySubmissionsEvaluation() {
     const { submissions } = await request('/api/faculty/submissions');
     const subs = (submissions || []).map(s => {
       const score = Number(s.score || 0);
-      const maxScore = Number(s.maxScore || 10);
+      maxScore = Number.isFinite(s.maxScore) ? Number(s.maxScore) : null;   // was an assumed 10
       const pct = maxScore > 0 ? Math.round((score / maxScore) * 100) : 0;
       return {
         ...s,
@@ -8761,7 +8811,7 @@ async function renderFacultySubmissionsEvaluation() {
         maxScore,
         scorePct: pct,
         passCount: Number(s.passCount || Math.round(score / 2)),
-        totalCount: Number(s.totalCount || 5),
+        totalCount: Number.isFinite(s.totalCount) ? Number(s.totalCount) : null,   // was 5
         section: s.section || 'Section A',
         language: s.language || 'Python',
         status: s.status || 'EVALUATED'
@@ -9015,13 +9065,22 @@ function openEvaluateSubmissionModal(s) {
           <strong>Test Case Verification Breakdown:</strong>
           <div style="display:flex;gap:12px;margin-top:6px">
             <span class="pill green">2/2 Visible Cases Passed</span>
-            <span class="pill green">5/5 Hidden Cases Passed (Server Verified)</span>
+            <!-- This was the literal "5/5 Hidden Cases Passed (Server Verified)",
+                 printed in green on every submission a marker opened, whatever the tests
+                 had actually done -- a verification claim about work nobody had run. -->
+            ${Number.isFinite(s.passCount) && Number.isFinite(s.totalCount)
+              ? `<span class="pill ${s.passCount === s.totalCount ? 'green' : 'orange'}">${s.passCount}/${s.totalCount} hidden cases passed</span>`
+              : '<span class="pill" style="background:#f1f5f9;color:#475569">No test results recorded for this submission</span>'}
           </div>
         </div>
         <div class="form-row">
           <div class="form-group">
             <label>Score Awarded (out of 10)</label>
-            <input id="eval-score" type="number" min="0" max="10" value="${s.score || 10}">
+            <!-- The value was s.score with a fallback of 10, so an unmarked submission
+                 opened with full marks already in the box: a marker who pressed save
+                 without typing anything awarded 10 out of 10. It now opens empty. -->
+            <input id="eval-score" type="number" min="0" max="${Number.isFinite(s.maxScore) ? s.maxScore : 10}"
+                   value="${Number.isFinite(s.score) ? s.score : ''}" placeholder="Enter the score">
           </div>
           <div class="form-group">
             <label>Adjustment Reason</label>
@@ -10090,7 +10149,7 @@ async function renderQuestionBank() {
       difficulty: q.difficulty || 'EASY',
       topic: q.topic || 'General Algorithmic Logic',
       type: q.type || 'CODING',
-      marks: Number(q.marks || 10),
+      marks: Number.isFinite(q.marks) ? Number(q.marks) : null,   // was an assumed 10
       approvalStatus: q.approvalStatus || 'APPROVED',
       testCasesSummary: q.testCasesSummary || '2 Vis + 5 Hid'
     }));
@@ -10785,7 +10844,7 @@ function openGradeSubmissionModal(subId, subs) {
         <div class="form-row">
           <div class="form-group">
             <label>Awarded Score (out of 10)</label>
-            <input id="grade-score" type="number" min="0" max="10" value="${s.score || 10}">
+            <input id="grade-score" type="number" min="0" max="${Number.isFinite(s.maxScore) ? s.maxScore : 10}" value="${Number.isFinite(s.score) ? s.score : ''}" placeholder="Enter the score">
           </div>
           <div class="form-group">
             <label>Evaluation Status</label>
@@ -10958,7 +11017,7 @@ async function renderStudentOverview() {
               <div>
                 <div class="lab-card-header" style="margin-bottom:10px">
                   <span class="lab-code-pill">${esc(l.code)}</span>
-                  <span class="pill green">${esc(l.department || 'CSE')} · Sem ${l.semester || 5}</span>
+                  <span class="pill green">${[l.department && esc(l.department), Number.isFinite(l.semester) ? `Sem ${l.semester}` : null].filter(Boolean).join(' · ') || 'Department and semester not recorded'}</span>
                 </div>
                 <h3 style="font:700 16px 'Manrope',sans-serif;margin:0 0 6px;color:var(--ink)">${esc(l.name)}</h3>
                 <p style="font-size:12.5px;color:var(--muted);margin:0 0 14px;line-height:1.45">${esc(l.description || 'Hands-on practical laboratory programming.')}</p>
@@ -11009,7 +11068,7 @@ async function renderStudentOverview() {
                     <strong style="color:var(--ink)">${esc(a.title)}</strong>
                     <span class="pill ${a.kind === 'EXAMINATION' ? 'orange' : 'blue'}" style="font-size:10.5px">${esc(a.kind)}</span>
                   </div>
-                  <div class="task-meta">Duration: <strong>${a.durationMinutes || 60} mins</strong> · Closes: ${new Date(a.endsAt).toLocaleDateString()}</div>
+                  <div class="task-meta">Duration: <strong>${Number.isFinite(a.durationMinutes) ? plural(a.durationMinutes, 'min') : 'not set'}</strong> · Closes: ${new Date(a.endsAt).toLocaleDateString()}</div>
                 </div>
                 <button class="btn btn-sm start-direct-exam-btn" data-id="${esc(a.id)}" style="font-size:12px;white-space:nowrap;padding:6px 14px">
                   ${a.kind === 'EXAMINATION' ? 'Start Exam' : 'Start Assignment'}
@@ -11039,7 +11098,7 @@ async function renderStudentOverview() {
                   </div>
                   <!-- This said "7/7 Tests Passed" and a score of 10 out of 10 for any
                        submission whose counts were missing: the student was shown a perfect
-                       result on their own work on the strength of two `||` fallbacks. -->
+                       result on their own work on the strength of two fallbacks. -->
                   <div class="task-meta">${Number.isFinite(s.passCount) && Number.isFinite(s.totalCount)
                     ? `Pass Rate: <strong>${s.passCount}/${s.totalCount} Tests Passed</strong>`
                     : 'Pass rate not recorded'} · ${Number.isFinite(s.score)
@@ -13195,7 +13254,7 @@ function renderCompilerWorkspace(opts = {}) {
           }
 
           // Update step chips
-          for (let i = 1; i <= (res.totalSteps || 3); i++) {
+          for (let i = 1; i <= (Number.isFinite(res.totalSteps) ? res.totalSteps : 0); i++) {
             const chip = $(`#chip-step-${i}`);
             if (chip) {
               if (i < res.nextStep || res.isCompleted) {
@@ -13382,7 +13441,7 @@ function renderCompilerWorkspace(opts = {}) {
 
         // Update Hidden Tests Summary (Without revealing inputs!)
         const hiddenPassed = evalRes.hiddenSummary?.passed || 0;
-        const hiddenTotal = evalRes.hiddenSummary?.total || 5;
+        const hiddenTotal = Number.isFinite(evalRes.hiddenSummary?.total) ? evalRes.hiddenSummary.total : null;   // was 5
         const hiddenPill = $('#hidden-tests-status');
         if (hiddenPill) {
           hiddenPill.textContent = `${hiddenPassed} / ${hiddenTotal} Passed`;
@@ -13638,8 +13697,8 @@ function startAssessmentFlow(a) {
   state.assessmentAnswered[a.id] = state.assessmentAnswered[a.id] || new Set();
 
   const isExam = a.kind === 'EXAMINATION';
-  const qCount = (a.questionIds || []).length || 4;
-  const duration = a.durationMinutes || 90;
+  const qCount = (a.questionIds || []).length;   // the trailing || 4 only ever replaced a real zero
+  const duration = Number.isFinite(a.durationMinutes) ? a.durationMinutes : null;   // was 90
 
   showModal(
     isExam ? 'Institutional Examination Regulations' : 'Laboratory Assignment Regulations',

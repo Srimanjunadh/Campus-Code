@@ -7389,13 +7389,27 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     //
     // All of it is now counted from the records this member of staff is entitled to see, and
     // anything the system does not record is null rather than a plausible number.
+    // The `: true` that used to end this filter was a permissive default of exactly the kind
+    // that caused the thirteen leaks -- a lecturer with no courses matched every class in the
+    // university, so the dashboard reported one assigned section beside zero assigned
+    // subjects. A head of department oversees the whole department, so theirs is the
+    // department's classes; a lecturer's is the classes their own courses are taught to, and
+    // none means none.
     const myClassIds = new Set(
       facultyCourses.map(c => c.classId ?? c.class_id).filter(Boolean)
     );
-    const myClasses = scopeToTenant(user, dbStore.classes).filter(c =>
-      myClassIds.size ? myClassIds.has(c.id) : true
-    );
-    const myStudents = scopeToTenant(user, dbStore.users).filter(u => u.role === 'STUDENT');
+    const departmentClasses = scopeToTenant(user, dbStore.classes);
+    const myClasses = (user.role === 'FACULTY')
+      ? departmentClasses.filter(c => myClassIds.has(c.id))
+      : departmentClasses;
+
+    // Were all the students in the university, so a lecturer with nothing assigned was still
+    // told she had six. A lecturer's students are the ones in the classes she teaches.
+    const tenantStudents = scopeToTenant(user, dbStore.users).filter(u => u.role === 'STUDENT');
+    const myClassIdSet = new Set(myClasses.map(c => c.id));
+    const myStudents = (user.role === 'FACULTY')
+      ? tenantStudents.filter(u => myClassIdSet.has(u.classId))
+      : tenantStudents;
 
     // submissionPct from lib/grading-scale.mjs, rather than score/maxScore worked out here.
     // It is the one definition of what a submission scored, and it copes with all three
@@ -7487,6 +7501,10 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         totalAssignedClasses: myClasses.length,
         totalSections: myClasses.length,
         totalSubjects: facultyCourses.length,
+        // The codes of the subjects actually assigned. The screen used to print the literal
+        // "CS101, CS201" under this count -- two course codes from one university, shown to
+        // every lecturer on the platform.
+        subjectCodes: facultyCourses.map(c => c.code).filter(Boolean),
         totalStudents: myStudents.length,
         activePracticeSessions: activePractice.length,
         upcomingAssignments: upcomingAsms.length,
