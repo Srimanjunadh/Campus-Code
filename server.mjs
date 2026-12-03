@@ -1126,7 +1126,7 @@ function generateStudentQuestionVariant(question, student) {
 
 async function parseStudentDocumentOrRoster({ documentText, base64Data, ocrApiKey, ocrApiEndpoint, className = 'CS Section A', departmentId = 'dept-cs', tenantId = 'ten-1' }) {
   let rawText = documentText || '';
-  const apiKey = ocrApiKey || process.env.OCR_API_KEY || process.env.GROQ_API_KEY || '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';
+  const apiKey = ocrApiKey || process.env.OCR_API_KEY || process.env.GROQ_API_KEY;
 
   // 1. GROQ HIGH-SPEED INTELLIGENT AI OCR & ROSTER EXTRACTION ENGINE
   if (apiKey && apiKey.startsWith('gsk_') && (rawText || base64Data)) {
@@ -6501,7 +6501,7 @@ const routes = {
     const nonCommentLines = lines.filter(l => !l.trim().startsWith('#') && !l.trim().startsWith('//'));
 
     // Try high-speed Groq AI first
-    const apiKey = process.env.GROQ_API_KEY || process.env.OCR_API_KEY || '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';
+    const apiKey = process.env.GROQ_API_KEY || process.env.OCR_API_KEY;
     if (apiKey && apiKey.startsWith('gsk_')) {
       try {
         const groqResp = await fetch('https://api.groq.com/openai/v1/chat/completions', {

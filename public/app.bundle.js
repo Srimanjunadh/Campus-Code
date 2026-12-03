@@ -4738,7 +4738,7 @@ async function renderSuperAdminIntegrations() {
           </div>
           <div class="form-group">
             <label>Connection String</label>
-            <input value="postgresql://postgres.\u2022\u2022\u2022\u2022:\u2022\u2022\u2022\u2022@aws-0-ap-south-1.pooler.supabase.com:5432/postgres" disabled style="background:#f4f6f5">
+            <input value="postgresql://postgres.[project-ref]:[password]@aws-0-ap-south-1.pooler.supabase.com:5432/postgres" disabled style="background:#f4f6f5">
           </div>
           <div class="form-row">
             <div class="form-group">
@@ -8809,7 +8809,7 @@ async function renderFacultyStudentCredentials() {
               </div>
               <div style="flex:2">
                 <label style="font-size:11px;font-weight:700">OCR API Key</label>
-                <input type="password" id="ocr-key-input" class="input" style="width:100%" value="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" placeholder="Enter OCR API Key or uses server env">
+                <input type="password" id="ocr-key-input" class="input" style="width:100%" value="" placeholder="Enter OCR API Key or uses server env">
               </div>
             </div>
           </div>
