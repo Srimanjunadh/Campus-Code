@@ -332,3 +332,85 @@ test('creating an assessment notifies only the students who are set it', async (
   assert.ok(!body.includes('Apex-only announcement check'),
     'a student at one university was told about work set at another');
 });
+
+test('none of the three creation routes announces work beyond its own university', async () => {
+  // lib/audience.mjs is unit-tested, but a tested rule proves nothing about a route that
+  // does not call it. This drives all three routes that create work and then announce it --
+  // assessments, lab assignments and announcements -- and reads the other university's
+  // inboxes afterwards. All three used to write a row into every student's inbox in every
+  // university, and all three returned 201 with a clean body while doing it.
+  const base = await startServer(3218);
+  const apex = await signIn(base, 'meera.iyer@apex.edu');
+
+  const dash = await get(base, '/api/faculty/dashboard', apex);
+  const code = dash.data.summary.subjectCodes[0];
+  assert.ok(code, 'this lecturer at Apex teaches something');
+
+  const subjects = await get(base, '/api/faculty/subjects', apex);
+  const course = (subjects.data.subjects || []).find(c => c.code === code);
+  assert.ok(course, 'and her subject is listed to her');
+
+  const post = (path, body) => fetch(base + path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apex}` },
+    body: JSON.stringify(body)
+  });
+
+  // A marker that cannot occur in the seeded data, so finding it anywhere in another
+  // university's inbox is unambiguous.
+  const MARK = 'ZZQX-cross-tenant-marker';
+  const future = new Date(Date.now() + 9 * 86400000).toISOString();
+
+  const made = [];
+
+  const asm = await post('/api/faculty/assessments', {
+    title: `Assessment ${MARK}`, courseId: course.id, kind: 'PRACTICE', endsAt: future
+  });
+  assert.equal(asm.status, 201, 'the assessment was created');
+  made.push('assessment');
+
+  const lab = await post('/api/faculty/lab-assignments', {
+    title: `Lab ${MARK}`, courseId: course.id, moduleName: 'Marker module',
+    experimentNumber: 1, deadline: future, questionIds: ['q-1']
+  });
+  // A 400 here is an acceptable outcome -- the route now refuses work it cannot attach to
+  // anybody -- but a 201 must not have notified the other university.
+  assert.ok([201, 400, 404].includes(lab.status), `lab assignment got ${lab.status}`);
+  if (lab.status === 201) made.push('lab assignment');
+
+  const ann = await post('/api/faculty/announcements', {
+    title: `Announcement ${MARK}`, message: `Body of ${MARK}`, courseId: course.id
+  });
+  assert.ok([201, 400, 404].includes(ann.status), `announcement got ${ann.status}`);
+  if (ann.status === 201) made.push('announcement');
+
+  assert.ok(made.length >= 2,
+    `at least two of the three routes must have created something, or this test is vacuous `
+    + `-- it created: ${made.join(', ') || 'nothing'}`);
+
+  // An announcement addressed to nobody must be refused rather than sent to everybody.
+  const unaddressed = await post('/api/faculty/announcements', {
+    title: 'Unaddressed', message: 'No subject and no class'
+  });
+  assert.equal(unaddressed.status, 400,
+    'an announcement with no subject and no class has no audience, and "everyone" is not one');
+
+  // Now read the other university's inboxes.
+  for (const email of ['student@gmail.com', 'priya.patel@gmail.com']) {
+    const outsider = await signIn(base, email);
+    const inbox = await get(base, '/api/notifications', outsider);
+    const body = JSON.stringify(inbox.data.notifications || []);
+    assert.ok(!body.includes(MARK),
+      `${email} is at CampusCode and was told about work created at Apex Institute`);
+  }
+
+  // And the lecturer at Apex sees her own announcement rather than two invented ones.
+  if (made.includes('announcement')) {
+    const list = await get(base, '/api/faculty/announcements', apex);
+    const rows = list.data.announcements || [];
+    assert.ok(rows.some(a => a.title.includes(MARK)),
+      'her own announcement is the one she is shown');
+    assert.ok(!rows.some(a => /Mid-Term Coding Examination|Lab 402/.test(a.title + a.message)),
+      'and not the two that were written into the route');
+  }
+});

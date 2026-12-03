@@ -55,7 +55,8 @@ import {
   participation, responseTimes, uptimeSince
 } from './lib/admin-metrics.mjs';
 import { departmentReport, scoreSummary, PASS_MARK } from './lib/department-report.mjs';
-import { isActive, isDeactivated } from './lib/people.mjs';
+import { isActive, isDeactivated, normaliseActor } from './lib/people.mjs';
+import { audienceFor, notificationsFor } from './lib/audience.mjs';
 import { substantiateAll } from './lib/certificate-check.mjs';
 import { cohortFor, courseCompletion, deriveEnrolments, classesTeachingCourse } from './lib/enrolment.mjs';
 import { studentSnapshot, isSolved, labsAssignedTo, testCasePassRate, codingStreak } from './lib/student-progress.mjs';
@@ -803,29 +804,33 @@ async function profile(req) {
     const { payload } = await jwtVerify(token, JWT_SECRET, { algorithms: ['HS256'] });
     if (typeof payload.sub !== 'string') return null;
 
+    // Both branches go through normaliseActor, so the actor has one shape whichever store
+    // resolved them. They used to return different objects: the row from Postgres carried
+    // only full_name, tenant_id and department_id, so `user.fullName`, `user.classId` and
+    // `user.tenantName` were undefined in the configuration that will actually run, and
+    // undefined beside a `||` lets everything through.
     const u = dbStore.users.find(x => x.id === payload.sub);
     if (u) {
-      return {
-        id: u.id,
-        email: u.email,
-        full_name: u.fullName,
-        fullName: u.fullName,
-        role: u.role,
-        tenant_id: u.tenantId,
-        department_id: u.departmentId,
-        rollNumber: u.rollNumber || null,
-        classId: u.classId || null,
-        tenantName: dbStore.tenants.find(t => t.id === u.tenantId)?.name || 'CodeLab Campus System'
-      };
+      return normaliseActor(u, {
+        // Null where the university is not recorded, rather than the product's own name.
+        tenantName: dbStore.tenants.find(t => t.id === u.tenantId)?.name ?? null
+      });
     }
 
     if (!pool) return null;
 
+    // class_id and roll_number are selected now; the actor's shape needs them and the row
+    // did not carry them.
     const result = await pool.query(
-      'SELECT id,email,full_name,role,tenant_id,department_id FROM users WHERE id=$1 AND active=true',
+      `SELECT u.id, u.email, u.full_name, u.role, u.tenant_id, u.department_id,
+              u.roll_number, u.class_id, t.name AS tenant_name
+         FROM users u
+         LEFT JOIN tenants t ON t.id = u.tenant_id
+        WHERE u.id = $1 AND u.active = true`,
       [payload.sub]
     );
-    return result.rows[0] || null;
+    const row = result.rows[0];
+    return row ? normaliseActor(row, { tenantName: row.tenant_name ?? null }) : null;
   } catch {
     return null;
   }
@@ -8371,17 +8376,41 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       }
     }
 
-    if (!finalQuestionIds.length) finalQuestionIds.push('q-1');
+    // Was `finalQuestionIds.push('q-1')`, so a lab assignment created with no questions
+    // was recorded as containing one particular seeded question from one university.
+    if (!finalQuestionIds.length) {
+      return json(res, 400, { error: 'A lab assignment needs at least one question.' });
+    }
+
+    const labCourse = coursesForStaff(user, dbStore.courses).find(c => c.id === courseId);
+    if (!labCourse) return json(res, 404, { error: 'That subject is not one of yours.' });
+
+    const labClass = classId
+      ? scopeToTenant(user, dbStore.classes).find(c => c.id === classId)
+      : null;
+    if (classId && !labClass) return json(res, 404, { error: 'That class was not found.' });
+
+    const labTenant = actorTenantId(user) ?? labCourse.tenantId ?? labCourse.tenant_id ?? null;
+    if (!labTenant) return json(res, 400, { error: 'Your account is not attached to a university.' });
+
+    const labAudience = audienceFor(dbStore, { actor: user, course: labCourse, targetClass: labClass });
 
     const newLabAsm = {
       id: 'lab-asm-' + Date.now(),
-      tenantId: user.tenant_id || 'ten-1',
+      // Was `user.tenant_id || 'ten-1'`, which filed a lab assignment created at any other
+      // university under CampusCode.
+      tenantId: labTenant,
       courseId,
       classId,
       experimentNumber: Number(experimentNumber) || 1,
       moduleName,
-      targetSections: classId === 'cls-2' ? ['Section B'] : ['Section A'],
-      targetStudentsCount: 64,
+      // Was `classId === 'cls-2' ? ['Section B'] : ['Section A']` -- a two-way mapping from
+      // one seeded class id, so every lab assignment at every university was labelled
+      // Section A unless it happened to be set to that one class. The section is the class
+      // the work is set to, and where none is set there is no section to name.
+      targetSections: labClass ? [labClass.name] : [],
+      // Was 64. The seeded sections hold nine, nine, eight and none.
+      targetStudentsCount: labAudience.students.length,
       title: title.trim(),
       description: description || `Laboratory practical assignment based on ${moduleName}. Complete individual coding exercises with verified test case execution.`,
       kind: 'ASSIGNMENT',
@@ -8418,16 +8447,15 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     };
     dbStore.experiments.push(labExp);
 
-    for (const s of dbStore.users.filter(u => u.role === 'STUDENT')) {
-      dbStore.notifications.unshift({
-        id: 'notif-' + Date.now() + '-' + s.id,
-        userId: s.id,
-        title: `🧪 New Lab Assignment: ${newLabAsm.title}`,
-        body: `Faculty released Lab Assignment #${newLabAsm.experimentNumber}. Anti-cheating randomized variants active. Complete before deadline.`,
-        readAt: null,
-        createdAt: new Date().toISOString()
-      });
-    }
+    // Was every student in every university.
+    dbStore.notifications.unshift(...notificationsFor(labAudience, {
+      title: newLabAsm.title
+        ? `New Lab Assignment: ${newLabAsm.title}`
+        : 'New Lab Assignment',
+      body: `${user.fullName || 'Your lecturer'} released Lab Assignment `
+        + `#${newLabAsm.experimentNumber}${labClass ? ` for ${labClass.name}` : ''}.`
+        + `${newLabAsm.antiCheatingEnabled ? ' Randomised variants are active.' : ''}`
+    }));
 
     recordAuditLog({
       actorId: user.id,
@@ -8554,13 +8582,11 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     // sections hold nine, nine, eight and none, so every assessment ever created through
     // this route recorded a cohort roughly seven times its real size, and the progress bar
     // on the lecturer's own dashboard was divided by it.
-    const cohortStudents = scopeToTenant(user, dbStore.users).filter(u => {
-      if (u.role !== 'STUDENT') return false;
-      if (targetClass) return u.classId === targetClass.id;
-      // No class named: the students of the classes this course is evidently taught to,
-      // which is what lib/enrolment.mjs works out from the assessments already set on it.
-      return cohortFor(dbStore, course).students.some(c => c.id === u.id);
-    });
+    // lib/audience.mjs, not worked out here. Three routes created work and announced it,
+    // and all three announced it to every student in every university; a rule that lives in
+    // one tested place cannot be got right in two of them and wrong in the third.
+    const audience = audienceFor(dbStore, { actor: user, course, targetClass });
+    const cohortStudents = audience.students;
     const targetStudents = cohortStudents.length;
 
     const newAsm = {
@@ -8601,18 +8627,12 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     // Was `dbStore.users.filter(u => u.role === 'STUDENT')` -- every student in every
     // university, so a lecturer at one institution announced her practice set to another
     // institution's students. The people told about a piece of work are the people set it.
-    for (const s of cohortStudents) {
-      dbStore.notifications.unshift({
-        id: 'notif-' + Date.now() + '-' + s.id,
-        userId: s.id,
-        title: `New ${kind}: ${newAsm.title}`,
-        body: `${user.fullName || 'Your lecturer'} set a new ${kind.toLowerCase()}`
-          + `${targetClass ? ` for ${targetClass.name}` : ''}`
-          + `${Number.isFinite(newAsm.durationMinutes) ? `. Duration: ${plural(newAsm.durationMinutes, 'minute')}.` : '.'}`,
-        readAt: null,
-        createdAt: new Date().toISOString()
-      });
-    }
+    dbStore.notifications.unshift(...notificationsFor(audience, {
+      title: `New ${kind}: ${newAsm.title}`,
+      body: `${user.fullName || 'Your lecturer'} set a new ${kind.toLowerCase()}`
+        + `${targetClass ? ` for ${targetClass.name}` : ''}`
+        + `${Number.isFinite(newAsm.durationMinutes) ? `. Duration: ${plural(newAsm.durationMinutes, 'minute')}.` : '.'}`
+    }));
 
     recordAuditLog({
       actorId: user.id,
@@ -8845,64 +8865,103 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    const announcements = [
-      {
-        id: 'ann-1',
-        title: 'Mid-Term Coding Examination Instructions & Environment Checklist',
-        message: 'The Mid-Term exam will be conducted in the CodeLab Campus proctored environment on March 25, 2026. Please ensure you test your login and IDE settings beforehand.',
-        subjectName: 'Data Structures & Algorithms (CS201)',
-        targetSections: ['Section A', 'Section B'],
-        publishedAt: '2026-03-08T09:00:00Z',
-        author: user.full_name || 'Prof. Anjali Singh',
-        viewsCount: 118,
-        priority: 'URGENT'
-      },
-      {
-        id: 'ann-2',
-        title: 'Lab 03 Code Submissions Deadline Extended to Friday',
-        message: 'Due to network maintenance in Lab 402, submissions for Two-Pointer Array Exercises have been extended by 48 hours.',
-        subjectName: 'Programming Fundamentals (CS101)',
-        targetSections: ['Section A'],
-        publishedAt: '2026-03-04T14:15:00Z',
-        author: user.full_name || 'Prof. Anjali Singh',
-        viewsCount: 61,
-        priority: 'NORMAL'
-      }
-    ];
+    // Two announcements were written into this route:
+    //
+    //   "Mid-Term Coding Examination Instructions & Environment Checklist", about an exam in
+    //   the proctored environment on 25 March 2026, with 118 views; and "Lab 03 Code
+    //   Submissions Deadline Extended to Friday", about network maintenance in Lab 402, with
+    //   61 views.
+    //
+    // Neither exists. Neither does Lab 402, the mid-term, or the extension. Both were
+    // attributed to `user.full_name || 'Prof. Anjali Singh'` -- so every lecturer at every
+    // university opened this screen and found two messages about another institution's
+    // timetable, signed with her own name, which she could not edit or delete because they
+    // were not records.
+    //
+    // POST stored nothing either, so a lecturer who published a real announcement saw these
+    // two and never hers.
+    const mine = scopeToTenant(user, dbStore.announcements || []);
+    const announcements = (user.role === 'FACULTY'
+      ? mine.filter(a => a.authorId === user.id)
+      : mine)
+      .slice()
+      .sort((a, b) => new Date(b.publishedAt) - new Date(a.publishedAt));
 
-    return json(res, 200, { announcements });
+    return json(res, 200, {
+      announcements,
+      // So the screen can tell "none published" from "none loaded".
+      note: announcements.length ? null : 'You have not published any announcements yet.'
+    });
   },
 
   'POST /api/faculty/announcements': async (req, res) => {
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    const { title, message, subjectName = 'Programming Fundamentals (CS101)', targetSections = ['Section A', 'Section B'], priority = 'NORMAL' } = await readBody(req);
+    // subjectName defaulted to 'Programming Fundamentals (CS101)' and targetSections to
+    // ['Section A', 'Section B'] -- one university's subject and two section names, stamped
+    // onto every announcement published anywhere on the platform.
+    const { title, message, courseId = null, classId = null, priority = 'NORMAL' } = await readBody(req);
     if (!title || !message) return json(res, 400, { error: 'Title and message are required.' });
+
+    const annCourse = courseId
+      ? coursesForStaff(user, dbStore.courses).find(c => c.id === courseId)
+      : null;
+    if (courseId && !annCourse) return json(res, 404, { error: 'That subject is not one of yours.' });
+
+    const annClass = classId
+      ? scopeToTenant(user, dbStore.classes).find(c => c.id === classId)
+      : null;
+    if (classId && !annClass) return json(res, 404, { error: 'That class was not found.' });
+
+    // An announcement has to be addressed to somebody. Without this it carried no course and
+    // no class, so the only audience the old code could compute was "everyone" -- which is
+    // how it came to be everyone on the platform.
+    if (!annCourse && !annClass) {
+      return json(res, 400, { error: 'Choose a subject or a class to announce this to.' });
+    }
+
+    const annAudience = audienceFor(dbStore, {
+      actor: user, course: annCourse, targetClass: annClass
+    });
 
     const newAnn = {
       id: 'ann-' + Date.now(),
+      tenantId: actorTenantId(user) ?? (annCourse || annClass || {}).tenantId ?? null,
+      departmentId: (annCourse || {}).departmentId ?? null,
       title: title.trim(),
       message: message.trim(),
-      subjectName,
-      targetSections: Array.isArray(targetSections) ? targetSections : [targetSections],
+      courseId: annCourse ? annCourse.id : null,
+      classId: annClass ? annClass.id : null,
+      subjectName: annCourse ? `${annCourse.title} (${annCourse.code})` : null,
+      targetSections: annClass ? [annClass.name] : [],
       publishedAt: new Date().toISOString(),
-      author: user.full_name || 'Faculty Member',
+      authorId: user.id,
+      // Was `user.full_name || 'Faculty Member'`. An announcement with no named author is
+      // not from a person called Faculty Member.
+      author: user.fullName ?? null,
+      recipientCount: annAudience.students.length,
+      audienceBasis: annAudience.basis,
       viewsCount: 0,
       priority
     };
 
-    // Dispatch notifications to students
-    for (const s of dbStore.users.filter(u => u.role === 'STUDENT')) {
-      dbStore.notifications.unshift({
-        id: 'notif-' + Date.now() + '-' + s.id,
-        userId: s.id,
-        title: `Faculty Announcement: ${newAnn.title}`,
-        body: newAnn.message.slice(0, 120) + '...',
-        readAt: null,
-        createdAt: new Date().toISOString()
-      });
-    }
+    // It was never stored. The route built this object, notified every student on the
+    // platform, returned it, and dropped it; GET /api/faculty/announcements then answered
+    // with a hard-coded list, so a lecturer who published an announcement saw somebody
+    // else's three and never her own.
+    dbStore.announcements = dbStore.announcements || [];
+    dbStore.announcements.unshift(newAnn);
+
+    // Was every student in every university, carrying this lecturer's own message text.
+    dbStore.notifications.unshift(...notificationsFor(annAudience, {
+      title: `Announcement: ${newAnn.title}`,
+      // The body was cut to 120 characters with '...' appended whether or not anything
+      // had been cut, so a short announcement ended in an ellipsis implying more.
+      body: newAnn.message.length > 160
+        ? newAnn.message.slice(0, 160).trimEnd() + '\u2026'
+        : newAnn.message
+    }));
 
     recordAuditLog({
       actorId: user.id,
@@ -8911,10 +8970,10 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       action: 'ANNOUNCEMENT_PUBLISHED',
       entityType: 'COMMUNICATION',
       entityId: newAnn.id,
-      details: `Faculty broadcast announcement "${newAnn.title}" to ${newAnn.targetSections.join(', ')}.`
+      details: `Published announcement "${newAnn.title}" to ${annAudience.text}.`
     });
 
-    return json(res, 201, { announcement: newAnn });
+    return json(res, 201, { announcement: newAnn, notified: annAudience.text });
   },
 
   // PAGE 14: Certificates (Backend Verified >= 70% threshold)
