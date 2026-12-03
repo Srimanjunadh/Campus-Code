@@ -2582,6 +2582,75 @@ function lineChartMarkup(points = [], { label = "" } = {}) {
   const dots = points.map((p, i) => `<circle cx="${px(i).toFixed(1)}" cy="${py(p.value).toFixed(1)}" r="3.5" fill="#ffffff" stroke="#7c5ce0" stroke-width="2"><title>${esc(p.label)}: ${p.value}</title></circle>`).join("");
   return `<svg viewBox="0 0 420 180" width="100%" height="180" role="img" aria-label="${esc(label)}" style="margin-top:10px;overflow:visible">${grid}${cols}<path d="${line}" fill="none" stroke="#7c5ce0" stroke-width="2.5" stroke-linejoin="round"></path>${dots}</svg>`;
 }
+var TILES = ["#7c5ce0", "#5b8cff", "#f06292", "#e8842f", "#2ec4b6", "#9b6dff", "#f2a33a"];
+function tileColour(key = "") {
+  let h = 0;
+  for (const ch of String(key)) h = h * 31 + ch.codePointAt(0) >>> 0;
+  return TILES[h % TILES.length];
+}
+function abbreviation(name = "") {
+  const words2 = String(name).replace(/[^A-Za-z0-9 ]+/g, " ").split(/\s+/).filter((w9) => w9 && !/^(and|of|the|with|lab|laboratory)$/i.test(w9));
+  return (words2.slice(0, 3).map((w9) => w9[0]).join("") || "?").toUpperCase();
+}
+function assessmentStatus(assessment = {}, submissions = [], now = Date.now()) {
+  if (submissions.some((s) => s?.assessmentId && s.assessmentId === assessment.id)) return "completed";
+  const opens = assessment.startsAt ? Date.parse(assessment.startsAt) : NaN;
+  const closes = assessment.endsAt ? Date.parse(assessment.endsAt) : NaN;
+  if (Number.isFinite(opens) && now < opens) return "upcoming";
+  if (Number.isFinite(closes) && now > closes) return "closed";
+  return "active";
+}
+function topicWeeks(submissions = [], questions = [], { weeks = 12, now = Date.now() } = {}) {
+  const byId = new Map(questions.map((q) => [q.id, q]));
+  const end = new Date(now);
+  const tomorrow = new Date(end.getFullYear(), end.getMonth(), end.getDate() + 1).getTime();
+  const topics = /* @__PURE__ */ new Map();
+  for (const sub of submissions) {
+    const pct = scorePct(sub);
+    const topic = byId.get(sub?.questionId)?.topic;
+    if (pct === null || !topic) continue;
+    if (!topics.has(topic)) topics.set(topic, { cells: Array(weeks).fill(null), all: [] });
+    const row2 = topics.get(topic);
+    row2.all.push(pct);
+    const t = Date.parse(sub.submittedAt);
+    if (!Number.isFinite(t)) continue;
+    const back = Math.floor((tomorrow - 1 - t) / (7 * 864e5));
+    if (back >= 0 && back < weeks) {
+      const i = weeks - 1 - back;
+      row2.cells[i] = Math.max(row2.cells[i] ?? 0, pct);
+    }
+  }
+  return [...topics.entries()].map(([topic, r]) => ({ topic, cells: r.cells, avg: Math.round(r.all.reduce((a, b) => a + b, 0) / r.all.length), count: r.all.length })).sort((a, b) => a.topic.localeCompare(b.topic));
+}
+function attemptGrowth(submissions = []) {
+  const byQuestion = /* @__PURE__ */ new Map();
+  for (const s of submissions) {
+    if (!s?.questionId) continue;
+    const key = (s.assessmentId || "") + "|" + s.questionId;
+    if (!byQuestion.has(key)) byQuestion.set(key, []);
+    byQuestion.get(key).push(s);
+  }
+  const buckets = [[], [], []];
+  for (const list of byQuestion.values()) {
+    list.sort((a, b) => String(a.submittedAt || "").localeCompare(String(b.submittedAt || "")));
+    list.forEach((s, i) => {
+      const pct = scorePct(s);
+      if (pct !== null) buckets[Math.min(i, 2)].push(pct);
+    });
+  }
+  return ["First attempt", "Second attempt", "Third or later"].map((label, i) => ({
+    label,
+    avg: buckets[i].length ? Math.round(buckets[i].reduce((a, b) => a + b, 0) / buckets[i].length) : null,
+    count: buckets[i].length
+  }));
+}
+function heatColour(pct) {
+  if (pct === null || pct === void 0) return "#f3f1fa";
+  if (pct >= 85) return "#5b3fc4";
+  if (pct >= 65) return "#7c5ce0";
+  if (pct >= 50) return "#b6a5f0";
+  return "#ddd4fa";
+}
 
 // public/app.js
 var subjectCache = null;
@@ -13642,58 +13711,38 @@ async function renderStudentLabs() {
       }
     };
     $8("#page").innerHTML = `
-      <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:14px;margin-bottom:20px">
-        <div>
-          <div class="eyebrow" style="color:var(--teal-accent);font-weight:700">CAMPUS LABORATORY PORTAL</div>
-          <h1 class="h1" style="margin:2px 0 6px">University Laboratories</h1>
-          <p class="sub" style="margin:0;color:var(--muted)">Assigned practical laboratories, faculty manuals, programming experiments, and semester examinations.</p>
-        </div>
-        <div style="display:flex;gap:8px">
-          <button class="btn btn-sm btn-light" id="open-standalone-practice">\u26A1 Practice Topics</button>
-        </div>
-      </div>
-
-      <div id="lab-observation"></div>
-
-      <div class="lab-grid">
-        ${labs.map((lab) => `
-          <div class="lab-card" data-lab-id="${esc(lab.id)}">
-            <div class="lab-meta">
-              <span class="pill green">${esc(lab.code)} \xB7 ${lab.credits} Credits</span>
-              <span>${esc(lab.semester)}</span>
-            </div>
-            <div>
-              <h3 class="lab-title">${esc(lab.name)}</h3>
-              <div class="lab-incharge" style="margin-top:6px">
-                <span>\u{1F468}\u200D\u{1F3EB} Incharge:</span>
-                ${lab.facultyName ? `<strong>${esc(lab.facultyName)}</strong>` : '<span style="color:var(--muted)">Not assigned</span>'}
-              </div>
-            </div>
-            <div style="background:var(--paper-soft);border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:12px;color:var(--ink-secondary)">
-              <!-- This block printed the stored experimentsCount, with a fallback of six, over
-                   a progress bar hardcoded to a third full. Four of the five labs claim six
-                   experiments and have none on record, so the figure was wrong on four cards
-                   out of five, and the bar had never measured anything at all: every lab, for
-                   every student, showed exactly 33 per cent. Both are counted now, and a lab
-                   with nothing set in it says so instead of claiming six Curated Units. -->
-              ${lab.totalExperiments > 0 ? `
-                <div style="display:flex;justify-content:space-between;margin-bottom:4px">
-                  <span>Experiments completed:</span>
-                  <strong>${lab.completedExperiments} / ${lab.totalExperiments}</strong>
-                </div>
-                <div class="progress" style="height:6px"><i style="width:${Math.round(lab.completedExperiments / lab.totalExperiments * 100)}%"></i></div>
-              ` : `
-                <div style="display:flex;justify-content:space-between">
-                  <span>Experiments:</span>
-                  <strong style="color:var(--muted)">None set yet</strong>
-                </div>
-              `}
-            </div>
-            <div style="display:flex;gap:8px;margin-top:auto">
-              <button class="btn btn-sm open-lab-btn" data-id="${esc(lab.id)}" style="flex:1;justify-content:center">Enter Laboratory Workspace \u2192</button>
-            </div>
+      <div class="lv-home">
+        <div class="lv-home-head">
+          <div>
+            <h1 class="lv-title">Courses and labs</h1>
+            <p class="lv-sub">The laboratories assigned to your class, with your experiments in each.</p>
           </div>
-        `).join("")}
+          <button class="btn btn-sm btn-light" id="open-standalone-practice">${icon("book", 13)} Practice topics</button>
+        </div>
+
+        <div id="lab-observation"></div>
+
+        ${labs.length ? `
+          <label class="lv-search"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg><input type="search" id="lab-search" aria-label="Search courses" placeholder="Search..."></label>
+          <div class="lv-cards" id="lab-cards">
+            ${labs.map((lab) => {
+      const tile2 = tileColour(lab.code || lab.name);
+      const pct = lab.totalExperiments > 0 ? Math.round(lab.completedExperiments / lab.totalExperiments * 100) : null;
+      return `
+                <article class="lv-tile-card lab-card" data-lab-id="${esc(lab.id)}" data-search="${esc(String((lab.name || "") + " " + (lab.code || "") + " " + (lab.facultyName || "")).toLowerCase())}">
+                  <div class="lv-tile" style="background:${tile2}"><span class="lv-abbr" style="color:${tile2}">${esc(abbreviation(lab.name || lab.code))}</span></div>
+                  <div class="lv-tile-head"><h2>${esc(lab.name)}</h2>${lab.code ? `<span class="pill purple">${esc(lab.code)}</span>` : ""}</div>
+                  <p class="lv-tile-meta"><span>${lab.facultyName ? esc(lab.facultyName) : "No lecturer assigned"}</span><i></i><span>${lab.totalExperiments > 0 ? esc(plural(lab.totalExperiments, "experiment")) : "No experiments set yet"}</span></p>
+                  <p class="lv-tile-meta">${[Number.isFinite(lab.credits) ? plural(lab.credits, "credit") : null, lab.semester ? "Semester " + String(lab.semester).replace(/^semester\s*/i, "") : null].filter(Boolean).map(esc).join(" \xB7 ") || "Credits and semester not recorded"}</p>
+                  ${pct === null ? "" : `
+                    <div class="lv-tile-progress"><div><span style="width:${pct}%;background:${tile2}"></span></div><p>${esc(`${lab.completedExperiments} of ${lab.totalExperiments} complete`)}</p></div>
+                  `}
+                  <button class="btn btn-sm btn-light open-lab-btn" data-id="${esc(lab.id)}">Open laboratory</button>
+                </article>`;
+    }).join("")}
+          </div>
+          <div class="empty" id="lab-none" style="display:none">No course matches that search.</div>
+        ` : `<div class="empty">No laboratories have been assigned to your class yet.</div>`}
       </div>
     `;
     tellThem();
@@ -13701,6 +13750,18 @@ async function renderStudentLabs() {
       state2.view = "Practice Topics";
       shell();
     };
+    if ($8("#lab-search")) {
+      $8("#lab-search").oninput = () => {
+        const q = $8("#lab-search").value.trim().toLowerCase();
+        let shown = 0;
+        $$4("#lab-cards .lv-tile-card").forEach((c) => {
+          const ok = !q || c.dataset.search.includes(q);
+          c.style.display = ok ? "" : "none";
+          if (ok) shown++;
+        });
+        $8("#lab-none").style.display = shown ? "none" : "";
+      };
+    }
     $$4(".open-lab-btn").forEach((b) => {
       b.onclick = () => openLabWorkspace(b.dataset.id);
     });
@@ -15864,52 +15925,98 @@ Verdict: ${evalRes.status}`;
 }
 async function renderStudentAssessments(kindFilter) {
   try {
-    const { assessments } = await request9("/api/assessments");
+    const [{ assessments }, subsRes, coursesRes] = await Promise.all([
+      request9("/api/assessments"),
+      request9("/api/submissions").catch(() => null),
+      request9("/api/courses").catch(() => null)
+    ]);
     const filtered = kindFilter ? assessments.filter((a) => a.kind === kindFilter) : assessments;
+    const submissions = subsRes && subsRes.submissions || [];
+    const courseOf = (id) => (coursesRes && coursesRes.courses || []).find((c) => c.id === id);
+    const now = Date.now();
+    const fmt = (iso) => new Date(iso).toLocaleString(void 0, { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+    const STATUS = {
+      active: { label: "Active", cls: "green" },
+      upcoming: { label: "Upcoming", cls: "orange" },
+      completed: { label: "Completed", cls: "purple" },
+      closed: { label: "Closed", cls: "grey" }
+    };
+    const rows = filtered.map((a) => {
+      const status = assessmentStatus(a, submissions, now);
+      const course = courseOf(a.courseId);
+      const courseName = course ? course.title || course.name || course.code : null;
+      const best = submissions.filter((s) => s.assessmentId === a.id).map(scorePct).filter((v) => v !== null);
+      return { a, status, courseName, tile: tileColour(courseName || a.courseId || a.title), best: best.length ? Math.max(...best) : null };
+    });
+    const title = kindFilter === "EXAMINATION" ? "All exams" : "Lab assignments";
+    const noun = kindFilter === "EXAMINATION" ? "exam" : "assignment";
+    const count = (k) => rows.filter((r) => r.status === k).length;
     $8("#page").innerHTML = `
-      <div class="welcome">
-        <div>
-          <div class="eyebrow">ASSESSMENT REPOSITORY</div>
-          <h1 class="h1">${kindFilter === "EXAMINATION" ? "Timed Examinations" : "Laboratory Assignments"}</h1>
-          <p class="sub">Complete structured programming assessments before deadline cutoff windows.</p>
+      <div class="lv-home">
+        <div class="lv-home-head">
+          <div>
+            <h1 class="lv-title">${esc(title)}</h1>
+            <p class="lv-sub">${esc(plural(count("active"), "open " + noun))} \xB7 ${esc(plural(count("upcoming"), "upcoming " + noun))}. Opening and closing times are set by your faculty.</p>
+          </div>
         </div>
-      </div>
-
-      <article class="panel">
-        <table class="table">
-          <thead>
-            <tr>
-              <th>Assessment Name</th>
-              <th>Allowed Duration</th>
-              <th>Deadline</th>
-              <th>Max Attempts</th>
-              <th>Status</th>
-              <th>Action</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${filtered.map((a) => `
-              <tr>
-                <td><strong>${esc(a.title)}</strong></td>
-                <td>${a.durationMinutes} minutes</td>
-                <td>${new Date(a.endsAt).toLocaleDateString()}</td>
-                <td>${a.attemptsAllowed} attempt(s)</td>
-                <td><span class="pill green">Open for Submission</span></td>
-                <td>
-                  <button class="btn btn-sm ${a.kind === "EXAMINATION" ? "" : "btn-light"} start-asm-btn" data-id="${esc(a.id)}">
-                    ${a.kind === "EXAMINATION" ? "Start Examination \u23F1" : "Open"}
-                  </button>
-                </td>
-              </tr>
+        <div class="lv-toolbar">
+          <label class="lv-search"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg><input type="search" id="asm-search" aria-label="Search ${esc(noun)}s" placeholder="Search..."></label>
+          <div class="lv-chips" role="group" aria-label="Filter by status">
+            ${[["all", "All"], ["active", "Active"], ["upcoming", "Upcoming"], ["completed", "Completed"], ["closed", "Closed"]].map(([k, label], i) => `
+              <button type="button" class="lv-chip-btn${i === 0 ? " on" : ""}" data-filter="${k}" aria-pressed="${i === 0}">${esc(label)} <span>${k === "all" ? rows.length : count(k)}</span></button>
             `).join("")}
-          </tbody>
-        </table>
-      </article>
+          </div>
+        </div>
+        ${rows.length ? `
+          <div class="lv-cards" id="asm-cards">
+            ${rows.map(({ a, status, courseName, tile: tile2, best }) => `
+              <article class="lv-tile-card" data-status="${status}" data-search="${esc((a.title + " " + (courseName || "")).toLowerCase())}">
+                <div class="lv-tile" style="background:${tile2}">
+                  <svg width="120" height="84" viewBox="0 0 120 84" aria-hidden="true"><rect x="18" y="8" width="84" height="54" rx="6" fill="#ffffff" opacity="0.92"></rect><rect x="26" y="16" width="68" height="38" rx="3" fill="${tile2}" opacity="0.35"></rect><rect x="8" y="64" width="104" height="8" rx="4" fill="#ffffff" opacity="0.92"></rect><rect x="34" y="24" width="30" height="5" rx="2" fill="#ffffff"></rect><rect x="34" y="34" width="46" height="5" rx="2" fill="#ffffff"></rect><rect x="34" y="44" width="22" height="5" rx="2" fill="#ffffff"></rect></svg>
+                </div>
+                <div class="lv-tile-head"><h2>${esc(a.title)}</h2><span class="pill ${STATUS[status].cls}">${STATUS[status].label}</span></div>
+                <p class="lv-tile-meta"><span>${courseName ? esc(courseName) : "No subject recorded"}</span><i></i><span>${esc(plural((a.questionIds || []).length, "question"))}</span>${Number.isFinite(a.durationMinutes) ? `<i></i><span>${esc(plural(a.durationMinutes, "min"))}</span>` : ""}</p>
+                <p class="lv-tile-meta">${icon("calendar", 12)} ${status === "upcoming" && a.startsAt ? esc("Opens " + fmt(a.startsAt)) : status === "completed" ? best === null ? "Submitted, not marked yet" : esc("Best score " + best + "%") : a.endsAt ? esc((status === "closed" ? "Closed " : "Closes ") + fmt(a.endsAt)) : "No closing date set"}</p>
+                ${status === "active" ? `<button type="button" class="btn btn-sm start-asm-btn" data-id="${esc(a.id)}">${a.kind === "EXAMINATION" ? "Start exam" : "Open"}</button>` : status === "completed" ? `<button type="button" class="btn btn-sm btn-light view-result-btn">View result</button>` : `<button type="button" class="btn btn-sm btn-light" disabled>${status === "upcoming" ? "Not open yet" : "Closed"}</button>`}
+              </article>
+            `).join("")}
+          </div>
+          <div class="empty" id="asm-none" style="display:none">Nothing matches that filter.</div>
+        ` : `<div class="empty">No ${esc(noun)}s have been set for you yet.</div>`}
+      </div>
     `;
+    let filter = "all";
+    const apply = () => {
+      const q = ($8("#asm-search")?.value || "").trim().toLowerCase();
+      let shown = 0;
+      $$4("#asm-cards .lv-tile-card").forEach((card2) => {
+        const ok = (filter === "all" || card2.dataset.status === filter) && (!q || card2.dataset.search.includes(q));
+        card2.style.display = ok ? "" : "none";
+        if (ok) shown++;
+      });
+      if ($8("#asm-none")) $8("#asm-none").style.display = shown ? "none" : "";
+    };
+    $$4(".lv-chip-btn").forEach((b) => {
+      b.onclick = () => {
+        filter = b.dataset.filter;
+        $$4(".lv-chip-btn").forEach((x) => {
+          x.classList.toggle("on", x === b);
+          x.setAttribute("aria-pressed", String(x === b));
+        });
+        apply();
+      };
+    });
+    if ($8("#asm-search")) $8("#asm-search").oninput = apply;
     $$4(".start-asm-btn").forEach((b) => {
       b.onclick = () => {
         const a = assessments.find((x) => x.id === b.dataset.id);
         if (a) startAssessmentFlow(a);
+      };
+    });
+    $$4(".view-result-btn").forEach((b) => {
+      b.onclick = () => {
+        state2.view = "Results";
+        shell();
       };
     });
   } catch (err) {
@@ -15966,43 +16073,145 @@ function startAssessmentFlow(a) {
 }
 async function renderStudentResults() {
   try {
-    const { submissions } = await request9("/api/submissions");
+    const [{ submissions }, questionsRes, certsRes] = await Promise.all([
+      request9("/api/submissions"),
+      request9("/api/questions").catch(() => null),
+      request9("/api/certificates").catch(() => null)
+    ]);
+    const questions = questionsRes && questionsRes.questions || [];
+    const certificates = certsRes && certsRes.certificates || [];
+    const passMark = state2.passMark ?? PASS_MARK;
+    const avg = averageScore(submissions);
+    const marked = submissions.filter((s) => scorePct(s) !== null);
+    const tests = submissions.filter((s) => Number.isFinite(s.passCount) && Number.isFinite(s.totalCount) && s.totalCount > 0);
+    const passedTests = tests.reduce((n, s) => n + Math.min(s.passCount, s.totalCount), 0);
+    const totalTests = tests.reduce((n, s) => n + s.totalCount, 0);
+    const passing = marked.filter((s) => scorePct(s) >= passMark).length;
+    const topics = topicWeeks(submissions, questions);
+    const growth = attemptGrowth(submissions);
+    const byDifficulty = DIFFICULTIES.map((level) => {
+      const ids = new Set(questions.filter((q) => String(q.difficulty || "").toLowerCase() === level.toLowerCase()).map((q) => q.id));
+      return { level, n: new Set(submissions.filter((s) => ids.has(s.questionId)).map((s) => s.questionId)).size };
+    });
+    const diffTotal = byDifficulty.reduce((n, d) => n + d.n, 0);
+    const diffColour = { Easy: "#7c5ce0", Medium: "#2ec4b6", Hard: "#e8842f" };
+    const focus = topics.filter((t) => t.avg < passMark).sort((a, b) => a.avg - b.avg);
+    const sorted = [...submissions].sort((a, b) => String(b.submittedAt || "").localeCompare(String(a.submittedAt || "")));
     $8("#page").innerHTML = `
-      <div class="welcome">
-        <div>
-          <div class="eyebrow">PERFORMANCE SCORECARDS</div>
-          <h1 class="h1">Assessment Results & Marks</h1>
-          <p class="sub">Review evaluated submissions, test-case pass rates, and personalized instructor feedback.</p>
+      <div class="lv-home">
+        <div class="lv-home-head">
+          <div>
+            <h1 class="lv-title">Results and analytics</h1>
+            <p class="lv-sub">Counted from your own submissions. The pass mark is ${passMark}%.</p>
+          </div>
+          <label class="lv-search"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg><input type="search" id="res-search" aria-label="Search results" placeholder="Search an experiment..."></label>
         </div>
-      </div>
 
-      <article class="panel">
-        <table class="table">
-          <thead>
-            <tr>
-              <th>Assessment Name</th>
-              <th>Submitted Date</th>
-              <th>Language</th>
-              <th>Test Cases Passed</th>
-              <th>Awarded Score</th>
-              <th>Instructor Feedback</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${submissions.map((s) => `
-              <tr>
-                <td><strong>${nameText(s.assessmentTitle, "No assessment recorded")}</strong></td>
-                <td>${new Date(s.submittedAt).toLocaleDateString()}</td>
-                <td><span class="pill blue">${esc(s.language)}</span></td>
-                <td><span class="pill ${s.passCount === s.totalCount ? "green" : "orange"}">${s.passCount}/${s.totalCount} passed</span></td>
-                <td><strong>${s.score}/10</strong></td>
-                <td>${esc(s.feedback || "Evaluated")}</td>
-              </tr>
-            `).join("")}
-          </tbody>
-        </table>
-      </article>
+        <section class="lv-kpis">
+          ${[
+      ["Average score", avg.pct === null ? "\u2014" : avg.pct + "%", avg.marked ? plural(avg.marked, "marked submission") : "Nothing marked yet", "chart", "purple"],
+      ["Submissions", String(submissions.length), plural(marked.length, "marked"), "inbox", "teal"],
+      ["Test cases passed", totalTests ? `${passedTests} / ${totalTests}` : "\u2014", totalTests ? Math.round(passedTests / totalTests * 100) + "% of all runs" : "No test results yet", "target", "orange"],
+      ["At or above pass mark", marked.length ? `${passing} / ${marked.length}` : "\u2014", marked.length ? "marked submissions" : "Nothing marked yet", "award", "purple"],
+      ["Certificates", String(certificates.length), certificates.length ? "issued to you" : "None issued yet", "award", "teal"]
+    ].map(([label, value, note2, ico, tint]) => `
+            <div class="lv-card lv-kpi">
+              <div class="lv-figure-top"><span class="lv-label">${esc(label)}</span><span class="lv-chip ${tint} sm">${icon(ico, 12)}</span></div>
+              <p class="lv-value">${esc(value)}</p>
+              <p class="lv-note">${esc(note2)}</p>
+            </div>
+          `).join("")}
+        </section>
+
+        <div class="lv-row">
+          <section class="lv-card lv-grow" aria-label="Performance by topic">
+            <div class="lv-card-head"><h2 class="lv-h2">Performance by topic</h2><span class="lv-muted">Last 12 weeks</span></div>
+            ${topics.length ? `
+              <div class="lv-heat">
+                ${topics.map((t) => `
+                  <span class="lv-heat-name" title="${esc(t.topic)}">${esc(t.topic)}</span>
+                  <div class="lv-heat-row" role="img" aria-label="${esc(`${t.topic}: average ${t.avg}% over ${plural(t.count, "marked attempt")}`)}">
+                    ${t.cells.map((c) => `<span style="background:${heatColour(c)}"${c === null ? "" : ` title="${c}%"`}></span>`).join("")}
+                  </div>
+                  <span class="lv-heat-avg">${t.avg}%</span>
+                `).join("")}
+              </div>
+              <div class="lv-legend" style="margin-top:12px">
+                ${[["85% or more", 85], ["65 to 84%", 65], ["50 to 64%", 50], ["Below 50%", 0], ["Nothing marked", null]].map(([l, v]) => `<span><i style="border:0;background:${heatColour(v)}"></i>${esc(l)}</span>`).join("")}
+              </div>
+              <p class="lv-note">Each square is your best marked score on that topic in one week, oldest on the left.</p>
+            ` : `<div class="empty" style="margin:12px 0 0">Your topics appear here once some of your work has been marked.</div>`}
+          </section>
+
+          <section class="lv-card lv-grow" aria-label="Question-level analysis">
+            <h2 class="lv-h2">Question-level analysis</h2>
+            ${diffTotal ? `
+              <div class="lv-split">
+                ${byDifficulty.map((d) => `<div style="flex:1"><p class="lv-value">${Math.round(d.n / diffTotal * 100)}%</p><p class="lv-note" style="margin:0">${esc(d.level)} \xB7 ${esc(plural(d.n, "question"))}</p></div>`).join("")}
+              </div>
+              <div class="lv-split-bar" role="img" aria-label="${esc("Questions you attempted by difficulty: " + byDifficulty.map((d) => `${d.level} ${d.n}`).join(", "))}">
+                ${byDifficulty.filter((d) => d.n).map((d) => `<span style="flex:${d.n};background:${diffColour[d.level]}"></span>`).join("")}
+              </div>
+            ` : `<div class="empty" style="margin:12px 0 0">Nothing attempted yet.</div>`}
+            <h3 class="lv-h3" style="margin-top:18px">Score growth over attempts</h3>
+            <div class="lv-growth">
+              ${growth.map((g) => `
+                <div class="lv-growth-row">
+                  <span>${esc(g.label)}</span>
+                  <div class="lv-diff-track" role="img" aria-label="${esc(`${g.label}: ${g.avg === null ? "nothing marked" : "average " + g.avg + "%"}`)}">${g.avg === null ? "" : `<span style="width:${Math.max(g.avg, 2)}%;background:#7c5ce0"></span>`}</div>
+                  <strong>${g.avg === null ? "\u2014" : g.avg + "%"}</strong>
+                </div>
+              `).join("")}
+            </div>
+            ${focus.length ? `
+              <h3 class="lv-h3" style="margin-top:18px">Focus areas</h3>
+              <ul class="lv-focus">
+                ${focus.slice(0, 4).map((t) => `<li><span>${esc(t.topic)}</span><span class="pill orange">${t.avg}%</span></li>`).join("")}
+              </ul>
+              <button type="button" class="btn btn-sm btn-light" id="res-practice" style="margin-top:10px">${icon("book", 13)} Practise these topics</button>
+            ` : ""}
+          </section>
+        </div>
+
+        <section class="lv-card" aria-label="All results">
+          <div class="lv-card-head"><h2 class="lv-h2">All results</h2><span class="lv-muted">${esc(plural(submissions.length, "submission"))}</span></div>
+          ${sorted.length ? `
+            <div class="table-wrap lv-table-wrap">
+              <table class="table lv-table">
+                <thead><tr><th>Assessment</th><th>Submitted</th><th>Language</th><th>Test cases</th><th>Score</th><th>Feedback</th></tr></thead>
+                <tbody>
+                  ${sorted.map((s) => {
+      const pct = scorePct(s);
+      const hasTests = Number.isFinite(s.passCount) && Number.isFinite(s.totalCount) && s.totalCount > 0;
+      return `
+                      <tr data-search="${esc(String(s.assessmentTitle || "").toLowerCase() + " " + String(s.courseTitle || "").toLowerCase())}">
+                        <td><strong>${nameText(s.assessmentTitle, "No assessment recorded")}</strong>${s.courseTitle ? `<div class="lv-muted">${esc(s.courseTitle)}</div>` : ""}</td>
+                        <td>${s.submittedAt ? esc(new Date(s.submittedAt).toLocaleDateString(void 0, { day: "numeric", month: "short", year: "numeric" })) : "\u2014"}</td>
+                        <td>${s.language ? `<span class="pill blue">${esc(s.language)}</span>` : '<span class="lv-muted">Not recorded</span>'}</td>
+                        <td>${hasTests ? `<span class="pill ${s.passCount === s.totalCount ? "green" : "orange"}">${s.passCount}/${s.totalCount} passed</span>` : '<span class="lv-muted">Not recorded</span>'}</td>
+                        <td>${pct === null ? '<span class="lv-muted">Not marked</span>' : `<span class="lv-score ${pct >= passMark ? "ok" : "low"}">${Number.isFinite(s.maxScore) ? esc(`${s.score}/${s.maxScore}`) : esc(String(s.score))}</span>`}</td>
+                        <td>${s.feedback ? esc(s.feedback) : '<span class="lv-muted">No feedback yet</span>'}</td>
+                      </tr>`;
+    }).join("")}
+                </tbody>
+              </table>
+            </div>
+          ` : `<div class="empty" style="margin:12px 0 0">You have not submitted anything yet.</div>`}
+        </section>
+      </div>
     `;
+    if ($8("#res-search")) {
+      $8("#res-search").oninput = () => {
+        const q = $8("#res-search").value.trim().toLowerCase();
+        $$4(".lv-table tbody tr").forEach((tr) => {
+          tr.style.display = !q || tr.dataset.search.includes(q) ? "" : "none";
+        });
+      };
+    }
+    if ($8("#res-practice")) $8("#res-practice").onclick = () => {
+      state2.view = "Practice Topics";
+      shell();
+    };
   } catch (err) {
     toast8(err.message, "error");
   }

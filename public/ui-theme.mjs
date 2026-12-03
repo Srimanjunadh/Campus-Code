@@ -214,3 +214,101 @@ export function lineChartMarkup(points = [], { label = '' } = {}) {
   const dots = points.map((p, i) => `<circle cx="${px(i).toFixed(1)}" cy="${py(p.value).toFixed(1)}" r="3.5" fill="#ffffff" stroke="#7c5ce0" stroke-width="2"><title>${esc(p.label)}: ${p.value}</title></circle>`).join('');
   return `<svg viewBox="0 0 420 180" width="100%" height="180" role="img" aria-label="${esc(label)}" style="margin-top:10px;overflow:visible">${grid}${cols}<path d="${line}" fill="none" stroke="#7c5ce0" stroke-width="2.5" stroke-linejoin="round"></path>${dots}</svg>`;
 }
+
+// ---- Step 2: the other student screens ---------------------------------------------------
+
+const TILES = ['#7c5ce0', '#5b8cff', '#f06292', '#e8842f', '#2ec4b6', '#9b6dff', '#f2a33a'];
+
+/** A stable tile colour for a name, so a course keeps its colour from screen to screen. */
+export function tileColour(key = '') {
+  let h = 0;
+  for (const ch of String(key)) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  return TILES[h % TILES.length];
+}
+
+/** Up to three capital letters from a name or code, for a course tile. */
+export function abbreviation(name = '') {
+  const words = String(name).replace(/[^A-Za-z0-9 ]+/g, ' ').split(/\s+/).filter(w => w && !/^(and|of|the|with|lab|laboratory)$/i.test(w));
+  return (words.slice(0, 3).map(w => w[0]).join('') || '?').toUpperCase();
+}
+
+/**
+ * Where an assessment stands for this student, by the same window the server enforces:
+ * 'completed' once they have submitted to it, otherwise 'upcoming' before it opens,
+ * 'closed' after it shuts, and 'active' in between.
+ */
+export function assessmentStatus(assessment = {}, submissions = [], now = Date.now()) {
+  if (submissions.some(s => s?.assessmentId && s.assessmentId === assessment.id)) return 'completed';
+  const opens = assessment.startsAt ? Date.parse(assessment.startsAt) : NaN;
+  const closes = assessment.endsAt ? Date.parse(assessment.endsAt) : NaN;
+  if (Number.isFinite(opens) && now < opens) return 'upcoming';
+  if (Number.isFinite(closes) && now > closes) return 'closed';
+  return 'active';
+}
+
+/**
+ * For the topic heat map: per question topic, the best marked score in each of the last
+ * `weeks` weeks ending today (null where nothing was marked that week), and the topic's
+ * overall average. Topics with no marked work are left out.
+ */
+export function topicWeeks(submissions = [], questions = [], { weeks = 12, now = Date.now() } = {}) {
+  const byId = new Map(questions.map(q => [q.id, q]));
+  const end = new Date(now);
+  const tomorrow = new Date(end.getFullYear(), end.getMonth(), end.getDate() + 1).getTime();
+  const topics = new Map();
+  for (const sub of submissions) {
+    const pct = scorePct(sub);
+    const topic = byId.get(sub?.questionId)?.topic;
+    if (pct === null || !topic) continue;
+    if (!topics.has(topic)) topics.set(topic, { cells: Array(weeks).fill(null), all: [] });
+    const row = topics.get(topic);
+    row.all.push(pct);
+    const t = Date.parse(sub.submittedAt);
+    if (!Number.isFinite(t)) continue;
+    const back = Math.floor((tomorrow - 1 - t) / (7 * 86400000));
+    if (back >= 0 && back < weeks) {
+      const i = weeks - 1 - back;
+      row.cells[i] = Math.max(row.cells[i] ?? 0, pct);
+    }
+  }
+  return [...topics.entries()]
+    .map(([topic, r]) => ({ topic, cells: r.cells, avg: Math.round(r.all.reduce((a, b) => a + b, 0) / r.all.length), count: r.all.length }))
+    .sort((a, b) => a.topic.localeCompare(b.topic));
+}
+
+/**
+ * Average marked score on a student's first, second and third-or-later attempt at a
+ * question, in the order the attempts were made. An attempt number with nothing marked
+ * reads null.
+ */
+export function attemptGrowth(submissions = []) {
+  const byQuestion = new Map();
+  for (const s of submissions) {
+    if (!s?.questionId) continue;
+    const key = (s.assessmentId || '') + '|' + s.questionId;
+    if (!byQuestion.has(key)) byQuestion.set(key, []);
+    byQuestion.get(key).push(s);
+  }
+  const buckets = [[], [], []];
+  for (const list of byQuestion.values()) {
+    list.sort((a, b) => String(a.submittedAt || '').localeCompare(String(b.submittedAt || '')));
+    list.forEach((s, i) => {
+      const pct = scorePct(s);
+      if (pct !== null) buckets[Math.min(i, 2)].push(pct);
+    });
+  }
+  return ['First attempt', 'Second attempt', 'Third or later'].map((label, i) => ({
+    label,
+    avg: buckets[i].length ? Math.round(buckets[i].reduce((a, b) => a + b, 0) / buckets[i].length) : null,
+    count: buckets[i].length
+  }));
+}
+
+/** Heat-map cell colour for a score: lighter is lower, empty is the faint track. */
+export function heatColour(pct) {
+  if (pct === null || pct === undefined) return '#f3f1fa';
+  if (pct >= 85) return '#5b3fc4';
+  if (pct >= 65) return '#7c5ce0';
+  if (pct >= 50) return '#b6a5f0';
+  return '#ddd4fa';
+}
