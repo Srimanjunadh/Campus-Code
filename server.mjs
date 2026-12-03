@@ -58,6 +58,7 @@ import { departmentReport, scoreSummary, PASS_MARK } from './lib/department-repo
 import { isActive, isDeactivated, normaliseActor } from './lib/people.mjs';
 import { audienceFor, notificationsFor } from './lib/audience.mjs';
 import { ownershipFor, rollNumberTaken, emailTaken } from './lib/ownership.mjs';
+import { syllabusFor } from './lib/curriculum.mjs';
 import { substantiateAll } from './lib/certificate-check.mjs';
 import { cohortFor, courseCompletion, deriveEnrolments, classesTeachingCourse } from './lib/enrolment.mjs';
 import { studentSnapshot, isSolved, labsAssignedTo, testCasePassRate, codingStreak } from './lib/student-progress.mjs';
@@ -7788,36 +7789,75 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const course = coursesForStaff(user, dbStore.courses).find(c => c.id === courseId);
     if (!course) return json(res, 404, { error: 'That subject could not be found.' });
 
-    const syllabusUnits = [
-      { unit: 1, title: 'Foundations & Algorithmic Problem Solving', topicsCount: 6, completedTopics: 6, mappedQuestions: 12, hours: 9, status: 'COMPLETED' },
-      { unit: 2, title: 'Functions, Recursion & Modular Architecture', topicsCount: 7, completedTopics: 7, mappedQuestions: 14, hours: 10, status: 'COMPLETED' },
-      { unit: 3, title: 'Linear Sequences, Dictionaries & Sets', topicsCount: 8, completedTopics: 6, mappedQuestions: 18, hours: 12, status: 'IN_PROGRESS' },
-      { unit: 4, title: 'Object-Oriented Programming & Exception Handling', topicsCount: 6, completedTopics: 2, mappedQuestions: 10, hours: 8, status: 'IN_PROGRESS' },
-      { unit: 5, title: 'File I/O, Advanced Parsing & Computational Algorithms', topicsCount: 5, completedTopics: 0, mappedQuestions: 8, hours: 7, status: 'PENDING' }
-    ];
-
-    const labExperiments = [
-      { id: 'exp-1', unit: 1, title: 'Control Structures: Collatz Conjecture & Prime Sieve', status: 'APPROVED', mappedQuestionsCount: 4 },
-      { id: 'exp-2', unit: 2, title: 'Recursive Function Frames & Memoization', status: 'APPROVED', mappedQuestionsCount: 6 },
-      { id: 'exp-3', unit: 3, title: 'Two-Pointer Technique & Frequency Hash Maps', status: 'APPROVED', mappedQuestionsCount: 8 },
-      { id: 'exp-4', unit: 4, title: 'Custom Exception Classes & Inheritance Hierarchies', status: 'APPROVED', mappedQuestionsCount: 4 },
-      { id: 'exp-5', unit: 5, title: 'CSV/JSON Data Pipeline & Text Compression', status: 'APPROVED', mappedQuestionsCount: 5 }
-    ];
-
-    const questions = dbStore.questions.filter(q => q.courseId === courseId || !q.courseId);
+    // `|| !q.courseId` put every question with no subject recorded into every subject's
+    // question bank, at every university.
+    const questions = dbStore.questions.filter(q => q.courseId === courseId);
     const asms = dbStore.assessments.filter(a => a.courseId === courseId);
 
+    const documents = scopeByParent(user, dbStore.documents || [], d =>
+      dbStore.courses.find(c => c.id === d.courseId)).filter(d => d.courseId === courseId);
+
+    // The same module the syllabus route uses, so the two cannot disagree again.
+    const syllabus = syllabusFor({ course, documents, questions });
+
+    // The experiments of the labs this course is taught through, rather than five invented
+    // ones. An experiment belongs to a lab; a lab names its course.
+    const myLabIds = new Set((dbStore.labs || [])
+      .filter(l => l.courseId === courseId)
+      .map(l => l.id));
+    const experiments = (dbStore.experiments || [])
+      .filter(e => myLabIds.has(e.labId))
+      .map(e => ({
+        id: e.id,
+        labId: e.labId,
+        number: Number.isFinite(e.number) ? e.number : null,
+        title: e.title ?? null,
+        status: e.status ?? null,
+        // Was a flat `mappedQuestionsCount` of 4 to 8. An experiment names one question.
+        questionId: e.questionId ?? null
+      }));
+
+    // Marks on this course's own assessments, from submissions to them.
+    const asmIds = new Set(asms.map(a => a.id));
+    const marks = dbStore.submissions
+      .filter(sub => asmIds.has(sub.assessmentId))
+      .map(sub => submissionPct(sub))
+      .filter(pct => Number.isFinite(pct));
+    const cohort = cohortFor(dbStore, course);
+
     return json(res, 200, {
-      subject: course,
-      units: syllabusUnits,
-      experiments: labExperiments,
+      // Was `subject: course`, the raw record. A course record holds `title`, and the
+      // subject-list route maps that to `name`, so this one route handed the page a
+      // different shape for the same entity and the heading read "Subject Workspace:
+      // undefined (CS101)". One entity, one shape, so the two cannot drift apart again.
+      subject: {
+        id: course.id,
+        name: course.title ?? null,
+        code: course.code ?? null,
+        language: course.language || null,
+        department: dbStore.departments.find(d =>
+          d.id === (course.departmentId ?? course.department_id))?.name ?? null,
+        description: course.description || null
+      },
+      syllabus,
+      experiments,
       questions,
       assessments: asms,
       stats: {
-        syllabusCoveragePct: 71,
+        // Was 71, beside the other route's 65.6 for the same subject.
+        syllabusCoveragePct: syllabus.coveragePct,
         totalQuestions: questions.length,
-        averageClassScore: 78.4,
-        enrolledStudents: 126
+        // Was 78.4 for every subject at every university. Null where nobody has been marked:
+        // an average of no marks is not a score of zero.
+        averageClassScore: marks.length
+          ? Math.round((marks.reduce((t, p) => t + p, 0) / marks.length) * 10) / 10
+          : null,
+        gradedSubmissions: marks.length,
+        // Was 126. cohortFor says what the figure rests on, and gives null where there is no
+        // cohort rather than a count of the department.
+        enrolledStudents: cohort.count,
+        cohortBasis: cohort.basis,
+        cohortText: cohort.text
       }
     });
   },
@@ -7943,68 +7983,17 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       .filter(d => d.courseId === course.id);
 
     // The topics named by the uploaded documents, in the order they were extracted.
-    const syllabusTopics = [];
-    for (const doc of documents) {
-      for (const topic of (doc.topicsExtracted || [])) {
-        if (!syllabusTopics.includes(topic)) syllabusTopics.push(topic);
-      }
-    }
-
-    // The topics the course's own questions are tagged with.
-    const questionTopics = [...new Set(
-      dbStore.questions.filter(q => q.courseId === course.id).map(q => q.topic).filter(Boolean)
-    )];
-
-    const norm = t => String(t).trim().toLowerCase();
-    const tagged = new Set(questionTopics.map(norm));
-    const topics = syllabusTopics.map(name => ({
-      name,
-      questionsMapped: dbStore.questions.filter(q =>
-        q.courseId === course.id && q.topic && norm(q.topic) === norm(name)).length
-    }));
-    const covered = topics.filter(t => t.questionsMapped > 0).length;
+    const syllabus = syllabusFor({ course, documents, questions: dbStore.questions });
 
     return json(res, 200, {
       syllabus: {
         courseId: course.id,
         subjectName: [course.title, course.code && `(${course.code})`].filter(Boolean).join(' '),
-        // The documents this syllabus actually rests on, rather than one invented filename.
-        sources: documents.map(d => ({
-          id: d.id,
-          title: d.title,
-          version: Number.isFinite(d.version) ? d.version : null,
-          status: d.status ?? null,
-          uploadedBy: d.uploadedBy ?? null,
-          uploadedAt: d.createdAt ?? null
-        })),
-        topics,
-        topicCount: topics.length,
-        // Coverage of the syllabus by the question bank: of the topics the uploaded documents
-        // name, how many have at least one question tagged with them. Null where there are no
-        // topics, because a share of nothing is not nought per cent.
-        topicsWithQuestions: covered,
-        coveragePct: topics.length ? Math.round((covered / topics.length) * 1000) / 10 : null,
-        // Nothing in this system records a unit structure, a teaching plan, or whether a
-        // topic has been taught, so units, completedUnits and completedTopics are not
-        // reported at all rather than reported as 5, 2 and 21.
-        notRecorded: ['units', 'teachingProgress', 'learningObjectives'],
-        // The two topic vocabularies are independent: a document's extracted topics are
-        // whatever the document said, and a question's topic is whatever its author typed.
-        // Where none of them line up, that is as likely to be two namings of the same
-        // material as a genuine gap, and reporting 0% without saying so would read as a
-        // measurement of teaching rather than of labelling.
-        coverageNote: !topics.length
-          ? (documents.length
-            ? 'The uploaded documents for this subject have no extracted topics yet.'
-            : 'No syllabus document has been uploaded for this subject yet.')
-          : (covered === 0 && questionTopics.length
-            ? 'None of the syllabus topics match a question topic exactly. The question bank '
-              + 'for this subject uses different topic names, so this may be a naming '
-              + 'difference rather than a gap in coverage.'
-            : null),
-        questionTopics: questionTopics.length ? questionTopics : null,
-        unmatchedQuestionTopics: questionTopics.filter(t =>
-          !syllabusTopics.some(name => norm(name) === norm(t)))
+        // Everything below comes from lib/curriculum.mjs, which the subject workspace route
+        // also uses. The two used to compute this separately and disagreed: this route
+        // reported 65.6 per cent coverage over five units and the workspace reported 71 over
+        // five different ones, for the same subject.
+        ...syllabus
       }
     });
   },

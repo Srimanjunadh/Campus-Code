@@ -508,3 +508,35 @@ test('a lecturer cannot register a student at another university', async () => {
     assert.notEqual(found.tenantId, 'ten-1', 'the record is not filed at CampusCode');
   }
 });
+
+test('one subject has one shape, whichever route serves it', async () => {
+  // The workspace route returned the raw course record, which holds `title`. The subject-list
+  // route maps that same field to `name`. The page reads `name` for both, so the workspace
+  // heading read "Subject Workspace: undefined (CS101)" -- the code beside it correct,
+  // because `code` happens to be spelt the same in both.
+  //
+  // Nothing caught it because every test asked each route whether its own figures were
+  // measured. None asked the two routes whether they agreed, and a shape mismatch is exactly
+  // what a per-route test cannot see.
+  const base = await startServer(3220);
+  const token = await signIn(base, 'faculty@gmail.com');
+
+  const list = await get(base, '/api/faculty/subjects', token);
+  const subjects = list.data.subjects || [];
+  assert.ok(subjects.length > 0, 'the lecturer is assigned subjects to compare');
+
+  for (const listed of subjects) {
+    const ws = await get(base, `/api/faculty/subjects/${listed.id}/workspace`, token);
+    assert.equal(ws.status, 200, `the workspace for ${listed.id} answers`);
+    const subject = ws.data.subject || {};
+
+    // The fields the page renders must be present and must agree, not merely be non-null.
+    for (const field of ['id', 'name', 'code']) {
+      assert.ok(subject[field] !== undefined,
+        `the workspace names ${field}, rather than leaving the page to print "undefined"`);
+      assert.equal(subject[field], listed[field],
+        `the two routes agree on ${field} for ${listed.id}`);
+    }
+    assert.ok(subject.name, `${listed.id} has a name to show in the heading`);
+  }
+});

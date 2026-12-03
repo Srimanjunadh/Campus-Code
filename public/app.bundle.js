@@ -7134,15 +7134,16 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
               <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:16px 0">
                 <div style="background:#f4f8f7;padding:12px;border-radius:8px;border:1px solid var(--line)">
                   <small style="color:var(--muted)">Syllabus Coverage</small>
-                  <strong style="display:block;font-size:18px;color:var(--teal-primary)">${data.stats.syllabusCoveragePct}%</strong>
+                  <strong style="display:block;font-size:18px;color:var(--teal-primary)">${figure(stats.syllabusCoveragePct, { suffix: "%" })}</strong>
                 </div>
                 <div style="background:#f4f8f7;padding:12px;border-radius:8px;border:1px solid var(--line)">
                   <small style="color:var(--muted)">Enrolled Cohort</small>
-                  <strong style="display:block;font-size:18px;color:var(--ink)">${data.stats.enrolledStudents}</strong>
+                  <strong style="display:block;font-size:18px;color:var(--ink)" title="${esc(stats.cohortText || "")}">${figure(stats.enrolledStudents)}</strong>
                 </div>
                 <div style="background:#f4f8f7;padding:12px;border-radius:8px;border:1px solid var(--line)">
                   <small style="color:var(--muted)">Average Score</small>
-                  <strong style="display:block;font-size:18px;color:#10b981">${data.stats.averageClassScore}%</strong>
+                  <strong style="display:block;font-size:18px;color:#10b981">${figure(stats.averageClassScore, { suffix: "%" })}</strong>
+                  ${Number.isFinite(stats.gradedSubmissions) ? `<small style="color:var(--muted)">${plural(stats.gradedSubmissions, "graded submission")}</small>` : ""}
                 </div>
               </div>
             </div>
@@ -7158,36 +7159,68 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
         `;
       }
       if (activeTab === "Syllabus" || activeTab === "Units & Topics") {
+        const topics = syllabus.topics || [];
+        const sources = syllabus.sources || [];
         return `
           <div>
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
-              <h4 style="margin:0;color:var(--teal-dark)">Approved Board of Studies Syllabus (5 Units)</h4>
-              <span class="pill green">Coverage: 71% Complete</span>
+              <h4 style="margin:0;color:var(--teal-dark)">Syllabus Topics${topics.length ? ` (${plural(topics.length, "topic")})` : ""}</h4>
+              ${Number.isFinite(syllabus.coveragePct) ? `<span class="pill ${syllabus.coveragePct >= 50 ? "green" : "orange"}" title="Topics with at least one question written for them">Question coverage: ${syllabus.coveragePct}%</span>` : ""}
             </div>
-            <table class="table">
-              <thead>
-                <tr>
-                  <th>Unit</th>
-                  <th>Unit Title</th>
-                  <th>Topics</th>
-                  <th>Completed</th>
-                  <th>Questions Mapped</th>
-                  <th>Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${units.map((u) => `
-                  <tr>
-                    <td><strong>Unit ${u.unit}</strong></td>
-                    <td><strong>${esc(u.title)}</strong></td>
-                    <td>${u.topicsCount} Topics</td>
-                    <td>${u.completedTopics} / ${u.topicsCount}</td>
-                    <td><span class="pill blue">${u.mappedQuestions} Questions</span></td>
-                    <td><span class="pill ${u.status === "COMPLETED" ? "green" : u.status === "IN_PROGRESS" ? "blue" : "orange"}">${u.status}</span></td>
-                  </tr>
+
+            ${sources.length ? `
+              <div style="background:var(--paper-soft);padding:10px 12px;border-radius:8px;border:1px solid var(--line);margin-bottom:12px">
+                <small style="color:var(--muted);display:block;margin-bottom:4px">Taken from</small>
+                ${sources.map((d) => `
+                  <div style="font-size:12.5px">
+                    <strong>${esc(d.title || "Untitled document")}</strong>
+                    ${Number.isFinite(d.version) ? `<span class="pill blue">v${d.version}</span>` : ""}
+                    ${d.status ? `<span class="pill ${d.status === "APPROVED" ? "green" : "orange"}">${esc(d.status)}</span>` : ""}
+                    ${d.uploadedBy ? `<small style="color:var(--muted)"> \xB7 uploaded by ${esc(d.uploadedBy)}${d.uploadedAt ? ` on ${esc(dateText(d.uploadedAt))}` : ""}</small>` : ""}
+                  </div>
                 `).join("")}
-              </tbody>
-            </table>
+              </div>
+            ` : ""}
+
+            ${syllabus.coverageNote ? `<div class="empty" style="margin:0 0 12px">${esc(syllabus.coverageNote)}</div>` : ""}
+
+            ${topics.length ? `
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>Topic</th>
+                    <th>Questions written</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${topics.map((t) => `
+                    <tr>
+                      <td><strong>${esc(t.name)}</strong></td>
+                      <td>${t.questionsMapped ? `<span class="pill blue">${plural(t.questionsMapped, "question")}</span>` : '<span style="color:var(--muted)">None yet</span>'}</td>
+                    </tr>
+                  `).join("")}
+                </tbody>
+              </table>
+            ` : ""}
+
+            ${(syllabus.unmatchedQuestionTopics || []).length ? `
+              <div style="margin-top:14px">
+                <small style="color:var(--muted)">
+                  The question bank also uses ${plural(syllabus.unmatchedQuestionTopics.length, "topic name")}
+                  that no syllabus document mentions:
+                  ${syllabus.unmatchedQuestionTopics.map((t) => `<span class="pill">${esc(t)}</span>`).join(" ")}
+                </small>
+              </div>
+            ` : ""}
+
+            ${(syllabus.notRecorded || []).length ? `
+              <div style="margin-top:14px">
+                <small style="color:var(--muted)">
+                  Campus Code does not record a unit structure, contact hours, learning
+                  objectives or which topics have been taught, so none of those are shown.
+                </small>
+              </div>
+            ` : ""}
           </div>
         `;
       }
@@ -7237,7 +7270,8 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
     };
     const data = await request2(`/api/faculty/subjects/${subjectId}/workspace`);
     const sub = data.subject || {};
-    const units = data.units || [];
+    const syllabus = data.syllabus || {};
+    const stats = data.stats || {};
     const questions = data.questions || [];
     const asms = data.assessments || [];
     const tabs = ["Overview", "Syllabus", "Lab Manuals", "Units & Topics", "Question Bank", "Practice Sessions", "Assignments", "Examinations", "Student Performance", "Resources"];
