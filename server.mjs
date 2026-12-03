@@ -63,6 +63,7 @@ import { enforcePosture } from './lib/deployment-posture.mjs';
 import { createRateLimiter } from './lib/rate-limit.mjs';
 import { classesForStaff } from './lib/class-roster.mjs';
 import { scheduleFor } from './lib/schedule.mjs';
+import { analyticsFor } from './lib/teaching-analytics.mjs';
 import { substantiateAll } from './lib/certificate-check.mjs';
 import { cohortFor, courseCompletion, deriveEnrolments, classesTeachingCourse } from './lib/enrolment.mjs';
 import { studentSnapshot, isSolved, labsAssignedTo, testCasePassRate, codingStreak } from './lib/student-progress.mjs';
@@ -9188,37 +9189,16 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    return json(res, 200, {
-      analytics: {
-        department: 'Computer Science & Engineering',
-        academicYear: '2025-2026 (Semester 3)',
-        totalEnrolled: 184,
-        averageClassScore: 78.4,
-        overallPassRate: 91.2,
-        completionRate: 84.6,
-        sectionPerformance: [
-          { section: 'Section A', count: 64, avgScore: 82.5, passRate: 93.5, submissionRate: 96.0 },
-          { section: 'Section B', count: 62, avgScore: 74.2, passRate: 88.8, submissionRate: 91.5 },
-          { section: 'Section C', count: 58, avgScore: 79.1, passRate: 90.2, submissionRate: 94.0 }
-        ],
-        unitPerformance: [
-          { unit: 'Unit 1: Foundations', accuracy: 92, difficulty: 'Easy', questionsSolved: 340 },
-          { unit: 'Unit 2: Functions & Recursion', accuracy: 84, difficulty: 'Moderate', questionsSolved: 288 },
-          { unit: 'Unit 3: Collections & Maps', accuracy: 76, difficulty: 'Moderate', questionsSolved: 254 },
-          { unit: 'Unit 4: Object-Oriented Design', accuracy: 71, difficulty: 'Hard', questionsSolved: 198 },
-          { unit: 'Unit 5: File I/O & Parsing', accuracy: 68, difficulty: 'Hard', questionsSolved: 142 }
-        ],
-        submissionTrends: [
-          { day: 'Mon', submissions: 48 },
-          { day: 'Tue', submissions: 62 },
-          { day: 'Wed', submissions: 85 },
-          { day: 'Thu', submissions: 94 },
-          { day: 'Fri', submissions: 78 },
-          { day: 'Sat', submissions: 32 },
-          { day: 'Sun', submissions: 40 }
-        ]
-      }
-    });
+    // This whole screen used to be written into this route: 184 enrolled, a 78.4% average,
+    // a 91.2% pass rate, 84.6% completion, three sections with counts of 64, 62 and 58, five
+    // units that do not exist in this system, and a Monday-to-Sunday week of submission
+    // totals with a midweek hump. Nothing read the store, so every lecturer at every
+    // university opened this screen and saw the same figures to one decimal place.
+    //
+    // A figure carried to a decimal point is a claim to have measured something.
+    const analytics = analyticsFor(dbStore, user, coursesForStaff(user, dbStore.courses));
+
+    return json(res, 200, { analytics });
   },
 
   // PAGE 13: Announcements

@@ -9610,12 +9610,21 @@ async function renderFacultyReportsAnalytics() {
   try {
     const { analytics } = await request('/api/faculty/analytics');
 
+    // The bars used to be drawn at `submissions * 0.9` pixels, which was legible only
+    // because the counts written into the route ran from 32 to 94. Real counts are small
+    // and lumpy, so the tallest bar sets the scale.
+    const trends = analytics.submissionTrends || [];
+    const peak = trends.reduce((m, t) => Math.max(m, t.submissions), 0);
+    const barHeight = n => (peak > 0 ? Math.max(4, Math.round((n / peak) * 100)) : 0);
+
     $('#page').innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow">ACADEMIC INTELLIGENCE</div>
           <h1 class="h1">Reports & Analytics</h1>
-          <p class="sub">Cohort mastery breakdowns, topic-wise accuracy analysis, and exportable documentation.</p>
+          <p class="sub">${nameText(analytics.department, 'Across your subjects')}${analytics.academicYear
+            ? ` · ${esc(analytics.academicYear)}` : ''}${analytics.semester == null ? '' : ` · ${esc(
+              /^[0-9]+$/.test(String(analytics.semester)) ? `Semester ${analytics.semester}` : analytics.semester)}`}</p>
         </div>
         <div style="display:flex;gap:8px">
           <button class="btn btn-sm btn-light" id="exp-csv-btn">📊 Export CSV</button>
@@ -9624,56 +9633,99 @@ async function renderFacultyReportsAnalytics() {
         </div>
       </div>
 
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:12px;margin-bottom:20px">
+        ${[
+          ['Students taught', figure(analytics.totalEnrolled)],
+          ['Average score', figure(analytics.averageClassScore, { suffix: '%' })],
+          [`Pass rate (at ${analytics.passMark}%)`, figure(analytics.overallPassRate, { suffix: '%' })],
+          ['Graded submissions', figure(analytics.gradedSubmissions)]
+        ].map(([label, value]) => `
+          <article class="panel" style="margin-bottom:0;padding:14px 16px">
+            <small style="color:var(--muted);font-size:11.5px">${label}</small>
+            <strong style="display:block;font-size:22px;color:var(--teal-dark);margin-top:2px">${value}</strong>
+          </article>`).join('')}
+      </div>
+
+      ${analytics.gradedSubmissions === 0 ? `
+        <div class="empty" style="margin-bottom:20px;text-align:left">
+          Nothing has been graded on your subjects yet, so there is no average, pass rate or
+          accuracy to show. ${plural(analytics.submissionsRecorded, 'submission')} recorded.
+        </div>` : ''}
+
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-bottom:20px">
         <article class="panel">
           <div class="panel-head"><div class="panel-title">Section Performance Comparison</div></div>
           <div style="display:flex;flex-direction:column;gap:12px">
+            <!-- Was three sections with counts of 64, 62 and 58 and averages to one decimal
+                 place, drawn straight into the markup. A class with nothing graded now says
+                 so rather than being drawn as a bar of length zero, which reads as nought. -->
             ${(analytics.sectionPerformance || []).map(sec => `
               <div>
-                <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:4px">
-                  <strong>${esc(sec.section)}</strong>
-                  <span>Avg: <strong>${sec.avgScore}%</strong> · Pass: ${sec.passRate}%</span>
+                <div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;font-size:12.5px;margin-bottom:4px">
+                  <span style="min-width:0">
+                    <strong>${esc(sec.section)}</strong>
+                    <span style="color:var(--muted);white-space:nowrap">${plural(sec.count, 'student')}</span>
+                  </span>
+                  <span style="white-space:nowrap">${Number.isFinite(sec.avgScore)
+                    ? `Avg: <strong>${sec.avgScore}%</strong> · Pass: ${figure(sec.passRate, { suffix: '%' })}`
+                    : '<span style="color:var(--muted)">Nothing graded yet</span>'}</span>
                 </div>
-                <div class="progress" style="height:8px"><i style="width:${sec.avgScore}%"></i></div>
+                ${Number.isFinite(sec.avgScore)
+                  ? `<div class="progress" style="height:8px"><i style="width:${sec.avgScore}%"></i></div>`
+                  : ''}
               </div>
-            `).join('')}
+            `).join('') || '<div class="empty">No classes are recorded against your subjects.</div>'}
           </div>
         </article>
 
         <article class="panel">
-          <div class="panel-head"><div class="panel-title">Unit-wise Accuracy & Difficulty</div></div>
+          <!-- Was "Unit-wise", listing five units -- Foundations, Functions & Recursion,
+               Collections & Maps, Object-Oriented Design, File I/O & Parsing -- that do not
+               exist in this system. Questions carry a topic, so these are topics. -->
+          <div class="panel-head"><div class="panel-title">Accuracy by topic</div></div>
           <div style="display:flex;flex-direction:column;gap:10px">
-            ${(analytics.unitPerformance || []).map(u => `
+            ${(analytics.topicPerformance || []).map(t => `
               <div style="display:flex;justify-content:space-between;align-items:center;padding:8px;background:var(--paper-soft);border-radius:6px">
                 <div>
-                  <strong style="font-size:12.5px">${esc(u.unit)}</strong>
-                  <small style="display:block;color:var(--muted)">${u.questionsSolved} submissions processed</small>
+                  <strong style="font-size:12.5px">${esc(t.topic)}</strong>
+                  <small style="display:block;color:var(--muted)">${plural(t.submissions, 'graded submission')}${t.difficulty
+                    ? ` · recorded as ${esc(t.difficulty)}` : ''}</small>
                 </div>
                 <div style="text-align:right">
-                  <span class="pill ${u.accuracy >= 80 ? 'green' : 'blue'}">${u.accuracy}% Accuracy</span>
+                  <span class="pill ${t.accuracy >= 80 ? 'green' : 'blue'}">${t.accuracy}% accuracy</span>
                 </div>
               </div>
-            `).join('')}
+            `).join('') || '<div class="empty">No graded submission yet carries a topic.</div>'}
           </div>
         </article>
       </div>
 
       <article class="panel">
-        <div class="panel-head"><div class="panel-title">7-Day Submission Volume Trends</div></div>
-        <div style="display:flex;justify-content:space-around;align-items:flex-end;height:120px;padding-top:10px">
-          ${(analytics.submissionTrends || []).map(tr => `
-            <div style="display:flex;flex-direction:column;align-items:center;gap:6px">
+        <!-- Was "7-Day Submission Volume Trends" over Mon-Sun counts of 48, 62, 85, 94,
+             78, 32, 40: a shape with a midweek hump that nobody had observed. These are
+             the days that have submissions, so a gap shows as a gap. -->
+        <div class="panel-head"><div class="panel-title">Submissions by day${trends.length
+          ? ` (${plural(trends.length, 'day')} with activity)` : ''}</div></div>
+        <div style="display:flex;justify-content:space-around;align-items:flex-end;height:140px;padding-top:10px;overflow-x:auto">
+          ${trends.map(tr => `
+            <div style="display:flex;flex-direction:column;align-items:center;gap:6px;min-width:46px">
               <span style="font-size:11px;font-weight:700">${tr.submissions}</span>
-              <div style="width:28px;height:${Math.round(tr.submissions * 0.9)}px;background:var(--teal-primary);border-radius:4px"></div>
-              <small style="color:var(--muted);font-size:11px">${tr.day}</small>
+              <div style="width:28px;height:${barHeight(tr.submissions)}px;background:var(--teal-primary);border-radius:4px"></div>
+              <small style="color:var(--muted);font-size:11px">${esc(dateText(tr.date))}</small>
             </div>
-          `).join('')}
+          `).join('') || '<div class="empty" style="align-self:center">No submission carries a date yet.</div>'}
         </div>
       </article>
     `;
 
     $('#exp-csv-btn').onclick = () => {
-      const csv = `Section,Students,Average Score,Pass Rate,Submission Rate\n${analytics.sectionPerformance.map(s => `"${s.section}",${s.count},"${s.avgScore}%","${s.passRate}%","${s.submissionRate}%"`).join('\n')}`;
+      // The last column was Submission Rate, at 96.0, 91.5 and 94.0 per cent. Nothing has
+      // ever recorded it. An empty cell is written where a figure was not measured, rather
+      // than the word null.
+      const cell = v => (Number.isFinite(v) ? v : '');
+      const csv = `Section,Students,Average Score,Pass Rate,Graded Submissions\n${analytics.sectionPerformance
+        .map(s => `"${s.section}",${cell(s.count)},${cell(s.avgScore)},${cell(s.passRate)},${cell(s.gradedSubmissions)}`)
+        .join('\n')}`;
       const blob = new Blob([csv], { type: 'text/csv' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
