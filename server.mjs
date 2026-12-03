@@ -70,6 +70,8 @@ import { audienceFor, notificationsFor } from './lib/audience.mjs';
 import { ownershipFor, rollNumberTaken, emailTaken } from './lib/ownership.mjs';
 import { syllabusFor } from './lib/curriculum.mjs';
 import { enforcePosture } from './lib/deployment-posture.mjs';
+import { licenceStatus, licenceRefusal, licenceSeatsLeft, fewerSeats, installLicence } from './lib/licence.mjs';
+import { LICENCE_PUBLIC_KEY } from './lib/licence-public-key.mjs';
 import { createRateLimiter } from './lib/rate-limit.mjs';
 import { classesForStaff } from './lib/class-roster.mjs';
 import { scheduleFor } from './lib/schedule.mjs';
@@ -152,6 +154,11 @@ const isDemoPassword = (pw) => DEMO_LOGIN_ENABLED && (pw === '1122' || pw === 'C
 
 // Running student code directly on this host is unsafe; only allowed when explicitly enabled outside production.
 const LOCAL_EXEC_ENABLED = process.env.ALLOW_LOCAL_CODE_EXECUTION === 'true' && !IS_PRODUCTION;
+
+// Per-college licence (lib/licence.mjs). The route tests sign their own keys, so outside
+// production they may name their own public key; a real deployment only trusts the built-in one.
+const LICENCE_KEY_PEM = (!IS_PRODUCTION && process.env.LICENCE_PUBLIC_KEY_FOR_TESTS) || LICENCE_PUBLIC_KEY;
+const currentLicence = () => licenceStatus(dbStore, { publicKey: LICENCE_KEY_PEM });
 
 // Fixed-window rate limiting, bounded. The version here kept a Map that nothing ever
 // removed from, and one of its keys is the text typed into the sign-in email box -- so its
@@ -307,6 +314,8 @@ async function ltiUserFor(launch, registration) {
     return { error: 'Campus Code has no account for you yet, and this platform is not set up ' +
       'to create staff accounts. Your department administrator can add you.' };
   }
+  const ltiLicenceStop = staff ? null : licenceRefusal(currentLicence(), 'student');
+  if (ltiLicenceStop) return { error: ltiLicenceStop };
 
   user = {
     id: 'usr-lti-' + randomBytes(8).toString('hex'),
@@ -646,11 +655,15 @@ function ssoUserFor(identity, provider) {
     return { user: match, created: false, linked: true };
   }
 
+  const ssoRole = roleForNewUser(identity.email, provider);
+  const ssoLicenceStop = ssoRole === 'STUDENT' ? licenceRefusal(currentLicence(), 'student') : null;
+  if (ssoLicenceStop) return { error: ssoLicenceStop };
+
   user = {
     id: 'usr-sso-' + randomBytes(8).toString('hex'),
     email: identity.email,
     fullName: identity.name || identity.email.split('@')[0],
-    role: roleForNewUser(identity.email, provider),
+    role: ssoRole,
     tenantId: provider.tenantId,
     departmentId: provider.defaultDepartmentId || null,
     active: true,
@@ -2015,6 +2028,10 @@ const routes = {
         error: `University instance for "${targetTenant.name}" is currently suspended by the platform administrator. Student registration is closed.`
       });
     }
+
+    // The college's own Campus Code licence (lib/licence.mjs), before the per-university quota.
+    const signupLicenceStop = licenceRefusal(currentLicence(), 'student');
+    if (signupLicenceStop) return json(res, 403, { error: signupLicenceStop });
 
     // Was `maxStudents || 1000`: a university with no licensed capacity recorded was given a
     // thousand seats, so signups ran on past whatever was actually agreed.
@@ -4994,6 +5011,10 @@ const routes = {
       }
     }
 
+    if (role === 'STUDENT') {
+      const licenceStop = licenceRefusal(currentLicence());
+      if (licenceStop) return json(res, 403, { error: licenceStop });
+    }
     if (role === 'STUDENT' && targetTenantId) {
       const targetTenant = dbStore.tenants.find(t => t.id === targetTenantId);
       const maxStudents = targetTenant ? (targetTenant.maxStudents || 1000) : 1000;
@@ -5228,6 +5249,14 @@ const routes = {
     if (planned.error) return json(res, 400, { error: planned.error });
 
     const { plan, errors, read } = planned;
+    const csvLicence = currentLicence();
+    const csvStudents = plan.filter(r => r.role === 'STUDENT').length;
+    const csvSeats = licenceSeatsLeft(csvLicence);
+    if (csvStudents && csvSeats !== null && csvStudents > csvSeats) {
+      return json(res, 403, { error: licenceRefusal(csvLicence)
+        || `This file adds ${csvStudents} students, but the Campus Code licence has ${csvSeats} student place${csvSeats === 1 ? '' : 's'} left. `
+          + 'Please split the file or extend the licence first.' });
+    }
     if (dryRun) {
       return json(res, 200, {
         dryRun: true, read, wouldImport: plan.length, errors,
@@ -6648,6 +6677,33 @@ const routes = {
   // =========================================================================
   // MODULE 13: SETTINGS APIs
   // =========================================================================
+  // The college's Campus Code licence: what it covers and how long for. Platform admins only.
+  // This route sends only the key's fingerprint, not the key.
+  'GET /api/licence': async (req, res) => {
+    const user = await requireSuperAdmin(req, res);
+    if (!user) return;
+    return json(res, 200, { licence: currentLicence() });
+  },
+
+  // Enter a licence key, or replace it with a renewal or a top-up.
+  'PUT /api/licence': async (req, res) => {
+    const user = await requireSuperAdmin(req, res);
+    if (!user) return;
+    const { key } = await readBody(req);
+    if (!String(key ?? '').trim()) return json(res, 400, { error: 'Please paste the licence key.' });
+    const installed = installLicence(dbStore, key, { publicKey: LICENCE_KEY_PEM, by: user.email });
+    if (!installed.ok) {
+      recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LICENCE_KEY_REJECTED',
+        entityType: 'SETTINGS', details: `A licence key was refused: ${installed.error}`, status: 'BLOCKED' });
+      return json(res, 400, { error: installed.error });
+    }
+    const l = installed.licence;
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LICENCE_KEY_INSTALLED',
+      entityType: 'SETTINGS', entityId: l.id || l.institution,
+      details: `Licence installed for ${l.institution}: ${l.studentCap} students until ${l.expiresAt}.` });
+    return json(res, 200, { success: true, licence: currentLicence() });
+  },
+
   'GET /api/settings/platform': async (req, res) => {
     const user = await requireSuperAdmin(req, res);
     if (!user) return;
@@ -10329,6 +10385,8 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const targetTenant = dbStore.tenants.find(t => t.id === targetTenantId);
     // Was `maxStudents || 1000`, so a university with no licensed capacity recorded was given
     // one thousand seats. A limit nobody set is not a limit.
+    const singleLicenceStop = licenceRefusal(currentLicence());
+    if (singleLicenceStop) return json(res, 403, { error: singleLicenceStop });
     const maxStudents = Number.isFinite(targetTenant?.maxStudents) ? targetTenant.maxStudents : null;
     const currentStudents = dbStore.users.filter(u =>
       u.tenantId === targetTenantId && u.role === 'STUDENT' && isActive(u)).length;
@@ -10417,7 +10475,10 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     if (!place.ok) return json(res, 400, { error: place.error });
     const targetTenantId = place.tenantId;
 
-    let seatsLeft = studentSeatsLeft(dbStore, targetTenantId);
+    const importLicence = currentLicence();
+    const importLicenceStop = licenceRefusal(importLicence);
+    if (importLicenceStop) return json(res, 403, { error: importLicenceStop });
+    let seatsLeft = fewerSeats(studentSeatsLeft(dbStore, targetTenantId), licenceSeatsLeft(importLicence));
     if (seatsLeft === 0) {
       return json(res, 403, {
         error: 'Your university has reached its licensed student capacity. A platform '
@@ -10441,7 +10502,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         skipped.push({
           rollNumber: items[i].rollNumber || null,
           fullName: items[i].fullName || null,
-          reason: 'Your university has no licensed seats left'
+          reason: 'No student places left (university quota or Campus Code licence)'
         });
         continue;
       }
@@ -10581,7 +10642,10 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     if (!place.ok) return json(res, 400, { error: place.error });
     const targetTenantId = place.tenantId;
 
-    const seatsLeft = studentSeatsLeft(dbStore, targetTenantId);
+    const ocrLicence = currentLicence();
+    const ocrLicenceStop = licenceRefusal(ocrLicence);
+    if (ocrLicenceStop) return json(res, 403, { error: ocrLicenceStop });
+    const seatsLeft = fewerSeats(studentSeatsLeft(dbStore, targetTenantId), licenceSeatsLeft(ocrLicence));
     if (seatsLeft === 0) {
       return json(res, 403, {
         error: 'Your university has reached its licensed student capacity. A platform '
@@ -10597,7 +10661,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         skipped.push({
           rollNumber: candidates[i].rollNumber || null,
           fullName: candidates[i].fullName || null,
-          reason: 'Your university has no licensed seats left'
+          reason: 'No student places left (university quota or Campus Code licence)'
         });
         continue;
       }
