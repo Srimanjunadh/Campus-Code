@@ -12,7 +12,7 @@ import bcrypt from 'bcryptjs';
 import { createStateStore } from './lib/state-store.mjs';
 import { seedData } from './lib/seed-data.mjs';
 import { scrubSecrets } from './lib/response-guard.mjs';
-import { scopeToTenant, scopeByParent, coursesForStaff, actorTenantId } from './lib/tenant-scope.mjs';
+import { scopeToTenant, scopeByParent, coursesForStaff, actorTenantId, sameTenant } from './lib/tenant-scope.mjs';
 import { createCollectionStore } from './lib/collection-store.mjs';
 import { COLLECTIONS } from './lib/collections.mjs';
 import { recount } from './lib/derived-counts.mjs';
@@ -57,6 +57,7 @@ import {
 import { departmentReport, scoreSummary, PASS_MARK } from './lib/department-report.mjs';
 import { isActive, isDeactivated, normaliseActor } from './lib/people.mjs';
 import { audienceFor, notificationsFor } from './lib/audience.mjs';
+import { ownershipFor, rollNumberTaken, emailTaken } from './lib/ownership.mjs';
 import { substantiateAll } from './lib/certificate-check.mjs';
 import { cohortFor, courseCompletion, deriveEnrolments, classesTeachingCourse } from './lib/enrolment.mjs';
 import { studentSnapshot, isSolved, labsAssignedTo, testCasePassRate, codingStreak } from './lib/student-progress.mjs';
@@ -417,6 +418,23 @@ function tokensUsedThisMonth(store) {
 
 /** "1 submission" / "2 submissions". The same rule as the browser's plural() in
  *  public/view-helpers.mjs, so a count and its noun agree on both sides. */
+/**
+ * How many more students a university may register, or null where no limit is recorded.
+ *
+ * Three routes each had their own copy of this, and all three read
+ * `targetTenant.maxStudents || 1000`, so a university whose licensed capacity was never set
+ * was silently given a thousand seats -- a number that appears in no contract and no record.
+ * A limit nobody set is not a limit, and null says so.
+ */
+function studentSeatsLeft(store, tenantId) {
+  const tenant = (store.tenants || []).find(t => t.id === tenantId);
+  const max = Number.isFinite(tenant?.maxStudents) ? tenant.maxStudents : null;
+  if (max === null) return null;
+  const used = (store.users || []).filter(u =>
+    u.tenantId === tenantId && u.role === 'STUDENT' && isActive(u)).length;
+  return Math.max(0, max - used);
+}
+
 function plural(n, singular, pluralForm = singular + 's') {
   return `${n} ${n === 1 ? singular : pluralForm}`;
 }
@@ -1506,7 +1524,13 @@ const routes = {
       return json(res, 429, { error: 'Too many registrations from this network. Please try again later.' });
     }
 
-    const targetTenantId = tenantId || 'ten-1';
+    // Was `tenantId || 'ten-1'`. This route needs no sign-in, so the fallback meant anybody
+    // who posted a name and a password without naming a university got an account at
+    // CampusCode. The university is now required, and the signup form sends it.
+    if (!tenantId) {
+      return json(res, 400, { error: 'Please choose your university.' });
+    }
+    const targetTenantId = tenantId;
     const targetTenant = dbStore.tenants.find(t => t.id === targetTenantId);
     if (!targetTenant) {
       return json(res, 404, { error: 'Selected university campus not found.' });
@@ -1519,27 +1543,47 @@ const routes = {
       });
     }
 
-    // Quota check
-    const maxStudents = targetTenant.maxStudents || 1000;
-    const currentStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && isActive(u)).length;
-    if (currentStudents >= maxStudents) {
+    // Was `maxStudents || 1000`: a university with no licensed capacity recorded was given a
+    // thousand seats, so signups ran on past whatever was actually agreed.
+    const signupSeatsLeft = studentSeatsLeft(dbStore, targetTenantId);
+    if (signupSeatsLeft === 0) {
       return json(res, 403, {
-        error: `Student registration closed: University license capacity of ${maxStudents} seats has been reached. Please contact your department faculty coordinator.`
+        error: `${targetTenant.name} has reached its licensed student capacity. `
+          + 'Please contact your department coordinator.'
       });
     }
 
-    // Check duplicate
-    const existing = dbStore.users.find(u => 
-      (u.email && u.email.toLowerCase().trim() === cleanEmail) ||
-      (u.rollNumber && u.rollNumber.toUpperCase().trim() === cleanRoll)
-    );
-    if (existing) {
-      return json(res, 409, { error: `An account with email (${cleanEmail}) or roll number (${cleanRoll}) is already registered. Please sign in instead.` });
+    // Email is platform-wide, because it is the sign-in identifier. The roll number is
+    // checked within the chosen university only: the combined check meant a student at one
+    // institution could not enrol because somebody at another held the same number, and the
+    // message then told them to sign in to an account that was not theirs.
+    if (emailTaken(dbStore, { email: cleanEmail })) {
+      return json(res, 409, { error: `An account already uses ${cleanEmail}. Please sign in instead.` });
+    }
+    if (rollNumberTaken(dbStore, { tenantId: targetTenantId, rollNumber: cleanRoll })) {
+      return json(res, 409, { error: `Roll number ${cleanRoll} is already registered at ${targetTenant.name}. Please sign in instead.` });
     }
 
-    const targetDeptId = departmentId || 'dept-cs';
-    const targetClass = className || 'CS Section A';
-    const classId = targetClass.includes('Section B') ? 'cls-2' : 'cls-1';
+    // Was `departmentId || 'dept-cs'` and
+    // `(className || 'CS Section A').includes('Section B') ? 'cls-2' : 'cls-1'`.
+    //
+    // This route needs no sign-in. A person who posted a name and a password without naming a
+    // university, department or section was enrolled at CampusCode, in its Computer Science
+    // department, in its Section A -- and the section mapping resolved every name it did not
+    // recognise, including the empty string, to that same class. The department and section
+    // now have to exist, in the university the student chose.
+    //
+    // The actor passed here is a platform-level one because this route has no signed-in user
+    // to scope against; the university is taken from the request and checked above.
+    const signupPlace = ownershipFor(dbStore, {
+      actor: { role: 'SUPER_ADMIN', tenant_id: null },
+      tenantId: targetTenantId,
+      departmentId,
+      className
+    });
+    if (!signupPlace.ok) return json(res, 400, { error: signupPlace.error });
+    const targetDeptId = signupPlace.resolvedDepartmentId;
+    const classId = signupPlace.classId;
 
     const newStudent = {
       id: 'usr-stu-' + Date.now(),
@@ -1551,9 +1595,11 @@ const routes = {
       tenantId: targetTenantId,
       departmentId: targetDeptId,
       classId,
-      className: targetClass,
+      className: signupPlace.class ? signupPlace.class.name : null,
       active: true,
-      streakDays: 1,
+      // Was 1. A student who has just signed up and written nothing has a streak of nought
+      // days, and the screen that reads this showed every new account as already on one.
+      streakDays: 0,
       progressPct: 0,
       createdAt: new Date().toISOString()
     };
@@ -1567,7 +1613,7 @@ const routes = {
       action: 'STUDENT_SELF_REGISTERED',
       entityType: 'AUTH',
       entityId: newStudent.id,
-      details: `Student ${newStudent.fullName} (${newStudent.rollNumber}) registered for ${targetTenant.name} (${targetClass}).`
+      details: `Student ${newStudent.fullName} (${newStudent.rollNumber}) registered for ${targetTenant.name}${signupPlace.class ? `, ${signupPlace.class.name}` : ``}.`
     });
 
     const token = await new SignJWT({ sub: newStudent.id, role: 'STUDENT' })
@@ -3213,8 +3259,16 @@ const routes = {
     const tenant = dbStore.tenants.find(t => t.id === tenantId);
     if (!tenant) return json(res, 404, { error: 'University not found.' });
 
-    tenant.adminName = adminName.trim();
-    tenant.adminEmail = adminEmail.toLowerCase().trim();
+    // Were `adminName.trim()` and `adminEmail.toLowerCase().trim()` on fields the request
+    // need not carry, so a POST without them threw before reaching any check and the route
+    // answered 500. A missing field is a refusal.
+    const cleanAdminName = typeof adminName === 'string' ? adminName.trim() : '';
+    const cleanAdminEmail = typeof adminEmail === 'string' ? adminEmail.toLowerCase().trim() : '';
+    if (!cleanAdminName || !cleanAdminEmail) {
+      return json(res, 400, { error: "The administrator's name and email address are both required." });
+    }
+    tenant.adminName = cleanAdminName;
+    tenant.adminEmail = cleanAdminEmail;
 
     // Check if user already exists or create new admin user
     let adminUser = dbStore.users.find(u => u.email === tenant.adminEmail);
@@ -3487,8 +3541,25 @@ const routes = {
     const user = await profile(req);
     if (!user || !['HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    const tenantId = user.tenant_id || 'ten-1';
-    const deptId = user.department_id || 'dept-cs';
+    // Was `|| 'ten-1'` and `|| 'dept-cs'`, so a head of department whose university or
+    // department the server could not determine was shown CampusCode's Computer Science
+    // department -- the one case where a fallback does the most harm, because it is exactly
+    // the case where the server does not know who is asking.
+    const tenantId = actorTenantId(user);
+    const deptId = user.department_id ?? null;
+    // Unlike the student lists, "every department at every university" is not a meaningful
+    // answer to a department overview, so a platform administrator is asked to say which one
+    // rather than shown CampusCode's by default.
+    if (!tenantId) {
+      return json(res, 400, { error: user.role === 'SUPER_ADMIN'
+        ? 'Choose a university and department to see an overview of.'
+        : 'Your account is not attached to a university.' });
+    }
+    if (!deptId) {
+      return json(res, 400, { error: user.role === 'SUPER_ADMIN'
+        ? 'Choose a department to see an overview of.'
+        : 'Your account is not attached to a department.' });
+    }
     const tenant = dbStore.tenants.find(t => t.id === tenantId);
     const dept = dbStore.departments.find(d => d.id === deptId) || dbStore.departments.find(d => d.tenantId === tenantId);
 
@@ -3989,7 +4060,15 @@ const routes = {
     const existing = dbStore.users.find(u => u.email === email.toLowerCase().trim());
     if (existing) return json(res, 409, { error: 'A user with this email address already exists.' });
 
-    const targetTenantId = role === 'SUPER_ADMIN' ? null : (tenantId || user.tenant_id || 'ten-1');
+    // Was `|| 'ten-1'`, so an administrator at any other university creating a member of
+    // staff created them at CampusCode. A platform administrator is the one account that
+    // genuinely belongs to no university, which is why that role is null rather than refused.
+    let targetTenantId = null;
+    if (role !== 'SUPER_ADMIN') {
+      const place = ownershipFor(dbStore, { actor: user, tenantId, departmentId });
+      if (!place.ok) return json(res, 400, { error: place.error });
+      targetTenantId = place.tenantId;
+    }
 
     // QUOTA ENFORCEMENT: Check Faculty and Student Quota limits set by Super Admin
     if (role === 'FACULTY' && targetTenantId) {
@@ -4363,6 +4442,15 @@ const routes = {
     const { code, title, language, category, description, tenantId, departmentId, facultyId } = await readBody(req);
     if (!code || !title || !language) return json(res, 400, { error: 'Course code, title, and programming language are required.' });
 
+    // The two ownership fields read
+    //   tenantId: user.role === 'SUPER_ADMIN' ? (tenantId || 'ten-1') : (user.tenant_id || 'ten-1')
+    //   departmentId: departmentId || user.department_id || 'dept-cs'
+    // so a head of department at any other university created a course at CampusCode, in its
+    // Computer Science department -- and a platform administrator who named no university
+    // created it there too.
+    const coursePlace = ownershipFor(dbStore, { actor: user, tenantId, departmentId });
+    if (!coursePlace.ok) return json(res, 400, { error: coursePlace.error });
+
     const newCourse = {
       id: 'crs-' + Date.now(),
       code: code.toUpperCase().trim(),
@@ -4370,8 +4458,8 @@ const routes = {
       language: language.trim(),
       category: category ? category.trim() : 'Core Curriculum',
       description: description ? description.trim() : '',
-      tenantId: user.role === 'SUPER_ADMIN' ? (tenantId || 'ten-1') : (user.tenant_id || 'ten-1'),
-      departmentId: departmentId || user.department_id || 'dept-cs',
+      tenantId: coursePlace.tenantId,
+      departmentId: coursePlace.departmentId,
       facultyId: facultyId || user.id,
       active: true,
       completionRate: 0,
@@ -4651,11 +4739,23 @@ const routes = {
     const { title, kind, courseId, tenantId, durationMinutes, startsAt, endsAt, attemptsAllowed, questionIds, aiPolicy } = body;
     if (!title || !kind || !courseId) return json(res, 400, { error: 'Title, assessment kind, and course are required.' });
 
+    // The course has to be one this person may set work on, and the assessment belongs to
+    // that course's university rather than to a fallback.
+    const asmCourse = coursesForStaff(user, dbStore.courses).find(c => c.id === courseId);
+    if (!asmCourse) return json(res, 404, { error: 'That course is not one of yours.' });
+
+    const asmPlace = ownershipFor(dbStore, {
+      actor: user,
+      tenantId: tenantId ?? (user.role === 'SUPER_ADMIN' ? (asmCourse.tenantId ?? null) : null),
+      departmentId: asmCourse.departmentId ?? null
+    });
+    if (!asmPlace.ok) return json(res, 400, { error: asmPlace.error });
+
     const newAssessment = {
       id: 'asm-' + Date.now(),
       title: title.trim(),
       kind,
-      tenantId: user.role === 'SUPER_ADMIN' ? (tenantId || 'ten-1') : (user.tenant_id || 'ten-1'),
+      tenantId: asmPlace.tenantId,
       courseId,
       classId: 'cls-1',
       startsAt: startsAt || new Date().toISOString(),
@@ -4859,9 +4959,17 @@ const routes = {
     const { title, statement, language, topic, difficulty, marks, constraints, sampleInput, sampleOutput, courseId, testCases } = body;
     if (!title || !statement || !language) return json(res, 400, { error: 'Question title, statement, and language are required.' });
 
+    // The subject has to be named, and has to be one this person may write questions for.
+    if (!courseId) return json(res, 400, { error: 'Choose the subject this question belongs to.' });
+    const questionCourse = coursesForStaff(user, dbStore.courses).find(c => c.id === courseId);
+    if (!questionCourse) return json(res, 404, { error: 'That subject is not one of yours.' });
+
     const newQ = {
       id: 'q-' + Date.now(),
-      courseId: courseId || 'crs-1',
+      // Was `courseId || 'crs-1'` -- CampusCode's Programming Fundamentals -- so a question
+      // written at any other university was filed against that course and appeared in its
+      // question bank.
+      courseId: questionCourse.id,
       title: title.trim(),
       statement: statement.trim(),
       language: language.trim(),
@@ -7142,15 +7250,16 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     if (!user) return json(res, 401, { error: 'Please sign in.' });
     const expId = params?.expId || req.params?.expId;
     let exp = (dbStore.experiments || []).find(e => e.id === expId);
-    if (!exp) {
-      exp = (dbStore.experiments || [])[0] || {
-        id: expId || 'exp-1',
-        labId: params?.id || req.params?.id || 'lab-1',
-        number: 1,
-        title: 'Laboratory Practical Examination',
-        questionId: 'q-1'
-      };
-    }
+    // Falling back to the store's first experiment handed back one that belongs to
+    // whichever university happens to be first, which
+    // belongs to whichever university happens to be first -- so a request for an experiment
+    // that does not exist answered with somebody else's work, and when the store was empty the
+    // branch after it invented a 'Laboratory Practical Examination' pointing at question q-1.
+    // A missing experiment is a 404.
+    if (!exp) return json(res, 404, { error: 'That experiment was not found.' });
+
+    // And an experiment at another university is not this student's to open.
+    if (!sameTenant(user, exp)) return json(res, 404, { error: 'That experiment was not found.' });
     // Was `|| dbStore.questions[0]`, so an experiment pointing at a question that has been
     // deleted showed the first question in the store -- another university's, and not the
     // one the experiment is about.
@@ -7250,17 +7359,38 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
   'POST /api/classes': async (req, res) => {
     const user = await profile(req);
     if (!user || (user.role !== 'SUPER_ADMIN' && user.role !== 'HOD')) return json(res, 403, { error: 'Access denied.' });
-    const { name, departmentId = 'dept-cs', academicYear = '2025-2026', semester = 'Semester 2', studentCount = 60 } = await readBody(req);
+    // departmentId defaulted to 'dept-cs' -- CampusCode's Computer Science department -- so
+    // a head of department at any other university created a section inside it. The other
+    // three defaults were an academic year, a semester and `studentCount = 60`: a section
+    // created with nobody in it recorded sixty students, and every screen that reads a
+    // class's size then reported sixty people who do not exist.
+    const { name, departmentId = null, academicYear = null, semester = null, tenantId = null } = await readBody(req);
     if (!name) return json(res, 400, { error: 'Class name is required.' });
+
+    const classPlace = ownershipFor(dbStore, { actor: user, tenantId, departmentId });
+    if (!classPlace.ok) return json(res, 400, { error: classPlace.error });
+    if (!classPlace.departmentId) {
+      return json(res, 400, { error: 'Choose a department for this class.' });
+    }
+
+    // A class is identified by its name within a department, so two sections cannot share one.
+    const clash = dbStore.classes.find(c =>
+      c.tenantId === classPlace.tenantId
+      && c.departmentId === classPlace.departmentId
+      && String(c.name || '').trim().toLowerCase() === name.trim().toLowerCase());
+    if (clash) return json(res, 409, { error: `A class called "${name.trim()}" already exists in this department.` });
 
     const newClass = {
       id: 'cls-' + Date.now(),
-      tenantId: user.tenant_id || 'ten-1',
-      departmentId,
+      tenantId: classPlace.tenantId,
+      departmentId: classPlace.departmentId,
       name: name.trim(),
       academicYear,
       semester,
-      studentCount: Number(studentCount) || 60,
+      // Was `Number(studentCount) || 60`. A class is created before anybody is in it, and
+      // the number in it is the number of students whose classId points here -- a count, not
+      // a field somebody types. maxCapacity below is the field that is genuinely set by hand.
+      studentCount: 0,
       active: true
     };
     dbStore.classes.push(newClass);
@@ -7791,71 +7921,92 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    const courseId = params.courseId || 'crs-1';
-    const syllabus = {
-      courseId,
-      subjectName: courseId === 'crs-1' ? 'Programming Fundamentals (CS101)' : 'Data Structures & Algorithms (CS201)',
-      approvedSource: 'CS101 Official University Syllabus 2025-26.pdf (v1.2 Approved)',
-      totalUnits: 5,
-      completedUnits: 2,
-      totalTopics: 32,
-      completedTopics: 21,
-      coveragePct: 65.6,
-      units: [
-        {
-          unitNumber: 1,
-          name: 'Unit 1: Foundations & Control Structures',
-          learningObjective: 'Master conditional branching, loop invariants, and algorithmic efficiency for primitive operations.',
-          topics: [
-            { id: 'top-1-1', name: 'Variables, Type Inference & Expressions', status: 'COMPLETED', practiceCoverage: true, assignmentCoverage: true, questionsMapped: 4 },
-            { id: 'top-1-2', name: 'Conditional Logic & Short-Circuit Evaluation', status: 'COMPLETED', practiceCoverage: true, assignmentCoverage: true, questionsMapped: 4 },
-            { id: 'top-1-3', name: 'While & For Loops with Invariant Tracking', status: 'COMPLETED', practiceCoverage: true, assignmentCoverage: false, questionsMapped: 4 }
-          ]
-        },
-        {
-          unitNumber: 2,
-          name: 'Unit 2: Functions, Scope & Recursion',
-          learningObjective: 'Decompose software into modular functions, analyze recursion stack traces, and formulate base conditions.',
-          topics: [
-            { id: 'top-2-1', name: 'Function Definitions, Parameters & Scope', status: 'COMPLETED', practiceCoverage: true, assignmentCoverage: true, questionsMapped: 6 },
-            { id: 'top-2-2', name: 'Recursive Decomposition & Base Cases', status: 'COMPLETED', practiceCoverage: true, assignmentCoverage: true, questionsMapped: 5 },
-            { id: 'top-2-3', name: 'Memoization & Avoiding Stack Overflows', status: 'COMPLETED', practiceCoverage: true, assignmentCoverage: false, questionsMapped: 3 }
-          ]
-        },
-        {
-          unitNumber: 3,
-          name: 'Unit 3: Linear Collections, Strings & Lookup Tables',
-          learningObjective: 'Utilize contiguous arrays, string slicing, and hash-based key-value dictionaries for O(1) searches.',
-          topics: [
-            { id: 'top-3-1', name: 'Contiguous Array Manipulation & Slicing', status: 'COMPLETED', practiceCoverage: true, assignmentCoverage: true, questionsMapped: 6 },
-            { id: 'top-3-2', name: 'Hash Map Key-Value Pairs & Frequency Counting', status: 'IN_PROGRESS', practiceCoverage: true, assignmentCoverage: false, questionsMapped: 8 },
-            { id: 'top-3-3', name: 'Two-Pointer Technique & Sliding Windows', status: 'IN_PROGRESS', practiceCoverage: false, assignmentCoverage: false, questionsMapped: 4 }
-          ]
-        },
-        {
-          unitNumber: 4,
-          name: 'Unit 4: Object-Oriented Design & Custom Types',
-          learningObjective: 'Encapsulate state and behavior in classes, enforce validation invariants, and handle runtime exceptions.',
-          topics: [
-            { id: 'top-4-1', name: 'Classes, Attributes & Constructor Methods', status: 'IN_PROGRESS', practiceCoverage: true, assignmentCoverage: false, questionsMapped: 4 },
-            { id: 'top-4-2', name: 'Inheritance & Method Polymorphism', status: 'PENDING', practiceCoverage: false, assignmentCoverage: false, questionsMapped: 3 },
-            { id: 'top-4-3', name: 'Exception Propagation & Custom Errors', status: 'PENDING', practiceCoverage: false, assignmentCoverage: false, questionsMapped: 3 }
-          ]
-        },
-        {
-          unitNumber: 5,
-          name: 'Unit 5: File Operations & Algorithmic Tooling',
-          learningObjective: 'Perform robust stream I/O, parse structured text, and implement benchmark testing.',
-          topics: [
-            { id: 'top-5-1', name: 'Stream I/O, Buffering & Context Handlers', status: 'PENDING', practiceCoverage: false, assignmentCoverage: false, questionsMapped: 3 },
-            { id: 'top-5-2', name: 'Structured Data Parsing (CSV & JSON)', status: 'PENDING', practiceCoverage: false, assignmentCoverage: false, questionsMapped: 3 },
-            { id: 'top-5-3', name: 'Automated Test Suites & Boundary Analysis', status: 'PENDING', practiceCoverage: false, assignmentCoverage: false, questionsMapped: 2 }
-          ]
-        }
-      ]
-    };
+    // Seventy lines of syllabus were written into this route: five units, fifteen named
+    // topics with learning objectives, 32 total topics of which 21 were complete, 65.6 per
+    // cent coverage, and an approved source document called 'CS101 Official University
+    // Syllabus 2025-26.pdf (v1.2 Approved)'. It was served for any course id at all --
+    // `params.courseId || 'crs-1'` -- and the subject name was
+    //
+    //   courseId === 'crs-1' ? 'Programming Fundamentals (CS101)' : 'Data Structures & Algorithms (CS201)'
+    //
+    // a two-way mapping, so every course in the system other than one was labelled CS201. A
+    // lecturer opening the syllabus for CS305 read another subject's name above another
+    // university's curriculum, with a completion figure for work nobody had recorded.
+    //
+    // What this system does record is the documents uploaded against a course and the topics
+    // extracted from them. That is what this returns.
+    const course = coursesForStaff(user, dbStore.courses).find(c => c.id === params.courseId);
+    if (!course) return json(res, 404, { error: 'That subject was not found, or is not one of yours.' });
 
-    return json(res, 200, { syllabus });
+    const documents = scopeByParent(user, dbStore.documents || [], d =>
+      dbStore.courses.find(c => c.id === d.courseId))
+      .filter(d => d.courseId === course.id);
+
+    // The topics named by the uploaded documents, in the order they were extracted.
+    const syllabusTopics = [];
+    for (const doc of documents) {
+      for (const topic of (doc.topicsExtracted || [])) {
+        if (!syllabusTopics.includes(topic)) syllabusTopics.push(topic);
+      }
+    }
+
+    // The topics the course's own questions are tagged with.
+    const questionTopics = [...new Set(
+      dbStore.questions.filter(q => q.courseId === course.id).map(q => q.topic).filter(Boolean)
+    )];
+
+    const norm = t => String(t).trim().toLowerCase();
+    const tagged = new Set(questionTopics.map(norm));
+    const topics = syllabusTopics.map(name => ({
+      name,
+      questionsMapped: dbStore.questions.filter(q =>
+        q.courseId === course.id && q.topic && norm(q.topic) === norm(name)).length
+    }));
+    const covered = topics.filter(t => t.questionsMapped > 0).length;
+
+    return json(res, 200, {
+      syllabus: {
+        courseId: course.id,
+        subjectName: [course.title, course.code && `(${course.code})`].filter(Boolean).join(' '),
+        // The documents this syllabus actually rests on, rather than one invented filename.
+        sources: documents.map(d => ({
+          id: d.id,
+          title: d.title,
+          version: Number.isFinite(d.version) ? d.version : null,
+          status: d.status ?? null,
+          uploadedBy: d.uploadedBy ?? null,
+          uploadedAt: d.createdAt ?? null
+        })),
+        topics,
+        topicCount: topics.length,
+        // Coverage of the syllabus by the question bank: of the topics the uploaded documents
+        // name, how many have at least one question tagged with them. Null where there are no
+        // topics, because a share of nothing is not nought per cent.
+        topicsWithQuestions: covered,
+        coveragePct: topics.length ? Math.round((covered / topics.length) * 1000) / 10 : null,
+        // Nothing in this system records a unit structure, a teaching plan, or whether a
+        // topic has been taught, so units, completedUnits and completedTopics are not
+        // reported at all rather than reported as 5, 2 and 21.
+        notRecorded: ['units', 'teachingProgress', 'learningObjectives'],
+        // The two topic vocabularies are independent: a document's extracted topics are
+        // whatever the document said, and a question's topic is whatever its author typed.
+        // Where none of them line up, that is as likely to be two namings of the same
+        // material as a genuine gap, and reporting 0% without saying so would read as a
+        // measurement of teaching rather than of labelling.
+        coverageNote: !topics.length
+          ? (documents.length
+            ? 'The uploaded documents for this subject have no extracted topics yet.'
+            : 'No syllabus document has been uploaded for this subject yet.')
+          : (covered === 0 && questionTopics.length
+            ? 'None of the syllabus topics match a question topic exactly. The question bank '
+              + 'for this subject uses different topic names, so this may be a naming '
+              + 'difference rather than a gap in coverage.'
+            : null),
+        questionTopics: questionTopics.length ? questionTopics : null,
+        unmatchedQuestionTopics: questionTopics.filter(t =>
+          !syllabusTopics.some(name => norm(name) === norm(t)))
+      }
+    });
   },
 
   // PAGE 6: AI Question Bank & Generation
@@ -7986,10 +8137,19 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    const targetTenantId = user.tenant_id || 'ten-1';
-    const targetTenant = dbStore.tenants.find(t => t.id === targetTenantId);
-    const maxStudents = targetTenant ? (targetTenant.maxStudents || 1000) : 1000;
-    const allTenantStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && isActive(u));
+    // Was `|| 'ten-1'`, on a route that lists student credentials: an actor the server
+    // could not place was shown CampusCode's. A platform administrator legitimately has no
+    // university -- my first version of this guard refused them, and a test caught it.
+    const targetTenantId = actorTenantId(user);
+    if (user.role !== 'SUPER_ADMIN' && !targetTenantId) {
+      return json(res, 403, { error: 'Your account is not attached to a university.' });
+    }
+    // Was `maxStudents || 1000`, so a university with no licensed capacity recorded appeared
+    // to have a thousand seats.
+    const seatsLeft = targetTenantId ? studentSeatsLeft(dbStore, targetTenantId) : null;
+    const allTenantStudents = targetTenantId
+      ? dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && isActive(u))
+      : dbStore.users.filter(u => u.role === 'STUDENT' && isActive(u));
 
     const students = dbStore.users.filter(u => u.role === 'STUDENT' && (user.role === 'SUPER_ADMIN' || u.tenantId === targetTenantId)).map(s => {
       const cls = dbStore.classes.find(c => c.id === s.classId);
@@ -8017,12 +8177,16 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     return json(res, 200, {
       students,
       totalCount: students.length,
-      quota: {
-        maxStudents,
+      // Null where no licensed capacity is recorded, rather than a thousand seats nobody
+      // agreed to. A platform administrator reading every university at once has no single
+      // quota to report, which is also null.
+      quota: targetTenantId ? {
+        maxStudents: seatsLeft === null ? null : allTenantStudents.length + seatsLeft,
         currentCount: allTenantStudents.length,
-        remaining: Math.max(0, maxStudents - allTenantStudents.length),
-        isFull: allTenantStudents.length >= maxStudents
-      }
+        remaining: seatsLeft,
+        isFull: seatsLeft === 0,
+        note: seatsLeft === null ? 'No licensed student capacity is recorded for your university.' : null
+      } : null
     });
   },
 
@@ -8030,24 +8194,53 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    const targetTenantId = user.tenant_id || 'ten-1';
+    // className defaulted to 'CS Section A' -- one section at one university, so a lecturer
+    // anywhere who did not name a class had her student put in that one.
+    const { fullName, rollNumber, email, className = null, classId = null, password } = await readBody(req);
+    if (!fullName || !rollNumber) return json(res, 400, { error: 'Full name and Roll Number are required.' });
+
+    // lib/ownership.mjs. These three fields used to be
+    //   tenantId:     user.tenant_id || 'ten-1'
+    //   departmentId: user.department_id || 'dept-cs'
+    //   classId:      className.includes('Section B') ? 'cls-2' : 'cls-1'
+    // so a lecturer at any other university created a real student, with a real roll number
+    // and a real password, at CampusCode, in its Computer Science department, in its Section
+    // A -- and the class mapping resolved every name it did not recognise, "Section C"
+    // included, to that same section.
+    const place = ownershipFor(dbStore, { actor: user, className, classId, requireClass: true });
+    if (!place.ok) return json(res, 400, { error: place.error });
+
+    const targetTenantId = place.tenantId;
     const targetTenant = dbStore.tenants.find(t => t.id === targetTenantId);
-    const maxStudents = targetTenant ? (targetTenant.maxStudents || 1000) : 1000;
-    const currentStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && isActive(u)).length;
-    if (currentStudents >= maxStudents) {
+    // Was `maxStudents || 1000`, so a university with no licensed capacity recorded was given
+    // one thousand seats. A limit nobody set is not a limit.
+    const maxStudents = Number.isFinite(targetTenant?.maxStudents) ? targetTenant.maxStudents : null;
+    const currentStudents = dbStore.users.filter(u =>
+      u.tenantId === targetTenantId && u.role === 'STUDENT' && isActive(u)).length;
+    if (maxStudents !== null && currentStudents >= maxStudents) {
       return json(res, 403, {
-        error: `Student seat quota reached: Your university has reached its licensed student capacity of ${maxStudents} seats. Faculty cannot register additional students until the Super Administrator increases the limit.`
+        error: `Your university has reached its licensed capacity of ${plural(maxStudents, 'student seat')}. `
+          + 'A platform administrator has to raise the limit before more students can be registered.'
       });
     }
 
-    const { fullName, rollNumber, email, className = 'CS Section A', password } = await readBody(req);
-    if (!fullName || !rollNumber) return json(res, 400, { error: 'Full name and Roll Number are required.' });
-
-    const cleanEmail = email ? email.toLowerCase().trim() : `${rollNumber.toLowerCase().replace(/[^a-z0-9]/g, '')}@campuscode.edu`;
     const cleanRoll = rollNumber.trim().toUpperCase();
+    // The generated address used to end '@campuscode.edu' whatever university the student was
+    // joining. A university's own domain is not something this route knows, so an address it
+    // cannot derive is asked for rather than invented.
+    const cleanEmail = email ? email.toLowerCase().trim() : null;
+    if (!cleanEmail) {
+      return json(res, 400, { error: 'An email address is required for the student to sign in with.' });
+    }
 
-    if (dbStore.users.some(u => u.email === cleanEmail || (u.rollNumber && u.rollNumber.toUpperCase() === cleanRoll))) {
-      return json(res, 409, { error: `Student with email "${cleanEmail}" or roll number "${cleanRoll}" already exists.` });
+    if (emailTaken(dbStore, { email: cleanEmail })) {
+      return json(res, 409, { error: `An account already uses "${cleanEmail}".` });
+    }
+    // Within this university, not across the platform. The platform-wide check meant one
+    // university's enrolment blocked another's -- two institutions can both number a student
+    // 001, and the database's own index is on (tenant_id, upper(roll_number)).
+    if (rollNumberTaken(dbStore, { tenantId: targetTenantId, rollNumber: cleanRoll })) {
+      return json(res, 409, { error: `A student at your university already holds roll number "${cleanRoll}".` });
     }
 
     const finalPassword = password && password.trim() ? password.trim() : temporaryPassword_();
@@ -8062,11 +8255,13 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       passwordHash: await bcrypt.hash(finalPassword, 10),
       mustChangePassword: true,
       role: 'STUDENT',
-      tenantId: user.tenant_id || 'ten-1',
-      departmentId: user.department_id || 'dept-cs',
-      classId: className.includes('Section B') ? 'cls-2' : 'cls-1',
-      className,
+      tenantId: place.tenantId,
+      departmentId: place.resolvedDepartmentId,
+      classId: place.classId,
+      className: place.class ? place.class.name : null,
       active: true,
+      // A new student has not done anything yet. These two are real counts starting at zero,
+      // not unmeasured figures, so they stay as 0.
       streakDays: 0,
       progressPct: 0,
       createdAt: new Date().toISOString()
@@ -8097,17 +8292,23 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    const targetTenantId = user.tenant_id || 'ten-1';
-    const targetTenant = dbStore.tenants.find(t => t.id === targetTenantId);
-    const maxStudents = targetTenant ? (targetTenant.maxStudents || 1000) : 1000;
-    const currentStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && isActive(u)).length;
-    if (currentStudents >= maxStudents) {
+    // className defaulted to 'CS Section A', one section at one university, so a roster
+    // imported anywhere without a named class went into that one.
+    const { records = [], csvText = '', className = null, classId = null } = await readBody(req);
+
+    // Resolved once for the whole import; a row may still name its own class, which is
+    // resolved per row below.
+    const place = ownershipFor(dbStore, { actor: user, className, classId });
+    if (!place.ok) return json(res, 400, { error: place.error });
+    const targetTenantId = place.tenantId;
+
+    let seatsLeft = studentSeatsLeft(dbStore, targetTenantId);
+    if (seatsLeft === 0) {
       return json(res, 403, {
-        error: `Student seat quota reached: Your university has reached its licensed student capacity of ${maxStudents} seats. Bulk import blocked until the Super Administrator increases the quota.`
+        error: 'Your university has reached its licensed student capacity. A platform '
+          + 'administrator has to raise the limit before more students can be imported.'
       });
     }
-
-    const { records = [], csvText = '', className = 'CS Section A' } = await readBody(req);
     let items = Array.isArray(records) && records.length ? records : [];
 
     if (!items.length && csvText) {
@@ -8121,19 +8322,54 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const skipped = [];
 
     for (let i = 0; i < items.length; i++) {
-      if (currentStudents + created.length >= maxStudents) {
-        skipped.push({ rollNumber: items[i].rollNumber || 'N/A', fullName: items[i].fullName || 'N/A', reason: `University student quota limit of ${maxStudents} reached` });
+      if (seatsLeft !== null && created.length >= seatsLeft) {
+        skipped.push({
+          rollNumber: items[i].rollNumber || null,
+          fullName: items[i].fullName || null,
+          reason: 'Your university has no licensed seats left'
+        });
         continue;
       }
       const it = items[i];
       const rollNumber = (it.rollNumber || it.roll || '').trim().toUpperCase();
       const fullName = (it.fullName || it.name || '').trim();
-      if (!rollNumber || !fullName) continue;
+      if (!rollNumber || !fullName) {
+        skipped.push({
+          rollNumber: rollNumber || null,
+          fullName: fullName || null,
+          // These rows used to be dropped with `continue` and no record, so an import of
+          // forty rows could report thirty created and account for nothing else.
+          reason: 'The row has no name or no roll number'
+        });
+        continue;
+      }
 
-      const email = (it.email || `${rollNumber.toLowerCase().replace(/[^a-z0-9]/g, '')}@campuscode.edu`).toLowerCase().trim();
+      // A row may name its own class. Resolved against this university by name, not by the
+      // substring test that answered 'cls-1' for every name it did not recognise.
+      const rowPlace = it.className
+        ? ownershipFor(dbStore, { actor: user, className: it.className })
+        : place;
+      if (!rowPlace.ok) {
+        skipped.push({ rollNumber, fullName, reason: rowPlace.error });
+        continue;
+      }
 
-      if (dbStore.users.some(u => u.email === email || (u.rollNumber && u.rollNumber.toUpperCase() === rollNumber))) {
-        skipped.push({ rollNumber, fullName, reason: 'Already exists' });
+      // Was `${roll}@campuscode.edu` for every university. A domain this route does not know
+      // is asked for rather than invented.
+      const email = (it.email || '').toLowerCase().trim();
+      if (!email) {
+        skipped.push({ rollNumber, fullName, reason: 'The row has no email address' });
+        continue;
+      }
+
+      if (emailTaken(dbStore, { email })) {
+        skipped.push({ rollNumber, fullName, reason: `An account already uses ${email}` });
+        continue;
+      }
+      // Within this university. The platform-wide check meant one university's roster
+      // blocked another's.
+      if (rollNumberTaken(dbStore, { tenantId: targetTenantId, rollNumber })) {
+        skipped.push({ rollNumber, fullName, reason: 'A student at your university already holds this roll number' });
         continue;
       }
 
@@ -8149,10 +8385,10 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         passwordHash: await bcrypt.hash(password, 10),
         mustChangePassword: true,
         role: 'STUDENT',
-        tenantId: user.tenant_id || 'ten-1',
-        departmentId: user.department_id || 'dept-cs',
-        classId: (it.className || className).includes('Section B') ? 'cls-2' : 'cls-1',
-        className: it.className || className,
+        tenantId: rowPlace.tenantId,
+        departmentId: rowPlace.resolvedDepartmentId,
+        classId: rowPlace.classId,
+        className: rowPlace.class ? rowPlace.class.name : null,
         active: true,
         streakDays: 0,
         progressPct: 0,
@@ -8188,10 +8424,14 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    const { documentText, base64Data, ocrApiKey, ocrApiEndpoint, className = 'CS Section A' } = await readBody(req);
+    // className defaulted to 'CS Section A', one section at one university.
+    const { documentText, base64Data, ocrApiKey, ocrApiEndpoint, className = null, classId = null } = await readBody(req);
     if (!documentText && !base64Data) {
       return json(res, 400, { error: 'Please provide either document text or scanned image base64 data.' });
     }
+
+    const scanPlace = ownershipFor(dbStore, { actor: user, className, classId });
+    if (!scanPlace.ok) return json(res, 400, { error: scanPlace.error });
 
     const parsedCandidates = await parseStudentDocumentOrRoster({
       documentText,
@@ -8199,8 +8439,11 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       ocrApiKey,
       ocrApiEndpoint,
       className,
-      departmentId: user.department_id || 'dept-cs',
-      tenantId: user.tenant_id || 'ten-1'
+      // Was `|| 'dept-cs'` and `|| 'ten-1'`, so a scan parsed by a lecturer at any other
+      // university produced candidate students belonging to CampusCode's Computer Science
+      // department -- and the route that confirms them took those values at face value.
+      departmentId: scanPlace.resolvedDepartmentId,
+      tenantId: scanPlace.tenantId
     });
 
     return json(res, 200, {
@@ -8214,37 +8457,73 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    const targetTenantId = user.tenant_id || 'ten-1';
-    const targetTenant = dbStore.tenants.find(t => t.id === targetTenantId);
-    const maxStudents = targetTenant ? (targetTenant.maxStudents || 1000) : 1000;
-    const currentStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && isActive(u)).length;
-    if (currentStudents >= maxStudents) {
-      return json(res, 403, {
-        error: `Student seat quota reached: Your university has reached its licensed student capacity of ${maxStudents} seats. Onboarding blocked until the Super Administrator increases the quota.`
-      });
-    }
-
-    const { candidates = [] } = await readBody(req);
+    const { candidates = [], className = null, classId = null } = await readBody(req);
     if (!Array.isArray(candidates) || !candidates.length) {
       return json(res, 400, { error: 'No confirmed candidates provided.' });
+    }
+
+    const place = ownershipFor(dbStore, { actor: user, className, classId });
+    if (!place.ok) return json(res, 400, { error: place.error });
+    const targetTenantId = place.tenantId;
+
+    const seatsLeft = studentSeatsLeft(dbStore, targetTenantId);
+    if (seatsLeft === 0) {
+      return json(res, 403, {
+        error: 'Your university has reached its licensed student capacity. A platform '
+          + 'administrator has to raise the limit before more students can be onboarded.'
+      });
     }
 
     const created = [];
     const skipped = [];
 
     for (let i = 0; i < candidates.length; i++) {
-      if (currentStudents + created.length >= maxStudents) {
-        skipped.push({ rollNumber: candidates[i].rollNumber || 'N/A', fullName: candidates[i].fullName || 'N/A', reason: `Student quota limit of ${maxStudents} reached` });
+      if (seatsLeft !== null && created.length >= seatsLeft) {
+        skipped.push({
+          rollNumber: candidates[i].rollNumber || null,
+          fullName: candidates[i].fullName || null,
+          reason: 'Your university has no licensed seats left'
+        });
         continue;
       }
       const c = candidates[i];
       const rollNumber = (c.rollNumber || '').trim().toUpperCase();
       const fullName = (c.fullName || '').trim();
-      const email = (c.email || `${rollNumber.toLowerCase()}@campuscode.edu`).trim().toLowerCase();
+      // These rows used to fall through with empty strings and be created as students with
+      // no name and no roll number, because the uniqueness check was the only thing between
+      // the row and the store. This is a scan of a handwritten register; blank fields are
+      // the expected case, not the exceptional one.
+      if (!rollNumber || !fullName) {
+        skipped.push({
+          rollNumber: rollNumber || null,
+          fullName: fullName || null,
+          reason: 'The scan gave no name or no roll number for this row'
+        });
+        continue;
+      }
+
+      const rowPlace = c.className
+        ? ownershipFor(dbStore, { actor: user, className: c.className })
+        : place;
+      if (!rowPlace.ok) {
+        skipped.push({ rollNumber, fullName, reason: rowPlace.error });
+        continue;
+      }
+
+      // Was `${roll}@campuscode.edu` whatever the university.
+      const email = (c.email || '').trim().toLowerCase();
+      if (!email) {
+        skipped.push({ rollNumber, fullName, reason: 'The scan gave no email address for this row' });
+        continue;
+      }
       const password = c.generatedPassword || c.password || temporaryPassword_();
 
-      if (dbStore.users.some(u => u.email === email || (u.rollNumber && u.rollNumber.toUpperCase() === rollNumber))) {
-        skipped.push({ rollNumber, fullName, reason: 'Already registered' });
+      if (emailTaken(dbStore, { email })) {
+        skipped.push({ rollNumber, fullName, reason: `An account already uses ${email}` });
+        continue;
+      }
+      if (rollNumberTaken(dbStore, { tenantId: targetTenantId, rollNumber })) {
+        skipped.push({ rollNumber, fullName, reason: 'A student at your university already holds this roll number' });
         continue;
       }
 
@@ -8258,10 +8537,12 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         passwordHash: await bcrypt.hash(password, 10),
         mustChangePassword: true,
         role: 'STUDENT',
-        tenantId: user.tenant_id || 'ten-1',
-        departmentId: user.department_id || 'dept-cs',
-        classId: (c.className || '').includes('Section B') ? 'cls-2' : 'cls-1',
-        className: c.className || 'CS Section A',
+        tenantId: rowPlace.tenantId,
+        departmentId: rowPlace.resolvedDepartmentId,
+        classId: rowPlace.classId,
+        // Was `c.className || 'CS Section A'` -- a scan that read no class put the student in
+        // one particular section of one particular university.
+        className: rowPlace.class ? rowPlace.class.name : null,
         active: true,
         streakDays: 0,
         progressPct: 0,
@@ -8714,7 +8995,11 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    const tenantId = user.tenant_id || 'ten-1';
+    // Was `|| 'ten-1'`, so a lecturer the server could not place saw CampusCode's students.
+    const tenantId = actorTenantId(user);
+    if (user.role !== 'SUPER_ADMIN' && !tenantId) {
+      return json(res, 403, { error: 'Your account is not attached to a university.' });
+    }
     let studentUsers = dbStore.users.filter(u => u.role === 'STUDENT' && (user.role === 'SUPER_ADMIN' || u.tenantId === tenantId));
 
     const sectionFilter = query?.get('section');
@@ -9117,31 +9402,74 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
+    // This route described one person, and showed that description to everybody:
+    //
+    //   facultyId 'EMP-FAC-01', designation 'Associate Professor', department 'Computer
+    //   Science & Engineering', phone '+1 (555) 002-1002', cabin 'Academic Block 4, Cabin
+    //   308', semester 'Semester 3', two assigned subjects, three assigned sections and 186
+    //   students -- with `id: user.id || 'usr-faculty'`, `name: user.full_name || 'Prof.
+    //   Anjali Singh'` and `officialEmail: user.email || 'faculty@gmail.com'` on top.
+    //
+    // So every member of staff at every university opened their own profile and found the
+    // same employee number, the same telephone number, the same cabin in the same block, and
+    // a subject list belonging to a lecturer at another institution. The three `||` fallbacks
+    // meant that an actor the server could not identify was presented as a named individual.
+    //
+    // Nothing in this system records an employee number, a designation, a telephone number or
+    // a cabin. Those four fields are gone rather than guessed; the rest is read from the
+    // person's own record and the courses and classes they are actually assigned.
+    const myCourses = coursesForStaff(user, dbStore.courses);
+    const myClassIds = new Set();
+    for (const course of myCourses) {
+      for (const classId of classesTeachingCourse(dbStore, course.id)) myClassIds.add(classId);
+    }
+    const myClasses = scopeToTenant(user, dbStore.classes).filter(c => myClassIds.has(c.id));
+    const department = dbStore.departments.find(d => d.id === (user.department_id ?? null));
+
+    // dbStore.settings is the platform's own configuration object, not a per-person one, so
+    // there was nowhere for a member of staff's preferences to be kept. The five values below
+    // came back as a fixed object -- theme LIGHT, every alert on -- whatever the person had
+    // chosen, and PUT .../profile/settings recorded an audit entry and stored nothing, so a
+    // change appeared to save and was gone on the next load.
+    const settings = (dbStore.userSettings || []).find(s => s.userId === user.id) || null;
+
     return json(res, 200, {
       profile: {
-        id: user.id || 'usr-faculty',
-        name: user.full_name || 'Prof. Anjali Singh',
-        facultyId: 'EMP-FAC-01',
-        officialEmail: user.email || 'faculty@gmail.com',
-        department: 'Computer Science & Engineering',
-        designation: 'Associate Professor',
-        academicYear: '2025-2026',
-        semester: 'Semester 3',
-        phone: '+1 (555) 002-1002',
-        cabinLocation: 'Academic Block 4, Cabin 308',
-        assignedSubjects: ['CS101 Programming Fundamentals', 'CS201 Data Structures & Algorithms'],
-        assignedClasses: ['B.Tech CSE - 2nd Year', 'B.Tech AIML - 2nd Year'],
-        assignedSections: ['Section A', 'Section B', 'Section A (AIML)'],
-        totalStudents: 186,
-        permissions: ['READ_SUBJECTS', 'MANAGE_SYLLABUS', 'AI_QUESTION_GENERATION', 'CONDUCT_ASSESSMENTS', 'EVALUATE_SUBMISSIONS', 'ISSUE_CERTIFICATES']
+        id: user.id,
+        name: user.fullName,
+        officialEmail: user.email,
+        role: user.role,
+        university: user.tenantName,
+        department: department ? department.name : null,
+        // Each of these was a sentence about somebody else. Null means the system does not
+        // record it, which is the truth and is also a prompt to add it if it matters.
+        facultyId: null,
+        designation: null,
+        phone: null,
+        cabinLocation: null,
+        assignedSubjects: myCourses.map(c => [c.code, c.title].filter(Boolean).join(' ')),
+        assignedClasses: myClasses.map(c => c.name),
+        totalStudents: scopeToTenant(user, dbStore.users).filter(u =>
+          u.role === 'STUDENT' && isActive(u) && myClassIds.has(u.classId)).length,
+        // The permission list was a literal that every member of staff saw identically,
+        // including a super administrator and a lecturer with nothing assigned. What somebody
+        // may do here follows from their role, so the role is reported and the screen can say
+        // what it means.
+        permissions: null,
+        notRecorded: ['facultyId', 'designation', 'phone', 'cabinLocation']
       },
-      settings: {
-        theme: 'LIGHT',
-        notificationEmail: true,
-        submissionAlerts: true,
-        atRiskStudentAlerts: true,
-        autoSaveDrafts: true
-      }
+      settings: settings ? {
+        theme: settings.theme ?? null,
+        notificationEmail: settings.notificationEmail ?? null,
+        submissionAlerts: settings.submissionAlerts ?? null,
+        atRiskStudentAlerts: settings.atRiskStudentAlerts ?? null,
+        autoSaveDrafts: settings.autoSaveDrafts ?? null
+      } : null,
+      // So the screen can tell "you have not set these" from "we could not load them". The
+      // five settings used to come back as a fixed object -- theme LIGHT, every alert on --
+      // whatever the person had chosen, and PUT .../profile/settings wrote an audit entry
+      // without storing anything, so a change appeared to save and never did.
+      settingsNote: settings ? null : 'You have not changed any of these from their defaults yet.'
     });
   },
 
@@ -9149,7 +9477,48 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    const settings = await readBody(req);
+    const body = await readBody(req);
+
+    // This route recorded an audit entry saying the preferences had been updated, echoed the
+    // request body back as `settings`, and stored nothing. The screen read the echo, showed
+    // a success message, and the change was gone on the next load -- an audit trail of
+    // changes that never happened.
+    //
+    // Only these five are preferences this system has; anything else in the body is ignored
+    // rather than stored, so a typo cannot quietly become a setting.
+    const FIELDS = {
+      theme: v => (['LIGHT', 'DARK', 'SYSTEM'].includes(v) ? v : undefined),
+      notificationEmail: v => (typeof v === 'boolean' ? v : undefined),
+      submissionAlerts: v => (typeof v === 'boolean' ? v : undefined),
+      atRiskStudentAlerts: v => (typeof v === 'boolean' ? v : undefined),
+      autoSaveDrafts: v => (typeof v === 'boolean' ? v : undefined)
+    };
+
+    const changes = {};
+    const rejected = [];
+    for (const [key, value] of Object.entries(body || {})) {
+      if (!(key in FIELDS)) { rejected.push(key); continue; }
+      const clean = FIELDS[key](value);
+      if (clean === undefined) { rejected.push(key); continue; }
+      changes[key] = clean;
+    }
+
+    if (!Object.keys(changes).length) {
+      return json(res, 400, {
+        error: rejected.length
+          ? `Nothing was saved: ${rejected.join(', ')} ${rejected.length === 1 ? 'is not a setting this system keeps' : 'are not settings this system keeps'}.`
+          : 'No settings were sent.'
+      });
+    }
+
+    dbStore.userSettings = dbStore.userSettings || [];
+    let stored = dbStore.userSettings.find(x => x.userId === user.id);
+    if (!stored) {
+      stored = { id: `uset-${user.id}`, userId: user.id, tenantId: actorTenantId(user) };
+      dbStore.userSettings.push(stored);
+    }
+    Object.assign(stored, changes, { updatedAt: new Date().toISOString() });
+
     recordAuditLog({
       actorId: user.id,
       actorEmail: user.email,
@@ -9157,10 +9526,17 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       action: 'FACULTY_SETTINGS_UPDATED',
       entityType: 'USER_PREFERENCES',
       entityId: user.id,
-      details: 'Faculty updated notification, auto-save, and theme preferences.'
+      // Says which ones, rather than naming three areas whether or not they changed.
+      details: `Updated ${Object.keys(changes).join(', ')}.`
     });
 
-    return json(res, 200, { success: true, settings });
+    // The stored record, not the request body. Echoing the body back is what let this route
+    // appear to work for however long it has been in place.
+    return json(res, 200, {
+      success: true,
+      settings: stored,
+      ignored: rejected.length ? rejected : null
+    });
   }
 };
 

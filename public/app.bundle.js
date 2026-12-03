@@ -8982,7 +8982,7 @@ async function renderFacultyStudentCredentials() {
             <div>
               <label style="font-size:11px;font-weight:700">Assigned Cohort / Class</label>
               <select id="single-class" class="select" style="width:100%">
-                ${classes.map((c) => `<option value="${esc(c.name)}">${esc(c.name)}</option>`).join("")}
+                ${classes.length ? classes.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("") : '<option value="">No class sections are assigned to you</option>'}
               </select>
             </div>
             <div>
@@ -9170,16 +9170,24 @@ Temporary password: ${res.temporaryPassword}`;
       const fullName = $("#single-name").value.trim();
       const rollNumber = $("#single-roll").value.trim();
       const email = $("#single-email").value.trim();
-      const className = $("#single-class").value;
+      const classId = $("#single-class").value;
       const password = $("#single-pass").value.trim();
       if (!fullName || !rollNumber) {
         toast2("Please enter full name and roll number.", "error");
         return;
       }
+      if (!email) {
+        toast2("Please enter an email address for the student to sign in with.", "error");
+        return;
+      }
+      if (!classId) {
+        toast2("No class section is assigned to you, so there is nowhere to register this student.", "error");
+        return;
+      }
       try {
         await request2("/api/faculty/students/register-single", {
           method: "POST",
-          body: JSON.stringify({ fullName, rollNumber, email, className, password })
+          body: JSON.stringify({ fullName, rollNumber, email, classId, password })
         });
         toast2(`Registered student ${fullName} with credentials!`);
         renderFacultyStudentCredentials();

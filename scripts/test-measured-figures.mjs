@@ -414,3 +414,97 @@ test('none of the three creation routes announces work beyond its own university
       'and not the two that were written into the route');
   }
 });
+
+test('a lecturer cannot register a student at another university', async () => {
+  // lib/ownership.mjs is unit-tested, but the routes that create students have to call it.
+  // All three filled the new student's three ownership fields with
+  //   tenantId:     user.tenant_id || 'ten-1'
+  //   departmentId: user.department_id || 'dept-cs'
+  //   classId:      className.includes('Section B') ? 'cls-2' : 'cls-1'
+  // so a lecturer at Apex Institute created a real student, with a real roll number and a
+  // real password, at CampusCode, in its Computer Science department, in its Section A.
+  const base = await startServer(3219);
+  const apex = await signIn(base, 'meera.iyer@apex.edu');
+  const admin = await signIn(base, 'smn@gmail.com');
+
+  const post = (path, body, token = apex) => fetch(base + path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify(body)
+  });
+
+  // A real class at her own university, read from the API rather than assumed. Not from her
+  // dashboard's section comparison: her course has no assessments, so no class is evidently
+  // taught it and that list is legitimately empty.
+  const classes = await get(base, '/api/classes', apex);
+  const section = (classes.data.classes || [])[0];
+  assert.ok(section && section.id,
+    `a class at her own university is listed to her: ${JSON.stringify(classes.data).slice(0, 200)}`);
+  section.classId = section.id;
+
+  const made = await post('/api/faculty/students/register-single', {
+    fullName: 'Ownership Check',
+    rollNumber: 'OWN-0001',
+    email: 'ownership.check@apex.edu',
+    classId: section.classId
+  });
+  const madeBody = await made.json();
+  assert.equal(made.status, 201, JSON.stringify(madeBody));
+  const { student } = madeBody;
+
+  // The decisive assertion: the student joined her university, not CampusCode.
+  assert.notEqual(student.tenantId, 'ten-1',
+    'the student was filed at CampusCode by a lecturer who does not work there');
+  assert.equal(student.classId, section.classId, 'and into the section that was chosen');
+  assert.notEqual(student.departmentId, 'dept-cs',
+    "and not into CampusCode's Computer Science department");
+
+  // Naming another university outright is refused rather than silently redirected.
+  const elsewhere = await post('/api/faculty/students/register-single', {
+    fullName: 'Elsewhere',
+    rollNumber: 'OWN-0002',
+    email: 'elsewhere@apex.edu',
+    classId: 'cls-1'   // a CampusCode section
+  });
+  assert.ok([400, 404].includes(elsewhere.status),
+    `naming another university's class got ${elsewhere.status}, and must be refused`);
+
+  // A class name nobody recognises is an error, not Section A. This is the substring test
+  // that resolved every unmatched name to one particular class.
+  const madeUp = await post('/api/faculty/students/register-single', {
+    fullName: 'Made Up Section',
+    rollNumber: 'OWN-0003',
+    email: 'madeup@apex.edu',
+    className: 'Section Q'
+  });
+  assert.equal(madeUp.status, 400, 'an unrecognised section name is refused');
+
+  // A roll number is unique per university, not across the platform. A CampusCode student
+  // holds CS2026-001; a student at Apex may hold it too.
+  const sameRoll = await post('/api/faculty/students/register-single', {
+    fullName: 'Same Roll Elsewhere',
+    rollNumber: 'CS2026-001',
+    email: 'same.roll@apex.edu',
+    classId: section.classId
+  });
+  assert.equal(sameRoll.status, 201,
+    'a roll number held at another university does not block this one -- the platform-wide '
+    + "check meant one institution's roster blocked another's");
+
+  // But a duplicate within her own university is still refused.
+  const dup = await post('/api/faculty/students/register-single', {
+    fullName: 'Duplicate',
+    rollNumber: 'CS2026-001',
+    email: 'duplicate@apex.edu',
+    classId: section.classId
+  });
+  assert.equal(dup.status, 409, 'a duplicate within the same university is refused');
+
+  // And the student does not appear to staff at the other university.
+  const theirs = await get(base, '/api/admin/users?role=STUDENT', admin);
+  const rows = theirs.data.users || [];
+  const found = rows.find(u => u.rollNumber === 'OWN-0001');
+  if (found) {
+    assert.notEqual(found.tenantId, 'ten-1', 'the record is not filed at CampusCode');
+  }
+});

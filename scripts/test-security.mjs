@@ -57,7 +57,22 @@ test('student signup needs 8+ character passwords, and students cannot see crede
   const weak = await call(base, '/api/auth/register-student', { method: 'POST', body: { fullName: 'Weak Pw', rollNumber: 'SEC-T-001', email: 'weak@test.local', password: 'abcd' } });
   assert.equal(weak.status, 400);
 
-  const ok = await call(base, '/api/auth/register-student', { method: 'POST', body: { fullName: 'Strong Pw', rollNumber: 'SEC-T-002', email: 'strong@test.local', password: 'correct-horse-9' } });
+  // The university, department and section are named now. They used to default to
+  // 'ten-1', 'dept-cs' and CampusCode's Section A, so anybody who posted a name and a
+  // password without naming an institution got an account at that one -- on a route that
+  // needs no sign-in.
+  const signup = {
+    fullName: 'Strong Pw', rollNumber: 'SEC-T-002', email: 'strong@test.local',
+    password: 'correct-horse-9',
+    tenantId: 'ten-1', departmentId: 'dept-cs', className: 'CS Section A'
+  };
+  const vague = await call(base, '/api/auth/register-student', { method: 'POST', body: { ...signup, tenantId: undefined } });
+  assert.equal(vague.status, 400, 'a signup that names no university is refused');
+
+  const madeUpSection = await call(base, '/api/auth/register-student', { method: 'POST', body: { ...signup, className: 'Section Q' } });
+  assert.equal(madeUpSection.status, 400, 'and one naming a section that does not exist');
+
+  const ok = await call(base, '/api/auth/register-student', { method: 'POST', body: signup });
   assert.ok(ok.status === 200 || ok.status === 201, `signup failed: ${ok.status} ${JSON.stringify(ok.data)}`);
 
   const signedIn = await login(base, 'strong@test.local', 'correct-horse-9');
@@ -417,7 +432,10 @@ test('registering one student still hands its one-time credential to the staff m
       fullName: 'Guard Test Student',
       rollNumber: 'CS2026-GUARD-1',
       email: 'guard.test.student@example.edu',
-      departmentId: 'dept-cs'
+      // The class is named by id now. It used to be a free-text section name, which the
+      // route resolved with a substring test that answered 'cls-1' for anything it did not
+      // recognise -- so a student could be registered into a class nobody had chosen.
+      classId: 'cls-1'
     }
   });
 
