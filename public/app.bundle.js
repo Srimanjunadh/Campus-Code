@@ -1412,7 +1412,8 @@ var state2 = {
       "Notifications",
       "Audit Logs",
       "Reports & Analytics",
-      "Settings"
+      "Settings",
+      "Account security"
     ],
     HOD: [
       "Overview",
@@ -1424,7 +1425,8 @@ var state2 = {
       "Live Lab",
       "Vivas",
       "Family Updates",
-      "Department reports"
+      "Department reports",
+      "Account security"
     ],
     FACULTY: [
       "Dashboard",
@@ -1442,7 +1444,8 @@ var state2 = {
       "Certificates",
       "Calendar & Schedule",
       "Notifications",
-      "Profile & Settings"
+      "Profile & Settings",
+      "Account security"
     ],
     STUDENT: [
       "Overview",
@@ -1457,7 +1460,8 @@ var state2 = {
       "My Vivas",
       "Certificates",
       "Family Updates",
-      "Profile & Settings"
+      "Profile & Settings",
+      "Account security"
     ]
   }
 };
@@ -1835,6 +1839,7 @@ async function login(error = "", mode = "signin") {
           method: "POST",
           body: JSON.stringify({ email, password })
         });
+        if (result.mfaRequired) return showMfaStep(result.challenge, result.message);
         state2.authToken = result.token;
         state2.user = normaliseUser(result.user);
         localStorage.setItem("auth_token", result.token);
@@ -1976,6 +1981,7 @@ function shell() {
     "Audit Logs": "\u{1F4DC}",
     "Reports & Analytics": "\u{1F4CA}",
     "Settings": "\u{1F6E0}",
+    "Account security": "\u{1F510}",
     "Faculty": "\u{1F468}\u200D\u{1F3EB}",
     "Classes": "\u{1F3EB}",
     "My Classes": "\u{1F3EB}",
@@ -2218,7 +2224,7 @@ function shell() {
         <div><strong>Organization:</strong> CodeLab Campus Core Platform</div>
       </div>
     `, `
-      <button class="btn btn-light" onclick="state.view='Settings';closeModal();shell()">Settings</button>
+      <button class="btn btn-light" onclick="state.view='Account security';closeModal();shell()">Account security</button>
       <button class="btn btn-danger" onclick="closeModal();logout()">Sign out</button>
     `);
   };
@@ -2284,6 +2290,7 @@ function loadCurrentView() {
     if (view === "Reports & Analytics") return renderSuperAdminReports();
     if (view === "Settings") return renderSuperAdminSettings();
   }
+  if (view === "Account security") return renderAccountSecurity();
   if (role === "HOD") {
     if (view === "Overview") return renderHodOverview();
     if (view === "Faculty") return renderHodFaculty();
@@ -10904,6 +10911,372 @@ async function renderFacultyNotifications() {
     toast2(err.message, "error");
   }
 }
+function showMfaStep(challenge, message) {
+  const form = $("#login");
+  if (!form) return;
+  form.innerHTML = `
+
+    <div style="font-size:12.5px;color:var(--muted);margin-bottom:16px;line-height:1.6">
+
+      ${esc(message || "Enter the six-digit code from your authenticator app.")}
+
+    </div>
+
+    <div class="field">
+
+      <label for="mfa-login-code">Code</label>
+
+      <input id="mfa-login-code" inputmode="numeric" autocomplete="one-time-code"
+
+             placeholder="Six digits, or a recovery code" required>
+
+    </div>
+
+    <div style="font-size:11.5px;color:var(--muted);margin:-4px 0 14px">
+
+      Lost your phone? Type one of the recovery codes you saved when you turned this on.
+
+      Each one works once.
+
+    </div>
+
+    <div id="mfa-login-error" class="auth-error"
+
+         style="display:none;font-size:12px;color:#b3261e;margin-bottom:12px"></div>
+
+    <button class="btn" type="submit" style="width:100%;padding:12px">Continue</button>
+
+    <div style="text-align:center;margin-top:16px;font-size:12.5px;color:var(--muted)">
+
+      <a href="#" id="mfa-login-back" style="color:var(--teal-primary);font-weight:700">Start again</a>
+
+    </div>
+
+  `;
+  const input = $("#mfa-login-code");
+  input.focus();
+  $("#mfa-login-back").onclick = (e) => {
+    e.preventDefault();
+    login("", "signin");
+  };
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const code = input.value.trim();
+    if (!code) return;
+    try {
+      const done = await request2("/api/auth/login/mfa", {
+        method: "POST",
+        body: JSON.stringify({ challenge, code })
+      });
+      state2.authToken = done.token;
+      state2.user = normaliseUser(done.user);
+      localStorage.setItem("auth_token", done.token);
+      render2();
+    } catch (err) {
+      const box = $("#mfa-login-error");
+      box.style.display = "block";
+      box.textContent = err.message;
+      input.value = "";
+      input.focus();
+    }
+  };
+}
+async function renderAccountSecurity() {
+  const status = await request2("/api/auth/mfa").catch(() => null);
+  if (!status) {
+    $("#page").innerHTML = `<div class="empty">Could not read your account's security settings. Try again in a moment.</div>`;
+    return;
+  }
+  const on = !!status.enabled;
+  const low = on && status.recoveryCodesRemaining <= 2;
+  $("#page").innerHTML = `
+
+    <div class="welcome" style="margin-bottom:20px">
+
+      <div>
+
+        <div class="eyebrow">YOUR ACCOUNT</div>
+
+        <h1 class="h1">Account security</h1>
+
+        <p class="sub">Your password and your second sign-in step. These apply to your own account only.</p>
+
+      </div>
+
+    </div>
+
+
+
+    <div style="display:grid;grid-template-columns:1.1fr 1fr;gap:20px;align-items:start">
+
+      <article class="panel">
+
+        <div class="panel-head">
+
+          <div class="panel-title">\u{1F510} &nbsp;Two-step sign-in</div>
+
+          <span class="pill ${on ? "green" : "amber"}">${on ? "On" : "Off"}</span>
+
+        </div>
+
+
+
+        <p style="font-size:12.5px;color:var(--muted);line-height:1.6">
+
+          With this on, signing in asks for a six-digit code from an authenticator app on your
+
+          phone as well as your password. Somebody who learns your password still cannot get in.
+
+        </p>
+
+
+
+        ${on ? `
+
+          <div style="font-size:12.5px;display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--line);padding-top:14px;margin-top:14px">
+
+            <div><strong>Turned on:</strong> ${esc(dateText(status.confirmedAt) ?? "Not recorded")}</div>
+
+            <div>
+
+              <strong>Recovery codes left:</strong> ${status.recoveryCodesRemaining}
+
+              ${low ? `<span class="pill amber" style="margin-left:6px">Running low</span>` : ``}
+
+            </div>
+
+          </div>
+
+          ${low ? `
+
+            <div style="margin-top:12px;background:#fff8e6;border:1px solid #f0d8a0;border-radius:8px;padding:12px;font-size:11.5px;color:#7a5a10">
+
+              Few recovery codes left. Turn two-step sign-in off and on again to get a fresh set,
+
+              and keep them somewhere other than the phone.
+
+            </div>` : ``}
+
+          <div style="border-top:1px solid var(--line);padding-top:14px;margin-top:14px">
+
+            <label style="font-size:12px;font-weight:700;text-transform:uppercase;color:var(--muted)">Code to turn it off</label>
+
+            <input id="mfa-off-code" placeholder="Six digits, or a recovery code" style="margin-top:6px">
+
+            <div style="font-size:11.5px;color:var(--muted);margin-top:6px">
+
+              A code is required, not your password: the point of this is that your password
+
+              alone no longer controls the account.
+
+            </div>
+
+            <button class="btn btn-light btn-sm" id="mfa-off-btn" style="margin-top:10px">Turn off two-step sign-in</button>
+
+          </div>
+
+        ` : `
+
+          <div style="border-top:1px solid var(--line);padding-top:14px;margin-top:14px">
+
+            ${status.enrolmentInProgress ? `
+
+              <div style="font-size:11.5px;color:var(--muted);margin-bottom:10px">
+
+                You started setting this up and did not finish. Starting again gives you a new QR code.
+
+              </div>` : ``}
+
+            <button class="btn btn-sm" id="mfa-on-btn">Set up two-step sign-in</button>
+
+          </div>
+
+        `}
+
+
+
+        <div id="mfa-setup" style="margin-top:16px"></div>
+
+      </article>
+
+
+
+      <article class="panel">
+
+        <div class="panel-head"><div class="panel-title">\u{1F511} &nbsp;Password</div></div>
+
+        <div class="form-group">
+
+          <label>Current password</label>
+
+          <input id="pw-current" type="password" autocomplete="current-password">
+
+        </div>
+
+        <div class="form-group">
+
+          <label>New password</label>
+
+          <input id="pw-new" type="password" autocomplete="new-password">
+
+        </div>
+
+        <div class="form-group">
+
+          <label>New password again</label>
+
+          <input id="pw-again" type="password" autocomplete="new-password">
+
+        </div>
+
+        <button class="btn btn-sm" id="pw-save-btn">Change password</button>
+
+        <div style="font-size:11.5px;color:var(--muted);margin-top:10px;line-height:1.6">
+
+          At least 8 characters. Your university may also require a capital letter, a
+
+          lower-case letter, a number and a symbol; if so you will be told when you save.
+
+        </div>
+
+      </article>
+
+    </div>
+
+  `;
+  const setup = $("#mfa-setup");
+  $("#mfa-on-btn") && ($("#mfa-on-btn").onclick = async () => {
+    try {
+      const begun = await request2("/api/auth/mfa/begin", { method: "POST" });
+      setup.innerHTML = `
+
+        <div style="border-top:1px solid var(--line);padding-top:16px">
+
+          <strong style="font-size:13px">1. Scan this with your authenticator app</strong>
+
+          <div style="margin:12px 0">
+
+            ${begun.qrCodeDataUrl ? `<img src="${esc(begun.qrCodeDataUrl)}" alt="Enrolment QR code" style="width:180px;height:180px;border:1px solid var(--line);border-radius:8px;background:#fff">` : `<div style="font-size:12px;color:var(--muted)">The QR code could not be drawn. Type the key below into the app instead.</div>`}
+
+          </div>
+
+          <div style="font-size:11.5px;color:var(--muted)">
+
+            Or type this key in by hand:
+
+            <code style="display:inline-block;margin-top:4px;word-break:break-all">${esc(begun.secret)}</code>
+
+          </div>
+
+          <strong style="font-size:13px;display:block;margin-top:16px">2. Enter the code it shows</strong>
+
+          <input id="mfa-confirm-code" placeholder="Six digits" style="margin-top:8px;max-width:200px">
+
+          <div style="margin-top:10px;display:flex;gap:8px">
+
+            <button class="btn btn-sm" id="mfa-confirm-btn">Turn on two-step sign-in</button>
+
+            <button class="btn btn-light btn-sm" id="mfa-cancel-btn">Cancel</button>
+
+          </div>
+
+          <div style="font-size:11.5px;color:var(--muted);margin-top:10px">
+
+            Nothing changes until that code is accepted, so you cannot lock yourself out by
+
+            getting halfway through this.
+
+          </div>
+
+        </div>
+
+      `;
+      $("#mfa-confirm-btn").onclick = async () => {
+        const code = $("#mfa-confirm-code").value.trim();
+        if (!code) return toast2("Enter the six-digit code from your app.", "error");
+        try {
+          const done = await request2("/api/auth/mfa/confirm", {
+            method: "POST",
+            body: JSON.stringify({ code })
+          });
+          showRecoveryCodesModal(done.recoveryCodes);
+          renderAccountSecurity();
+        } catch (err) {
+          toast2(err.message, "error");
+        }
+      };
+      $("#mfa-cancel-btn").onclick = async () => {
+        try {
+          await request2("/api/auth/mfa/disable", { method: "POST", body: JSON.stringify({}) });
+        } catch {
+        }
+        renderAccountSecurity();
+      };
+    } catch (err) {
+      toast2(err.message, "error");
+    }
+  });
+  $("#mfa-off-btn") && ($("#mfa-off-btn").onclick = async () => {
+    const code = $("#mfa-off-code").value.trim();
+    if (!code) return toast2("Enter a code from your app, or one of your recovery codes.", "error");
+    try {
+      await request2("/api/auth/mfa/disable", { method: "POST", body: JSON.stringify({ code }) });
+      toast2("Two-step sign-in is off for your account.");
+      renderAccountSecurity();
+    } catch (err) {
+      toast2(err.message, "error");
+    }
+  });
+  $("#pw-save-btn").onclick = async () => {
+    const currentPassword = $("#pw-current").value;
+    const newPassword = $("#pw-new").value;
+    const again = $("#pw-again").value;
+    if (!newPassword) return toast2("Enter a new password.", "error");
+    if (newPassword !== again) return toast2("The two new passwords do not match.", "error");
+    try {
+      await request2("/api/auth/change-password", {
+        method: "POST",
+        body: JSON.stringify({ currentPassword, newPassword })
+      });
+      toast2("Your password has been changed.");
+      ["#pw-current", "#pw-new", "#pw-again"].forEach((id) => {
+        $(id).value = "";
+      });
+    } catch (err) {
+      toast2(err.message, "error");
+    }
+  };
+}
+function showRecoveryCodesModal(codes) {
+  const list = (codes || []).map((c) => `<code style="display:block;padding:6px 10px;background:var(--paper-soft);border:1px solid var(--line);border-radius:6px;font-size:14px;letter-spacing:1px">${esc(c)}</code>`).join("");
+  showModal(
+    "Two-step sign-in is on. Keep these codes.",
+    `
+
+      <div style="font-size:12.5px;color:var(--muted);line-height:1.6;margin-bottom:14px">
+
+        These are the way back into your account if you lose your phone. Each one works once.
+
+        <strong style="color:var(--ink)">This is the only time they can be shown</strong> \u2014 they
+
+        are stored scrambled, so nobody, including an administrator, can look them up later.
+
+        Print them or put them in a password manager, not on the phone itself.
+
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">${list}</div>
+
+    `,
+    `
+
+      <button class="btn btn-light" onclick="navigator.clipboard.writeText(${JSON.stringify((codes || []).join("\n"))});toast('Recovery codes copied.');">Copy all</button>
+
+      <button class="btn" onclick="closeModal()">I have kept them safe</button>
+
+    `
+  );
+}
 async function renderFacultyProfileSettings() {
   try {
     const { profile, settings } = await request2("/api/faculty/profile");
@@ -15139,6 +15512,8 @@ if (typeof window !== "undefined") {
   window.renderFacultyCalendar = renderFacultyCalendar;
   window.renderFacultyNotifications = renderFacultyNotifications;
   window.renderFacultyProfileSettings = renderFacultyProfileSettings;
+  window.renderAccountSecurity = renderAccountSecurity;
+  window.showRecoveryCodesModal = showRecoveryCodesModal;
   window.renderQuestionBank = renderQuestionBank;
   window.showQuestionPreviewModal = showQuestionPreviewModal;
   window.openCreateQuestionModal = openCreateQuestionModal;

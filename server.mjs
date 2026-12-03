@@ -19,6 +19,9 @@ import {
   setting as platformSetting, settingsProblem, sessionLifetime, effectivePassMark,
   passwordProblem
 } from './lib/platform-settings.mjs';
+import {
+  generateSecret, verifyCode, otpauthUrl, generateRecoveryCodes, normaliseRecoveryCode
+} from './lib/totp.mjs';
 import { createCollectionStore } from './lib/collection-store.mjs';
 import { COLLECTIONS } from './lib/collections.mjs';
 import { recount } from './lib/derived-counts.mjs';
@@ -452,8 +455,15 @@ function plural(n, singular, pluralForm = singular + 's') {
 
 function publicUser(u) {
   if (!u) return null;
-  const { password, passwordHash, ...rest } = u;
-  return rest;
+  // mfa holds the shared TOTP secret and the recovery-code hashes. A TOTP secret is more
+  // sensitive than a password hash, not less: anybody holding it can generate this person's
+  // codes forever, with nothing to crack. mfaPending is the same secret mid-enrolment.
+  const { password, passwordHash, mfa, mfaPending, ...rest } = u;
+  return {
+    ...rest,
+    // Whether it is on is not a secret, and several screens need to say so.
+    mfaEnabled: !!(mfa && mfa.enabled)
+  };
 }
 
 // Accounts created before the login route stopped accepting a plaintext comparison have a
@@ -832,6 +842,12 @@ async function profile(req) {
   try {
     const { payload } = await jwtVerify(token, JWT_SECRET, { algorithms: ['HS256'] });
     if (typeof payload.sub !== 'string') return null;
+
+    // A token issued for a particular purpose is not a session. The multi-factor challenge
+    // is one of these: it says "this person's password was right" and nothing more. Treating
+    // it as a session would let anybody who knows the password skip the second factor
+    // entirely by using the challenge as their bearer token.
+    if (payload.purpose) return null;
 
     // Both branches go through normaliseActor, so the actor has one shape whichever store
     // resolved them. They used to return different objects: the row from Postgres carried
@@ -2772,6 +2788,33 @@ const routes = {
         // The right password forgets the failures recorded against this account, so
         // somebody who mistyped twice and then got it right is not left nearer a lockout.
         rateLimitForget(failKeys[1]);
+
+        // With a second factor set up, the password is half of the answer. The challenge
+        // says only "this person's password was right"; profile() refuses it as a session,
+        // so it cannot be used to skip the code it exists to ask for.
+        if (u.mfa && u.mfa.enabled && u.mfa.secret) {
+          const challenge = await new SignJWT({ sub: u.id, purpose: 'mfa' })
+            .setProtectedHeader({ alg: 'HS256' })
+            .setIssuedAt()
+            .setExpirationTime('5m')
+            .sign(JWT_SECRET);
+
+          recordAuditLog({
+            actorId: u.id,
+            actorEmail: u.email,
+            actorRole: u.role,
+            action: 'LOGIN_MFA_CHALLENGED',
+            entityType: 'AUTH',
+            details: `Password accepted for ${u.email}; waiting on the authenticator code.`
+          });
+
+          return json(res, 200, {
+            mfaRequired: true,
+            challenge,
+            message: 'Enter the six-digit code from your authenticator app.'
+          });
+        }
+
         const tenant = dbStore.tenants.find(t => t.id === u.tenantId);
         // INSTANCE RUNNING/STOPPED CHECK (Super Admin can always sign in)
         if (u.role !== 'SUPER_ADMIN' && tenant) {
@@ -2813,6 +2856,7 @@ const routes = {
             email: u.email,
             name: u.fullName,
             rollNumber: u.rollNumber || null,
+            mfaEnabled: !!(u.mfa && u.mfa.enabled),
             role: u.role,
             tenantId: u.tenantId,
             departmentId: u.departmentId,
@@ -2850,6 +2894,32 @@ const routes = {
           }
           if (valid) {
             rateLimitForget(failKeys[1]);
+
+            // The same second-factor check as the in-memory branch above.
+            const mfaRecord = dbStore.users.find(x => x.id === user.id)?.mfa;
+            if (mfaRecord && mfaRecord.enabled && mfaRecord.secret) {
+              const challenge = await new SignJWT({ sub: user.id, purpose: 'mfa' })
+                .setProtectedHeader({ alg: 'HS256' })
+                .setIssuedAt()
+                .setExpirationTime('5m')
+                .sign(JWT_SECRET);
+
+              recordAuditLog({
+                actorId: user.id,
+                actorEmail: user.email,
+                actorRole: user.role,
+                action: 'LOGIN_MFA_CHALLENGED',
+                entityType: 'AUTH',
+                details: `Password accepted for ${user.email}; waiting on the authenticator code.`
+              });
+
+              return json(res, 200, {
+                mfaRequired: true,
+                challenge,
+                message: 'Enter the six-digit code from your authenticator app.'
+              });
+            }
+
             const token = await new SignJWT({ sub: user.id, role: user.role })
               .setProtectedHeader({ alg: 'HS256' })
               .setIssuedAt()
@@ -2867,6 +2937,7 @@ const routes = {
                 email: user.email,
                 name: user.full_name,
                 rollNumber: user.roll_number || null,
+                mfaEnabled: !!(dbStore.users.find(x => x.id === user.id)?.mfa?.enabled),
                 role: user.role,
                 tenantId: user.tenant_id,
                 departmentId: user.department_id,
@@ -2892,6 +2963,270 @@ const routes = {
       status: 'FAILURE'
     });
     return json(res, 401, { error: 'Invalid email or password.' });
+  },
+
+  // The second step of signing in. The challenge proves the password was right; this proves
+  // the phone is present. Rate limited hard, because six digits is a million possibilities
+  // and a code stays valid for ninety seconds: without a limit, a challenge token plus a
+  // script is a realistic attack rather than a theoretical one.
+  'POST /api/auth/login/mfa': async (req, res) => {
+    const { challenge, code } = await readBody(req);
+    if (!challenge || !code) return json(res, 400, { error: 'The challenge and the code are both required.' });
+
+    let claims;
+    try {
+      const { payload } = await jwtVerify(String(challenge), JWT_SECRET, { algorithms: ['HS256'] });
+      if (payload.purpose !== 'mfa' || typeof payload.sub !== 'string') throw new Error('not a challenge');
+      claims = payload;
+    } catch {
+      return json(res, 401, { error: 'That sign-in attempt has expired. Please sign in again.' });
+    }
+
+    if (rateLimited(`mfa:${claims.sub}`, 5, 15 * 60_000)) {
+      return json(res, 429, { error: 'Too many incorrect codes. Please wait a few minutes and try again.' });
+    }
+
+    const u = dbStore.users.find(x => x.id === claims.sub && isActive(x));
+    if (!u || !u.mfa || !u.mfa.enabled || !u.mfa.secret) {
+      return json(res, 401, { error: 'That sign-in attempt is no longer valid. Please sign in again.' });
+    }
+
+    const given = String(code);
+    let how = null;
+    if (verifyCode(u.mfa.secret, given)) {
+      how = 'AUTHENTICATOR';
+    } else {
+      // A recovery code is single use. It is compared against a hash for the same reason a
+      // password is, and spent whether or not the rest of this request succeeds.
+      const wanted = normaliseRecoveryCode(given);
+      const hashes = Array.isArray(u.mfa.recoveryHashes) ? u.mfa.recoveryHashes : [];
+      for (const hash of hashes) {
+        if (await bcrypt.compare(wanted, hash).catch(() => false)) {
+          u.mfa.recoveryHashes = hashes.filter(h => h !== hash);
+          u.mfa.recoveryUsedAt = new Date().toISOString();
+          how = 'RECOVERY_CODE';
+          break;
+        }
+      }
+    }
+
+    if (!how) {
+      recordAuditLog({
+        actorId: u.id,
+        actorEmail: u.email,
+        actorRole: u.role,
+        action: 'LOGIN_MFA_FAILED',
+        entityType: 'AUTH',
+        details: 'An incorrect authenticator code was given.',
+        status: 'FAILURE'
+      });
+      return json(res, 401, { error: 'That code is not right. Check your authenticator app and try again.' });
+    }
+
+    rateLimitForget(`mfa:${u.id}`);
+    const token = await new SignJWT({ sub: u.id, role: u.role })
+      .setProtectedHeader({ alg: 'HS256' })
+      .setIssuedAt()
+      .setExpirationTime(sessionLifetime(dbStore))
+      .sign(JWT_SECRET);
+
+    recordAuditLog({
+      actorId: u.id,
+      actorEmail: u.email,
+      actorRole: u.role,
+      action: 'USER_LOGIN',
+      entityType: 'AUTH',
+      details: `Successful sign-in as ${u.role} with a second factor (${how}).`
+    });
+
+    const left = Array.isArray(u.mfa.recoveryHashes) ? u.mfa.recoveryHashes.length : 0;
+
+    return json(res, 200, {
+      token,
+      via: how,
+      // Said plainly, because a recovery code is gone once used and somebody who has just
+      // spent their last one needs to know before they lose the phone again.
+      recoveryCodesRemaining: how === 'RECOVERY_CODE' ? left : undefined,
+      user: {
+        id: u.id,
+        email: u.email,
+        name: u.fullName,
+        rollNumber: u.rollNumber || null,
+        role: u.role,
+        tenantId: u.tenantId,
+        departmentId: u.departmentId ?? null,
+        tenantName: dbStore.tenants.find(t => t.id === u.tenantId)?.name ?? null,
+        mustChangePassword: !!u.mustChangePassword,
+        mfaEnabled: true
+      }
+    });
+  },
+
+  // Whether this account has a second factor, and how many recovery codes are left.
+  'GET /api/auth/mfa': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const me = dbStore.users.find(u => u.id === user.id);
+    if (!me) return json(res, 404, { error: 'User not found.' });
+
+    return json(res, 200, {
+      enabled: !!(me.mfa && me.mfa.enabled),
+      confirmedAt: me.mfa?.confirmedAt ?? null,
+      recoveryCodesRemaining: Array.isArray(me.mfa?.recoveryHashes) ? me.mfa.recoveryHashes.length : 0,
+      enrolmentInProgress: !!me.mfaPending
+    });
+  },
+
+  // Step one of turning it on: a secret, and the QR code an authenticator reads. Nothing is
+  // in force yet -- the account is unchanged until a code proves the app has the secret,
+  // because a person who scans the QR and then loses the phone before confirming would
+  // otherwise be locked out of their own account by an unfinished setup.
+  'POST /api/auth/mfa/begin': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const me = dbStore.users.find(u => u.id === user.id);
+    if (!me) return json(res, 404, { error: 'User not found.' });
+    if (me.mfa && me.mfa.enabled) {
+      return json(res, 409, { error: 'Two-factor sign-in is already on for this account. Turn it off first to set up a new device.' });
+    }
+
+    const secret = generateSecret();
+    me.mfaPending = { secret, startedAt: new Date().toISOString() };
+
+    const url = otpauthUrl({
+      secret,
+      account: me.email || me.rollNumber || me.id,
+      issuer: dbStore.tenants.find(t => t.id === me.tenantId)?.name || 'Campus Code'
+    });
+
+    // The secret has to reach the person setting it up -- that is what enrolment is -- so
+    // this is the one response that may carry it, named explicitly rather than by a blanket
+    // exemption. lib/response-guard.mjs refuses a field called `secret` everywhere else.
+    return json(res, 200, {
+      secret,
+      otpauthUrl: url,
+      qrCodeDataUrl: await QRCode.toDataURL(url).catch(() => null),
+      message: 'Scan this with your authenticator app, then enter the six-digit code it shows.'
+    }, { allow: ['secret', 'otpauthUrl', 'qrCodeDataUrl'] });
+  },
+
+  // Step two: the code proves the app holds the secret. Only now is anything turned on, and
+  // the recovery codes are shown once and never again.
+  'POST /api/auth/mfa/confirm': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const me = dbStore.users.find(u => u.id === user.id);
+    if (!me) return json(res, 404, { error: 'User not found.' });
+    if (me.mfa && me.mfa.enabled) return json(res, 409, { error: 'Two-factor sign-in is already on.' });
+    if (!me.mfaPending || !me.mfaPending.secret) {
+      return json(res, 400, { error: 'Start the setup first, so there is a QR code to scan.' });
+    }
+
+    if (rateLimited(`mfa-confirm:${me.id}`, 10, 15 * 60_000)) {
+      return json(res, 429, { error: 'Too many incorrect codes. Please wait a few minutes and try again.' });
+    }
+
+    const { code } = await readBody(req);
+    if (!verifyCode(me.mfaPending.secret, code)) {
+      return json(res, 400, { error: 'That code is not right. Check the app is showing a code for this account, and that your phone clock is correct.' });
+    }
+
+    const recoveryCodes = generateRecoveryCodes(8);
+    me.mfa = {
+      enabled: true,
+      secret: me.mfaPending.secret,
+      confirmedAt: new Date().toISOString(),
+      recoveryHashes: await Promise.all(
+        recoveryCodes.map(c => bcrypt.hash(normaliseRecoveryCode(c), 10))
+      )
+    };
+    delete me.mfaPending;
+
+    recordAuditLog({
+      actorId: me.id,
+      actorEmail: me.email,
+      actorRole: me.role,
+      action: 'MFA_ENABLED',
+      entityType: 'SECURITY',
+      entityId: me.email,
+      details: 'Two-factor sign-in was turned on for this account.'
+    });
+
+    // Shown once. They are stored as hashes, so this response is the only time anybody can
+    // read them, and the screen says so.
+    return json(res, 200, {
+      enabled: true,
+      recoveryCodes,
+      message: 'Two-factor sign-in is on. Keep these recovery codes somewhere safe: they are the way back in if you lose your phone, and this is the only time they can be shown.'
+    }, { allow: ['recoveryCodes'] });
+  },
+
+  // Turning it off needs a current code, or a recovery code. A password alone is not enough:
+  // the whole point is that a password on its own does not control the account any more, and
+  // accepting one here would undo that in a single request.
+  'POST /api/auth/mfa/disable': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const me = dbStore.users.find(u => u.id === user.id);
+    if (!me) return json(res, 404, { error: 'User not found.' });
+
+    // An unfinished enrolment can always be abandoned: nothing is in force.
+    if (!me.mfa || !me.mfa.enabled) {
+      if (me.mfaPending) {
+        delete me.mfaPending;
+        return json(res, 200, { enabled: false, message: 'Setup cancelled.' });
+      }
+      return json(res, 400, { error: 'Two-factor sign-in is not on for this account.' });
+    }
+
+    if (rateLimited(`mfa-disable:${me.id}`, 5, 15 * 60_000)) {
+      return json(res, 429, { error: 'Too many incorrect codes. Please wait a few minutes and try again.' });
+    }
+
+    const { code } = await readBody(req);
+    const given = String(code ?? '');
+    let allowed = verifyCode(me.mfa.secret, given);
+
+    if (!allowed) {
+      const wanted = normaliseRecoveryCode(given);
+      const hashes = Array.isArray(me.mfa.recoveryHashes) ? me.mfa.recoveryHashes : [];
+      for (const hash of hashes) {
+        if (await bcrypt.compare(wanted, hash).catch(() => false)) { allowed = true; break; }
+      }
+    }
+
+    if (!allowed) {
+      recordAuditLog({
+        actorId: me.id,
+        actorEmail: me.email,
+        actorRole: me.role,
+        action: 'MFA_DISABLE_REFUSED',
+        entityType: 'SECURITY',
+        entityId: me.email,
+        details: 'An attempt to turn off two-factor sign-in gave an incorrect code.',
+        status: 'BLOCKED'
+      });
+      return json(res, 400, { error: 'That code is not right. Use a code from your authenticator app, or one of your recovery codes.' });
+    }
+
+    delete me.mfa;
+    delete me.mfaPending;
+
+    recordAuditLog({
+      actorId: me.id,
+      actorEmail: me.email,
+      actorRole: me.role,
+      action: 'MFA_DISABLED',
+      entityType: 'SECURITY',
+      entityId: me.email,
+      details: 'Two-factor sign-in was turned off for this account.'
+    });
+
+    return json(res, 200, { enabled: false, message: 'Two-factor sign-in is off for this account.' });
   },
 
   'GET /api/auth/me': async (req, res) => {
