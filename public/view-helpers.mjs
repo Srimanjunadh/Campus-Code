@@ -211,6 +211,22 @@ export function ratioPct(part, whole) {
   return Math.round((part / whole) * 100);
 }
 
+/**
+ * A date a person reads, from an ISO timestamp.
+ *
+ * The faculty dashboard was printing `2026-12-31T23:59:59Z` into a line of prose, and other
+ * screens call `new Date(x).toLocaleDateString()` directly, which renders "Invalid Date" for
+ * a missing or malformed value rather than saying there is no date. An absent date is absent.
+ */
+export function dateText(iso, { absent = 'No closing date', withTime = false } = {}) {
+  if (!iso) return absent;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return absent;
+  const date = d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+  if (!withTime) return date;
+  return `${date}, ${d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`;
+}
+
 /** "1 submission" / "2 submissions", with the verb where one is wanted. */
 export function plural(n, singular, pluralForm = singular + 's') {
   return `${n} ${n === 1 ? singular : pluralForm}`;

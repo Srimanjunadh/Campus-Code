@@ -1,0 +1,334 @@
+// A figure that is permanently zero is as false as one that is invented.
+//
+// Every other test in this suite guards the first half of that: no screen may show a number
+// nobody measured. The whole suite passed -- 692 tests -- while every lecturer at every
+// university opened their dashboard and read "Assigned Classes 0" and "Total Students 0"
+// beside four assigned subjects and eight named students who had submitted work.
+//
+// The cause was a read of `course.classId`, a field no course record in this system has. The
+// link from a course to a class is recorded on the assessments set to it, which is what
+// lib/enrolment.mjs exists to work out. So the expression was not wrong about the data; it
+// was asking a field that is always undefined, and `undefined` filtered out of a Set leaves
+// an empty Set, and an empty Set counts to zero, and zero renders as a confident "0".
+//
+// Nothing caught it because every assertion in the suite was of the form "this is not
+// invented". Null passes that. So does zero. A screen that has stopped reporting anything at
+// all satisfies every check written to stop it reporting too much.
+//
+// These tests assert the other direction: where the seeded campus genuinely holds the
+// records to answer a question, the answer must be a real figure. They are deliberately
+// coarse -- "more than none" rather than an exact number -- because an exact number here
+// would break every time somebody adds a student to the demo data, and a test people edit to
+// match the code is not a test. What they pin is the distinction the whole fix rests on:
+//
+//   not measured -> null        (there is nothing in the records to answer this)
+//   measured     -> a figure    (including a real 0)
+//
+// Run: node --test scripts/test-measured-figures.mjs
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+
+const servers = [];
+after(() => servers.forEach(p => p.kill()));
+
+async function startServer(port) {
+  const proc = spawn(process.execPath, ['server.mjs'], {
+    env: {
+      ...process.env,
+      PORT: String(port),
+      HOST: '127.0.0.1',
+      // Empty, so the instance is the seeded campus rather than whatever the hosted
+      // database happens to hold. With DATABASE_URL set, boot restores from Postgres and
+      // overrides the seed entirely, and these assertions would then be about live data.
+      DATABASE_URL: '',
+      NODE_ENV: 'development',
+      JWT_SECRET: 'test-secret-for-measured-figures-0123456789',
+      ALLOW_DEMO_LOGIN: 'true'
+    },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  servers.push(proc);
+  const base = `http://127.0.0.1:${port}`;
+  for (let i = 0; i < 50; i++) {
+    try { await fetch(`${base}/api/health`); return base; } catch { await new Promise(r => setTimeout(r, 200)); }
+  }
+  throw new Error(`server on ${port} did not start`);
+}
+
+async function signIn(base, email, password = '1122') {
+  const res = await fetch(`${base}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, password })
+  });
+  const data = await res.json().catch(() => ({}));
+  assert.ok(data.token, `${email} could not sign in: ${res.status} ${JSON.stringify(data)}`);
+  return data.token;
+}
+
+async function get(base, path, token) {
+  const res = await fetch(base + path, { headers: { Authorization: `Bearer ${token}` } });
+  return { status: res.status, data: await res.json().catch(() => ({})) };
+}
+
+test("a lecturer's own dashboard reports the cohort the records give her", async () => {
+  const base = await startServer(3211);
+  const token = await signIn(base, 'faculty@gmail.com');
+  const { status, data } = await get(base, '/api/faculty/dashboard', token);
+  assert.equal(status, 200);
+
+  const s = data.summary;
+
+  // Prof. Anjali Singh teaches four courses in the seeded campus, and those courses have
+  // assessments set to real class sections holding real students. Each of these was 0 before
+  // this test existed.
+  assert.ok(s.totalSubjects > 0, 'she is assigned subjects');
+  assert.ok(s.totalAssignedClasses > 0,
+    'the classes her courses are taught to, from the assessments set on them -- this was '
+    + 'permanently 0, because it read course.classId, which no course has');
+  assert.ok(s.totalStudents > 0,
+    'the students in those classes -- permanently 0 for the same reason');
+
+  // And it must be her cohort, not the university's. The seeded campus has more students
+  // than any one lecturer teaches, so a figure equal to the whole student body would mean
+  // the scoping had been dropped again.
+  const admin = await signIn(base, 'smn@gmail.com');
+  const all = await get(base, '/api/admin/users?role=STUDENT', admin);
+  const everyStudent = Array.isArray(all.data.users) ? all.data.users.length : null;
+  if (Number.isFinite(everyStudent) && everyStudent > s.totalStudents) {
+    assert.ok(s.totalStudents < everyStudent,
+      'her cohort is smaller than the whole university');
+  }
+
+  // Each subject code is a real code, not the "CS101, CS201" literal that used to be printed
+  // under this count for every lecturer on the platform.
+  assert.equal(s.subjectCodes.length, s.totalSubjects,
+    'one code per subject, so the caption cannot disagree with the count');
+});
+
+test('a measured average is a number and an unmeasured one is null, on the same screen', async () => {
+  const base = await startServer(3212);
+  const token = await signIn(base, 'faculty@gmail.com');
+  const { data } = await get(base, '/api/faculty/dashboard', token);
+  const p = data.performanceOverview;
+
+  // Students have submitted graded work to her assessments, so these are measurable.
+  assert.ok(p.gradedSubmissions > 0, 'there is graded work to average');
+  assert.equal(typeof p.averageScore, 'number', 'so the average is a number');
+  assert.equal(typeof p.passRate, 'number', 'and so is the pass rate');
+  assert.ok(p.averageScore > 0 && p.averageScore <= 100, 'and it is a percentage');
+
+  // Nothing in this system records a completion, an expected submission total, or practice
+  // participation. These must stay null. If somebody later makes them measurable, this
+  // assertion is the right place to find out that the test needs updating -- which is not
+  // the same as a test that quietly agrees with whatever the code now does.
+  assert.equal(p.completionPct, null, 'nothing counts a completion, so it is not reported');
+  assert.equal(p.submissionRate, null, 'nothing counts an expected total');
+
+  // The two sit side by side in one object, which is the point: the screen can only tell a
+  // person "75%" and "not measured" honestly if the route distinguishes them.
+  assert.notEqual(p.averageScore, p.completionPct);
+});
+
+test('a section with students but no graded work reads as unmeasured, not as zero', async () => {
+  const base = await startServer(3213);
+  const token = await signIn(base, 'faculty@gmail.com');
+  const { data } = await get(base, '/api/faculty/dashboard', token);
+  const sections = data.performanceOverview.sectionComparison;
+
+  assert.ok(sections.length > 0, 'she has sections to compare');
+
+  // This is the distinction the whole piece of work turns on, and the seeded campus happens
+  // to contain both cases: sections whose students have submitted graded work, and at least
+  // one section whose students have not.
+  const measured = sections.filter(s => s.gradedSubmissions > 0);
+  const unmeasured = sections.filter(s => s.gradedSubmissions === 0);
+
+  assert.ok(measured.length > 0, 'at least one section has graded work');
+  for (const s of measured) {
+    assert.equal(typeof s.avgScore, 'number', `${s.section} has marks, so it has an average`);
+    assert.equal(typeof s.passRate, 'number', `${s.section} has marks, so it has a pass rate`);
+  }
+
+  assert.ok(unmeasured.length > 0,
+    'and at least one has none -- if the seed ever loses this case, these two branches stop '
+    + 'being tested together and the distinction can rot');
+  for (const s of unmeasured) {
+    assert.equal(s.avgScore, null, `${s.section} has no marks, so it has no average`);
+    assert.equal(s.passRate, null, `${s.section} has no marks, so it has no pass rate`);
+    // But the students are still counted. "No average" and "no students" are different
+    // facts, and a screen that collapses them tells a lecturer her section is empty.
+    assert.equal(typeof s.students, 'number', 'the students are still counted');
+  }
+});
+
+test('an assessment set to a class reports that class, and one set to none reports no cohort', async () => {
+  const base = await startServer(3214);
+  const token = await signIn(base, 'faculty@gmail.com');
+  const { data } = await get(base, '/api/faculty/dashboard', token);
+
+  assert.ok(data.upcomingActivities.length > 0, 'she has open assessments');
+
+  for (const act of data.upcomingActivities) {
+    assert.equal(typeof act.submissionsCount, 'number', 'submissions are counted');
+
+    if (act.className) {
+      // `totalStudents: cohort || null` turned a class of zero students into "not measured",
+      // and before that the fallback answered a question about one class with the figure for
+      // all of them.
+      assert.equal(typeof act.totalStudents, 'number',
+        `${act.title} is set to ${act.className}, so its cohort is countable`);
+      assert.ok(act.totalStudents >= 0);
+    } else {
+      assert.equal(act.totalStudents, null,
+        'no class is set, so there is no cohort and no denominator to divide by');
+    }
+  }
+
+  // At least one of them must actually be set to a class, or the branch above never runs and
+  // this test passes without checking anything -- the vacuous sweep this codebase has
+  // already produced once.
+  assert.ok(data.upcomingActivities.some(a => a.className),
+    'at least one open assessment names its class');
+});
+
+test('a lecturer with nothing assigned is told nothing, not shown somebody else', async () => {
+  // The counter-check in the other direction. Prof. Arjun Nair at Apex Institute has no
+  // courses. A permissive fallback -- `myClassIds.size ? ... : true` -- gave him every class
+  // in the university, so his dashboard reported one assigned section beside zero assigned
+  // subjects, and filled his activity feed with named students from a university he has
+  // never worked at.
+  const base = await startServer(3215);
+  const token = await signIn(base, 'arjun.nair@apex.edu');
+  const { status, data } = await get(base, '/api/faculty/dashboard', token);
+  assert.equal(status, 200);
+
+  assert.equal(data.summary.totalSubjects, 0, 'he teaches nothing');
+  assert.equal(data.summary.totalAssignedClasses, 0, 'so he is assigned no classes');
+  assert.equal(data.summary.totalStudents, 0, 'and has no students');
+  assert.deepEqual(data.summary.subjectCodes, [], 'and no subject codes to print');
+
+  // Emptiness, not another university's records.
+  assert.deepEqual(data.upcomingActivities, []);
+  assert.deepEqual(data.recentStudentActivity, []);
+  assert.deepEqual(data.performanceOverview.sectionComparison, []);
+  assert.equal(data.performanceOverview.averageScore, null);
+  assert.equal(data.performanceOverview.passRate, null);
+
+  // And the response must not mention anybody from the other university. Checked by name
+  // rather than by count, because a count can be right while the rows are wrong.
+  const body = JSON.stringify(data);
+  for (const outsider of ['Arjun Sharma', 'Priya Patel', 'CS2026-', 'CS Section']) {
+    assert.ok(!body.includes(outsider),
+      `a lecturer at Apex was shown "${outsider}", which belongs to another university`);
+  }
+});
+
+test('an assessment set to a class with no students reports a cohort of zero, not "unmeasured"', async () => {
+  // This test exists because a mutation survived without it.
+  //
+  // `totalStudents: cohort || null` reads a measured zero as "there is nothing to measure",
+  // which is the same confusion as an invented figure wearing the opposite mask. When I
+  // reintroduced it as a mutant, every test still passed -- because no assessment in the
+  // seeded campus happens to be set to an empty class, so the branch never ran. A sweep that
+  // cannot reach the defect proves nothing about it, which this codebase has now taught me
+  // twice.
+  //
+  // So the case is created rather than hoped for: an assessment set to a section that has
+  // no students in it. Zero students is a real answer to "how many sit this", and it has to
+  // survive the trip to the browser as 0.
+  const base = await startServer(3216);
+  const token = await signIn(base, 'faculty@gmail.com');
+
+  const before = await get(base, '/api/faculty/dashboard', token);
+  const emptySection = before.data.performanceOverview.sectionComparison
+    .find(s => s.students === 0 && s.classId);
+  assert.ok(emptySection,
+    'the seeded campus has a section with no students in it, which this test needs');
+
+  const subject = before.data.summary.subjectCodes[0];
+  assert.ok(subject, 'she has a subject to set work on');
+
+  const subjects = await get(base, '/api/faculty/subjects', token);
+  const course = (subjects.data.subjects || []).find(c => c.code === subject);
+  assert.ok(course, `her own subject ${subject} is listed to her`);
+
+  const created = await fetch(`${base}/api/faculty/assessments`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      title: 'Cohort-of-zero check',
+      courseId: course.id,
+      classId: emptySection.classId,
+      kind: 'ASSIGNMENT',
+      endsAt: new Date(Date.now() + 14 * 86400000).toISOString()
+    })
+  });
+  assert.equal(created.status, 201, 'the assessment was created');
+  const { assessment } = await created.json();
+
+  // The count stored on the record. This was 184 whatever the section held, because the
+  // route added 64, 62 and 58 for section names and fell back to 184 for all of them.
+  assert.equal(assessment.targetStudentsCount, 0,
+    'the empty section holds nobody, and that is counted rather than assumed');
+  assert.equal(assessment.averageScore, null, 'nobody has sat it, so it has no average');
+
+  const after = await get(base, '/api/faculty/dashboard', token);
+  const row = after.data.upcomingActivities.find(a => a.id === assessment.id);
+  assert.ok(row, 'it appears among her open assessments');
+
+  assert.equal(row.totalStudents, 0,
+    'zero students is measured, and must not arrive as null -- `cohort || null` broke this');
+  assert.notEqual(row.totalStudents, null);
+  assert.equal(row.className, emptySection.section, 'and it names the class it is set to');
+});
+
+test('creating an assessment notifies only the students who are set it', async () => {
+  // The worst of the defects in that route, and one a sweep of parameterless GETs could
+  // never have found, because it is a write. The notification loop was
+  //
+  //   for (const s of dbStore.users.filter(u => u.role === 'STUDENT'))
+  //
+  // every student in the whole store. A lecturer at Apex Institute creating a practice set
+  // wrote a notification carrying its title into the inbox of all twenty-six CampusCode
+  // students, and the other way round.
+  const base = await startServer(3217);
+  const apex = await signIn(base, 'meera.iyer@apex.edu');
+
+  const mine = await get(base, '/api/faculty/dashboard', apex);
+  const subject = mine.data.summary.subjectCodes[0];
+  assert.ok(subject, 'this lecturer at Apex teaches something');
+
+  const subjects = await get(base, '/api/faculty/subjects', apex);
+  const course = (subjects.data.subjects || []).find(c => c.code === subject);
+  assert.ok(course, 'and her own subject is listed to her');
+
+  const res = await fetch(`${base}/api/faculty/assessments`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apex}` },
+    body: JSON.stringify({
+      title: 'Apex-only announcement check',
+      courseId: course.id,
+      kind: 'PRACTICE',
+      endsAt: new Date(Date.now() + 7 * 86400000).toISOString()
+    })
+  });
+  assert.equal(res.status, 201);
+  const { assessment } = await res.json();
+  // Filed under her own university, not the 'ten-1' the route used to fall back to.
+  assert.ok(assessment.tenantId, 'the assessment records a university');
+  assert.notEqual(assessment.tenantId, 'ten-1',
+    "a lecturer at Apex created it, so it cannot be filed under CampusCode -- the route's "
+    + 'tenant fallback did exactly that');
+
+  // Now read it back as a student at the other university. Hers is the inbox that must not
+  // have heard about it.
+  const outsider = await signIn(base, 'student@gmail.com');
+  const inbox = await get(base, '/api/notifications', outsider);
+  const rows = inbox.data.notifications || [];
+  const body = JSON.stringify(rows);
+
+  assert.ok(!body.includes('Apex-only announcement check'),
+    'a student at one university was told about work set at another');
+});

@@ -531,6 +531,18 @@ function figure(value, { suffix = "", absent = "\u2014", format } = {}) {
   if (!Number.isFinite(value)) return `<span style="color:var(--muted)">${esc(absent)}</span>`;
   return esc((format ? format(value) : String(value)) + suffix);
 }
+function ratioPct(part, whole) {
+  if (!Number.isFinite(part) || !Number.isFinite(whole) || whole <= 0) return null;
+  return Math.round(part / whole * 100);
+}
+function dateText(iso, { absent = "No closing date", withTime = false } = {}) {
+  if (!iso) return absent;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return absent;
+  const date = d.toLocaleDateString(void 0, { day: "numeric", month: "short", year: "numeric" });
+  if (!withTime) return date;
+  return `${date}, ${d.toLocaleTimeString(void 0, { hour: "numeric", minute: "2-digit" })}`;
+}
 function plural(n, singular, pluralForm = singular + "s") {
   return `${n} ${n === 1 ? singular : pluralForm}`;
 }
@@ -6521,6 +6533,11 @@ async function renderFacultyDashboard() {
               <span class="pill green">Semester 2 Active</span>
             </div>
             <div style="display:flex;flex-direction:column;gap:10px">
+              ${schedule.length ? "" : `
+                <div class="empty" style="margin:0">
+                  ${esc(data.todaysScheduleNote || "Nothing is scheduled for today.")}
+                </div>
+              `}
               ${schedule.map((sc) => `
                 <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 14px;background:var(--paper-soft);border:1px solid var(--line);border-radius:10px">
                   <div style="display:flex;gap:14px;align-items:center">
@@ -6549,6 +6566,12 @@ async function renderFacultyDashboard() {
               <button class="text-link" id="goto-all-asms">View All Activities \u2192</button>
             </div>
             <div style="display:flex;flex-direction:column;gap:10px">
+              ${activities.length ? "" : `
+                <div class="empty" style="margin:0">
+                  No assignment, practice set or examination of yours is open with a closing
+                  date in the future.
+                </div>
+              `}
               ${activities.map((act) => `
                 <div style="padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--white)">
                   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
@@ -6556,11 +6579,14 @@ async function renderFacultyDashboard() {
                       <span class="pill ${act.type === "EXAMINATION" ? "orange" : act.type === "ASSIGNMENT" ? "blue" : "green"}">${esc(act.type)}</span>
                       <strong style="color:var(--ink);font-size:13.5px">${esc(act.title)}</strong>
                     </div>
-                    <small style="font-weight:600;color:${act.status === "Due Soon" ? "#b91c1c" : "var(--muted)"}">${esc(act.deadline)}</small>
+                    <small style="font-weight:600;color:${act.status === "Due Soon" ? "#b91c1c" : "var(--muted)"}">${esc(dateText(act.deadline, { withTime: true }))}</small>
                   </div>
                   <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--muted)">
-                    <span>Submissions: <strong>${act.submissionsCount}</strong> / ${act.totalStudents} enrolled</span>
-                    <div class="progress" style="width:140px;height:6px"><i style="width:${Math.round(act.submissionsCount / act.totalStudents * 100)}%"></i></div>
+                    <span>${Number.isFinite(act.totalStudents) ? `Submissions: <strong>${act.submissionsCount}</strong> of ${plural(act.totalStudents, "student")}${act.className ? ` in ${esc(act.className)}` : ""}` : `<strong>${plural(act.submissionsCount, "submission")}</strong> \xB7 no class is set on this assessment, so there is no cohort to measure against`}</span>
+                    ${(() => {
+      const pct = ratioPct(act.submissionsCount, act.totalStudents);
+      return pct === null ? "" : `<div class="progress" style="width:140px;height:6px"><i style="width:${pct}%"></i></div>`;
+    })()}
                   </div>
                 </div>
               `).join("")}
@@ -6611,6 +6637,11 @@ async function renderFacultyDashboard() {
                 </tr>
               </thead>
               <tbody>
+                ${(perf.sectionComparison || []).length ? "" : `
+                  <tr><td colspan="6" style="color:var(--muted);padding:14px">
+                    No class sections are assigned to you, so there is nothing to compare.
+                  </td></tr>
+                `}
                 ${(perf.sectionComparison || []).map((sec) => `
                   <tr>
                     <td><strong>${esc(sec.section)}</strong></td>
@@ -6661,6 +6692,11 @@ async function renderFacultyDashboard() {
               <button class="text-link" id="goto-all-subs">Review All \u2192</button>
             </div>
             <div style="display:flex;flex-direction:column;gap:10px">
+              ${recent.length ? "" : `
+                <div class="empty" style="margin:0">
+                  No work has been submitted to your assessments yet.
+                </div>
+              `}
               ${recent.map((r) => `
                 <div style="display:flex;gap:10px;padding:10px;background:var(--paper-soft);border-radius:8px;border:1px solid var(--line);align-items:center">
                   <div style="width:34px;height:34px;border-radius:50%;background:${r.status === "WARNING" ? "#fef3c7" : "#e4f3f0"};color:${r.status === "WARNING" ? "#b45309" : "var(--teal-primary)"};display:grid;place-items:center;font-weight:700">

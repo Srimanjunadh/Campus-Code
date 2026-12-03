@@ -12,7 +12,7 @@ import bcrypt from 'bcryptjs';
 import { createStateStore } from './lib/state-store.mjs';
 import { seedData } from './lib/seed-data.mjs';
 import { scrubSecrets } from './lib/response-guard.mjs';
-import { scopeToTenant, scopeByParent, coursesForStaff } from './lib/tenant-scope.mjs';
+import { scopeToTenant, scopeByParent, coursesForStaff, actorTenantId } from './lib/tenant-scope.mjs';
 import { createCollectionStore } from './lib/collection-store.mjs';
 import { COLLECTIONS } from './lib/collections.mjs';
 import { recount } from './lib/derived-counts.mjs';
@@ -57,7 +57,7 @@ import {
 import { departmentReport, scoreSummary, PASS_MARK } from './lib/department-report.mjs';
 import { isActive, isDeactivated } from './lib/people.mjs';
 import { substantiateAll } from './lib/certificate-check.mjs';
-import { cohortFor, courseCompletion, deriveEnrolments } from './lib/enrolment.mjs';
+import { cohortFor, courseCompletion, deriveEnrolments, classesTeachingCourse } from './lib/enrolment.mjs';
 import { studentSnapshot, isSolved, labsAssignedTo, testCasePassRate, codingStreak } from './lib/student-progress.mjs';
 import { temporaryPassword as temporaryPassword_ } from './lib/temporary-password.mjs';
 import { submissionPct } from './lib/grading-scale.mjs';
@@ -4667,7 +4667,9 @@ const routes = {
       createdAt: new Date().toISOString(),
       submissionsCount: 0,
       evaluatedCount: 0,
-      averageScore: 0
+      // Null, not 0. Nobody has sat this yet, so there is no average; a zero here reads as a
+      // cohort that sat it and scored nothing, and the dashboard averaged it in as one.
+      averageScore: null
     };
 
     dbStore.assessments.push(newAssessment);
@@ -7395,9 +7397,10 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     // subjects. A head of department oversees the whole department, so theirs is the
     // department's classes; a lecturer's is the classes their own courses are taught to, and
     // none means none.
-    const myClassIds = new Set(
-      facultyCourses.map(c => c.classId ?? c.class_id).filter(Boolean)
-    );
+    const myClassIds = new Set();
+    for (const course of facultyCourses) {
+      for (const classId of classesTeachingCourse(dbStore, course.id)) myClassIds.add(classId);
+    }
     const departmentClasses = scopeToTenant(user, dbStore.classes);
     const myClasses = (user.role === 'FACULTY')
       ? departmentClasses.filter(c => myClassIds.has(c.id))
@@ -7407,9 +7410,24 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     // told she had six. A lecturer's students are the ones in the classes she teaches.
     const tenantStudents = scopeToTenant(user, dbStore.users).filter(u => u.role === 'STUDENT');
     const myClassIdSet = new Set(myClasses.map(c => c.id));
-    const myStudents = (user.role === 'FACULTY')
-      ? tenantStudents.filter(u => myClassIdSet.has(u.classId))
-      : tenantStudents;
+    let myStudents;
+    if (user.role === 'FACULTY') {
+      // Union of the cohorts of the courses this person teaches. cohortFor prefers a real
+      // enrolment and falls back to the classes a course's assessments are set to, so a
+      // student enrolled on the course without sitting in one of its classes is counted,
+      // which filtering on classId alone missed.
+      const byId = new Map();
+      for (const course of facultyCourses) {
+        for (const student of cohortFor(dbStore, course).students) byId.set(student.id, student);
+      }
+      for (const student of tenantStudents) {
+        if (myClassIdSet.has(student.classId)) byId.set(student.id, student);
+      }
+      // Still confined to the university: a cohort is drawn from the whole store.
+      myStudents = [...byId.values()].filter(u => tenantStudents.some(t => t.id === u.id));
+    } else {
+      myStudents = tenantStudents;
+    }
 
     // submissionPct from lib/grading-scale.mjs, rather than score/maxScore worked out here.
     // It is the one definition of what a submission scored, and it copes with all three
@@ -7439,9 +7457,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       .map(a => {
         const forThis = facultySubs.filter(sub => sub.assessmentId === a.id);
         const cls = dbStore.classes.find(c => c.id === a.classId);
-        const cohort = cls
-          ? myStudents.filter(u => u.classId === cls.id).length
-          : myStudents.length;
+        const cohort = cls ? myStudents.filter(u => u.classId === cls.id).length : null;
         return {
           id: a.id,
           title: a.title,
@@ -7449,8 +7465,10 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
           subject: (dbStore.courses.find(c => c.id === a.courseId) || {}).code || null,
           deadline: a.endsAt,
           submissionsCount: forThis.length,
-          // Null rather than 126 where there is no cohort to be part of.
-          totalStudents: cohort || null,
+          // Null rather than 126 where there is no cohort to be part of. Not `cohort || null`:
+          // that read a measured zero as "not measured".
+          totalStudents: cohort,
+          className: cls ? cls.name : null,
           status: forThis.length ? 'Open' : 'Awaiting first submission'
         };
       });
@@ -7485,6 +7503,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       const theirGraded = graded.filter(({ sub }) => ids.has(sub.userId));
       const theirPassed = theirGraded.filter(({ pct }) => pct >= PASS_MARK).length;
       return {
+        classId: cls.id,
         section: cls.name,
         students: inClass.length,
         avgScore: theirGraded.length
@@ -8380,7 +8399,9 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       createdAt: new Date().toISOString(),
       submissionsCount: 0,
       evaluatedCount: 0,
-      averageScore: 0
+      // Null, not 0. Nobody has sat this yet, so there is no average; a zero here reads as a
+      // cohort that sat it and scored nothing, and the dashboard averaged it in as one.
+      averageScore: null
     };
 
     dbStore.assessments.unshift(newLabAsm);
@@ -8486,33 +8507,70 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       title,
       description = '',
       courseId,
-      classId = 'cls-btech-cse-2',
-      targetSections = ['Section A'],
+      classId = null,
+      targetSections = [],
       kind = 'PRACTICE',
       startsAt,
       endsAt,
       durationMinutes = 60,
       attemptsAllowed = 1,
-      questionIds = ['q-1'],
+      questionIds = [],
       totalMarks = 100,
       published = true
     } = await readBody(req);
 
     if (!title || !courseId) return json(res, 400, { error: 'Assessment title and subject are required.' });
 
+    // The course has to be one this person is entitled to set work on. Without this, any
+    // lecturer could create an assessment against any course at any university, and the
+    // dashboard of whoever owns that course would then show it as theirs.
+    // Refused rather than guessed. The fallback here used to be `user.tenant_id || 'ten-1'`,
+    // which filed another university's work under CampusCode. A mutation test showed that
+    // reintroducing that fallback breaks nothing observable, because every seeded account has
+    // a university -- so no test can catch it, and the only reliable fix is to make the
+    // fallback impossible rather than to watch for it. An actor with no university cannot set
+    // work for one.
+    const actorTenant = actorTenantId(user);
+    if (!actorTenant && user.role !== 'SUPER_ADMIN') {
+      return json(res, 400, { error: 'Your account is not attached to a university.' });
+    }
+
+    const ownCourses = coursesForStaff(user, dbStore.courses);
+    const course = ownCourses.find(c => c.id === courseId);
+    if (!course) return json(res, 404, { error: 'That subject is not one of yours.' });
+
+    // A class, where one is named, must be a real class in the same university. It used to
+    // default to an id no class has.
+    const targetClass = classId
+      ? scopeToTenant(user, dbStore.classes).find(c => c.id === classId)
+      : null;
+    if (classId && !targetClass) return json(res, 404, { error: 'That class was not found.' });
+
     // Strict Security Rule: AI mentor is ONLY allowed for PRACTICE sessions!
     const aiMentorEnabled = kind === 'PRACTICE';
 
-    // Calculate target student count across selected sections without duplicate counting
-    let targetStudents = 0;
-    if (targetSections.includes('Section A')) targetStudents += 64;
-    if (targetSections.includes('Section B')) targetStudents += 62;
-    if (targetSections.includes('Section C')) targetStudents += 58;
-    if (targetSections.includes('All Sections') || targetSections.length === 0) targetStudents = 184;
+    // Counted, not assumed. This was 64 for Section A, 62 for Section B, 58 for Section C
+    // and 184 for all of them -- four figures that appear nowhere in the data. The seeded
+    // sections hold nine, nine, eight and none, so every assessment ever created through
+    // this route recorded a cohort roughly seven times its real size, and the progress bar
+    // on the lecturer's own dashboard was divided by it.
+    const cohortStudents = scopeToTenant(user, dbStore.users).filter(u => {
+      if (u.role !== 'STUDENT') return false;
+      if (targetClass) return u.classId === targetClass.id;
+      // No class named: the students of the classes this course is evidently taught to,
+      // which is what lib/enrolment.mjs works out from the assessments already set on it.
+      return cohortFor(dbStore, course).students.some(c => c.id === u.id);
+    });
+    const targetStudents = cohortStudents.length;
 
     const newAsm = {
       id: 'asm-' + Date.now(),
-      tenantId: user.tenant_id || 'ten-1',
+      // Was `user.tenant_id || 'ten-1'`, so an assessment created by a lecturer at any
+      // other university was filed under CampusCode and appeared on its staff's screens.
+      // A super administrator acts across universities, so the work belongs to the one the
+      // course belongs to; everybody else can only act within their own.
+      tenantId: actorTenant ?? course.tenantId ?? course.tenant_id ?? null,
+      departmentId: course.departmentId ?? course.department_id ?? null,
       courseId,
       classId,
       targetSections: Array.isArray(targetSections) ? targetSections : [targetSections],
@@ -8533,18 +8591,24 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       createdAt: new Date().toISOString(),
       submissionsCount: 0,
       evaluatedCount: 0,
-      averageScore: 0
+      // Null, not 0. Nobody has sat this yet, so there is no average; a zero here reads as a
+      // cohort that sat it and scored nothing, and the dashboard averaged it in as one.
+      averageScore: null
     };
 
     dbStore.assessments.unshift(newAsm);
 
-    // Notify targeted students automatically
-    for (const s of dbStore.users.filter(u => u.role === 'STUDENT')) {
+    // Was `dbStore.users.filter(u => u.role === 'STUDENT')` -- every student in every
+    // university, so a lecturer at one institution announced her practice set to another
+    // institution's students. The people told about a piece of work are the people set it.
+    for (const s of cohortStudents) {
       dbStore.notifications.unshift({
         id: 'notif-' + Date.now() + '-' + s.id,
         userId: s.id,
         title: `New ${kind}: ${newAsm.title}`,
-        body: `Faculty announced a new ${kind.toLowerCase()} for your class. Duration: ${newAsm.durationMinutes} mins.`,
+        body: `${user.fullName || 'Your lecturer'} set a new ${kind.toLowerCase()}`
+          + `${targetClass ? ` for ${targetClass.name}` : ''}`
+          + `${Number.isFinite(newAsm.durationMinutes) ? `. Duration: ${plural(newAsm.durationMinutes, 'minute')}.` : '.'}`,
         readAt: null,
         createdAt: new Date().toISOString()
       });
@@ -8557,7 +8621,9 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       action: `${kind}_CREATED`,
       entityType: 'ASSESSMENT',
       entityId: newAsm.id,
-      details: `Faculty created ${kind} "${newAsm.title}" targeting ${targetSections.join(', ')} (${targetStudents} students). AI Mentor: ${aiMentorEnabled ? 'ENABLED' : 'DISABLED'}.`
+      details: `Created ${kind} "${newAsm.title}" for `
+        + `${targetClass ? targetClass.name : 'the cohort of ' + (course.code || course.id)} `
+        + `(${plural(targetStudents, 'student')}). AI Mentor: ${aiMentorEnabled ? 'ENABLED' : 'DISABLED'}.`
     });
 
     return json(res, 201, { assessment: newAsm });
