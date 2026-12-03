@@ -1,0 +1,285 @@
+{
+  "id": "CcAnswerKeys0008",
+  "name": "Campus Code - Build lab test cases with AI",
+  "active": false,
+  "nodes": [
+    {
+      "id": "ak-1",
+      "name": "Every 15 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ak-2",
+      "name": "Run on demand",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "ak-3",
+      "name": "Sign in to Campus Code",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CAMPUS_BASE_URL }}/api/auth/login",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ email: $env.CAMPUS_AUTOMATION_EMAIL, password: $env.CAMPUS_AUTOMATION_PASSWORD }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "ak-4",
+      "name": "Get experiments without test cases",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "url": "={{ $env.CAMPUS_BASE_URL }}/api/automation/answer-keys/pending",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Sign in to Campus Code').item.json.token }}"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "ak-5",
+      "name": "Up to 5 per run",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// A few per run keeps AI cost and sandbox load steady; the rest go in the next run.\nconst pending = $input.first().json.pending || [];\nreturn pending.slice(0, 5).map(e => ({ json: e }));"
+      }
+    },
+    {
+      "id": "ak-6",
+      "name": "AI builds the answer key",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        0
+      ],
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CAMPUS_BASE_URL }}/api/faculty/experiments/{{ $json.id }}/answer-key/generate",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Sign in to Campus Code').first().json.token }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 300000,
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 2000
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ak-7",
+      "name": "Check what needs faculty",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        0
+      ],
+      "executeOnce": true,
+      "parameters": {
+        "url": "={{ $env.CAMPUS_BASE_URL }}/api/automation/answer-keys/pending",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Sign in to Campus Code').first().json.token }}"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "ak-8",
+      "name": "One kind note per faculty member",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Only keys that needed a decision in this run, so nobody is emailed every 15 minutes.\nconst fresh = new Set($('AI builds the answer key').all().filter(i => i.json.key && i.json.key.status === 'NEEDS_FACULTY').map(i => i.json.experimentId));\nconst waiting = ($input.first().json.waiting || []).filter(w => fresh.has(w.experimentId));\nif (!waiting.length) return [];\nconst byFaculty = {};\nfor (const w of waiting) { const to = w.facultyEmail || $env.ALERT_EMAIL; (byFaculty[to] ||= []).push(w); }\nreturn Object.entries(byFaculty).map(([to, list]) => ({ json: {\n  to,\n  subject: list.length === 1 ? `One quick check: test cases for \"${list[0].title}\"` : `${list.length} quick checks on lab test cases`,\n  text: `Hello,\\n\\nThe AI has prepared test cases for your lab experiments. For the ones below, its three answer programs did not agree, so it would like your eye before students use them. It takes one click: open Lab Sessions & Approvals, look at the outputs side by side, and pick the column that is right.\\n\\n${list.map(w => `- ${w.title} (${w.lab})`).join('\\n')}\\n\\nThere is no rush before the lab session starts. Thank you for keeping the marks fair for your students.\\n\\nCampus Code`\n} }));"
+      }
+    },
+    {
+      "id": "ak-9",
+      "name": "Email faculty",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1540,
+        0
+      ],
+      "credentials": {
+        "smtp": {
+          "id": "CampusCodeSmtp01",
+          "name": "Campus Code SMTP"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "fromEmail": "={{ $env.ALERT_FROM_EMAIL }}",
+        "toEmail": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "text",
+        "text": "={{ $json.text }}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Every 15 minutes": {
+      "main": [
+        [
+          {
+            "node": "Sign in to Campus Code",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign in to Campus Code": {
+      "main": [
+        [
+          {
+            "node": "Get experiments without test cases",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get experiments without test cases": {
+      "main": [
+        [
+          {
+            "node": "Up to 5 per run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Up to 5 per run": {
+      "main": [
+        [
+          {
+            "node": "AI builds the answer key",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI builds the answer key": {
+      "main": [
+        [
+          {
+            "node": "Check what needs faculty",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check what needs faculty": {
+      "main": [
+        [
+          {
+            "node": "One kind note per faculty member",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "One kind note per faculty member": {
+      "main": [
+        [
+          {
+            "node": "Email faculty",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run on demand": {
+      "main": [
+        [
+          {
+            "node": "Sign in to Campus Code",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Kolkata",
+    "errorWorkflow": ""
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}

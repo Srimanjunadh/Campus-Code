@@ -16,6 +16,40 @@ const CELL = {
   COMPLETED: ['green', 'Completed'],
   REPRACTICE: ['orange', 'Re-practice']
 };
+const KEY_TEXT = {
+  NOT_STARTED: 'Waiting for the AI',
+  READY: 'Ready',
+  NEEDS_FACULTY: 'Needs your one-click check',
+  FAILED: 'The AI could not prepare it yet'
+};
+const REASON_TEXT = {
+  VERSIONS_DISAGREE: 'The three answer programs gave different outputs for these inputs. Which column is right?',
+  MULTIPLE_ANSWERS: 'More than one output can be correct for this experiment, so automatic checking needs your confirmation.',
+  NOTHING_RAN: 'None of the answer programs could run. Ask the AI to try again.'
+};
+const pre = t => `<pre style="margin:0;white-space:pre-wrap;font-size:12px">${esc(t ?? '(no output)')}</pre>`;
+
+function keyRow(e) {
+  const k = e.key;
+  const pill = { READY: 'green', NEEDS_FACULTY: 'orange', FAILED: 'red' }[k.status] || '';
+  const build = ['NOT_STARTED', 'FAILED'].includes(k.status) ? `<button class="btn btn-sm btn-light ak-build" data-id="${esc(e.id)}">Prepare now</button>` : '';
+  const ready = k.status === 'READY' ? `<small style="color:var(--muted)">${k.caseCount} test cases · ${k.studentsAssigned} students have theirs</small>` : '';
+  const head = `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${esc(e.number)}. ${esc(e.title)}</strong><span class="pill ${pill}">${esc(KEY_TEXT[k.status] || k.status)}</span>${ready}${build}</div>`;
+  if (k.status !== 'NEEDS_FACULTY') {
+    return `<div style="border-top:1px solid var(--line);padding-top:10px">${head}${k.error ? `<small style="color:var(--muted)">${esc(k.error)}</small>` : ''}</div>`;
+  }
+  const versions = [0, 1, 2];
+  const table = k.examples.length ? `<div style="overflow-x:auto"><table class="table" style="width:100%"><thead><tr><th>Input</th>${versions.map(v => `<th>Output ${v + 1}</th>`).join('')}</tr></thead><tbody>
+      ${k.examples.map(x => `<tr><td>${pre(x.input)}</td>${versions.map(v => `<td>${pre(x.outputs[v])}</td>`).join('')}</tr>`).join('')}
+    </tbody></table></div>` : '';
+  const picks = k.reason !== 'NOTHING_RAN' ? versions.map(v => `<button class="btn btn-sm ak-choose" data-id="${esc(e.id)}" data-version="${v}">Output ${v + 1} is right</button>`).join('') : '';
+  return `<div style="border-top:1px solid var(--line);padding-top:10px;display:grid;gap:8px">${head}
+    <small>${esc(REASON_TEXT[k.reason] || '')}</small>
+    ${table}
+    <div style="display:flex;gap:8px;flex-wrap:wrap">${picks}<button class="btn btn-sm btn-light ak-choose" data-id="${esc(e.id)}" data-version="retry">None is right, try again</button></div>
+  </div>`;
+}
+
 const when = t => new Date(t).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
 export async function renderFacultyLabSessions() {
@@ -51,11 +85,12 @@ export async function renderFacultyLabSessions() {
 
 async function load(labId) {
   const box = $('#ls-body');
-  let info, grid;
+  let info, grid, keys;
   try {
-    [info, grid] = await Promise.all([
+    [info, grid, keys] = await Promise.all([
       request(`/api/faculty/labs/${encodeURIComponent(labId)}/sessions`),
-      request(`/api/faculty/labs/${encodeURIComponent(labId)}/progress`)
+      request(`/api/faculty/labs/${encodeURIComponent(labId)}/progress`),
+      request(`/api/faculty/labs/${encodeURIComponent(labId)}/answer-keys`)
     ]);
   } catch (err) {
     box.innerHTML = `<div class="panel"><p style="margin:0;color:var(--muted)">${esc(err.message)}</p></div>`;
@@ -83,7 +118,7 @@ async function load(labId) {
         <label style="display:grid;gap:4px;font-size:12.5px" id="ls-class-wrap">Class
           <select id="ls-class">${info.classes.map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('')}</select>
         </label>
-        <label style="display:grid;gap:4px;font-size:12.5px" id="ls-exp-wrap" hidden>Experiment
+        <label style="display:grid;gap:4px;font-size:12.5px" id="ls-exp-wrap">Experiment
           <select id="ls-exp">${info.experiments.map(e => `<option value="${esc(e.id)}">${esc(expTitle[e.id])}</option>`).join('')}</select>
         </label>
         <label style="display:grid;gap:4px;font-size:12.5px">Starts
@@ -94,7 +129,7 @@ async function load(labId) {
         </label>
         <button class="btn" id="ls-add">Add to timetable</button>
       </div>
-      <label id="ls-students-wrap" style="display:grid;gap:4px;font-size:12.5px" hidden>Students (hold Ctrl to pick several)
+      <label id="ls-students-wrap" style="display:grid;gap:4px;font-size:12.5px">Students (hold Ctrl to pick several)
         <select id="ls-students" multiple size="6">${info.students.map(s => `<option value="${esc(s.id)}">${esc(s.rollNumber)} ${esc(s.name)}</option>`).join('')}</select>
       </label>
     </div>
@@ -113,6 +148,12 @@ async function load(labId) {
           return `<tr><td>${esc(when(s.startsAt))} to ${esc(new Date(s.endsAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}</td><td>${who}</td><td>${esc(expTitle[s.experimentId] || 'Removed experiment')}</td><td>${state}</td><td>${action}</td></tr>`;
         }).join('')}
       </tbody></table>` : '<p style="margin:0;color:var(--muted)">No sessions yet. Add the weekly plan above.</p>'}
+    </div>
+
+    <div class="panel" style="display:grid;gap:12px">
+      <div class="panel-title">Test cases</div>
+      <p style="margin:0;font-size:12.5px;color:var(--muted)">The AI prepares each experiment's test cases by itself. It writes three separate answer programs and compares their outputs. You only step in when they disagree: pick the column of outputs that is right.</p>
+      ${keys.experiments.map(keyRow).join('')}
     </div>
 
     <div class="panel" style="display:grid;gap:12px">
@@ -135,11 +176,29 @@ async function load(labId) {
     </div>
   `;
 
+  $$('.ak-build').forEach(b => { b.onclick = async () => {
+    b.disabled = true;
+    b.textContent = 'Preparing… (a minute or two)';
+    try {
+      const { key } = await request(`/api/faculty/experiments/${encodeURIComponent(b.dataset.id)}/answer-key/generate`, { method: 'POST' });
+      toast(KEY_TEXT[key.status] || 'Done.', 'success');
+      load(labId);
+    } catch (err) { toast(err.message, 'error'); b.disabled = false; b.textContent = 'Prepare now'; }
+  }; });
+  $$('.ak-choose').forEach(b => { b.onclick = async () => {
+    const body = b.dataset.version === 'retry' ? { retry: true } : { version: Number(b.dataset.version) };
+    try {
+      await request(`/api/faculty/experiments/${encodeURIComponent(b.dataset.id)}/answer-key/choose`, { method: 'POST', body: JSON.stringify(body) });
+      toast(body.retry ? 'The AI will try again shortly.' : 'Saved. Students now get their test cases.', 'success');
+      load(labId);
+    } catch (err) { toast(err.message, 'error'); }
+  }; });
+
   const syncMode = () => {
     const mode = $('#ls-mode').value;
-    $('#ls-class-wrap').hidden = mode === 'MAKEUP';
-    $('#ls-exp-wrap').hidden = mode === 'WEEKLY';
-    $('#ls-students-wrap').hidden = mode !== 'MAKEUP';
+    $('#ls-class-wrap').style.display = mode === 'MAKEUP' ? 'none' : 'grid';
+    $('#ls-exp-wrap').style.display = mode === 'WEEKLY' ? 'none' : 'grid';
+    $('#ls-students-wrap').style.display = mode === 'MAKEUP' ? 'grid' : 'none';
   };
   $('#ls-mode').onchange = syncMode;
   syncMode();

@@ -11818,7 +11818,7 @@ function renderStudentPlayground() {
 }
 
 function renderCompilerWorkspace(opts = {}) {
-  const {
+  let {
     questionId = 'q-1',
     mode = 'PRACTICE',
     topic = null,
@@ -11871,18 +11871,26 @@ function renderCompilerWorkspace(opts = {}) {
 
   let currentLang = state.language || 'Python';
 
-  const fetchPromises = [request('/api/questions')];
-  if (assessmentId) {
-    fetchPromises.push(request('/api/assessments'));
-  }
+  const fetchPromises = [
+    request('/api/questions'),
+    assessmentId ? request('/api/assessments') : null,
+    // A syllabus experiment brings its own statement and the student's own test cases.
+    labId && experimentId ? request(`/api/student/labs/${encodeURIComponent(labId)}/experiments/${encodeURIComponent(experimentId)}`).catch(() => null) : null
+  ];
 
-  Promise.all(fetchPromises).then(([res, asmRes]) => {
+  Promise.all(fetchPromises).then(([res, asmRes, labDetail]) => {
     // If student exited before questions loaded, cancel and stop voice immediately!
     if (thisSessionId !== activePracticeSessionId) {
       stopAllVoice();
       return;
     }
     const questions = res.questions || [];
+    const labQ = labDetail?.question?.id?.startsWith('exp:') ? { ...labDetail.question, problemDescription: labDetail.question.statement } : null;
+    if (labQ) {
+      questions.unshift(labQ);
+      questionId = labQ.id;
+      if (!labQ.testsReady) toast('Your test cases for this experiment are still being prepared. Please check back in a few minutes.');
+    }
     let activeAssessment = null;
     if (asmRes && asmRes.assessments) {
       activeAssessment = asmRes.assessments.find(x => x.id === assessmentId);

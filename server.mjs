@@ -65,6 +65,7 @@ import { createGroqChat, ocrPage } from './lib/groq-chat.mjs';
 import { buildSyllabusDraft, applyFacultyEdits, confirmSyllabus, syllabusSummary } from './lib/syllabus-store.mjs';
 import { makeSession, planWeekly, clashes, experimentStatus, decide } from './lib/lab-sessions.mjs';
 import { seatState, placeStudent, fillFromWaitlist, setCapacity, waitlistOf } from './lib/class-seats.mjs';
+import { generateAnswerKey, chooseVersion, testsFor, keySummary, PROGRAM_LANGUAGE } from './lib/answer-key.mjs';
 
 // When this process came up, and how long its recent requests took. Both are needed because
 // the overview used to report "99.9% uptime" and "245 ms" without measuring either. A single
@@ -758,6 +759,45 @@ function labStatusFor(experiment, student) {
     approvals: dbStore.labApprovals || [],
     submissions: dbStore.submissions || []
   });
+}
+
+/**
+ * The test cases a user runs against for a syllabus experiment, or null while its answer key
+ * is not ready. Students get their own pair plus the hidden cases; staff checking the
+ * experiment run every case and take no student's pair.
+ */
+function syllabusTests(experiment, user) {
+  const key = (dbStore.answerKeys || []).find(k => k.experimentId === experiment.id);
+  if (!key || key.status !== 'READY') return null;
+  if (user.role === 'STUDENT') return testsFor(key, user.id);
+  return { visible: key.cases.map((c, i) => ({ id: `${experiment.id}-tc${i + 1}`, input: c.input, expected: c.expected, hidden: false })), hidden: [] };
+}
+
+const answerKeyJobs = new Set();
+/** Build the answer key for one experiment with the AI. Stores a FAILED key on error so it can be retried. */
+async function buildAnswerKey(experiment, user) {
+  const chat = createGroqChat();
+  if (!chat) return { status: 503, error: 'The AI is not set up on this server (GROQ_API_KEY is missing), so answer keys cannot be built yet.' };
+  if (answerKeyJobs.has(experiment.id)) return { status: 409, error: 'This answer key is already being built.' };
+  answerKeyJobs.add(experiment.id);
+  try {
+    const run = async (code, stdin) => {
+      const r = await executeMultiLanguage(PROGRAM_LANGUAGE, code, stdin);
+      return { stdout: r.stdout, stderr: r.stderr, compileOutput: r.compile_output, status: r.status };
+    };
+    const previous = (dbStore.answerKeys || []).find(k => k.experimentId === experiment.id);
+    let result;
+    try { result = await generateAnswerKey({ experiment, chat, run }); } catch (err) { result = { error: `The AI could not be reached: ${err.message}` }; }
+    const key = result.key || {
+      id: `ak-${experiment.id}`, experimentId: experiment.id, labId: experiment.labId, status: 'FAILED', error: result.error,
+      attempts: (previous?.attempts || 0) + 1, cases: [], assigned: {}, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
+    };
+    dbStore.answerKeys = [...(dbStore.answerKeys || []).filter(k => k.experimentId !== experiment.id), key];
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'ANSWER_KEY_BUILT', entityType: 'EXPERIMENT', entityId: experiment.id, details: `Answer key for "${experiment.title}": ${key.status}${key.reason ? ` (${key.reason})` : ''}${key.error ? `: ${key.error}` : ''}.`, status: key.status === 'FAILED' ? 'FAILURE' : 'SUCCESS' });
+    return { key };
+  } finally {
+    answerKeyJobs.delete(experiment.id);
+  }
 }
 
 /** HOD of the department, faculty who teach the class (a lab or an assigned section), or a super admin. */
@@ -6416,11 +6456,12 @@ const routes = {
     const { questionId, language = 'python', code = '', mode = 'PRACTICE', assessmentId = null, experimentId = null } = await readBody(req);
     if (!code || !code.trim()) return json(res, 400, { error: 'Code cannot be empty.' });
 
-    let q = dbStore.questions.find(item => item.id === questionId);
-    if (!q) return json(res, 404, { error: 'Question not found.' });
+    // A syllabus experiment is checked against its AI answer key, not a question bank item.
+    const labExp = experimentId && (dbStore.experiments || []).find(e => e.id === experimentId);
+    let q = labExp?.source === 'SYLLABUS' ? null : dbStore.questions.find(item => item.id === questionId);
+    if (!q && labExp?.source !== 'SYLLABUS') return json(res, 404, { error: 'Question not found.' });
 
     // A syllabus experiment takes work only while its lab session is running.
-    const labExp = experimentId && (dbStore.experiments || []).find(e => e.id === experimentId);
     if (user.role === 'STUDENT' && labExp?.source === 'SYLLABUS') {
       const labStatus = labStatusFor(labExp, user);
       if (!labStatus.open) {
@@ -6429,6 +6470,11 @@ const routes = {
           : 'This experiment opens in its lab session. You can work on it then.';
         return json(res, 403, { error: message, labStatus });
       }
+    }
+    if (labExp?.source === 'SYLLABUS') {
+      const tests = syllabusTests(labExp, user);
+      if (!tests) return json(res, 409, { error: 'The test cases for this experiment are still being prepared. Please try again in a few minutes.' });
+      q = { id: `exp:${labExp.id}`, title: labExp.title, antiCheatEnabled: false, testCases: [...tests.visible, ...tests.hidden] };
     }
 
     // Graded work goes through the same gate as a submission: the right campus, a
@@ -7153,6 +7199,20 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         questionId: 'q-1'
       };
     }
+    if (exp.source === 'SYLLABUS') {
+      // The statement is the syllabus text; the student sees only their own 2 test cases.
+      const key = (dbStore.answerKeys || []).find(k => k.experimentId === exp.id);
+      const tests = syllabusTests(exp, user);
+      return json(res, 200, {
+        experiment: exp,
+        question: {
+          id: `exp:${exp.id}`, title: exp.title, statement: exp.aim, latex: exp.latex || '', parts: exp.parts || [],
+          inputFormat: key?.spec?.inputFormat || '', outputFormat: key?.spec?.outputFormat || '',
+          testCases: tests ? tests.visible : [], hiddenTestCount: tests ? tests.hidden.length : 0,
+          testsReady: Boolean(tests), antiCheatEnabled: false
+        }
+      });
+    }
     let question = dbStore.questions.find(q => q.id === exp.questionId) || dbStore.questions[0];
     if (user.role === 'STUDENT' && question && question.antiCheatEnabled !== false) {
       question = generateStudentQuestionVariant(question, user);
@@ -7833,6 +7893,68 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     if (result.error) return json(res, result.status || 400, { error: result.error });
     recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'SYLLABUS_CONFIRMED', entityType: 'SYLLABUS', entityId: draft.id, details: `${result.created.length} experiments confirmed for ${lab.code || lab.id}.`, metadata: { archived: result.archived, removed: result.removed } });
     return json(res, 200, { syllabus: syllabusSummary(result.syllabus), experiments: result.created.length, archived: result.archived });
+  },
+
+  // Hidden AI answer keys: built automatically (n8n), checked by faculty only on disagreement.
+  'GET /api/faculty/labs/:id/answer-keys': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const keys = dbStore.answerKeys || [];
+    return json(res, 200, { experiments: labExperiments(lab).map(e => ({ id: e.id, number: e.number, title: e.title, key: keySummary(keys.find(k => k.experimentId === e.id)) })) });
+  },
+
+  'POST /api/faculty/experiments/:id/answer-key/generate': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const exp = (dbStore.experiments || []).find(e => e.id === params.id && e.source === 'SYLLABUS' && e.status !== 'ARCHIVED');
+    const lab = exp && (dbStore.labs || []).find(l => l.id === exp.labId);
+    if (!exp || !lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Experiment not found.' });
+    const existing = (dbStore.answerKeys || []).find(k => k.experimentId === exp.id);
+    if (existing?.status === 'READY' && Object.keys(existing.assigned || {}).length) {
+      return json(res, 409, { error: 'Students already have test cases from this answer key, so it stays as it is.' });
+    }
+    const result = await buildAnswerKey(exp, user);
+    if (result.error) return json(res, result.status, { error: result.error });
+    return json(res, 200, { experimentId: exp.id, key: keySummary(result.key) });
+  },
+
+  'POST /api/faculty/experiments/:id/answer-key/choose': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const exp = (dbStore.experiments || []).find(e => e.id === params.id);
+    const lab = exp && (dbStore.labs || []).find(l => l.id === exp.labId);
+    const key = exp && (dbStore.answerKeys || []).find(k => k.experimentId === exp.id);
+    if (!exp || !lab || !key || !canManageLab(user, lab)) return json(res, 404, { error: 'Answer key not found.' });
+    const { version, retry } = await readBody(req);
+    if (retry) {
+      if (key.status === 'READY') return json(res, 409, { error: 'This answer key is already in use.' });
+      dbStore.answerKeys = dbStore.answerKeys.filter(k => k !== key);
+      recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'ANSWER_KEY_RETRY', entityType: 'EXPERIMENT', entityId: exp.id, details: `Faculty asked for a fresh answer key for "${exp.title}".` });
+      return json(res, 200, { key: keySummary(null) });
+    }
+    const result = chooseVersion(key, version, user);
+    if (result.error) return json(res, 400, { error: result.error });
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'ANSWER_KEY_CHOSEN', entityType: 'EXPERIMENT', entityId: exp.id, details: `Faculty chose version ${Number(version) + 1} for "${exp.title}".` });
+    return json(res, 200, { key: keySummary(key) });
+  },
+
+  // For the n8n workflow: experiments whose answer key still has to be built (or retried).
+  'GET /api/automation/answer-keys/pending': async (req, res) => {
+    const user = await profile(req);
+    if (!user || user.role !== 'SUPER_ADMIN') return json(res, 403, { error: 'Forbidden.' });
+    const keys = dbStore.answerKeys || [];
+    const pending = (dbStore.experiments || [])
+      .filter(e => e.source === 'SYLLABUS' && e.status !== 'ARCHIVED')
+      .filter(e => { const k = keys.find(x => x.experimentId === e.id); return !k || (k.status === 'FAILED' && (k.attempts || 0) < 3); })
+      .map(e => ({ id: e.id, labId: e.labId, title: e.title }));
+    const waiting = keys.filter(k => k.status === 'NEEDS_FACULTY').map(k => {
+      const e = (dbStore.experiments || []).find(x => x.id === k.experimentId);
+      const lab = e && (dbStore.labs || []).find(l => l.id === e.labId);
+      return { experimentId: k.experimentId, title: e?.title || '', lab: lab?.name || '', facultyEmail: lab?.facultyEmail || '', reason: k.reason };
+    });
+    return json(res, 200, { pending, waiting });
   },
 
   // Class seats: faculty set the class strength; a full class keeps a waitlist.
