@@ -179,15 +179,16 @@ export function resultsByCourseDifficulty(submissions = [], questions = []) {
 }
 
 /** Markup for a ring at `pct` percent, with the figure in the middle. */
-export function ringMarkup(pct, { size = 92, label = '' } = {}) {
+export function ringMarkup(pct, { size = 92, label = '', dark = false } = {}) {
   const r = size / 2 - 8;
   const c = 2 * Math.PI * r;
   const on = pct === null ? 0 : (Math.max(0, Math.min(100, pct)) / 100) * c;
   const mid = size / 2;
+  const [track, fill, ink] = dark ? ['rgba(255,255,255,0.18)', '#b79dff', '#ffffff'] : ['#efedf7', '#7c5ce0', '#1f1d2b'];
   return `<svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" role="img" aria-label="${esc(label || (pct === null ? 'No marked work yet' : pct + '%'))}">
-    <circle cx="${mid}" cy="${mid}" r="${r}" fill="none" stroke="#efedf7" stroke-width="8"></circle>
-    ${on ? `<circle cx="${mid}" cy="${mid}" r="${r}" fill="none" stroke="#7c5ce0" stroke-width="8" stroke-linecap="round" stroke-dasharray="${on.toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 ${mid} ${mid})"></circle>` : ''}
-    <text x="${mid}" y="${mid + 5}" text-anchor="middle" font-family="Inter, sans-serif" font-size="16" font-weight="600" fill="#1f1d2b">${pct === null ? '—' : pct + '%'}</text>
+    <circle cx="${mid}" cy="${mid}" r="${r}" fill="none" stroke="${track}" stroke-width="8"></circle>
+    ${on ? `<circle cx="${mid}" cy="${mid}" r="${r}" fill="none" stroke="${fill}" stroke-width="8" stroke-linecap="round" stroke-dasharray="${on.toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 ${mid} ${mid})"></circle>` : ''}
+    <text x="${mid}" y="${mid + 5}" text-anchor="middle" font-family="Inter, sans-serif" font-size="16" font-weight="600" fill="${ink}">${pct === null ? '—' : pct + '%'}</text>
   </svg>`;
 }
 
@@ -311,4 +312,43 @@ export function heatColour(pct) {
   if (pct >= 65) return '#7c5ce0';
   if (pct >= 50) return '#b6a5f0';
   return '#ddd4fa';
+}
+
+/** Two capital initials from a person's name, for an avatar; "?" when there is no name. */
+export function initials(name = '') {
+  const words = String(name || '').replace(/^(dr|prof|mr|mrs|ms)\.?\s+/i, '').split(/\s+/).filter(Boolean);
+  if (!words.length) return '?';
+  const pick = words.length === 1 ? [words[0]] : [words[0], words[words.length - 1]];
+  return pick.map(w => w[0]).join('').toUpperCase();
+}
+
+/**
+ * Columns for the faculty "average score by section" chart, from the dashboard's
+ * sectionComparison. A section with nothing graded keeps its place with a null value and
+ * no column, rather than a column at zero. Heights are a share of the tallest column.
+ */
+export function sectionBars(sections = []) {
+  const values = sections.map(s => (Number.isFinite(s?.avgScore) ? Math.round(s.avgScore) : null));
+  const peak = Math.max(0, ...values.filter(v => v !== null));
+  return sections.map((s, i) => ({
+    label: String(s?.section ?? ''),
+    value: values[i],
+    height: values[i] === null || !peak ? 0 : Math.max(4, Math.round((values[i] / peak) * 100)),
+    students: Number.isFinite(s?.students) ? s.students : null
+  }));
+}
+
+/**
+ * Where a faculty member's assessment stands, from the fields the record holds:
+ * 'Draft' while unpublished, then 'Scheduled' before its window opens, 'Completed' after it
+ * closes, and 'Live' while it is open (including a published one with no window at all,
+ * which students can take now).
+ */
+export function examPhase(a = {}, now = Date.now()) {
+  if (!a.published) return 'Draft';
+  const opens = a.startsAt ? Date.parse(a.startsAt) : NaN;
+  const closes = a.endsAt ? Date.parse(a.endsAt) : NaN;
+  if (Number.isFinite(opens) && now < opens) return 'Scheduled';
+  if (Number.isFinite(closes) && now > closes) return 'Completed';
+  return 'Live';
 }
