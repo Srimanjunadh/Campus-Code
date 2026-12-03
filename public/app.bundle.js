@@ -767,8 +767,8 @@ function tileColour(key = "") {
   return TILES[h % TILES.length];
 }
 function abbreviation(name = "") {
-  const words2 = String(name).replace(/[^A-Za-z0-9 ]+/g, " ").split(/\s+/).filter((w10) => w10 && !/^(and|of|the|with|lab|laboratory)$/i.test(w10));
-  return (words2.slice(0, 3).map((w10) => w10[0]).join("") || "?").toUpperCase();
+  const words2 = String(name).replace(/[^A-Za-z0-9 ]+/g, " ").split(/\s+/).filter((w11) => w11 && !/^(and|of|the|with|lab|laboratory)$/i.test(w11));
+  return (words2.slice(0, 3).map((w11) => w11[0]).join("") || "?").toUpperCase();
 }
 function assessmentStatus(assessment = {}, submissions = [], now = Date.now()) {
   if (submissions.some((s) => s?.assessmentId && s.assessmentId === assessment.id)) return "completed";
@@ -833,7 +833,7 @@ function initials(name = "") {
   const words2 = String(name || "").replace(/^(dr|prof|mr|mrs|ms)\.?\s+/i, "").split(/\s+/).filter(Boolean);
   if (!words2.length) return "?";
   const pick = words2.length === 1 ? [words2[0]] : [words2[0], words2[words2.length - 1]];
-  return pick.map((w10) => w10[0]).join("").toUpperCase();
+  return pick.map((w11) => w11[0]).join("").toUpperCase();
 }
 function sectionBars(sections = []) {
   const values = sections.map((s) => Number.isFinite(s?.avgScore) ? Math.round(s.avgScore) : null);
@@ -1805,10 +1805,67 @@ function wire(s, labId) {
   };
 }
 
-// public/lab-sessions-screen.mjs
+// public/lab-record-screen.mjs
 var w3 = () => typeof window !== "undefined" ? window : {};
 var request3 = (...a) => w3().request(...a);
 var toast3 = (...a) => w3().toast(...a);
+var STATUS = { COMPLETED: "Completed", REPRACTICE: "Re-practice", AWAITING_REVIEW: "Waiting for faculty", OPEN: "In progress", LOCKED: "Not done yet" };
+function recordHtml(r) {
+  const entries = r.entries.map((e) => `
+    <section>
+      <h2>Experiment ${esc(e.number)}: ${esc(e.title)}</h2>
+      <p class="aim"><strong>Aim:</strong> ${esc(e.aim)}</p>
+      ${e.program ? `<p class="meta">Program (${esc(e.program.language)}), ${esc(e.program.scorePct)}% of test cases passed, ${esc(new Date(e.program.submittedAt).toLocaleDateString())}</p>
+        <pre>${esc(e.program.code)}</pre>` : '<p class="meta">No program yet.</p>'}
+      <p class="meta">Result: <strong>${esc(STATUS[e.status] || e.status)}</strong>${e.vivaMark !== null ? ` \xB7 Viva: <strong>${esc(e.vivaMark)}/5</strong>` : ""}</p>
+    </section>`).join("");
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Lab record ${esc(r.student.rollNumber)}</title>
+<style>
+  body{font-family:Georgia,serif;margin:32px;color:#111}
+  header{border-bottom:2px solid #111;margin-bottom:16px;padding-bottom:8px}
+  h1{font-size:20px;margin:0 0 4px} h2{font-size:15px;margin:18px 0 6px}
+  .meta{font-size:12px;color:#444;margin:4px 0} .aim{font-size:13px}
+  pre{font-family:Consolas,monospace;font-size:11.5px;background:#f6f6f6;border:1px solid #ddd;padding:8px;white-space:pre-wrap}
+  section{page-break-inside:avoid} .noprint{margin-bottom:16px}
+  @media print{.noprint{display:none} body{margin:12mm}}
+</style></head><body>
+<div class="noprint"><button onclick="window.print()">Print or save as PDF</button></div>
+<header><h1>Laboratory record: ${esc(r.lab.code)} ${esc(r.lab.name)}</h1>
+<div>${esc(r.student.rollNumber)} \xB7 ${esc(r.student.name)}</div></header>
+${entries}
+</body></html>`;
+}
+async function openLabRecord(labId, studentId = null) {
+  const tab = w3().open("", "_blank");
+  try {
+    const { record } = await request3(`/api/labs/${encodeURIComponent(labId)}/record${studentId ? `?studentId=${encodeURIComponent(studentId)}` : ""}`);
+    if (!tab) return toast3("Allow pop-ups for this site to open the lab record.", "error");
+    tab.document.open();
+    tab.document.write(recordHtml(record));
+    tab.document.close();
+  } catch (err) {
+    if (tab) tab.close();
+    toast3(err.message, "error");
+  }
+}
+async function downloadMarksSheet(labId) {
+  try {
+    const { csv, fileName } = await request3(`/api/faculty/labs/${encodeURIComponent(labId)}/marks-sheet`);
+    const url = URL.createObjectURL(new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8" }));
+    const a = Object.assign(document.createElement("a"), { href: url, download: fileName });
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1e3);
+  } catch (err) {
+    toast3(err.message, "error");
+  }
+}
+
+// public/lab-sessions-screen.mjs
+var w4 = () => typeof window !== "undefined" ? window : {};
+var request4 = (...a) => w4().request(...a);
+var toast4 = (...a) => w4().toast(...a);
 var $2 = (s) => document.querySelector(s);
 var $$ = (s) => [...document.querySelectorAll(s)];
 var CELL = {
@@ -1880,6 +1937,18 @@ function challengePanel(c, experiments) {
     ${c.past.length ? `<small style="color:var(--muted)">Earlier: ${c.past.map((x) => `${esc(x.weekKey)} (${esc(x.entrantCount)} entered)`).join(", ")}</small>` : ""}
   </div>`;
 }
+function similarList(r) {
+  const found = r.experiments.filter((e) => e.pairs.length);
+  if (!found.length) return `<p style="margin:0;color:var(--muted)">No pairs at ${esc(r.threshold)}% or more. Compared ${esc(r.experiments.reduce((t, e) => t + e.compared, 0))} pieces of lab work.</p>`;
+  const who = (x) => `${esc(x.rollNumber || "")} ${esc(x.name || "")}`.trim();
+  return found.map((e) => `<div style="border-top:1px solid var(--line);padding-top:8px;display:grid;gap:6px">
+    <strong style="font-size:13px">${esc(e.number)}. ${esc(e.title)}</strong>
+    ${e.pairs.map((p) => `<details><summary style="cursor:pointer;font-size:12.5px"><span class="pill ${p.similarityPct >= 95 ? "orange" : "blue"}">${esc(p.similarityPct)}% alike</span> ${who(p.left)} and ${who(p.right)}</summary>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px;margin-top:6px">
+        ${[p.left, p.right].map((x) => `<div><small>${who(x)}</small>${pre(x.code)}</div>`).join("")}
+      </div></details>`).join("")}
+  </div>`).join("");
+}
 function examinerPicker(x, choices) {
   if (x.kind !== "EXTERNAL") return "";
   const named = x.examiners.length ? x.examiners.map((e) => esc(e.name)).join(", ") : "none yet";
@@ -1943,11 +2012,11 @@ var when2 = (t) => new Date(t).toLocaleString([], { weekday: "short", month: "sh
 async function renderFacultyLabSessions() {
   let labs = [];
   try {
-    ({ labs = [] } = await request3("/api/labs"));
+    ({ labs = [] } = await request4("/api/labs"));
   } catch (err) {
-    toast3(err.message, "error");
+    toast4(err.message, "error");
   }
-  const current = labs.some((l) => l.id === w3().state.sessionsLabId) ? w3().state.sessionsLabId : labs[0]?.id;
+  const current = labs.some((l) => l.id === w4().state.sessionsLabId) ? w4().state.sessionsLabId : labs[0]?.id;
   $2("#page").innerHTML = `
     <div class="welcome">
       <div>
@@ -1967,7 +2036,7 @@ async function renderFacultyLabSessions() {
   `;
   if (!labs.length) return;
   $2("#ls-lab").onchange = (e) => {
-    w3().state.sessionsLabId = e.target.value;
+    w4().state.sessionsLabId = e.target.value;
     load2(e.target.value);
   };
   await load2(current);
@@ -1977,12 +2046,12 @@ async function load2(labId) {
   let info, grid, keys, vivas, exams, challenge;
   try {
     [info, grid, keys, vivas, exams, challenge] = await Promise.all([
-      request3(`/api/faculty/labs/${encodeURIComponent(labId)}/sessions`),
-      request3(`/api/faculty/labs/${encodeURIComponent(labId)}/progress`),
-      request3(`/api/faculty/labs/${encodeURIComponent(labId)}/answer-keys`),
-      request3(`/api/faculty/labs/${encodeURIComponent(labId)}/vivas`),
-      request3(`/api/faculty/labs/${encodeURIComponent(labId)}/exams`),
-      request3(`/api/faculty/labs/${encodeURIComponent(labId)}/challenge`)
+      request4(`/api/faculty/labs/${encodeURIComponent(labId)}/sessions`),
+      request4(`/api/faculty/labs/${encodeURIComponent(labId)}/progress`),
+      request4(`/api/faculty/labs/${encodeURIComponent(labId)}/answer-keys`),
+      request4(`/api/faculty/labs/${encodeURIComponent(labId)}/vivas`),
+      request4(`/api/faculty/labs/${encodeURIComponent(labId)}/exams`),
+      request4(`/api/faculty/labs/${encodeURIComponent(labId)}/challenge`)
     ]);
   } catch (err) {
     box.innerHTML = `<div class="panel"><p style="margin:0;color:var(--muted)">${esc(err.message)}</p></div>`;
@@ -1996,6 +2065,13 @@ async function load2(labId) {
   const className = Object.fromEntries(info.classes.map((c) => [c.id, c.name]));
   const now = Date.now();
   box.innerHTML = `
+    <div class="panel" style="display:grid;gap:10px">
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><div class="panel-title" style="margin:0">Ready for lab day?</div>
+        <button class="btn btn-sm btn-light" id="rd-check">Run the checks</button></div>
+      <small style="color:var(--muted)">Before a session or an exam: checks the syllabus, test cases, students, code runner (with a real test run), backup runner, AI and the database.</small>
+      <div id="rd-box"></div>
+    </div>
+
     <div class="panel" style="display:grid;gap:12px">
       <div class="panel-title">Schedule</div>
       <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end">
@@ -2023,6 +2099,13 @@ async function load2(labId) {
       <label id="ls-students-wrap" style="display:grid;gap:4px;font-size:12.5px">Students (hold Ctrl to pick several)
         <select id="ls-students" multiple size="6">${info.students.map((s) => `<option value="${esc(s.id)}">${esc(s.rollNumber)} ${esc(s.name)}</option>`).join("")}</select>
       </label>
+      ${Object.keys(info.missed || {}).length ? `<div style="display:grid;gap:6px;border-top:1px solid var(--line);padding-top:10px">
+        <strong style="font-size:13px">Students who missed a session</strong>
+        <small style="color:var(--muted)">They did not work on the experiment in its lab session and have no make-up yet. Plan one: their names are picked for you, then choose a time.</small>
+        ${Object.entries(info.missed).map(([expId, ids]) => `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:12.5px">
+          <span>${esc(expTitle[expId] || "Experiment")}: ${ids.length} student${ids.length === 1 ? "" : "s"} (${esc(ids.map((id) => info.students.find((x) => x.id === id)?.rollNumber || "").filter(Boolean).join(", "))})</span>
+          <button class="btn btn-sm btn-light ls-plan-makeup" data-exp="${esc(expId)}" data-ids="${esc(ids.join(","))}">Plan make-up</button></div>`).join("")}
+      </div>` : ""}
     </div>
 
     <div class="panel">
@@ -2065,8 +2148,19 @@ async function load2(labId) {
         <label style="font-size:12.5px;display:flex;gap:6px;align-items:center"><input id="ex-partial" type="checkbox" checked> Partial marks</label>
         <button class="btn" id="ex-add">Schedule exam</button>
       </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+        <button class="btn btn-sm btn-light" id="ex-marks-csv">Download internal marks (JNTUK, CSV)</button>
+        <small style="color:var(--muted)">R23 split: day-to-day 15 (experiments completed 10, viva 5) + internal lab exam 15 = 30 internal; external lab exam 70.</small>
+      </div>
       <p style="margin:0;font-size:12.5px;color:var(--muted)">The internal exam comes after the syllabus is complete (after the last lab session). The external exam comes after the internal exam and before the end semester exams. Each student draws one experiment and gets their own test cases. Each exam opens and closes by itself at the set time, for every student of the lab.</p>
       ${exams.exams.map((x) => examBlock(x, exams.examinerChoices || [])).join("") || '<p style="margin:0;color:var(--muted)">No exams scheduled yet.</p>'}
+    </div>
+
+    <div class="panel" style="display:grid;gap:12px">
+      <div class="panel-title">Similar code</div>
+      <p style="margin:0;font-size:12.5px;color:var(--muted)">Compares each student's latest lab-session code with their classmates', by the shape of the code, so renaming variables does not hide it. A high figure is a reason to talk with the students, not proof of copying.</p>
+      <div><button class="btn btn-sm btn-light" id="sim-check">Check for similar code</button></div>
+      <div id="sim-box"></div>
     </div>
 
     <div class="panel" style="display:grid;gap:12px">
@@ -2082,6 +2176,12 @@ async function load2(labId) {
 
     <div class="panel" style="display:grid;gap:12px">
       <div class="panel-title">Progress &amp; approvals</div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
+        <label style="display:grid;gap:4px;font-size:12.5px">Lab record of
+          <select id="lr-student">${info.students.map((s) => `<option value="${esc(s.id)}">${esc(s.rollNumber)} ${esc(s.name)}</option>`).join("")}</select>
+        </label>
+        <button class="btn btn-sm btn-light" id="lr-open">Open lab record</button>
+      </div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
         <label style="display:grid;gap:4px;font-size:12.5px">Experiment to decide
           <select id="ls-dec-exp">${info.experiments.map((e) => `<option value="${esc(e.id)}">${esc(expTitle[e.id])}</option>`).join("")}</select>
@@ -2107,11 +2207,11 @@ async function load2(labId) {
       b.disabled = true;
       b.textContent = "Preparing\u2026 (a minute or two)";
       try {
-        const { key } = await request3(`/api/faculty/experiments/${encodeURIComponent(b.dataset.id)}/answer-key/generate`, { method: "POST" });
-        toast3(KEY_TEXT[key.status] || "Done.", "success");
+        const { key } = await request4(`/api/faculty/experiments/${encodeURIComponent(b.dataset.id)}/answer-key/generate`, { method: "POST" });
+        toast4(KEY_TEXT[key.status] || "Done.", "success");
         load2(labId);
       } catch (err) {
-        toast3(err.message, "error");
+        toast4(err.message, "error");
         b.disabled = false;
         b.textContent = "Prepare now";
       }
@@ -2121,21 +2221,21 @@ async function load2(labId) {
     b.onclick = async () => {
       const body = b.dataset.version === "retry" ? { retry: true } : { version: Number(b.dataset.version) };
       try {
-        await request3(`/api/faculty/experiments/${encodeURIComponent(b.dataset.id)}/answer-key/choose`, { method: "POST", body: JSON.stringify(body) });
-        toast3(body.retry ? "The AI will try again shortly." : "Saved. Students now get their test cases.", "success");
+        await request4(`/api/faculty/experiments/${encodeURIComponent(b.dataset.id)}/answer-key/choose`, { method: "POST", body: JSON.stringify(body) });
+        toast4(body.retry ? "The AI will try again shortly." : "Saved. Students now get their test cases.", "success");
         load2(labId);
       } catch (err) {
-        toast3(err.message, "error");
+        toast4(err.message, "error");
       }
     };
   });
   $2("#wc-slot-save").onclick = async () => {
     try {
-      const { slotText } = await request3(`/api/faculty/labs/${encodeURIComponent(labId)}/challenge/slot`, { method: "PUT", body: JSON.stringify({ day: Number($2("#wc-day").value), time: $2("#wc-time").value, minutes: Number($2("#wc-len").value) }) });
-      toast3(`Weekly challenge: ${slotText}.`, "success");
+      const { slotText } = await request4(`/api/faculty/labs/${encodeURIComponent(labId)}/challenge/slot`, { method: "PUT", body: JSON.stringify({ day: Number($2("#wc-day").value), time: $2("#wc-time").value, minutes: Number($2("#wc-len").value) }) });
+      toast4(`Weekly challenge: ${slotText}.`, "success");
       load2(labId);
     } catch (err) {
-      toast3(err.message, "error");
+      toast4(err.message, "error");
     }
   };
   if ($2("#wc-prepare")) $2("#wc-prepare").onclick = async () => {
@@ -2143,10 +2243,10 @@ async function load2(labId) {
     b.disabled = true;
     b.textContent = "Writing problems\u2026 (a few minutes)";
     try {
-      await request3(`/api/faculty/labs/${encodeURIComponent(labId)}/challenge/prepare`, { method: "POST" });
-      toast3("This week's challenge is ready.", "success");
+      await request4(`/api/faculty/labs/${encodeURIComponent(labId)}/challenge/prepare`, { method: "POST" });
+      toast4("This week's challenge is ready.", "success");
     } catch (err) {
-      toast3(err.message, "error");
+      toast4(err.message, "error");
     }
     load2(labId);
   };
@@ -2156,80 +2256,107 @@ async function load2(labId) {
       b.disabled = true;
       b.textContent = "Writing a new problem\u2026";
       try {
-        await request3(`/api/faculty/challenges/${encodeURIComponent(b.dataset.challenge)}/problems/${encodeURIComponent(b.dataset.id)}/swap`, { method: "POST", body: JSON.stringify({ experimentId: pick?.value || null }) });
-        toast3("Problem swapped.", "success");
+        await request4(`/api/faculty/challenges/${encodeURIComponent(b.dataset.challenge)}/problems/${encodeURIComponent(b.dataset.id)}/swap`, { method: "POST", body: JSON.stringify({ experimentId: pick?.value || null }) });
+        toast4("Problem swapped.", "success");
       } catch (err) {
-        toast3(err.message, "error");
+        toast4(err.message, "error");
       }
       load2(labId);
     };
   });
   if ($2("#wc-board")) $2("#wc-board").onclick = async () => {
     try {
-      const board = await request3(`/api/challenges/${encodeURIComponent($2("#wc-board").dataset.id)}/standings`);
+      const board = await request4(`/api/challenges/${encodeURIComponent($2("#wc-board").dataset.id)}/standings`);
       $2("#wc-board-box").innerHTML = boardTable(board);
     } catch (err) {
-      toast3(err.message, "error");
+      toast4(err.message, "error");
     }
   };
   $2("#ex-endsem-save").onclick = async () => {
     const v = $2("#ex-endsem").value;
     try {
-      await request3(`/api/faculty/labs/${encodeURIComponent(labId)}/end-semester`, { method: "PUT", body: JSON.stringify({ startsAt: v ? (/* @__PURE__ */ new Date(`${v}T00:00:00`)).toISOString() : null }) });
-      toast3(v ? "Saved. The external exam must finish before this date." : "Date cleared.", "success");
+      await request4(`/api/faculty/labs/${encodeURIComponent(labId)}/end-semester`, { method: "PUT", body: JSON.stringify({ startsAt: v ? (/* @__PURE__ */ new Date(`${v}T00:00:00`)).toISOString() : null }) });
+      toast4(v ? "Saved. The external exam must finish before this date." : "Date cleared.", "success");
       load2(labId);
     } catch (err) {
-      toast3(err.message, "error");
+      toast4(err.message, "error");
     }
   };
   $2("#ex-add").onclick = async () => {
-    if (!$2("#ex-start").value) return toast3("Choose when the exam starts.", "error");
+    if (!$2("#ex-start").value) return toast4("Choose when the exam starts.", "error");
     try {
-      await request3(`/api/faculty/labs/${encodeURIComponent(labId)}/exams`, { method: "POST", body: JSON.stringify({ kind: $2("#ex-kind").value, startsAt: new Date($2("#ex-start").value).toISOString(), durationMinutes: Number($2("#ex-len").value), marks: Number($2("#ex-marks").value), partialMarks: $2("#ex-partial").checked }) });
-      toast3("Exam scheduled. It opens by itself at that time.", "success");
+      await request4(`/api/faculty/labs/${encodeURIComponent(labId)}/exams`, { method: "POST", body: JSON.stringify({ kind: $2("#ex-kind").value, startsAt: new Date($2("#ex-start").value).toISOString(), durationMinutes: Number($2("#ex-len").value), marks: Number($2("#ex-marks").value), partialMarks: $2("#ex-partial").checked }) });
+      toast4("Exam scheduled. It opens by itself at that time.", "success");
       load2(labId);
     } catch (err) {
-      toast3(err.message, "error");
+      toast4(err.message, "error");
     }
   };
   $$(".ex-examiners-save").forEach((b) => {
     b.onclick = async () => {
       const examinerIds = $$(`.ex-examiner[data-exam="${b.dataset.id}"]`).filter((c) => c.checked).map((c) => c.value);
       try {
-        await request3(`/api/faculty/lab-exams/${encodeURIComponent(b.dataset.id)}/examiners`, { method: "PUT", body: JSON.stringify({ examinerIds }) });
-        toast3("Examiners saved.", "success");
+        await request4(`/api/faculty/lab-exams/${encodeURIComponent(b.dataset.id)}/examiners`, { method: "PUT", body: JSON.stringify({ examinerIds }) });
+        toast4("Examiners saved.", "success");
         load2(labId);
       } catch (err) {
-        toast3(err.message, "error");
+        toast4(err.message, "error");
       }
     };
   });
   $$(".ex-cancel").forEach((b) => {
     b.onclick = async () => {
       try {
-        await request3(`/api/faculty/lab-exams/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
-        toast3("Exam cancelled.", "success");
+        await request4(`/api/faculty/lab-exams/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
+        toast4("Exam cancelled.", "success");
         load2(labId);
       } catch (err) {
-        toast3(err.message, "error");
+        toast4(err.message, "error");
       }
     };
   });
+  $2("#ex-marks-csv").onclick = () => downloadMarksSheet(labId);
+  $2("#rd-check").onclick = async () => {
+    $2("#rd-box").innerHTML = '<small style="color:var(--muted)">Checking\u2026</small>';
+    try {
+      const r = await request4(`/api/faculty/labs/${encodeURIComponent(labId)}/readiness`);
+      const ICON = { ok: ["green", "\u2713"], warn: ["orange", "!"], fail: ["red", "\u2717"] };
+      $2("#rd-box").innerHTML = `<div style="display:grid;gap:6px">
+        <strong style="font-size:13px">${r.ready ? "Ready. Nothing will stop students working." : "Not ready yet. Fix the items marked \u2717 first."}</strong>
+        ${r.checks.map((c) => `<div style="display:flex;gap:8px;align-items:flex-start;font-size:12.5px"><span class="pill ${ICON[c.level][0]}">${ICON[c.level][1]}</span>
+          <div><div>${esc(c.title)}</div>${c.detail ? `<small style="color:var(--muted)">${esc(c.detail)}</small>` : ""}${c.fix ? `<div><small><strong>Fix:</strong> ${esc(c.fix)}</small></div>` : ""}</div></div>`).join("")}
+      </div>`;
+    } catch (err) {
+      toast4(err.message, "error");
+      $2("#rd-box").innerHTML = "";
+    }
+  };
+  $2("#lr-open").onclick = () => openLabRecord(labId, $2("#lr-student").value);
+  $2("#sim-check").onclick = async () => {
+    $2("#sim-box").innerHTML = '<small style="color:var(--muted)">Comparing\u2026</small>';
+    try {
+      const r = await request4(`/api/faculty/labs/${encodeURIComponent(labId)}/similar`);
+      $2("#sim-box").innerHTML = similarList(r);
+    } catch (err) {
+      toast4(err.message, "error");
+      $2("#sim-box").innerHTML = "";
+    }
+  };
   $2("#vv-count-save").onclick = async () => {
     try {
-      await request3(`/api/faculty/labs/${encodeURIComponent(labId)}/viva-settings`, { method: "PUT", body: JSON.stringify({ questions: Number($2("#vv-count").value) }) });
-      toast3("Saved. New vivas will use this.", "success");
+      await request4(`/api/faculty/labs/${encodeURIComponent(labId)}/viva-settings`, { method: "PUT", body: JSON.stringify({ questions: Number($2("#vv-count").value) }) });
+      toast4("Saved. New vivas will use this.", "success");
     } catch (err) {
-      toast3(err.message, "error");
+      toast4(err.message, "error");
     }
   };
   if ($2("#vv-accept")) $2("#vv-accept").onclick = async () => {
     try {
-      const { accepted } = await request3(`/api/faculty/labs/${encodeURIComponent(labId)}/vivas/accept`, { method: "POST" });
-      toast3(`${accepted} viva mark${accepted === 1 ? "" : "s"} confirmed.`, "success");
+      const { accepted } = await request4(`/api/faculty/labs/${encodeURIComponent(labId)}/vivas/accept`, { method: "POST" });
+      toast4(`${accepted} viva mark${accepted === 1 ? "" : "s"} confirmed.`, "success");
       load2(labId);
     } catch (err) {
-      toast3(err.message, "error");
+      toast4(err.message, "error");
     }
   };
   $$(".vv-save").forEach((b) => {
@@ -2238,11 +2365,11 @@ async function load2(labId) {
       const mark = $$(".vv-mark").find((i) => i.dataset.id === id).value;
       const note2 = $$(".vv-note").find((i) => i.dataset.id === id).value;
       try {
-        await request3(`/api/faculty/vivas/${encodeURIComponent(id)}/mark`, { method: "POST", body: JSON.stringify({ mark: Number(mark), note: note2 }) });
-        toast3("Mark confirmed.", "success");
+        await request4(`/api/faculty/vivas/${encodeURIComponent(id)}/mark`, { method: "POST", body: JSON.stringify({ mark: Number(mark), note: note2 }) });
+        toast4("Mark confirmed.", "success");
         load2(labId);
       } catch (err) {
-        toast3(err.message, "error");
+        toast4(err.message, "error");
       }
     };
   });
@@ -2254,12 +2381,25 @@ async function load2(labId) {
   };
   $2("#ls-mode").onchange = syncMode;
   syncMode();
+  $$(".ls-plan-makeup").forEach((b) => {
+    b.onclick = () => {
+      $2("#ls-mode").value = "MAKEUP";
+      syncMode();
+      $2("#ls-exp").value = b.dataset.exp;
+      const ids = new Set(b.dataset.ids.split(","));
+      [...$2("#ls-students").options].forEach((o) => {
+        o.selected = ids.has(o.value);
+      });
+      $2("#ls-start").focus();
+      toast4("Students picked. Choose a start time, then Add to timetable.");
+    };
+  });
   $2("#ls-add").onclick = async () => {
     const start = $2("#ls-start").value;
-    if (!start) return toast3("Choose when the session starts.", "error");
+    if (!start) return toast4("Choose when the session starts.", "error");
     const mode = $2("#ls-mode").value;
     try {
-      const { sessions } = await request3(`/api/faculty/labs/${encodeURIComponent(labId)}/sessions`, {
+      const { sessions } = await request4(`/api/faculty/labs/${encodeURIComponent(labId)}/sessions`, {
         method: "POST",
         body: JSON.stringify({
           mode,
@@ -2270,31 +2410,31 @@ async function load2(labId) {
           studentIds: [...$2("#ls-students").selectedOptions].map((o) => o.value)
         })
       });
-      toast3(`${sessions.length} session${sessions.length === 1 ? "" : "s"} added.`, "success");
+      toast4(`${sessions.length} session${sessions.length === 1 ? "" : "s"} added.`, "success");
       load2(labId);
     } catch (err) {
-      toast3(err.message, "error");
+      toast4(err.message, "error");
     }
   };
   $$(".ls-cancel").forEach((b) => {
     b.onclick = async () => {
       try {
-        await request3(`/api/faculty/lab-sessions/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
-        toast3("Session cancelled.", "success");
+        await request4(`/api/faculty/lab-sessions/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
+        toast4("Session cancelled.", "success");
         load2(labId);
       } catch (err) {
-        toast3(err.message, "error");
+        toast4(err.message, "error");
       }
     };
   });
   $$(".ls-extend").forEach((b) => {
     b.onclick = async () => {
       try {
-        await request3(`/api/faculty/lab-sessions/${encodeURIComponent(b.dataset.id)}/extend`, { method: "POST", body: JSON.stringify({ minutes: 30 }) });
-        toast3("Extended by 30 minutes.", "success");
+        await request4(`/api/faculty/lab-sessions/${encodeURIComponent(b.dataset.id)}/extend`, { method: "POST", body: JSON.stringify({ minutes: 30 }) });
+        toast4("Extended by 30 minutes.", "success");
         load2(labId);
       } catch (err) {
-        toast3(err.message, "error");
+        toast4(err.message, "error");
       }
     };
   });
@@ -2307,20 +2447,20 @@ async function load2(labId) {
     $$(".ls-pick").forEach((c) => {
       c.checked = waiting.has(c.value);
     });
-    if (!waiting.size) toast3("Nobody is waiting for a review on this experiment.");
+    if (!waiting.size) toast4("Nobody is waiting for a review on this experiment.");
   };
   const decideFor = (decision) => async () => {
     const studentIds = $$(".ls-pick").filter((c) => c.checked).map((c) => c.value);
-    if (!studentIds.length) return toast3("Tick the students first.", "error");
+    if (!studentIds.length) return toast4("Tick the students first.", "error");
     try {
-      await request3(`/api/faculty/labs/${encodeURIComponent(labId)}/approvals`, {
+      await request4(`/api/faculty/labs/${encodeURIComponent(labId)}/approvals`, {
         method: "POST",
         body: JSON.stringify({ experimentId: $2("#ls-dec-exp").value, studentIds, decision })
       });
-      toast3(`${studentIds.length} student${studentIds.length === 1 ? "" : "s"} marked ${decision === "COMPLETED" ? "Completed" : "Re-practice"}.`, "success");
+      toast4(`${studentIds.length} student${studentIds.length === 1 ? "" : "s"} marked ${decision === "COMPLETED" ? "Completed" : "Re-practice"}.`, "success");
       load2(labId);
     } catch (err) {
-      toast3(err.message, "error");
+      toast4(err.message, "error");
     }
   };
   $2("#ls-complete").onclick = decideFor("COMPLETED");
@@ -2328,9 +2468,9 @@ async function load2(labId) {
 }
 
 // public/examiner-screen.mjs
-var w4 = () => typeof window !== "undefined" ? window : {};
-var request4 = (...a) => w4().request(...a);
-var toast4 = (...a) => w4().toast(...a);
+var w5 = () => typeof window !== "undefined" ? window : {};
+var request5 = (...a) => w5().request(...a);
+var toast5 = (...a) => w5().toast(...a);
 var $3 = (s) => document.querySelector(s);
 var $$2 = (s) => [...document.querySelectorAll(s)];
 var when3 = (t) => new Date(t).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
@@ -2359,9 +2499,9 @@ function examPanel(x) {
 async function renderExaminerExams() {
   let exams = [];
   try {
-    ({ exams } = await request4("/api/examiner/exams"));
+    ({ exams } = await request5("/api/examiner/exams"));
   } catch (err) {
-    toast4(err.message, "error");
+    toast5(err.message, "error");
   }
   $3("#page").innerHTML = `
     <div class="welcome"><div>
@@ -2374,11 +2514,11 @@ async function renderExaminerExams() {
     b.onclick = async () => {
       const sel = `[data-exam="${b.dataset.exam}"][data-student="${b.dataset.student}"]`;
       try {
-        await request4(`/api/examiner/lab-exams/${encodeURIComponent(b.dataset.exam)}/marks`, { method: "POST", body: JSON.stringify({ studentId: b.dataset.student, mark: Number($3(`.xm-mark${sel}`).value), reason: $3(`.xm-reason${sel}`).value }) });
-        toast4("Mark saved.", "success");
+        await request5(`/api/examiner/lab-exams/${encodeURIComponent(b.dataset.exam)}/marks`, { method: "POST", body: JSON.stringify({ studentId: b.dataset.student, mark: Number($3(`.xm-mark${sel}`).value), reason: $3(`.xm-reason${sel}`).value }) });
+        toast5("Mark saved.", "success");
         renderExaminerExams();
       } catch (err) {
-        toast4(err.message, "error");
+        toast5(err.message, "error");
       }
     };
   });
@@ -2386,11 +2526,11 @@ async function renderExaminerExams() {
     b.onclick = async () => {
       b.disabled = true;
       try {
-        await request4(`/api/examiner/lab-exams/${encodeURIComponent(b.dataset.exam)}/finalize`, { method: "POST" });
-        toast4("Marks finalised. Thank you.", "success");
+        await request5(`/api/examiner/lab-exams/${encodeURIComponent(b.dataset.exam)}/finalize`, { method: "POST" });
+        toast5("Marks finalised. Thank you.", "success");
         renderExaminerExams();
       } catch (err) {
-        toast4(err.message, "error");
+        toast5(err.message, "error");
         b.disabled = false;
       }
     };
@@ -2398,8 +2538,8 @@ async function renderExaminerExams() {
 }
 
 // public/lab-audit-screen.mjs
-var w5 = () => typeof window !== "undefined" ? window : {};
-var request5 = (...a) => w5().request(...a);
+var w6 = () => typeof window !== "undefined" ? window : {};
+var request6 = (...a) => w6().request(...a);
 var $4 = (s) => document.querySelector(s);
 var when4 = (t) => new Date(t).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 var words = (a) => a.toLowerCase().replace(/_/g, " ").replace(/^lab /, "");
@@ -2410,7 +2550,7 @@ async function renderLabAuditLog(labId = "", search = "") {
   let data = { logs: [], labs: [] };
   let error = "";
   try {
-    data = await request5(`/api/lab-audit-logs?${q}`);
+    data = await request6(`/api/lab-audit-logs?${q}`);
   } catch (err) {
     error = err.message;
   }
@@ -2437,9 +2577,9 @@ async function renderLabAuditLog(labId = "", search = "") {
 }
 
 // public/lab-dashboard-screen.mjs
-var w6 = () => typeof window !== "undefined" ? window : {};
-var request6 = (...a) => w6().request(...a);
-var toast5 = (...a) => w6().toast(...a);
+var w7 = () => typeof window !== "undefined" ? window : {};
+var request7 = (...a) => w7().request(...a);
+var toast6 = (...a) => w7().toast(...a);
 var $5 = (s) => document.querySelector(s);
 var when5 = (t) => new Date(t).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 var TITLE = { FACULTY: "My lab insights", HOD: "Department lab dashboard", MANAGEMENT: "College lab dashboard" };
@@ -2479,9 +2619,9 @@ function aiPanel(d) {
 async function renderLabDashboard() {
   let d;
   try {
-    d = await request6("/api/lab-dashboard");
+    d = await request7("/api/lab-dashboard");
   } catch (err) {
-    toast5(err.message, "error");
+    toast6(err.message, "error");
     return;
   }
   const t = d.total;
@@ -2511,11 +2651,11 @@ async function renderLabDashboard() {
     ai.disabled = true;
     ai.textContent = "Writing...";
     try {
-      await request6("/api/lab-dashboard/ai-report", { method: "POST" });
-      toast5("Report ready.", "success");
+      await request7("/api/lab-dashboard/ai-report", { method: "POST" });
+      toast6("Report ready.", "success");
       renderLabDashboard();
     } catch (err) {
-      toast5(err.message, "error");
+      toast6(err.message, "error");
       ai.disabled = false;
       ai.textContent = "Write a fresh report";
     }
@@ -2523,9 +2663,9 @@ async function renderLabDashboard() {
 }
 
 // public/class-seats-screen.mjs
-var w7 = () => typeof window !== "undefined" ? window : {};
-var request7 = (...a) => w7().request(...a);
-var toast6 = (...a) => w7().toast(...a);
+var w8 = () => typeof window !== "undefined" ? window : {};
+var request8 = (...a) => w8().request(...a);
+var toast7 = (...a) => w8().toast(...a);
 var $6 = (s) => document.querySelector(s);
 var $$3 = (s) => [...document.querySelectorAll(s)];
 async function renderFacultyClassSeats() {
@@ -2545,7 +2685,7 @@ async function load3() {
   const box = $6("#cs-list");
   let classes = [];
   try {
-    ({ classes } = await request7("/api/faculty/class-seats"));
+    ({ classes } = await request8("/api/faculty/class-seats"));
   } catch (err) {
     box.innerHTML = `<div class="panel"><p style="margin:0;color:var(--muted)">${esc(err.message)}</p></div>`;
     return;
@@ -2575,34 +2715,34 @@ async function load3() {
     b.onclick = async () => {
       const input = $$3(".cs-seats").find((i) => i.dataset.id === b.dataset.id);
       try {
-        const { admitted } = await request7(`/api/faculty/classes/${encodeURIComponent(b.dataset.id)}/seats`, { method: "PUT", body: JSON.stringify({ seats: Number(input.value) }) });
-        toast6(admitted ? `Saved. ${admitted} student${admitted === 1 ? "" : "s"} from the waitlist got a seat.` : "Seats saved.", "success");
+        const { admitted } = await request8(`/api/faculty/classes/${encodeURIComponent(b.dataset.id)}/seats`, { method: "PUT", body: JSON.stringify({ seats: Number(input.value) }) });
+        toast7(admitted ? `Saved. ${admitted} student${admitted === 1 ? "" : "s"} from the waitlist got a seat.` : "Seats saved.", "success");
         load3();
       } catch (err) {
-        toast6(err.message, "error");
+        toast7(err.message, "error");
       }
     };
   });
 }
 
 // public/viva-take-screen.mjs
-var w8 = () => typeof window !== "undefined" ? window : {};
-var request8 = (...a) => w8().request(...a);
-var toast7 = (...a) => w8().toast(...a);
+var w9 = () => typeof window !== "undefined" ? window : {};
+var request9 = (...a) => w9().request(...a);
+var toast8 = (...a) => w9().toast(...a);
 var $7 = (s) => document.querySelector(s);
 async function renderVivaTake({ submissionId, vivaId, onDone }) {
   let viva;
   try {
-    viva = vivaId ? (await request8(`/api/viva/${encodeURIComponent(vivaId)}`)).viva : (await request8("/api/viva/start", { method: "POST", body: JSON.stringify({ submissionId }) })).viva;
+    viva = vivaId ? (await request9(`/api/viva/${encodeURIComponent(vivaId)}`)).viva : (await request9("/api/viva/start", { method: "POST", body: JSON.stringify({ submissionId }) })).viva;
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
     return;
   }
   if (viva.summary) return showDone(viva.marking?.feedback, onDone);
   const answered = new Set((viva.answers || []).map((a) => a.questionId));
   let i = viva.questions.findIndex((q) => !answered.has(q.id));
   if (i < 0) i = viva.questions.length - 1;
-  const Speech = w8().SpeechRecognition || w8().webkitSpeechRecognition;
+  const Speech = w9().SpeechRecognition || w9().webkitSpeechRecognition;
   const show = () => {
     const q = viva.questions[i];
     $7("#page").innerHTML = `
@@ -2644,17 +2784,17 @@ async function renderVivaTake({ submissionId, vivaId, onDone }) {
       if (!text && !confirm("Skip this question without an answer?")) return;
       $7("#vt-next").disabled = true;
       try {
-        await request8(`/api/viva/${encodeURIComponent(viva.id)}/answer`, { method: "POST", body: JSON.stringify({ questionId: q.id, text, seconds: Math.round((Date.now() - started) / 1e3) }) });
+        await request9(`/api/viva/${encodeURIComponent(viva.id)}/answer`, { method: "POST", body: JSON.stringify({ questionId: q.id, text, seconds: Math.round((Date.now() - started) / 1e3) }) });
         if (i < viva.questions.length - 1) {
           i++;
           show();
           return;
         }
         $7("#vt-status").textContent = "Reading your answers\u2026";
-        const { feedback } = await request8(`/api/viva/${encodeURIComponent(viva.id)}/finish`, { method: "POST" });
+        const { feedback } = await request9(`/api/viva/${encodeURIComponent(viva.id)}/finish`, { method: "POST" });
         showDone(feedback, onDone);
       } catch (err) {
-        toast7(err.message, "error");
+        toast8(err.message, "error");
         $7("#vt-next").disabled = false;
       }
     };
@@ -2700,15 +2840,15 @@ function stagesPanel(stages) {
     ${stages.exams.map(examLine).join("")}
   </div>`;
 }
-function wireStages({ request: request11, toast: toast10, open }) {
+function wireStages({ request: request12, toast: toast11, open }) {
   document.querySelectorAll(".lx-start").forEach((b) => {
     b.onclick = async () => {
       b.disabled = true;
       try {
-        const { attempt, remainingSeconds } = await request11(`/api/student/lab-exams/${encodeURIComponent(b.dataset.id)}/start`, { method: "POST" });
+        const { attempt, remainingSeconds } = await request12(`/api/student/lab-exams/${encodeURIComponent(b.dataset.id)}/start`, { method: "POST" });
         open(attempt, remainingSeconds);
       } catch (err) {
-        toast10(err.message, "error");
+        toast11(err.message, "error");
         b.disabled = false;
       }
     };
@@ -2716,9 +2856,9 @@ function wireStages({ request: request11, toast: toast10, open }) {
 }
 
 // public/challenges-screen.mjs
-var w9 = () => typeof window !== "undefined" ? window : {};
-var request9 = (...a) => w9().request(...a);
-var toast8 = (...a) => w9().toast(...a);
+var w10 = () => typeof window !== "undefined" ? window : {};
+var request10 = (...a) => w10().request(...a);
+var toast9 = (...a) => w10().toast(...a);
 var $8 = (s) => document.querySelector(s);
 var $$4 = (s) => [...document.querySelectorAll(s)];
 var when7 = (t) => new Date(t).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
@@ -2776,15 +2916,15 @@ function labBlock(l, mine) {
 async function renderStudentChallenges({ openProblem }) {
   let data;
   try {
-    data = await request9("/api/student/challenges");
+    data = await request10("/api/student/challenges");
   } catch (err) {
-    toast8(err.message, "error");
+    toast9(err.message, "error");
     return;
   }
   const mine = {};
   await Promise.all(data.labs.filter((l) => l.current?.entered).map(async (l) => {
     try {
-      mine[l.current.id] = (await request9(`/api/challenges/${encodeURIComponent(l.current.id)}`)).me;
+      mine[l.current.id] = (await request10(`/api/challenges/${encodeURIComponent(l.current.id)}`)).me;
     } catch {
     }
   }));
@@ -2806,10 +2946,10 @@ async function renderStudentChallenges({ openProblem }) {
     b.onclick = async () => {
       b.disabled = true;
       try {
-        await request9(`/api/challenges/${encodeURIComponent(b.dataset.id)}/enter`, { method: "POST" });
-        toast8("You are in. Good luck!", "success");
+        await request10(`/api/challenges/${encodeURIComponent(b.dataset.id)}/enter`, { method: "POST" });
+        toast9("You are in. Good luck!", "success");
       } catch (err) {
-        toast8(err.message, "error");
+        toast9(err.message, "error");
       }
       renderStudentChallenges({ openProblem });
     };
@@ -2820,10 +2960,10 @@ async function renderStudentChallenges({ openProblem }) {
   $$4(".wc-board").forEach((b) => {
     b.onclick = async () => {
       try {
-        const board = await request9(`/api/challenges/${encodeURIComponent(b.dataset.id)}/standings`);
+        const board = await request10(`/api/challenges/${encodeURIComponent(b.dataset.id)}/standings`);
         $$4(".wc-board-box").find((x) => x.dataset.id === b.dataset.id).innerHTML = boardTable(board);
       } catch (err) {
-        toast8(err.message, "error");
+        toast9(err.message, "error");
       }
     };
   });
@@ -2831,13 +2971,86 @@ async function renderStudentChallenges({ openProblem }) {
     a.onclick = async (e) => {
       e.preventDefault();
       try {
-        const { challenge } = await request9(`/api/challenges/${encodeURIComponent(a.dataset.id)}`);
+        const { challenge } = await request10(`/api/challenges/${encodeURIComponent(a.dataset.id)}`);
         if (challenge.problems.length) open(challenge, challenge.problems[0].questionId);
       } catch (err) {
-        toast8(err.message, "error");
+        toast9(err.message, "error");
       }
     };
   });
+}
+
+// public/autosave.mjs
+var LOCAL_MS = 1e3;
+var SERVER_MS = 5e3;
+var localKey = (k) => `campus-draft:${k.questionId}:${k.labExamId || ""}:${k.language}`;
+function readLocal(k) {
+  try {
+    return JSON.parse(localStorage.getItem(localKey(k)) || "null");
+  } catch {
+    return null;
+  }
+}
+function writeLocal(k, code, savedAt) {
+  try {
+    localStorage.setItem(localKey(k), JSON.stringify({ code, savedAt }));
+  } catch {
+  }
+}
+function startAutosave({ textarea, request: request12, keyOf: keyOf2, isBlank, onStatus = () => {
+}, notify = () => {
+} }) {
+  let lastSent = null;
+  let localTimer = null;
+  let serverTimer = null;
+  let stopped = false;
+  const query = (k) => `questionId=${encodeURIComponent(k.questionId)}&language=${encodeURIComponent(k.language)}${k.labExamId ? `&labExamId=${encodeURIComponent(k.labExamId)}` : ""}`;
+  async function restore() {
+    const k = keyOf2();
+    if (!k.questionId) return;
+    let server = null;
+    try {
+      server = (await request12(`/api/drafts?${query(k)}`)).draft;
+    } catch {
+    }
+    const local = readLocal(k);
+    const best = [server, local].filter((d) => d && d.code).sort((a, b) => Date.parse(b.savedAt) - Date.parse(a.savedAt))[0];
+    if (stopped || !best || !isBlank(textarea.value) || best.code === textarea.value) return;
+    textarea.value = best.code;
+    textarea.dispatchEvent(new Event("input", { bubbles: false }));
+    lastSent = best.code;
+    notify("Your saved code is back where you left it.");
+  }
+  async function sendNow() {
+    if (stopped || !textarea.isConnected) return stop();
+    const code = textarea.value;
+    if (code === lastSent || isBlank(code)) return;
+    const k = keyOf2();
+    try {
+      const { savedAt } = await request12("/api/drafts", { method: "PUT", body: JSON.stringify({ ...k, code }) });
+      lastSent = code;
+      onStatus(`Saved ${new Date(savedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`);
+    } catch {
+      onStatus("Saved on this computer");
+    }
+  }
+  function onInput() {
+    if (stopped) return;
+    clearTimeout(localTimer);
+    localTimer = setTimeout(() => {
+      if (!isBlank(textarea.value)) writeLocal(keyOf2(), textarea.value, (/* @__PURE__ */ new Date()).toISOString());
+    }, LOCAL_MS);
+  }
+  function stop() {
+    stopped = true;
+    clearTimeout(localTimer);
+    clearInterval(serverTimer);
+    textarea.removeEventListener("input", onInput);
+  }
+  textarea.addEventListener("input", onInput);
+  serverTimer = setInterval(sendNow, SERVER_MS);
+  restore();
+  return { restore, stop, flush: sendNow };
 }
 
 // public/app.js
@@ -2846,7 +3059,7 @@ var subjectCache = null;
 async function mySubjects({ refresh = false } = {}) {
   if (subjectCache && !refresh) return subjectCache;
   try {
-    const { subjects } = await request10("/api/faculty/subjects");
+    const { subjects } = await request11("/api/faculty/subjects");
     subjectCache = Array.isArray(subjects) ? subjects : [];
   } catch {
     subjectCache = [];
@@ -2863,7 +3076,7 @@ var classCache = null;
 async function myClasses({ refresh = false } = {}) {
   if (classCache && !refresh) return classCache;
   try {
-    const { classes } = await request10("/api/faculty/classes");
+    const { classes } = await request11("/api/faculty/classes");
     classCache = Array.isArray(classes) ? classes : [];
   } catch {
     classCache = [];
@@ -2881,7 +3094,7 @@ var cohortCache = null;
 async function myCohorts({ refresh = false } = {}) {
   if (cohortCache && !refresh) return cohortCache;
   try {
-    const { classes } = await request10("/api/classes");
+    const { classes } = await request11("/api/classes");
     cohortCache = Array.isArray(classes) ? classes : [];
   } catch {
     cohortCache = [];
@@ -3084,7 +3297,7 @@ if (typeof window !== "undefined") {
     initTableObserver();
   }
 }
-async function request10(path, opt = {}) {
+async function request11(path, opt = {}) {
   const headers = {
     "Content-Type": "application/json",
     ...state2.authToken ? { Authorization: `Bearer ${state2.authToken}` } : {},
@@ -3112,7 +3325,7 @@ async function request10(path, opt = {}) {
   }
   return d;
 }
-function toast9(msg, type = "info") {
+function toast10(msg, type = "info") {
   const el = document.createElement("div");
   el.className = "toast";
   el.innerHTML = `<span>${type === "error" ? "\u26A0\uFE0F" : "\u2713"}</span> <span>${esc(msg)}</span>`;
@@ -3187,7 +3400,7 @@ function logout() {
 }
 function speakText(text) {
   if (!("speechSynthesis" in window)) {
-    toast9("Text-to-speech not supported in this browser.");
+    toast10("Text-to-speech not supported in this browser.");
     return;
   }
   window.speechSynthesis.cancel();
@@ -3196,7 +3409,7 @@ function speakText(text) {
   utter.rate = 1;
   utter.pitch = 1;
   window.speechSynthesis.speak(utter);
-  toast9("\u{1F50A} Playing audio explanation...");
+  toast10("\u{1F50A} Playing audio explanation...");
 }
 async function login(error = "", mode = "signin") {
   document.body.classList.remove("role-student");
@@ -3204,7 +3417,7 @@ async function login(error = "", mode = "signin") {
   let regOptionsError = "";
   if (mode === "register") {
     try {
-      regOptions = await request10("/api/auth/registration-options");
+      regOptions = await request11("/api/auth/registration-options");
     } catch (_) {
       regOptionsError = "The list of universities could not be loaded. Please try again.";
     }
@@ -3345,7 +3558,7 @@ async function login(error = "", mode = "signin") {
       const email = String(f.get("email")).trim().toLowerCase();
       const password = String(f.get("password"));
       try {
-        const result = await request10("/api/auth/login", {
+        const result = await request11("/api/auth/login", {
           method: "POST",
           body: JSON.stringify({ email, password })
         });
@@ -3379,7 +3592,7 @@ async function login(error = "", mode = "signin") {
         placeholder(deptSelect, "Loading\u2026");
         placeholder(classSelect, "Loading\u2026");
         try {
-          const opts = await request10(`/api/auth/registration-options?tenantId=${encodeURIComponent(tenantId)}`);
+          const opts = await request11(`/api/auth/registration-options?tenantId=${encodeURIComponent(tenantId)}`);
           const depts = opts.departments || [];
           const classes = opts.classes || [];
           deptSelect.innerHTML = depts.length ? depts.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join("") : '<option value="">No departments are listed for this university</option>';
@@ -3409,14 +3622,14 @@ async function login(error = "", mode = "signin") {
         return login("Please fill in all required registration fields.", "register");
       }
       try {
-        const result = await request10("/api/auth/register-student", {
+        const result = await request11("/api/auth/register-student", {
           method: "POST",
           body: JSON.stringify({ fullName, rollNumber, tenantId, departmentId, classId, email, password })
         });
         state2.authToken = result.token;
         state2.user = normaliseUser(result.user);
         localStorage.setItem("auth_token", result.token);
-        toast9(result.seat?.status === "WAITLISTED" ? `\u23F3 ${result.message}` : "\u{1F389} Welcome to CodeLab Campus! Registration successful.");
+        toast10(result.seat?.status === "WAITLISTED" ? `\u23F3 ${result.message}` : "\u{1F389} Welcome to CodeLab Campus! Registration successful.");
         render2();
       } catch (err) {
         login(err.message, "register");
@@ -3426,7 +3639,7 @@ async function login(error = "", mode = "signin") {
 }
 async function loadNotificationsModal() {
   try {
-    const d = await request10("/api/notifications");
+    const d = await request11("/api/notifications");
     const notifs = d.notifications || [];
     const html = notifs.length ? notifs.map((n) => `
       <div style="border-bottom:1px solid var(--line);padding:12px 0;display:flex;gap:12px">
@@ -3445,13 +3658,13 @@ async function loadNotificationsModal() {
     const markBtn = $9("#mark-read");
     if (markBtn) {
       markBtn.onclick = async () => {
-        await request10("/api/notifications/read-all", { method: "POST" });
-        toast9("All notifications marked as read.");
+        await request11("/api/notifications/read-all", { method: "POST" });
+        toast10("All notifications marked as read.");
         closeModal();
       };
     }
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 function shell() {
@@ -3780,7 +3993,7 @@ function shell() {
     gSearch.onkeydown = (e) => {
       if (e.key === "Enter" && gSearch.value.trim()) {
         const q = gSearch.value.trim().toLowerCase();
-        toast9(`Searching for "${q}" across platform...`);
+        toast10(`Searching for "${q}" across platform...`);
         if (q.includes("uni") || q.includes("campus") || q.includes("college")) {
           state2.view = "Universities";
           shell();
@@ -3910,7 +4123,7 @@ function loadCurrentView() {
 }
 async function renderSuperAdminOverview() {
   try {
-    const data = await request10("/api/superadmin/overview");
+    const data = await request11("/api/superadmin/overview");
     const { stats, trends, outcomes, performance, services, recentActivity } = data;
     $9("#page").innerHTML = `
       <!-- HERO COMMAND CENTER CARD -->
@@ -4137,8 +4350,8 @@ async function renderSuperAdminOverview() {
 async function renderSuperAdminUniversities() {
   try {
     const [{ tenants }, revRes] = await Promise.all([
-      request10("/api/tenants"),
-      request10("/api/superadmin/revenue").catch(() => ({ summary: null }))
+      request11("/api/tenants"),
+      request11("/api/superadmin/revenue").catch(() => ({ summary: null }))
     ]);
     const summary = revRes?.summary || {
       mrr: 36e3,
@@ -4329,7 +4542,7 @@ async function renderSuperAdminUniversities() {
       });
     };
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function toggleTenantInstanceState(tenantId, action, uniName) {
@@ -4338,14 +4551,14 @@ async function toggleTenantInstanceState(tenantId, action, uniName) {
 While stopped, all faculty, HOD, and student access for this university will be suspended.` : `Activate live instance for "${uniName}" and restore access for its faculty, HOD, and students?`;
   if (!confirm(confirmMsg)) return;
   try {
-    await request10(`/api/tenants/${tenantId}/instance-control`, {
+    await request11(`/api/tenants/${tenantId}/instance-control`, {
       method: "POST",
       body: JSON.stringify({ action })
     });
-    toast9(`University instance ${action === "STOP" ? "STOPPED" : "ACTIVATED"} successfully.`);
+    toast10(`University instance ${action === "STOP" ? "STOPPED" : "ACTIVATED"} successfully.`);
     renderSuperAdminUniversities();
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 function openAdjustQuotasModal(tenantId, uniName, currentFaculty, currentStudents) {
@@ -4377,26 +4590,26 @@ function openAdjustQuotasModal(tenantId, uniName, currentFaculty, currentStudent
     const maxFaculty = parseInt($9("#adj-fac-limit").value, 10);
     const maxStudents = parseInt($9("#adj-stu-limit").value, 10);
     if (isNaN(maxFaculty) || maxFaculty < 1 || isNaN(maxStudents) || maxStudents < 1) {
-      return toast9("Please enter valid positive numbers for both quotas.", "error");
+      return toast10("Please enter valid positive numbers for both quotas.", "error");
     }
     try {
-      await request10(`/api/tenants/${tenantId}/limits`, {
+      await request11(`/api/tenants/${tenantId}/limits`, {
         method: "POST",
         body: JSON.stringify({ maxFaculty, maxStudents })
       });
-      toast9(`Quotas updated for ${uniName}: Faculty (${maxFaculty}), Students (${maxStudents}).`);
+      toast10(`Quotas updated for ${uniName}: Faculty (${maxFaculty}), Students (${maxStudents}).`);
       closeModal();
       renderSuperAdminUniversities();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
 async function openProvisionHodModal(tenantId, uniName) {
   try {
-    const { departments } = await request10(`/api/departments?tenantId=${tenantId}`);
+    const { departments } = await request11(`/api/departments?tenantId=${tenantId}`);
     if (!departments || !departments.length) {
-      return toast9("Please create at least one department in this university before provisioning an HOD.", "error");
+      return toast10("Please create at least one department in this university before provisioning an HOD.", "error");
     }
     showModal(
       `Provision Department Head (HoD): ${uniName}`,
@@ -4447,21 +4660,21 @@ async function openProvisionHodModal(tenantId, uniName) {
       const employeeId = $9("#hod-prov-empid").value.trim();
       const phone = $9("#hod-prov-phone").value.trim();
       const password = $9("#hod-prov-password").value.trim();
-      if (!fullName || !email) return toast9("HOD full name and official email are required.", "error");
+      if (!fullName || !email) return toast10("HOD full name and official email are required.", "error");
       try {
-        const res = await request10(`/api/tenants/${tenantId}/provision-hod`, {
+        const res = await request11(`/api/tenants/${tenantId}/provision-hod`, {
           method: "POST",
           body: JSON.stringify({ departmentId, fullName, email, employeeId, phone, password })
         });
-        toast9(`HOD credentials generated for ${fullName}!`);
+        toast10(`HOD credentials generated for ${fullName}!`);
         showHodCredentialSlipModal(res.credentials);
         renderSuperAdminUniversities();
       } catch (err) {
-        toast9(err.message, "error");
+        toast10(err.message, "error");
       }
     };
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 function showHodCredentialSlipModal(cred) {
@@ -4657,15 +4870,15 @@ function openOnboardUniversityWizard() {
           formData.officialEmail = $9("#wz-email").value.trim();
           formData.phone = $9("#wz-phone").value.trim();
           formData.address = $9("#wz-address").value.trim();
-          if (!formData.name || !formData.officialEmail) return toast9("Name and Official Email are required.", "error");
+          if (!formData.name || !formData.officialEmail) return toast10("Name and Official Email are required.", "error");
         } else if (step === 2) {
           formData.adminName = $9("#wz-admin-name").value.trim() || "Tenant Administrator";
           formData.adminEmail = $9("#wz-admin-email").value.trim();
           formData.adminPassword = $9("#wz-admin-pwd").value.trim();
           if (formData.adminPassword.length < 10) {
-            return toast9("That temporary password is too short. Use the generated one.", "error");
+            return toast10("That temporary password is too short. Use the generated one.", "error");
           }
-          if (!formData.adminEmail) return toast9("Administrator Email is required.", "error");
+          if (!formData.adminEmail) return toast10("Administrator Email is required.", "error");
         } else if (step === 3) {
           formData.studentCapacity = Number($9("#wz-capacity").value) || 1e3;
         }
@@ -4676,15 +4889,15 @@ function openOnboardUniversityWizard() {
     if ($9("#wz-submit")) {
       $9("#wz-submit").onclick = async () => {
         try {
-          await request10("/api/tenants", {
+          await request11("/api/tenants", {
             method: "POST",
             body: JSON.stringify(formData)
           });
-          toast9(`University "${formData.name}" onboarded successfully!`);
+          toast10(`University "${formData.name}" onboarded successfully!`);
           closeModal();
           renderSuperAdminUniversities();
         } catch (err) {
-          toast9(err.message, "error");
+          toast10(err.message, "error");
         }
       };
     }
@@ -4693,7 +4906,7 @@ function openOnboardUniversityWizard() {
 }
 async function viewUniversityProfile(tenantId) {
   try {
-    const { university } = await request10(`/api/tenants/${tenantId}`);
+    const { university } = await request11(`/api/tenants/${tenantId}`);
     const html = `
       <div style="display:flex;gap:18px;align-items:flex-start;padding-bottom:16px;border-bottom:1px solid var(--line)">
         <div class="stat-icon" style="width:56px;height:56px;font-size:26px">\u{1F3DB}</div>
@@ -4750,12 +4963,12 @@ async function viewUniversityProfile(tenantId) {
     `;
     showModal(`University Profile: ${university.name}`, html, '<button class="btn btn-sm" onclick="closeModal()">Done</button>', true);
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function editUniversityModal(tenantId) {
   try {
-    const { university } = await request10(`/api/tenants/${tenantId}`);
+    const { university } = await request11(`/api/tenants/${tenantId}`);
     showModal(
       `Edit University: ${university.name}`,
       `
@@ -4801,26 +5014,26 @@ async function editUniversityModal(tenantId) {
       const website = $9("#edit-uni-web").value.trim();
       const address = $9("#edit-uni-addr").value.trim();
       try {
-        await request10("/api/tenants/update", {
+        await request11("/api/tenants/update", {
           method: "POST",
           body: JSON.stringify({ id: tenantId, name, code, officialEmail, phone, website, address })
         });
-        toast9("University profile updated.");
+        toast10("University profile updated.");
         closeModal();
         renderSuperAdminUniversities();
       } catch (err) {
-        toast9(err.message, "error");
+        toast10(err.message, "error");
       }
     };
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function renderSuperAdminDepartments() {
   try {
     const [{ departments }, { tenants }] = await Promise.all([
-      request10("/api/departments"),
-      request10("/api/tenants")
+      request11("/api/departments"),
+      request11("/api/tenants")
     ]);
     $9("#page").innerHTML = `
       <div class="page-head">
@@ -4900,7 +5113,7 @@ async function renderSuperAdminDepartments() {
       if (val === "ALL") {
         renderSuperAdminDepartments();
       } else {
-        request10(`/api/departments?tenantId=${val}`).then((res) => {
+        request11(`/api/departments?tenantId=${val}`).then((res) => {
           renderDepartmentRows(res.departments);
         });
       }
@@ -4912,7 +5125,7 @@ async function renderSuperAdminDepartments() {
       btn.onclick = () => viewDepartmentDetails(btn.dataset.id);
     });
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 function renderDepartmentRows(departments) {
@@ -4965,23 +5178,23 @@ function openCreateDepartmentModal(tenants) {
     const tenantId = $9("#new-dept-tenant").value;
     const name = $9("#new-dept-name").value.trim();
     const code = $9("#new-dept-code").value.trim();
-    if (!name || !code) return toast9("Name and code are required.", "error");
+    if (!name || !code) return toast10("Name and code are required.", "error");
     try {
-      await request10("/api/departments", {
+      await request11("/api/departments", {
         method: "POST",
         body: JSON.stringify({ tenantId, name, code })
       });
-      toast9(`Department "${name}" created successfully.`);
+      toast10(`Department "${name}" created successfully.`);
       closeModal();
       renderSuperAdminDepartments();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
 async function openAssignHodModal(deptId) {
   try {
-    const { users } = await request10("/api/users");
+    const { users } = await request11("/api/users");
     const faculty = users.filter((u) => ["FACULTY", "HOD"].includes(u.role));
     showModal(
       "Assign Department Head (HoD)",
@@ -5016,27 +5229,27 @@ async function openAssignHodModal(deptId) {
       const newHodName = $9("#new-hod-name").value.trim();
       const newHodEmail = $9("#new-hod-email").value.trim();
       if (!userId && (!newHodName || !newHodEmail)) {
-        return toast9("Please select an existing faculty or provide new HoD details.", "error");
+        return toast10("Please select an existing faculty or provide new HoD details.", "error");
       }
       try {
-        await request10("/api/departments/assign-hod", {
+        await request11("/api/departments/assign-hod", {
           method: "POST",
           body: JSON.stringify({ departmentId: deptId, userId: userId || null, newHodName, newHodEmail })
         });
-        toast9("Head of Department assigned successfully.");
+        toast10("Head of Department assigned successfully.");
         closeModal();
         renderSuperAdminDepartments();
       } catch (err) {
-        toast9(err.message, "error");
+        toast10(err.message, "error");
       }
     };
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function viewDepartmentDetails(deptId) {
   try {
-    const { department } = await request10(`/api/departments/${deptId}/details`);
+    const { department } = await request11(`/api/departments/${deptId}/details`);
     const html = `
       <div style="margin-bottom:18px">
         <h3 style="margin:0 0 6px;color:var(--teal-dark)">${esc(department.name)} (${esc(department.code)})</h3>
@@ -5075,15 +5288,15 @@ async function viewDepartmentDetails(deptId) {
     `;
     showModal(`Department Details: ${department.name}`, html, '<button class="btn btn-sm" onclick="closeModal()">Close</button>', true);
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function renderSuperAdminUsers() {
   try {
     const [{ users }, { tenants }, { departments }] = await Promise.all([
-      request10("/api/users"),
-      request10("/api/tenants"),
-      request10("/api/departments")
+      request11("/api/users"),
+      request11("/api/tenants"),
+      request11("/api/departments")
     ]);
     $9("#page").innerHTML = `
       <div class="page-head">
@@ -5181,7 +5394,7 @@ async function renderSuperAdminUsers() {
       if (val === "ALL") {
         renderSuperAdminUsers();
       } else {
-        request10(`/api/users?tenantId=${val}`).then((res) => {
+        request11(`/api/users?tenantId=${val}`).then((res) => {
           renderUserRows(res.users);
         });
       }
@@ -5194,7 +5407,7 @@ async function renderSuperAdminUsers() {
         if (role === "ALL") {
           renderSuperAdminUsers();
         } else {
-          request10(`/api/users?role=${role}`).then((res) => {
+          request11(`/api/users?role=${role}`).then((res) => {
             renderUserRows(res.users);
           });
         }
@@ -5202,7 +5415,7 @@ async function renderSuperAdminUsers() {
     });
     bindUserRowActions();
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 function renderUserRows(users) {
@@ -5242,21 +5455,21 @@ function bindUserRowActions() {
   $$5(".reset-user-pwd-btn").forEach((btn) => {
     btn.onclick = async () => {
       try {
-        const res = await request10("/api/users/reset-password", { method: "POST", body: JSON.stringify({ userId: btn.dataset.id }) });
+        const res = await request11("/api/users/reset-password", { method: "POST", body: JSON.stringify({ userId: btn.dataset.id }) });
         alert(res.message);
       } catch (err) {
-        toast9(err.message, "error");
+        toast10(err.message, "error");
       }
     };
   });
   $$5(".toggle-user-btn").forEach((btn) => {
     btn.onclick = async () => {
       try {
-        await request10("/api/users/toggle", { method: "PATCH", body: JSON.stringify({ id: btn.dataset.id }) });
-        toast9("User status toggled.");
+        await request11("/api/users/toggle", { method: "PATCH", body: JSON.stringify({ id: btn.dataset.id }) });
+        toast10("User status toggled.");
         renderSuperAdminUsers();
       } catch (err) {
-        toast9(err.message, "error");
+        toast10(err.message, "error");
       }
     };
   });
@@ -5292,15 +5505,15 @@ function openRoleAssignmentModal(userId, name, currentRole) {
   $9("#confirm-role-change").onclick = async () => {
     const newRole = $9("#new-user-role-select").value;
     try {
-      await request10("/api/users/update-role", {
+      await request11("/api/users/update-role", {
         method: "POST",
         body: JSON.stringify({ userId, newRole })
       });
-      toast9(`Role updated to ${newRole} for ${name}.`);
+      toast10(`Role updated to ${newRole} for ${name}.`);
       closeModal();
       renderSuperAdminUsers();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
@@ -5360,17 +5573,17 @@ function openInviteUserModal(tenants, departments) {
     const tenantId = $9("#inv-tenant").value;
     const departmentId = $9("#inv-dept").value;
     const rollNumber = $9("#inv-id").value.trim();
-    if (!fullName || !email) return toast9("Name and email are required.", "error");
+    if (!fullName || !email) return toast10("Name and email are required.", "error");
     try {
-      await request10("/api/users", {
+      await request11("/api/users", {
         method: "POST",
         body: JSON.stringify({ fullName, email, role, tenantId, departmentId, rollNumber })
       });
-      toast9(`Account created for ${fullName} with role ${role}.`);
+      toast10(`Account created for ${fullName} with role ${role}.`);
       closeModal();
       renderSuperAdminUsers();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
@@ -5413,17 +5626,17 @@ function openCsvImportModal(tenants) {
   $9("#execute-csv-btn").onclick = async () => {
     const csvData = $9("#csv-bulk-text").value.trim();
     const defaultTenantId = $9("#csv-target-tenant").value;
-    if (!csvData) return toast9("Please paste CSV records.", "error");
+    if (!csvData) return toast10("Please paste CSV records.", "error");
     try {
-      const res = await request10("/api/users/import-csv", {
+      const res = await request11("/api/users/import-csv", {
         method: "POST",
         body: JSON.stringify({ csvData, defaultTenantId })
       });
-      toast9(`Successfully imported ${res.imported} users. Errors: ${res.errors.length}`);
+      toast10(`Successfully imported ${res.imported} users. Errors: ${res.errors.length}`);
       closeModal();
       renderSuperAdminUsers();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
@@ -5524,11 +5737,11 @@ async function renderSuperAdminCourses() {
       $$5(".archive-course-btn").forEach((btn) => {
         btn.onclick = async () => {
           try {
-            await request10("/api/courses/archive", { method: "PATCH", body: JSON.stringify({ id: btn.dataset.id }) });
-            toast9("Course status updated.");
+            await request11("/api/courses/archive", { method: "PATCH", body: JSON.stringify({ id: btn.dataset.id }) });
+            toast10("Course status updated.");
             renderSuperAdminCourses();
           } catch (err) {
-            toast9(err.message, "error");
+            toast10(err.message, "error");
           }
         };
       });
@@ -5541,9 +5754,9 @@ async function renderSuperAdminCourses() {
       renderSaCoursesTable();
     };
     const [{ courses: rawCourses }, { tenants }, { departments }] = await Promise.all([
-      request10("/api/courses"),
-      request10("/api/tenants"),
-      request10("/api/departments")
+      request11("/api/courses"),
+      request11("/api/tenants"),
+      request11("/api/departments")
     ]);
     const courses = (rawCourses || []).map((c) => ({
       ...c,
@@ -5655,7 +5868,7 @@ async function renderSuperAdminCourses() {
     $9("#sa-course-reset-btn")?.addEventListener("click", resetSaCoursesFilters);
     renderSaCoursesTable();
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 function openSuperAdminCreateCourseModal(tenants, departments) {
@@ -5718,17 +5931,17 @@ function openSuperAdminCreateCourseModal(tenants, departments) {
     const category = $9("#new-c-cat").value;
     const tenantId = $9("#new-c-tenant").value;
     const description = $9("#new-c-desc").value.trim();
-    if (!code || !title) return toast9("Code and title are required.", "error");
+    if (!code || !title) return toast10("Code and title are required.", "error");
     try {
-      await request10("/api/courses", {
+      await request11("/api/courses", {
         method: "POST",
         body: JSON.stringify({ code, language, title, category, tenantId, description })
       });
-      toast9(`Course ${code}: ${title} created successfully.`);
+      toast10(`Course ${code}: ${title} created successfully.`);
       closeModal();
       renderSuperAdminCourses();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
@@ -5758,24 +5971,24 @@ function openAssignCourseModal(courseId, tenants, departments) {
     const tenantId = $9("#assign-c-tenant").value;
     const departmentId = $9("#assign-c-dept").value;
     try {
-      await request10("/api/courses/assign", {
+      await request11("/api/courses/assign", {
         method: "POST",
         body: JSON.stringify({ courseId, tenantId, departmentId })
       });
-      toast9("Course assigned successfully.");
+      toast10("Course assigned successfully.");
       closeModal();
       renderSuperAdminCourses();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
 async function renderSuperAdminAssessments() {
   try {
     const [{ assessments }, { courses }, { tenants }] = await Promise.all([
-      request10("/api/assessments"),
-      request10("/api/courses"),
-      request10("/api/tenants")
+      request11("/api/assessments"),
+      request11("/api/courses"),
+      request11("/api/tenants")
     ]);
     $9("#page").innerHTML = `
       <div class="page-head">
@@ -5864,7 +6077,7 @@ async function renderSuperAdminAssessments() {
       btn.onclick = () => openSubmissionsModal(btn.dataset.id);
     });
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 function openSuperAdminCreateAssessmentModal(courses, tenants) {
@@ -5922,23 +6135,23 @@ function openSuperAdminCreateAssessmentModal(courses, tenants) {
     const tenantId = $9("#new-asm-tenant").value;
     const durationMinutes = Number($9("#new-asm-duration").value) || 90;
     const aiPolicy = { hints: $9("#ai-allow-hints").checked, mentor: false };
-    if (!title) return toast9("Title is required.", "error");
+    if (!title) return toast10("Title is required.", "error");
     try {
-      await request10("/api/assessments", {
+      await request11("/api/assessments", {
         method: "POST",
         body: JSON.stringify({ title, kind, courseId, tenantId, durationMinutes, aiPolicy })
       });
-      toast9(`Assessment "${title}" published successfully.`);
+      toast10(`Assessment "${title}" published successfully.`);
       closeModal();
       renderSuperAdminAssessments();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
 async function openSubmissionsModal(assessmentId) {
   try {
-    const { assessment, submissions } = await request10(`/api/assessments/${assessmentId}/submissions`);
+    const { assessment, submissions } = await request11(`/api/assessments/${assessmentId}/submissions`);
     const html = `
       <div style="margin-bottom:14px">
         <h4 style="margin:0 0 4px;color:var(--teal-dark)">${esc(assessment.title)}</h4>
@@ -5984,7 +6197,7 @@ async function openSubmissionsModal(assessmentId) {
       };
     });
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 function openEvaluateModal(sub) {
@@ -6018,22 +6231,22 @@ function openEvaluateModal(sub) {
     const score = Number($9("#eval-score").value);
     const feedback = $9("#eval-feedback").value.trim();
     try {
-      await request10("/api/submissions/evaluate", {
+      await request11("/api/submissions/evaluate", {
         method: "POST",
         body: JSON.stringify({ id: sub.id, score, feedback })
       });
-      toast9("Submission evaluated successfully.");
+      toast10("Submission evaluated successfully.");
       closeModal();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
 async function renderSuperAdminQuestionBank() {
   try {
     const [{ questions }, { courses }] = await Promise.all([
-      request10("/api/questions"),
-      request10("/api/courses")
+      request11("/api/questions"),
+      request11("/api/courses")
     ]);
     $9("#page").innerHTML = `
       <div class="page-head">
@@ -6135,14 +6348,14 @@ async function renderSuperAdminQuestionBank() {
     $$5(".approve-q-btn").forEach((btn) => {
       btn.onclick = async () => {
         try {
-          await request10("/api/questions/approve", {
+          await request11("/api/questions/approve", {
             method: "PATCH",
             body: JSON.stringify({ id: btn.dataset.id, approvalStatus: "APPROVED" })
           });
-          toast9("Question approved for assessment catalogue.");
+          toast10("Question approved for assessment catalogue.");
           renderSuperAdminQuestionBank();
         } catch (err) {
-          toast9(err.message, "error");
+          toast10(err.message, "error");
         }
       };
     });
@@ -6153,7 +6366,7 @@ async function renderSuperAdminQuestionBank() {
       };
     });
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function openAddQuestionModal(courses) {
@@ -6230,18 +6443,18 @@ async function openAddQuestionModal(courses) {
     const statement = $9("#new-q-statement").value.trim();
     const sampleInput = $9("#new-q-sample-in").value;
     const sampleOutput = $9("#new-q-sample-out").value;
-    if (!title || !statement) return toast9("Title and statement are required.", "error");
-    if (!courseId) return toast9("Choose the subject this question belongs to.", "error");
+    if (!title || !statement) return toast10("Title and statement are required.", "error");
+    if (!courseId) return toast10("Choose the subject this question belongs to.", "error");
     try {
-      await request10("/api/questions", {
+      await request11("/api/questions", {
         method: "POST",
         body: JSON.stringify({ title, courseId, language, difficulty, topic, marks, statement, sampleInput, sampleOutput })
       });
-      toast9(`Question "${title}" added successfully.`);
+      toast10(`Question "${title}" added successfully.`);
       closeModal();
       renderSuperAdminQuestionBank();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
@@ -6297,7 +6510,7 @@ async function renderSuperAdminPlatformHealth() {
     $9("#run-health-probe-btn").onclick = () => pollLiveHealth();
     await pollLiveHealth();
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function pollLiveHealth() {
@@ -6305,7 +6518,7 @@ async function pollLiveHealth() {
   if (!zone) return;
   zone.innerHTML = '<div class="loading">Probing services...</div>';
   try {
-    const data = await request10("/api/platform/health-live");
+    const data = await request11("/api/platform/health-live");
     const { overallStatus, services, durationMs } = data;
     const healthy = overallStatus === "ALL_OPERATIONAL";
     const checked = services.filter((s) => s.probed !== false).length;
@@ -6361,7 +6574,7 @@ async function pollLiveHealth() {
 }
 async function renderSuperAdminIntegrations() {
   try {
-    const config = await request10("/api/integrations/config");
+    const config = await request11("/api/integrations/config");
     const { groq, compiler, limits } = config;
     $9("#page").innerHTML = `
       <div class="page-head">
@@ -6497,7 +6710,7 @@ async function renderSuperAdminIntegrations() {
       const resEl = $9("#groq-test-res");
       resEl.innerHTML = '<span style="color:var(--muted)">Pinging Groq AI...</span>';
       try {
-        const d = await request10("/api/integrations/test-groq", { method: "POST" });
+        const d = await request11("/api/integrations/test-groq", { method: "POST" });
         resEl.innerHTML = `<span class="pill green">\u2713 ${esc(d.response)} (${d.latencyMs} ms)</span>`;
       } catch (e) {
         resEl.innerHTML = `<span class="pill red">\u2717 ${esc(e.message)}</span>`;
@@ -6507,7 +6720,7 @@ async function renderSuperAdminIntegrations() {
       const resEl = $9("#comp-test-res");
       resEl.innerHTML = '<span style="color:var(--muted)">Executing Python test program...</span>';
       try {
-        const d = await request10("/api/integrations/test-compiler", { method: "POST" });
+        const d = await request11("/api/integrations/test-compiler", { method: "POST" });
         resEl.innerHTML = `<span class="pill green">\u2713 Output: ${esc(d.stdout)} (${d.latencyMs} ms)</span>`;
       } catch (e) {
         resEl.innerHTML = `<span class="pill red">\u2717 ${esc(e.message)}</span>`;
@@ -6517,7 +6730,7 @@ async function renderSuperAdminIntegrations() {
       const resEl = $9("#db-test-res");
       resEl.innerHTML = '<span style="color:var(--muted)">Testing DB query roundtrip...</span>';
       try {
-        const d = await request10("/api/integrations/test-database", { method: "POST" });
+        const d = await request11("/api/integrations/test-database", { method: "POST" });
         resEl.innerHTML = `<span class="pill green">\u2713 ${esc(d.message)} (${d.latencyMs} ms)</span>`;
       } catch (e) {
         resEl.innerHTML = `<span class="pill red">\u2717 ${esc(e.message)}</span>`;
@@ -6525,7 +6738,7 @@ async function renderSuperAdminIntegrations() {
     };
     $9("#save-integrations-btn").onclick = async () => {
       try {
-        await request10("/api/integrations/save", {
+        await request11("/api/integrations/save", {
           method: "POST",
           body: JSON.stringify({
             groq: {
@@ -6546,20 +6759,20 @@ async function renderSuperAdminIntegrations() {
             }
           })
         });
-        toast9("Integration parameters saved successfully.");
+        toast10("Integration parameters saved successfully.");
       } catch (err) {
-        toast9(err.message, "error");
+        toast10(err.message, "error");
       }
     };
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function renderSuperAdminNotifications() {
   try {
     const [{ broadcasts }, { tenants }] = await Promise.all([
-      request10("/api/admin/notifications"),
-      request10("/api/tenants")
+      request11("/api/admin/notifications"),
+      request11("/api/tenants")
     ]);
     $9("#page").innerHTML = `
       <div class="page-head">
@@ -6618,16 +6831,16 @@ async function renderSuperAdminNotifications() {
     $$5(".del-broadcast-btn").forEach((btn) => {
       btn.onclick = async () => {
         try {
-          await request10(`/api/admin/notifications/${btn.dataset.id}`, { method: "DELETE" });
-          toast9("Announcement deleted.");
+          await request11(`/api/admin/notifications/${btn.dataset.id}`, { method: "DELETE" });
+          toast10("Announcement deleted.");
           renderSuperAdminNotifications();
         } catch (err) {
-          toast9(err.message, "error");
+          toast10(err.message, "error");
         }
       };
     });
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 function openBroadcastComposer(tenants) {
@@ -6681,23 +6894,23 @@ function openBroadcastComposer(tenants) {
     const targetTenantId = $9("#bc-tenant").value || null;
     const targetRole = $9("#bc-role").value;
     const type = $9("#bc-type").value;
-    if (!title || !body) return toast9("Title and content are required.", "error");
+    if (!title || !body) return toast10("Title and content are required.", "error");
     try {
-      await request10("/api/admin/notifications/broadcast", {
+      await request11("/api/admin/notifications/broadcast", {
         method: "POST",
         body: JSON.stringify({ title, body, targetTenantId, targetRole, type })
       });
-      toast9("Broadcast announcement dispatched to users.");
+      toast10("Broadcast announcement dispatched to users.");
       closeModal();
       renderSuperAdminNotifications();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
 async function renderSuperAdminAuditLogs() {
   try {
-    const { logs } = await request10("/api/audit-logs");
+    const { logs } = await request11("/api/audit-logs");
     $9("#page").innerHTML = `
       <div class="page-head">
         <div>
@@ -6778,12 +6991,12 @@ async function renderSuperAdminAuditLogs() {
       });
     };
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function renderSuperAdminReports() {
   try {
-    const data = await request10("/api/reports/platform");
+    const data = await request11("/api/reports/platform");
     const { universityBreakdown, departmentPerformance, assessmentStats } = data;
     $9("#page").innerHTML = `
       <div class="page-head">
@@ -6898,16 +7111,16 @@ async function renderSuperAdminReports() {
     `;
     $9("#print-pdf-report-btn").onclick = () => window.print();
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function renderSuperAdminSettings() {
   try {
     const [{ settings }, retention] = await Promise.all([
-      request10("/api/settings/platform"),
+      request11("/api/settings/platform"),
       // Live, not stored: how much is held and when the policy last ran is the part an
       // administrator cannot work out from the numbers they typed in.
-      request10("/api/settings/retention")
+      request11("/api/settings/retention")
     ]);
     const { platform, academicDefaults, security, branding } = settings;
     $9("#page").innerHTML = `
@@ -7066,7 +7279,7 @@ async function renderSuperAdminSettings() {
     `;
     $9("#save-platform-settings-btn").onclick = async () => {
       try {
-        await request10("/api/settings/platform", {
+        await request11("/api/settings/platform", {
           method: "POST",
           body: JSON.stringify({
             platform: {
@@ -7098,33 +7311,33 @@ async function renderSuperAdminSettings() {
             }
           })
         });
-        toast9("Settings saved. Session length, lockout threshold, password rules, pass mark, assessment defaults, execution timeout and retention periods all take effect immediately.");
+        toast10("Settings saved. Session length, lockout threshold, password rules, pass mark, assessment defaults, execution timeout and retention periods all take effect immediately.");
       } catch (err) {
-        toast9(err.message, "error");
+        toast10(err.message, "error");
       }
     };
     $9("#run-retention-sweep-btn").onclick = async () => {
       if (!confirm("Apply the retention policy now? Records past their period will be deleted. Coursework, results and certificates are not affected.")) return;
       try {
-        const res = await request10("/api/settings/retention/sweep", { method: "POST" });
-        toast9(res.message || "Retention policy applied.");
+        const res = await request11("/api/settings/retention/sweep", { method: "POST" });
+        toast10(res.message || "Retention policy applied.");
         renderSuperAdminSettings();
       } catch (err) {
-        toast9(err.message, "error");
+        toast10(err.message, "error");
       }
     };
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function renderHodOverview() {
   try {
     const [coursesRes, usersRes, classesRes, hodRes, reportRes] = await Promise.all([
-      request10("/api/courses"),
-      request10("/api/users"),
-      request10("/api/classes"),
-      request10("/api/hod/overview").catch(() => ({ stats: {} })),
-      request10("/api/reports/department").catch(() => ({ report: null }))
+      request11("/api/courses"),
+      request11("/api/users"),
+      request11("/api/classes"),
+      request11("/api/hod/overview").catch(() => ({ stats: {} })),
+      request11("/api/reports/department").catch(() => ({ report: null }))
     ]);
     const report = reportRes.report;
     const students = usersRes.users.filter((u) => u.role === "STUDENT");
@@ -7297,7 +7510,7 @@ async function renderHodOverview() {
       shell();
     };
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function renderHodFaculty() {
@@ -7350,7 +7563,7 @@ async function renderHodFaculty() {
 Their current password will stop working immediately, and they will be asked to choose a new one when they next sign in.`)) return;
           b.disabled = true;
           try {
-            const res = await request10("/api/users/reset-password", {
+            const res = await request11("/api/users/reset-password", {
               method: "POST",
               body: JSON.stringify({ userId: b.dataset.id })
             });
@@ -7364,7 +7577,7 @@ Their current password will stop working immediately, and they will be asked to 
               loginUrl: location.origin
             });
           } catch (err) {
-            toast9(err.message, "error");
+            toast10(err.message, "error");
           } finally {
             b.disabled = false;
           }
@@ -7372,8 +7585,8 @@ Their current password will stop working immediately, and they will be asked to 
       });
     };
     const [{ users }, hodRes] = await Promise.all([
-      request10("/api/users"),
-      request10("/api/hod/overview").catch(() => ({ stats: {} }))
+      request11("/api/users"),
+      request11("/api/hod/overview").catch(() => ({ stats: {} }))
     ]);
     const faculty = users.filter((u) => u.role === "FACULTY").map((f) => ({
       ...f,
@@ -7451,12 +7664,12 @@ Their current password will stop working immediately, and they will be asked to 
     });
     renderFacultyDirectory();
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function openHodProvisionFacultyModal(stats) {
   if (stats && stats.isFacultyQuotaFull) {
-    return toast9(`University faculty quota reached (${stats.maxFaculty} seats). Contact Super Admin to increase limit.`, "error");
+    return toast10(`University faculty quota reached (${stats.maxFaculty} seats). Contact Super Admin to increase limit.`, "error");
   }
   const classes = await myCohorts();
   showModal(
@@ -7510,9 +7723,9 @@ async function openHodProvisionFacultyModal(stats) {
     const password = $9("#hod-fac-pwd").value.trim();
     const role = $9("#hod-fac-role").value;
     const assignedSections = [...$9("#hod-fac-section").selectedOptions].map((o) => o.value).filter(Boolean);
-    if (!fullName || !email) return toast9("Name and email are required.", "error");
+    if (!fullName || !email) return toast10("Name and email are required.", "error");
     try {
-      const res = await request10("/api/users", {
+      const res = await request11("/api/users", {
         method: "POST",
         body: JSON.stringify({
           fullName,
@@ -7525,7 +7738,7 @@ async function openHodProvisionFacultyModal(stats) {
           assignedSections
         })
       });
-      toast9(`${role === "FACULTY" ? "Faculty" : "External examiner"} account created for ${fullName}!`);
+      toast10(`${role === "FACULTY" ? "Faculty" : "External examiner"} account created for ${fullName}!`);
       showFacultyPasscardModal({
         fullName,
         email,
@@ -7539,7 +7752,7 @@ async function openHodProvisionFacultyModal(stats) {
       });
       renderHodFaculty();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
@@ -7659,7 +7872,7 @@ async function renderHodClasses() {
       if ($9("#hod-cls-sort")) $9("#hod-cls-sort").value = "STUDENTS_DESC";
       renderClassesTable();
     };
-    const { classes: rawClasses } = await request10("/api/classes");
+    const { classes: rawClasses } = await request11("/api/classes");
     const classes = (rawClasses || []).map((c) => ({
       ...c,
       studentCount: Number(c.studentCount || 0),
@@ -7760,7 +7973,7 @@ async function renderHodClasses() {
     $9("#hod-cls-reset-btn")?.addEventListener("click", resetHodClsFilters);
     renderClassesTable();
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 function openCreateClassModal() {
@@ -7791,17 +8004,17 @@ function openCreateClassModal() {
     const name = $9("#cls-name").value.trim();
     const academicYear = $9("#cls-year").value.trim();
     const semester = $9("#cls-sem").value.trim();
-    if (!name) return toast9("Class name is required.", "error");
+    if (!name) return toast10("Class name is required.", "error");
     try {
-      await request10("/api/classes", {
+      await request11("/api/classes", {
         method: "POST",
         body: JSON.stringify({ name, academicYear, semester })
       });
-      toast9(`Section "${name}" created.`);
+      toast10(`Section "${name}" created.`);
       closeModal();
       if (state2.view === "Classes") renderHodClasses();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
@@ -7927,7 +8140,7 @@ async function renderHodStudents() {
       if ($9("#hod-stu-sort")) $9("#hod-stu-sort").value = "STREAK_DESC";
       renderFilteredTable();
     };
-    const { users } = await request10("/api/users");
+    const { users } = await request11("/api/users");
     let allStudents = users.filter((u) => u.role === "STUDENT").map((s) => {
       const avg = Number.isFinite(s.overallAvgScore) ? s.overallAvgScore : null;
       return {
@@ -8057,12 +8270,12 @@ async function renderHodStudents() {
     $9("#hod-stu-reset-btn")?.addEventListener("click", resetHodFilters);
     renderFilteredTable();
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function renderDepartmentReports() {
   try {
-    const { report } = await request10("/api/reports/department");
+    const { report } = await request11("/api/reports/department");
     const { department, counts, overall, courses, topics, passMark, caveat } = report;
     const pct = (value) => typeof value === "number" ? value + "%" : "\u2014";
     $9("#page").innerHTML = `
@@ -8191,11 +8404,11 @@ async function renderDepartmentReports() {
       a.href = URL.createObjectURL(blob);
       a.download = `${department.code || "department"}-report.csv`;
       a.click();
-      toast9("Report exported.");
+      toast10("Report exported.");
     };
   } catch (err) {
     $9("#page").innerHTML = `<div class="empty">${esc(err.message)}</div>`;
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function renderFacultyOverview() {
@@ -8203,7 +8416,7 @@ async function renderFacultyOverview() {
 }
 async function renderFacultyDashboard() {
   try {
-    const data = await request10("/api/faculty/dashboard");
+    const data = await request11("/api/faculty/dashboard");
     const s = data.summary || {};
     const activities = data.upcomingActivities || [];
     const recent = data.recentStudentActivity || [];
@@ -8421,13 +8634,13 @@ async function renderFacultyDashboard() {
       shell();
     };
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function renderFacultyClasses() {
   try {
-    const { classes } = await request10("/api/faculty/classes");
-    const studentsRes = await request10("/api/faculty/students");
+    const { classes } = await request11("/api/faculty/classes");
+    const studentsRes = await request11("/api/faculty/students");
     const allStudents = (studentsRes.students || []).map((s) => {
       const avg = Number.isFinite(s.overallAvgScore) ? s.overallAvgScore : null;
       const sec = s.section || null;
@@ -8693,12 +8906,12 @@ async function renderFacultyClasses() {
       filterCohortTable();
     });
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function renderFacultySubjects() {
   try {
-    const { subjects } = await request10("/api/faculty/subjects");
+    const { subjects } = await request11("/api/faculty/subjects");
     const subjectsEmpty = !subjects || !subjects.length;
     $9("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
@@ -8770,7 +8983,7 @@ async function renderFacultySubjects() {
       b.onclick = () => openSubjectWorkspaceModal(b.dataset.id, "Syllabus");
     });
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
@@ -8919,7 +9132,7 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
         </div>
       `;
     };
-    const data = await request10(`/api/faculty/subjects/${subjectId}/workspace`);
+    const data = await request11(`/api/faculty/subjects/${subjectId}/workspace`);
     const sub = data.subject || {};
     const syllabus = data.syllabus || {};
     const stats = data.stats || {};
@@ -8940,12 +9153,12 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
       };
     });
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function renderFacultyAcademicResources() {
   try {
-    const { documents } = await request10("/api/faculty/resources");
+    const { documents } = await request11("/api/faculty/resources");
     $9("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -9008,13 +9221,13 @@ async function renderFacultyAcademicResources() {
     });
     $$5(".approve-doc-btn").forEach((b) => {
       b.onclick = async () => {
-        await request10(`/api/faculty/resources/${b.dataset.id}/approve`, { method: "POST" });
-        toast9("Extracted curriculum approved and synchronized with syllabus.");
+        await request11(`/api/faculty/resources/${b.dataset.id}/approve`, { method: "POST" });
+        toast10("Extracted curriculum approved and synchronized with syllabus.");
         renderFacultyAcademicResources();
       };
     });
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function openUploadResourceModal() {
@@ -9079,17 +9292,17 @@ async function openUploadResourceModal() {
     const academicYear = $9("#up-year").value.trim();
     const semester = $9("#up-sem").value.trim();
     const description = $9("#up-desc").value.trim();
-    if (!title) return toast9("Document title is required.", "error");
+    if (!title) return toast10("Document title is required.", "error");
     try {
-      await request10("/api/faculty/resources/upload", {
+      await request11("/api/faculty/resources/upload", {
         method: "POST",
         body: JSON.stringify({ title, type, subjectId, academicYear, semester, description, fileName: title, fileSize: "2.6 MB" })
       });
-      toast9("Document uploaded! AI topic extraction completed.");
+      toast10("Document uploaded! AI topic extraction completed.");
       closeModal();
       renderFacultyAcademicResources();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
@@ -9191,12 +9404,12 @@ async function renderFacultyAIQuestionBank() {
       });
       $$5(".variant-q-btn").forEach((b) => {
         b.onclick = () => {
-          toast9("Anti-cheating dynamic variant matrix generated.");
+          toast10("Anti-cheating dynamic variant matrix generated.");
         };
       });
       $$5(".approve-q-btn").forEach((b) => {
         b.onclick = () => {
-          toast9("Question curriculum approval verified.");
+          toast10("Question curriculum approval verified.");
         };
       });
     }, resetQFilters = function() {
@@ -9207,7 +9420,7 @@ async function renderFacultyAIQuestionBank() {
       if ($9("#q-sort")) $9("#q-sort").value = "TITLE_ASC";
       renderQuestionsTable();
     };
-    const { questions: rawQuestions } = await request10("/api/questions");
+    const { questions: rawQuestions } = await request11("/api/questions");
     const questions = (rawQuestions || []).map((q) => ({
       ...q,
       marks: Number.isFinite(q.marks) ? Number(q.marks) : null,
@@ -9321,15 +9534,15 @@ async function renderFacultyAIQuestionBank() {
     $9("#q-reset-btn")?.addEventListener("click", resetQFilters);
     renderQuestionsTable();
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function curriculumFor(subjectId) {
   if (!subjectId) return { documents: [], topics: [] };
   try {
     const [workspace, resources] = await Promise.all([
-      request10(`/api/faculty/subjects/${encodeURIComponent(subjectId)}/workspace`),
-      request10("/api/faculty/resources").catch(() => ({ documents: [] }))
+      request11(`/api/faculty/subjects/${encodeURIComponent(subjectId)}/workspace`),
+      request11("/api/faculty/resources").catch(() => ({ documents: [] }))
     ]);
     const syllabusTopics = (workspace?.syllabus?.topics || []).map((t) => t.name);
     const questionTopics = (workspace?.questions || []).map((q) => q.topic);
@@ -9428,15 +9641,15 @@ async function openAiQuestionGenModal() {
     try {
       $9("#run-ai-gen-btn").innerText = "Generating with AI...";
       $9("#run-ai-gen-btn").disabled = true;
-      const res = await request10("/api/faculty/questions/generate", {
+      const res = await request11("/api/faculty/questions/generate", {
         method: "POST",
         body: JSON.stringify({ subjectId, sourceDocTitle, unit: 2, topic, type, difficulty, count })
       });
-      toast9(`Successfully generated ${res.questions.length} questions from approved syllabus!`);
+      toast10(`Successfully generated ${res.questions.length} questions from approved syllabus!`);
       closeModal();
       renderFacultyAIQuestionBank();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
@@ -9505,12 +9718,12 @@ async function renderFacultyPracticeSessions() {
       }).join("");
       $$5(".inspect-practice-btn").forEach((b) => {
         b.onclick = () => {
-          toast9("Opening practice session inspection workbench.");
+          toast10("Opening practice session inspection workbench.");
         };
       });
       $$5(".dup-practice-btn").forEach((b) => {
         b.onclick = () => {
-          toast9("Cloned practice session template for upcoming cohort.");
+          toast10("Cloned practice session template for upcoming cohort.");
         };
       });
     }, resetPracticeFilters = function() {
@@ -9520,7 +9733,7 @@ async function renderFacultyPracticeSessions() {
       if ($9("#practice-sort")) $9("#practice-sort").value = "SUBS_DESC";
       renderPracticeTable();
     };
-    const { assessments } = await request10("/api/faculty/assessments");
+    const { assessments } = await request11("/api/faculty/assessments");
     const practiceSets = (assessments || []).filter((a) => a.kind === "PRACTICE").map((p) => ({
       ...p,
       submissionsCount: Number.isFinite(p.submissionsCount) ? Number(p.submissionsCount) : null,
@@ -9617,7 +9830,7 @@ async function renderFacultyPracticeSessions() {
     $9("#practice-reset-btn")?.addEventListener("click", resetPracticeFilters);
     renderPracticeTable();
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function openCreatePracticeWizard() {
@@ -9789,7 +10002,7 @@ async function openCreatePracticeWizard() {
       $9("#wiz-next-btn").onclick = () => {
         if (step === 1) {
           const t = $9("#wiz-title").value.trim();
-          if (!t) return toast9("Please enter a session title.", "error");
+          if (!t) return toast10("Please enter a session title.", "error");
           formData.title = t;
           formData.description = $9("#wiz-desc").value.trim();
         }
@@ -9799,7 +10012,7 @@ async function openCreatePracticeWizard() {
     } else {
       $9("#wiz-pub-btn").onclick = async () => {
         try {
-          await request10("/api/faculty/assessments", {
+          await request11("/api/faculty/assessments", {
             method: "POST",
             body: JSON.stringify({
               title: formData.title || "Python Algorithmic Logic Practice",
@@ -9812,11 +10025,11 @@ async function openCreatePracticeWizard() {
               published: true
             })
           });
-          toast9("Practice session successfully published! Targeted students notified.");
+          toast10("Practice session successfully published! Targeted students notified.");
           closeModal();
           renderFacultyPracticeSessions();
         } catch (err) {
-          toast9(err.message, "error");
+          toast10(err.message, "error");
         }
       };
     }
@@ -9891,8 +10104,8 @@ async function renderFacultyAssignments() {
       renderAssignmentsTable();
     };
     const [{ assessments }, subRes, subjects, classes] = await Promise.all([
-      request10("/api/faculty/assessments"),
-      request10("/api/faculty/submissions").catch(() => ({ submissions: [] })),
+      request11("/api/faculty/assessments"),
+      request11("/api/faculty/submissions").catch(() => ({ submissions: [] })),
       mySubjects(),
       myClasses()
     ]);
@@ -9984,7 +10197,7 @@ async function renderFacultyAssignments() {
     $9("#asm-reset-btn").addEventListener("click", resetAsmFilters);
     renderAssignmentsTable();
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function renderFacultyLabAssignments() {
@@ -10077,9 +10290,9 @@ async function renderFacultyLabAssignments() {
       renderLabAsmTable();
     };
     const [{ labAssignments: rawAsm }, { courses }, { classes }] = await Promise.all([
-      request10("/api/faculty/lab-assignments"),
-      request10("/api/courses"),
-      request10("/api/classes")
+      request11("/api/faculty/lab-assignments"),
+      request11("/api/courses"),
+      request11("/api/classes")
     ]);
     const labAssignments = (rawAsm || []).map((a) => ({
       ...a,
@@ -10213,7 +10426,7 @@ async function renderFacultyLabAssignments() {
     $9("#lab-asm-reset-btn")?.addEventListener("click", resetLabAsmFilters);
     renderLabAsmTable();
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 function openCreateLabAssignmentModal(courses, classes) {
@@ -10322,12 +10535,12 @@ Explanation: The contiguous subarray [5, 1, 3] of length 3 yields the maximum su
     const moduleTitle = $9("#lab-module-name").value.trim();
     const courseId = $9("#lab-asm-course").value;
     if (!moduleText) {
-      toast9("Please enter module text to scan.", "error");
+      toast10("Please enter module text to scan.", "error");
       return;
     }
     try {
-      toast9("Scanning module and formulating verified test suites\u2026");
-      const res = await request10("/api/faculty/modules/scan-questions", {
+      toast10("Scanning module and formulating verified test suites\u2026");
+      const res = await request11("/api/faculty/modules/scan-questions", {
         method: "POST",
         body: JSON.stringify({ moduleText, moduleTitle, courseId })
       });
@@ -10346,9 +10559,9 @@ Explanation: The contiguous subarray [5, 1, 3] of length 3 yields the maximum su
           </div>
         </div>
       `).join("");
-      toast9(`Extracted ${scannedQuestions.length} complete questions with Expected I/O.`);
+      toast10(`Extracted ${scannedQuestions.length} complete questions with Expected I/O.`);
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
   $9("#btn-save-lab-asm").onclick = async () => {
@@ -10362,11 +10575,11 @@ Explanation: The contiguous subarray [5, 1, 3] of length 3 yields the maximum su
     const attemptsAllowed = $9("#lab-asm-attempts").value;
     const antiCheatingEnabled = $9("#lab-asm-anticheat").checked;
     if (!title) {
-      toast9("Please enter assignment title.", "error");
+      toast10("Please enter assignment title.", "error");
       return;
     }
     try {
-      await request10("/api/faculty/lab-assignments", {
+      await request11("/api/faculty/lab-assignments", {
         method: "POST",
         body: JSON.stringify({
           title,
@@ -10381,18 +10594,18 @@ Explanation: The contiguous subarray [5, 1, 3] of length 3 yields the maximum su
           questions: scannedQuestions
         })
       });
-      toast9(`Lab Assignment "${title}" published successfully!`);
+      toast10(`Lab Assignment "${title}" published successfully!`);
       closeModal();
       renderFacultyLabAssignments();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
 async function openStudentVariantMatrixModal(assignmentId) {
   try {
-    toast9("Generating student variant matrix\u2026");
-    const { assignmentTitle, questionTitle, matrix } = await request10(`/api/faculty/lab-assignments/${assignmentId}/variant-matrix`);
+    toast10("Generating student variant matrix\u2026");
+    const { assignmentTitle, questionTitle, matrix } = await request11(`/api/faculty/lab-assignments/${assignmentId}/variant-matrix`);
     showModal(
       `Anti-Cheating Student Variant Matrix: ${assignmentTitle}`,
       `
@@ -10444,14 +10657,14 @@ async function openStudentVariantMatrixModal(assignmentId) {
       `
     );
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function renderFacultyStudentCredentials() {
   try {
     const [{ students }, { classes }] = await Promise.all([
-      request10("/api/faculty/students/credentials"),
-      request10("/api/classes")
+      request11("/api/faculty/students/credentials"),
+      request11("/api/classes")
     ]);
     $9("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
@@ -10678,7 +10891,7 @@ async function renderFacultyStudentCredentials() {
         if (!confirm(`Issue a new temporary password for ${btn.dataset.roll}? Their current password will stop working.`)) return;
         btn.disabled = true;
         try {
-          const res = await request10("/api/users/reset-password", {
+          const res = await request11("/api/users/reset-password", {
             method: "POST",
             body: JSON.stringify({ userId: btn.dataset.id })
           });
@@ -10688,10 +10901,10 @@ Login ID / Roll: ${btn.dataset.roll}
 Temporary password: ${res.temporaryPassword}`;
           await navigator.clipboard.writeText(text).catch(() => {
           });
-          toast9(`New password for ${btn.dataset.roll} copied to the clipboard. It is shown only once.`);
+          toast10(`New password for ${btn.dataset.roll} copied to the clipboard. It is shown only once.`);
           loadCurrentView();
         } catch (err) {
-          toast9(err.message, "error");
+          toast10(err.message, "error");
           btn.disabled = false;
         }
       };
@@ -10706,7 +10919,7 @@ Temporary password: ${res.temporaryPassword}`;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
-      toast9("Student credentials exported to CSV successfully.");
+      toast10("Student credentials exported to CSV successfully.");
     };
     $9("#btn-print-student-cards").onclick = () => openPrintStudentCardsModal(students);
     $9("#btn-download-csv-template").onclick = () => {
@@ -10729,15 +10942,15 @@ Temporary password: ${res.temporaryPassword}`;
         payloadText = await fileInput.files[0].text();
       }
       if (!payloadText) {
-        toast9("Please paste roster lines or upload a CSV file.", "error");
+        toast10("Please paste roster lines or upload a CSV file.", "error");
         return;
       }
       try {
-        const res = await request10("/api/faculty/students/import-excel", {
+        const res = await request11("/api/faculty/students/import-excel", {
           method: "POST",
           body: JSON.stringify({ csvText: payloadText, className })
         });
-        toast9(`Successfully onboarded ${res.importedCount} students!`);
+        toast10(`Successfully onboarded ${res.importedCount} students!`);
         $9("#excel-import-results").innerHTML = `
           <div style="background:#f0fdf4;border:1px solid #86efac;padding:12px;border-radius:8px">
             <strong>\u2705 Import Complete:</strong> ${res.importedCount} student accounts provisioned. Skipped ${res.skippedCount} existing entries.
@@ -10748,7 +10961,7 @@ Temporary password: ${res.temporaryPassword}`;
         `;
         $9("#btn-refresh-creds-list").onclick = () => renderFacultyStudentCredentials();
       } catch (err) {
-        toast9(err.message, "error");
+        toast10(err.message, "error");
       }
     };
     let extractedOcrCandidates = [];
@@ -10767,18 +10980,18 @@ Temporary password: ${res.temporaryPassword}`;
         });
       }
       if (!documentText && !base64Data) {
-        toast9("Please upload an attendance image/document or paste OCR text.", "error");
+        toast10("Please upload an attendance image/document or paste OCR text.", "error");
         return;
       }
       try {
-        toast9("Scanning document with OCR engine\u2026");
-        const res = await request10("/api/faculty/students/ocr-import", {
+        toast10("Scanning document with OCR engine\u2026");
+        const res = await request11("/api/faculty/students/ocr-import", {
           method: "POST",
           body: JSON.stringify({ documentText, base64Data, ocrApiKey, ocrApiEndpoint })
         });
         extractedOcrCandidates = res.candidates || [];
         if (!extractedOcrCandidates.length) {
-          toast9("No student records could be identified. Please check the document format.", "error");
+          toast10("No student records could be identified. Please check the document format.", "error");
           return;
         }
         $9("#ocr-preview-wrap").style.display = "block";
@@ -10806,9 +11019,9 @@ Temporary password: ${res.temporaryPassword}`;
             </tbody>
           </table>
         `;
-        toast9(`Identified ${extractedOcrCandidates.length} students from document OCR.`);
+        toast10(`Identified ${extractedOcrCandidates.length} students from document OCR.`);
       } catch (err) {
-        toast9(err.message, "error");
+        toast10(err.message, "error");
       }
     };
     $9("#btn-confirm-ocr-register").onclick = async () => {
@@ -10823,18 +11036,18 @@ Temporary password: ${res.temporaryPassword}`;
       }));
       const classId = $9("#ocr-class") ? $9("#ocr-class").value : "";
       if (!classId) {
-        toast9("Choose the class these students belong to first.", "error");
+        toast10("Choose the class these students belong to first.", "error");
         return;
       }
       try {
-        const res = await request10("/api/faculty/students/ocr-confirm", {
+        const res = await request11("/api/faculty/students/ocr-confirm", {
           method: "POST",
           body: JSON.stringify({ candidates: finalized, classId })
         });
-        toast9(`Successfully provisioned ${res.createdCount} student accounts from OCR!`);
+        toast10(`Successfully provisioned ${res.createdCount} student accounts from OCR!`);
         renderFacultyStudentCredentials();
       } catch (err) {
-        toast9(err.message, "error");
+        toast10(err.message, "error");
       }
     };
     $9("#btn-submit-single-student").onclick = async () => {
@@ -10844,26 +11057,26 @@ Temporary password: ${res.temporaryPassword}`;
       const classId = $9("#single-class").value;
       const password = $9("#single-pass").value.trim();
       if (!fullName || !rollNumber) {
-        toast9("Please enter full name and roll number.", "error");
+        toast10("Please enter full name and roll number.", "error");
         return;
       }
       if (!email) {
-        toast9("Please enter an email address for the student to sign in with.", "error");
+        toast10("Please enter an email address for the student to sign in with.", "error");
         return;
       }
       if (!classId) {
-        toast9("No class section is assigned to you, so there is nowhere to register this student.", "error");
+        toast10("No class section is assigned to you, so there is nowhere to register this student.", "error");
         return;
       }
       try {
-        await request10("/api/faculty/students/register-single", {
+        await request11("/api/faculty/students/register-single", {
           method: "POST",
           body: JSON.stringify({ fullName, rollNumber, email, classId, password })
         });
-        toast9(`Registered student ${fullName} with credentials!`);
+        toast10(`Registered student ${fullName} with credentials!`);
         renderFacultyStudentCredentials();
       } catch (err) {
-        toast9(err.message, "error");
+        toast10(err.message, "error");
       }
     };
     $9("#creds-search").oninput = (e) => {
@@ -10873,7 +11086,7 @@ Temporary password: ${res.temporaryPassword}`;
       });
     };
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 function openPrintStudentCardsModal(students) {
@@ -11002,8 +11215,8 @@ async function renderFacultyExaminations() {
       wirePreview();
     };
     const [{ assessments }, subRes, subjects, classes] = await Promise.all([
-      request10("/api/faculty/assessments"),
-      request10("/api/faculty/submissions").catch(() => ({ submissions: [] })),
+      request11("/api/faculty/assessments"),
+      request11("/api/faculty/submissions").catch(() => ({ submissions: [] })),
       mySubjects(),
       myClasses()
     ]);
@@ -11086,7 +11299,7 @@ async function renderFacultyExaminations() {
     updateExamsTable();
     $9("#schedule-exam-btn").onclick = () => openCreateFormalAssessmentModal("EXAMINATION");
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function openCreateFormalAssessmentModal(kind = "ASSIGNMENT") {
@@ -11143,9 +11356,9 @@ async function openCreateFormalAssessmentModal(kind = "ASSIGNMENT") {
     const courseId = $9("#form-asm-sub").value;
     const durationMinutes = Number($9("#form-asm-dur").value) || 90;
     const totalMarks = Number($9("#form-asm-marks").value) || 50;
-    if (!title) return toast9("Title is required.", "error");
+    if (!title) return toast10("Title is required.", "error");
     try {
-      await request10("/api/faculty/assessments", {
+      await request11("/api/faculty/assessments", {
         method: "POST",
         body: JSON.stringify({
           title,
@@ -11156,12 +11369,12 @@ async function openCreateFormalAssessmentModal(kind = "ASSIGNMENT") {
           published: true
         })
       });
-      toast9(`${isExam ? "Examination" : "Assignment"} published! Target students notified.`);
+      toast10(`${isExam ? "Examination" : "Assignment"} published! Target students notified.`);
       closeModal();
       if (isExam) renderFacultyExaminations();
       else renderFacultyAssignments();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
@@ -11225,19 +11438,19 @@ async function renderFacultySubmissionsEvaluation() {
       if (save2 && s) {
         save2.onclick = async () => {
           const raw = $9("#eval-score").value;
-          if (raw === "") return toast9("Enter a score first.", "error");
+          if (raw === "") return toast10("Enter a score first.", "error");
           try {
-            await request10(`/api/faculty/submissions/${s.id}/evaluate`, {
+            await request11(`/api/faculty/submissions/${s.id}/evaluate`, {
               method: "POST",
               body: JSON.stringify({ score: Number(raw), reason: $9("#eval-reason").value.trim(), feedback: $9("#eval-feedback").value.trim() })
             });
-            toast9("Evaluation and feedback saved to student record.");
+            toast10("Evaluation and feedback saved to student record.");
             const at = shown.findIndex((x) => x.id === s.id);
             const next = shown[at + 1] || null;
             if (next) state2.facultyReviewNext = next.id;
             renderFacultySubmissionsEvaluation();
           } catch (err) {
-            toast9(err.message, "error");
+            toast10(err.message, "error");
           }
         };
       }
@@ -11281,7 +11494,7 @@ async function renderFacultySubmissionsEvaluation() {
       });
       showDetail();
     };
-    const { submissions } = await request10("/api/faculty/submissions");
+    const { submissions } = await request11("/api/faculty/submissions");
     const num = (v) => v === null || v === void 0 || v === "" ? null : Number.isFinite(Number(v)) ? Number(v) : null;
     const subs = (submissions || []).map((s) => {
       const score = num(s.score);
@@ -11369,7 +11582,7 @@ async function renderFacultySubmissionsEvaluation() {
     };
     updateSubTable();
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 function openEvaluateSubmissionModal(s) {
@@ -11425,15 +11638,15 @@ function openEvaluateSubmissionModal(s) {
     const reason = $9("#eval-reason").value.trim();
     const feedback = $9("#eval-feedback").value.trim();
     try {
-      await request10(`/api/faculty/submissions/${s.id}/evaluate`, {
+      await request11(`/api/faculty/submissions/${s.id}/evaluate`, {
         method: "POST",
         body: JSON.stringify({ score, reason, feedback })
       });
-      toast9("Evaluation and feedback saved to student record.");
+      toast10("Evaluation and feedback saved to student record.");
       closeModal();
       renderFacultySubmissionsEvaluation();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
@@ -11539,7 +11752,7 @@ async function renderFacultyStudentPerformance() {
       if ($9("#fac-perf-sort")) $9("#fac-perf-sort").value = "SCORE_DESC";
       renderFacultyTable();
     };
-    const { students: rawStudents } = await request10("/api/faculty/students");
+    const { students: rawStudents } = await request11("/api/faculty/students");
     const allStudents = (rawStudents || []).map((s) => {
       const avg = Number.isFinite(s.overallAvgScore) ? s.overallAvgScore : null;
       const sec = s.section || null;
@@ -11643,13 +11856,13 @@ async function renderFacultyStudentPerformance() {
     $9("#fac-perf-reset-btn")?.addEventListener("click", resetFacFilters);
     renderFacultyTable();
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function openStudentDetailModal(st) {
   let practiceOptions = [];
   try {
-    ({ practiceOptions = [] } = await request10("/api/faculty/students"));
+    ({ practiceOptions = [] } = await request11("/api/faculty/students"));
   } catch {
     practiceOptions = [];
   }
@@ -11709,21 +11922,21 @@ async function openStudentDetailModal(st) {
     const remarks = $9("#st-remarks").value.trim();
     const rec = $9("#st-rec-practice").value;
     try {
-      await request10(`/api/faculty/students/${st.id}/remarks`, {
+      await request11(`/api/faculty/students/${st.id}/remarks`, {
         method: "POST",
         body: JSON.stringify({ remarks, recommendPracticeSession: rec })
       });
       st.remarks = remarks || null;
-      toast9("Remark saved.");
+      toast10("Remark saved.");
       closeModal();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
 async function renderFacultyReportsAnalytics() {
   try {
-    const { analytics } = await request10("/api/faculty/analytics");
+    const { analytics } = await request11("/api/faculty/analytics");
     const trends = analytics.submissionTrends || [];
     const peak = trends.reduce((m, t) => Math.max(m, t.submissions), 0);
     const barHeight = (n) => peak > 0 ? Math.max(4, Math.round(n / peak * 100)) : 0;
@@ -11826,22 +12039,22 @@ ${analytics.sectionPerformance.map((s) => `"${s.section}",${cell(s.count)},${cel
       a.href = URL.createObjectURL(blob);
       a.download = "faculty-analytics-report.csv";
       a.click();
-      toast9("Analytics exported to CSV format.");
+      toast10("Analytics exported to CSV format.");
     };
     $9("#exp-excel-btn").onclick = () => {
-      toast9("Excel-compatible spreadsheet generated.");
+      toast10("Excel-compatible spreadsheet generated.");
       $9("#exp-csv-btn").click();
     };
     $9("#exp-pdf-btn").onclick = () => {
       window.print();
     };
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function renderFacultyAnnouncements() {
   try {
-    const { announcements } = await request10("/api/faculty/announcements");
+    const { announcements } = await request11("/api/faculty/announcements");
     $9("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -11873,7 +12086,7 @@ async function renderFacultyAnnouncements() {
     `;
     $9("#new-ann-btn").onclick = () => openCreateAnnouncementModal();
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function openCreateAnnouncementModal() {
@@ -11924,18 +12137,18 @@ async function openCreateAnnouncementModal() {
     const priority = $9("#ann-prio").value;
     const courseId = $9("#ann-sub").value || null;
     const classId = $9("#ann-class").value || null;
-    if (!title || !message) return toast9("Title and message are required.", "error");
-    if (!courseId && !classId) return toast9("Choose a subject or a class to announce this to.", "error");
+    if (!title || !message) return toast10("Title and message are required.", "error");
+    if (!courseId && !classId) return toast10("Choose a subject or a class to announce this to.", "error");
     try {
-      await request10("/api/faculty/announcements", {
+      await request11("/api/faculty/announcements", {
         method: "POST",
         body: JSON.stringify({ title, message, priority, courseId, classId })
       });
-      toast9("Announcement published and student notifications sent.");
+      toast10("Announcement published and student notifications sent.");
       closeModal();
       renderFacultyAnnouncements();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
@@ -12028,7 +12241,7 @@ async function renderFacultyCertificates() {
         };
       });
     };
-    const { certificates } = await request10("/api/faculty/certificates");
+    const { certificates } = await request11("/api/faculty/certificates");
     const certs = (certificates || []).map((c) => ({
       ...c,
       completionScorePct: Number.isFinite(Number(c.completionScorePct)) && c.completionScorePct !== null ? Number(c.completionScorePct) : null,
@@ -12169,7 +12382,7 @@ async function renderFacultyCertificates() {
     }
     updateCertTable();
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 function openCertificatePreviewModal(cert) {
@@ -12199,7 +12412,7 @@ function openCertificatePreviewModal(cert) {
 }
 async function renderFacultyCalendar() {
   try {
-    const { events, conflicts = [], conflictRule = null, note: note2 = null } = await request10("/api/faculty/calendar");
+    const { events, conflicts = [], conflictRule = null, note: note2 = null } = await request11("/api/faculty/calendar");
     $9("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -12254,12 +12467,12 @@ async function renderFacultyCalendar() {
       </article>
     `;
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function renderFacultyNotifications() {
   try {
-    const { notifications } = await request10("/api/faculty/notifications");
+    const { notifications } = await request11("/api/faculty/notifications");
     $9("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -12286,10 +12499,10 @@ async function renderFacultyNotifications() {
       </div>
     `;
     $9("#mark-all-read-btn").onclick = () => {
-      toast9("All faculty notifications marked as read.");
+      toast10("All faculty notifications marked as read.");
     };
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 function showMfaStep(challenge, message) {
@@ -12326,7 +12539,7 @@ function showMfaStep(challenge, message) {
     const code = input.value.trim();
     if (!code) return;
     try {
-      const done = await request10("/api/auth/login/mfa", {
+      const done = await request11("/api/auth/login/mfa", {
         method: "POST",
         body: JSON.stringify({ challenge, code })
       });
@@ -12344,7 +12557,7 @@ function showMfaStep(challenge, message) {
   };
 }
 async function renderAccountSecurity() {
-  const status = await request10("/api/auth/mfa").catch(() => null);
+  const status = await request11("/api/auth/mfa").catch(() => null);
   if (!status) {
     $9("#page").innerHTML = `<div class="empty">Could not read your account's security settings. Try again in a moment.</div>`;
     return;
@@ -12432,7 +12645,7 @@ async function renderAccountSecurity() {
   const setup = $9("#mfa-setup");
   $9("#mfa-on-btn") && ($9("#mfa-on-btn").onclick = async () => {
     try {
-      const begun = await request10("/api/auth/mfa/begin", { method: "POST" });
+      const begun = await request11("/api/auth/mfa/begin", { method: "POST" });
       setup.innerHTML = `
         <div style="border-top:1px solid var(--line);padding-top:16px">
           <strong style="font-size:13px">1. Scan this with your authenticator app</strong>
@@ -12457,57 +12670,57 @@ async function renderAccountSecurity() {
       `;
       $9("#mfa-confirm-btn").onclick = async () => {
         const code = $9("#mfa-confirm-code").value.trim();
-        if (!code) return toast9("Enter the six-digit code from your app.", "error");
+        if (!code) return toast10("Enter the six-digit code from your app.", "error");
         try {
-          const done = await request10("/api/auth/mfa/confirm", {
+          const done = await request11("/api/auth/mfa/confirm", {
             method: "POST",
             body: JSON.stringify({ code })
           });
           showRecoveryCodesModal(done.recoveryCodes);
           renderAccountSecurity();
         } catch (err) {
-          toast9(err.message, "error");
+          toast10(err.message, "error");
         }
       };
       $9("#mfa-cancel-btn").onclick = async () => {
         try {
-          await request10("/api/auth/mfa/disable", { method: "POST", body: JSON.stringify({}) });
+          await request11("/api/auth/mfa/disable", { method: "POST", body: JSON.stringify({}) });
         } catch {
         }
         renderAccountSecurity();
       };
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   });
   $9("#mfa-off-btn") && ($9("#mfa-off-btn").onclick = async () => {
     const code = $9("#mfa-off-code").value.trim();
-    if (!code) return toast9("Enter a code from your app, or one of your recovery codes.", "error");
+    if (!code) return toast10("Enter a code from your app, or one of your recovery codes.", "error");
     try {
-      await request10("/api/auth/mfa/disable", { method: "POST", body: JSON.stringify({ code }) });
-      toast9("Two-step sign-in is off for your account.");
+      await request11("/api/auth/mfa/disable", { method: "POST", body: JSON.stringify({ code }) });
+      toast10("Two-step sign-in is off for your account.");
       renderAccountSecurity();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   });
   $9("#pw-save-btn").onclick = async () => {
     const currentPassword = $9("#pw-current").value;
     const newPassword = $9("#pw-new").value;
     const again = $9("#pw-again").value;
-    if (!newPassword) return toast9("Enter a new password.", "error");
-    if (newPassword !== again) return toast9("The two new passwords do not match.", "error");
+    if (!newPassword) return toast10("Enter a new password.", "error");
+    if (newPassword !== again) return toast10("The two new passwords do not match.", "error");
     try {
-      await request10("/api/auth/change-password", {
+      await request11("/api/auth/change-password", {
         method: "POST",
         body: JSON.stringify({ currentPassword, newPassword })
       });
-      toast9("Your password has been changed.");
+      toast10("Your password has been changed.");
       ["#pw-current", "#pw-new", "#pw-again"].forEach((id) => {
         $9(id).value = "";
       });
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
@@ -12532,7 +12745,7 @@ function showRecoveryCodesModal(codes) {
 }
 async function renderFacultyProfileSettings() {
   try {
-    const { profile, settings } = await request10("/api/faculty/profile");
+    const { profile, settings } = await request11("/api/faculty/profile");
     $9("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -12608,20 +12821,20 @@ async function renderFacultyProfileSettings() {
     `;
     $9("#save-settings-btn").onclick = async () => {
       try {
-        await request10("/api/faculty/profile/settings", {
+        await request11("/api/faculty/profile/settings", {
           method: "PUT",
           body: JSON.stringify({
             submissionAlerts: $9("#set-sub-alerts").checked,
             atRiskStudentAlerts: $9("#set-risk-alerts").checked
           })
         });
-        toast9("Saved. Your notifications will follow these from now on.");
+        toast10("Saved. Your notifications will follow these from now on.");
       } catch (err) {
-        toast9(err.message, "error");
+        toast10(err.message, "error");
       }
     };
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function renderQuestionBank() {
@@ -12706,16 +12919,16 @@ async function renderQuestionBank() {
       });
       $$5(".approve-q").forEach((b) => {
         b.onclick = async () => {
-          await request10("/api/questions/approve", {
+          await request11("/api/questions/approve", {
             method: "PATCH",
             body: JSON.stringify({ id: b.dataset.id, status: "APPROVED" })
           });
-          toast9("Question approved and added to live bank.");
+          toast10("Question approved and added to live bank.");
           renderQuestionBank();
         };
       });
     };
-    const { questions: rawQuestions } = await request10("/api/questions");
+    const { questions: rawQuestions } = await request11("/api/questions");
     const questions = (rawQuestions || []).map((q) => ({
       ...q,
       difficulty: q.difficulty || "EASY",
@@ -12839,7 +13052,7 @@ async function renderQuestionBank() {
     updateQuestionTable();
     $9("#new-q-btn").onclick = () => openCreateQuestionModal();
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 function showQuestionPreviewModal(q) {
@@ -12937,24 +13150,24 @@ async function openCreateQuestionModal() {
     const statement = $9("#q-stmt").value.trim();
     const sampleInput = $9("#q-in").value.trim();
     const sampleOutput = $9("#q-out").value.trim();
-    if (!title || !statement) return toast9("Title and statement are required.", "error");
-    if (!courseId) return toast9("Choose the subject this question belongs to.", "error");
+    if (!title || !statement) return toast10("Title and statement are required.", "error");
+    if (!courseId) return toast10("Choose the subject this question belongs to.", "error");
     try {
-      await request10("/api/questions", {
+      await request11("/api/questions", {
         method: "POST",
         body: JSON.stringify({ title, courseId, topic, language, difficulty, marks, statement, sampleInput, sampleOutput })
       });
-      toast9(`Question "${title}" drafted.`);
+      toast10(`Question "${title}" drafted.`);
       closeModal();
       if (state2.view === "Question bank") renderQuestionBank();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
 async function renderDocumentsWorkflow() {
   try {
-    const { documents } = await request10("/api/documents");
+    const { documents } = await request11("/api/documents");
     $9("#page").innerHTML = `
       <div class="welcome">
         <div>
@@ -13006,20 +13219,20 @@ async function renderDocumentsWorkflow() {
       b.onclick = () => openAiGenerateModal(b.dataset.id, documents);
     });
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function openUploadDocumentModal() {
   let subjects = [];
   try {
-    const res = await request10("/api/faculty/subjects");
+    const res = await request11("/api/faculty/subjects");
     subjects = res.subjects || [];
   } catch (err) {
-    toast9("Your subjects could not be loaded, so there is nothing to attach a document to.", "error");
+    toast10("Your subjects could not be loaded, so there is nothing to attach a document to.", "error");
     return;
   }
   if (!subjects.length) {
-    toast9("No subjects are assigned to you, so there is nothing to attach a document to.", "error");
+    toast10("No subjects are assigned to you, so there is nothing to attach a document to.", "error");
     return;
   }
   showModal(
@@ -13049,18 +13262,18 @@ async function openUploadDocumentModal() {
     const title = $9("#doc-title").value.trim();
     const textContent = $9("#doc-text").value.trim();
     const courseId = $9("#doc-course") ? $9("#doc-course").value : "";
-    if (!title) return toast9("Document title is required.", "error");
-    if (!courseId) return toast9("Choose the subject this document belongs to.", "error");
+    if (!title) return toast10("Document title is required.", "error");
+    if (!courseId) return toast10("Choose the subject this document belongs to.", "error");
     try {
-      await request10("/api/documents/upload", {
+      await request11("/api/documents/upload", {
         method: "POST",
         body: JSON.stringify({ title, textContent, courseId })
       });
-      toast9("Document ingested and topics extracted.");
+      toast10("Document ingested and topics extracted.");
       closeModal();
       if (state2.view === "Documents") renderDocumentsWorkflow();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
@@ -13107,9 +13320,9 @@ function openAiGenerateModal(docId, docs) {
     const topic = $9("#gen-topic").value;
     const language = $9("#gen-lang").value;
     const difficulty = $9("#gen-diff").value;
-    toast9("Groq is synthesizing assessment question...");
+    toast10("Groq is synthesizing assessment question...");
     try {
-      const res = await request10("/api/documents/generate-questions", {
+      const res = await request11("/api/documents/generate-questions", {
         method: "POST",
         body: JSON.stringify({ documentId: docId, topic, language, difficulty })
       });
@@ -13134,21 +13347,21 @@ function openAiGenerateModal(docId, docs) {
         `
       );
       $9("#approve-draft-btn").onclick = async () => {
-        await request10("/api/questions/approve", {
+        await request11("/api/questions/approve", {
           method: "PATCH",
           body: JSON.stringify({ id: res.question.id, status: "APPROVED" })
         });
-        toast9("Question approved!");
+        toast10("Question approved!");
         closeModal();
       };
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
 async function renderGlobalAssessments() {
   try {
-    const { assessments } = await request10("/api/assessments");
+    const { assessments } = await request11("/api/assessments");
     const isFaculty = state2.user.role === "FACULTY";
     $9("#page").innerHTML = `
       <div class="welcome">
@@ -13197,7 +13410,7 @@ async function renderGlobalAssessments() {
       $9("#new-asm-btn").onclick = () => openCreateAssessmentModal();
     }
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function openCreateAssessmentModal() {
@@ -13246,24 +13459,24 @@ async function openCreateAssessmentModal() {
     const courseId = $9("#asm-course").value;
     const classId = $9("#asm-class").value || null;
     const durationMinutes = Number($9("#asm-dur").value) || 90;
-    if (!title) return toast9("Title is required.", "error");
-    if (!courseId) return toast9("Choose the subject this assessment is for.", "error");
+    if (!title) return toast10("Title is required.", "error");
+    if (!courseId) return toast10("Choose the subject this assessment is for.", "error");
     try {
-      await request10("/api/assessments", {
+      await request11("/api/assessments", {
         method: "POST",
         body: JSON.stringify({ title, kind, courseId, classId, durationMinutes })
       });
-      toast9(`Assessment "${title}" published.`);
+      toast10(`Assessment "${title}" published.`);
       closeModal();
       if (["Assessments", "Assignments", "Examinations"].includes(state2.view)) renderGlobalAssessments();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
 async function renderFacultySubmissions() {
   try {
-    const { submissions } = await request10("/api/submissions");
+    const { submissions } = await request11("/api/submissions");
     $9("#page").innerHTML = `
       <div class="welcome">
         <div>
@@ -13308,7 +13521,7 @@ async function renderFacultySubmissions() {
       b.onclick = () => openGradeSubmissionModal(b.dataset.id, submissions);
     });
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 function openGradeSubmissionModal(subId, subs) {
@@ -13345,28 +13558,28 @@ function openGradeSubmissionModal(subId, subs) {
     const score = Number($9("#grade-score").value);
     const feedback = $9("#grade-feedback").value.trim();
     try {
-      await request10("/api/submissions/evaluate", {
+      await request11("/api/submissions/evaluate", {
         method: "POST",
         body: JSON.stringify({ id: s.id, score, feedback })
       });
-      toast9("Student evaluation and marks saved.");
+      toast10("Student evaluation and marks saved.");
       closeModal();
       if (state2.view === "Submissions" || state2.view === "Overview") loadCurrentView();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
 async function renderStudentOverview() {
   try {
     const [coursesRes, asmsRes, subsRes, labsRes, snapRes, certsRes, questionsRes] = await Promise.all([
-      request10("/api/courses"),
-      request10("/api/assessments"),
-      request10("/api/submissions"),
-      request10("/api/student/labs").catch(() => ({ labs: [] })),
-      request10("/api/student/snapshot"),
-      request10("/api/certificates").catch(() => ({ certificates: [] })),
-      request10("/api/questions").catch(() => ({ questions: [] }))
+      request11("/api/courses"),
+      request11("/api/assessments"),
+      request11("/api/submissions"),
+      request11("/api/student/labs").catch(() => ({ labs: [] })),
+      request11("/api/student/snapshot"),
+      request11("/api/certificates").catch(() => ({ certificates: [] })),
+      request11("/api/questions").catch(() => ({ questions: [] }))
     ]);
     const certificates = certsRes.certificates || [];
     const snap = snapRes.snapshot;
@@ -13376,12 +13589,12 @@ async function renderStudentOverview() {
     const questions = questionsRes.questions || [];
     const avg = averageScore(submissions);
     const weeks = submissionSeries(submissions, { period: "weeks" });
-    const weekPeak = Math.max(1, ...weeks.map((w10) => w10.solved));
+    const weekPeak = Math.max(1, ...weeks.map((w11) => w11.solved));
     const byCourse = resultsByCourseDifficulty(submissions, questions);
     const recent = [...submissions].sort((a, b) => String(b.submittedAt || "").localeCompare(String(a.submittedAt || ""))).slice(0, 8);
     const upcoming = assessments.filter((a) => a.startsAt && new Date(a.startsAt).getTime() > Date.now()).sort((a, b) => String(a.startsAt).localeCompare(String(b.startsAt)))[0];
     const diffColour = { Easy: "#7c5ce0", Medium: "#2ec4b6", Hard: "#e8842f" };
-    const initialsOf = (t) => String(t || "?").split(/\s+/).filter(Boolean).slice(0, 2).map((w10) => w10[0]).join("").toUpperCase();
+    const initialsOf = (t) => String(t || "?").split(/\s+/).filter(Boolean).slice(0, 2).map((w11) => w11[0]).join("").toUpperCase();
     const avatarTint = ["#7c5ce0", "#2ec4b6", "#e8842f", "#5b8cff", "#f06292"];
     $9("#page").innerHTML = `
       <div class="lv-home">
@@ -13415,8 +13628,8 @@ async function renderStudentOverview() {
               </div>
               <span class="lv-chip orange">${icon("target", 14)}</span>
             </div>
-            <div class="lv-minibars" role="img" aria-label="${esc("Problems solved per week over the last fourteen weeks: " + weeks.map((w10) => w10.solved).join(", "))}">
-              ${weeks.map((w10) => `<span style="height:${w10.solved ? Math.max(8, Math.round(w10.solved / weekPeak * 100)) : 6}%;background:${w10.solved ? "#7c5ce0" : "#ece7fb"}"></span>`).join("")}
+            <div class="lv-minibars" role="img" aria-label="${esc("Problems solved per week over the last fourteen weeks: " + weeks.map((w11) => w11.solved).join(", "))}">
+              ${weeks.map((w11) => `<span style="height:${w11.solved ? Math.max(8, Math.round(w11.solved / weekPeak * 100)) : 6}%;background:${w11.solved ? "#7c5ce0" : "#ece7fb"}"></span>`).join("")}
             </div>
             <p class="lv-note">${esc(snap.problems.text)}${snap.problems.attempted > snap.problems.solved ? esc(`. ${snap.problems.attempted} attempted in all.`) : ""}</p>
           </article>
@@ -13636,12 +13849,12 @@ async function renderStudentOverview() {
       };
     });
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function renderStudentLabs() {
   try {
-    const data = await request10("/api/student/labs");
+    const data = await request11("/api/student/labs");
     const labs = data.labs || [];
     const tellThem = async () => {
       for (const lab of labs) {
@@ -13708,13 +13921,13 @@ async function renderStudentLabs() {
       b.onclick = () => openLabWorkspace(b.dataset.id);
     });
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function openLabWorkspace(labId) {
   try {
-    const data = await request10(`/api/student/labs/${labId}`);
-    const stages = state2.user?.role === "STUDENT" ? await request10(`/api/student/labs/${encodeURIComponent(labId)}/stages`).catch(() => null) : null;
+    const data = await request11(`/api/student/labs/${labId}`);
+    const stages = state2.user?.role === "STUDENT" ? await request11(`/api/student/labs/${encodeURIComponent(labId)}/stages`).catch(() => null) : null;
     const lab = data.lab || {};
     const experiments = data.experiments || [];
     const submissions = data.submissions || [];
@@ -13732,6 +13945,7 @@ async function openLabWorkspace(labId) {
       </div>
 
       ${stagesPanel(stages)}
+      ${stages ? '<div style="margin:-6px 0 14px"><button class="btn btn-sm btn-light" id="my-lab-record">My lab record (print or save as PDF)</button></div>' : ""}
 
       <!-- Laboratory Navigation Tabs -->
       <div class="terminal-tabs" style="margin-bottom:18px;border-radius:8px;border:1px solid var(--line);overflow:hidden">
@@ -13920,13 +14134,14 @@ async function openLabWorkspace(labId) {
       };
     });
     $9("#back-to-labs").onclick = () => renderStudentLabs();
+    if ($9("#my-lab-record")) $9("#my-lab-record").onclick = () => openLabRecord(labId);
     $9("#lab-quick-compiler").onclick = () => renderCompilerWorkspace({ mode: "PRACTICE", labId });
     $$5(".run-exp-practice").forEach((b) => {
       b.onclick = () => renderCompilerWorkspace({ questionId: b.dataset.qId, mode: "PRACTICE", labId, experimentId: b.dataset.expId });
     });
     wireStages({
-      request: request10,
-      toast: toast9,
+      request: request11,
+      toast: toast10,
       open: (attempt, remainingSeconds) => renderCompilerWorkspace({ mode: "LAB_EXAM", labId, experimentId: attempt.experimentId, labExamId: attempt.examId, durationMinutes: remainingSeconds / 60 })
     });
     $$5(".run-viva").forEach((b) => {
@@ -13980,34 +14195,34 @@ async function openLabWorkspace(labId) {
           const openAt = $9("#faculty-exp-open")?.value;
           const closeAt = $9("#faculty-exp-close")?.value;
           try {
-            await request10(`/api/faculty/labs/${labId}/experiments/${expId}/schedule`, {
+            await request11(`/api/faculty/labs/${labId}/experiments/${expId}/schedule`, {
               method: "POST",
               body: JSON.stringify({ openAt, closeAt })
             });
-            toast9(`Schedule updated for Experiment 0${expNum}.`);
+            toast10(`Schedule updated for Experiment 0${expNum}.`);
             closeModal();
             openLabWorkspace(labId);
           } catch (err) {
-            toast9(err.message, "error");
+            toast10(err.message, "error");
           }
         };
         $9("#btn-force-unlock-exam").onclick = async () => {
           try {
-            await request10(`/api/faculty/labs/${labId}/experiments/${expId}/unlock-exam`, {
+            await request11(`/api/faculty/labs/${labId}/experiments/${expId}/unlock-exam`, {
               method: "POST",
               body: JSON.stringify({ forceAll: true })
             });
-            toast9(`Lab exam authorized and unlocked for Experiment 0${expNum}.`);
+            toast10(`Lab exam authorized and unlocked for Experiment 0${expNum}.`);
             closeModal();
             openLabWorkspace(labId);
           } catch (err) {
-            toast9(err.message, "error");
+            toast10(err.message, "error");
           }
         };
       };
     });
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 function starterCodeFor(lang) {
@@ -14266,10 +14481,10 @@ async function renderPracticeTopics() {
       </div>
     `;
     const [topicsRes, questionsRes] = await Promise.all([
-      request10("/api/practice/topics").catch(() => null),
+      request11("/api/practice/topics").catch(() => null),
       // Was `.catch(() => ({ questions: [] }))`, which made a failed request
       // indistinguishable from a subject with no questions in it.
-      request10("/api/questions").catch(() => null)
+      request11("/api/questions").catch(() => null)
     ]);
     let topics = topicsRes?.topics;
     const allQuestions = questionsRes?.questions || [];
@@ -14300,7 +14515,7 @@ async function renderPracticeTopics() {
     let searchQuery = "";
     renderUI();
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 function renderStudentPlayground() {
@@ -14350,10 +14565,10 @@ function renderCompilerWorkspace(opts = {}) {
   };
   let currentLang = state2.language || "Python";
   const fetchPromises = [
-    request10("/api/questions"),
-    assessmentId ? request10("/api/assessments") : null,
+    request11("/api/questions"),
+    assessmentId ? request11("/api/assessments") : null,
     // A syllabus experiment brings its own statement and the student's own test cases.
-    labId && experimentId ? request10(`/api/student/labs/${encodeURIComponent(labId)}/experiments/${encodeURIComponent(experimentId)}${labExamId ? `?labExamId=${encodeURIComponent(labExamId)}` : ""}`).catch(() => null) : null
+    labId && experimentId ? request11(`/api/student/labs/${encodeURIComponent(labId)}/experiments/${encodeURIComponent(experimentId)}${labExamId ? `?labExamId=${encodeURIComponent(labExamId)}` : ""}`).catch(() => null) : null
   ];
   Promise.all(fetchPromises).then(([res, asmRes, labDetail]) => {
     if (thisSessionId !== activePracticeSessionId) {
@@ -14371,7 +14586,7 @@ function renderCompilerWorkspace(opts = {}) {
     if (labQ) {
       questions.unshift(labQ);
       questionId = labQ.id;
-      if (!labQ.testsReady) toast9("Your test cases for this experiment are still being prepared. Please check back in a few minutes.");
+      if (!labQ.testsReady) toast10("Your test cases for this experiment are still being prepared. Please check back in a few minutes.");
     }
     let activeAssessment = null;
     if (asmRes && asmRes.assessments) {
@@ -14895,7 +15110,7 @@ function renderCompilerWorkspace(opts = {}) {
         reviewHelpBtn.disabled = true;
         reviewHelpBtn.innerHTML = "\u23F3 AI Reviewing...";
         try {
-          const resp = await request10("/api/compiler/review-help", {
+          const resp = await request11("/api/compiler/review-help", {
             method: "POST",
             body: JSON.stringify({
               questionId: q.id,
@@ -14929,7 +15144,7 @@ function renderCompilerWorkspace(opts = {}) {
             onAiSpeechEnd();
           }
         } catch (err) {
-          toast9(err.message, "error");
+          toast10(err.message, "error");
           dismissAiHelpModal();
         } finally {
           reviewHelpBtn.disabled = false;
@@ -15016,6 +15231,7 @@ function renderCompilerWorkspace(opts = {}) {
         compilerBlurHandler = null;
       }
       document.body.classList.remove("compiler-fullpage-mode");
+      autosave.flush().finally(() => autosave.stop());
       if (typingInterval) clearInterval(typingInterval);
       if (examTimerInterval) clearInterval(examTimerInterval);
       const targetView = opts.returnView || (opts.labId ? "University Lab" : mode === "EXAMINATION" ? "Examinations" : mode === "ASSIGNMENT" ? "Assignments" : "Weekly challenges");
@@ -15121,6 +15337,7 @@ function renderCompilerWorkspace(opts = {}) {
       lastEvaluatedCode = "";
       textarea.value = blankTemplates[currentLang] || "";
       updateLines();
+      autosave.restore();
       const inlineBar = $9("#editor-inline-line-hint");
       const inlineBadgeIcon2 = $9("#inline-badge-icon");
       const inlineBadgeStep2 = $9("#inline-badge-step");
@@ -15136,7 +15353,7 @@ function renderCompilerWorkspace(opts = {}) {
         const chip = $9(`#chip-step-${i}`);
         if (chip) chip.className = i === 1 ? "step-chip active" : "step-chip";
       }
-      toast9(`Switched to ${currentLang}. Editor reset.`);
+      toast10(`Switched to ${currentLang}. Editor reset.`);
       speakAiMessage(`Switched to ${currentLang}. Step 1: Read the two space-separated numbers.`);
     };
     $9("#btn-editor-reset").onclick = () => {
@@ -15155,7 +15372,7 @@ function renderCompilerWorkspace(opts = {}) {
       if (inlineBadgeStep2) inlineBadgeStep2.textContent = "STEP 1 HINT:";
       if (inlineHintText2) inlineHintText2.textContent = hint;
       if (actionWrap) actionWrap.innerHTML = "";
-      toast9("Editor reset.");
+      toast10("Editor reset.");
     };
     typingInterval = setInterval(() => {
       idleTimerSeconds++;
@@ -15189,9 +15406,9 @@ function renderCompilerWorkspace(opts = {}) {
       }
       if ((e.ctrlKey || e.metaKey) && (e.key === "v" || e.key === "V")) {
         e.preventDefault();
-        toast9("Paste operation is restricted in CodeLab Campus. Please type your code.", "error");
+        toast10("Paste operation is restricted in CodeLab Campus. Please type your code.", "error");
         if (isExamMode && !isContest) {
-          request10("/api/exam/log-activity", {
+          request11("/api/exam/log-activity", {
             method: "POST",
             body: JSON.stringify({ assessmentId: labExamId ? `labexam:${labExamId}` : assessmentId || "EXAM", eventType: "PASTE_ATTEMPT", details: "Student attempted Ctrl+V in exam editor." })
           });
@@ -15206,6 +15423,14 @@ function renderCompilerWorkspace(opts = {}) {
         autoCheckStep(true);
       }
     };
+    const isBlankCode = (code) => !String(code).trim() || Object.values(blankTemplates).some((t) => t.trim() === String(code).trim());
+    const autosave = startAutosave({
+      textarea,
+      request: request11,
+      isBlank: isBlankCode,
+      notify: (msg) => toast10(msg),
+      keyOf: () => ({ questionId: q.id, labExamId, language: currentLang })
+    });
     textarea.oninput = () => {
       charsEntered = textarea.value.length;
       $9("#metric-chars").textContent = charsEntered;
@@ -15213,7 +15438,7 @@ function renderCompilerWorkspace(opts = {}) {
     };
     textarea.onpaste = (e) => {
       e.preventDefault();
-      toast9("Paste operation is blocked.", "error");
+      toast10("Paste operation is blocked.", "error");
     };
     let lastViolationTime = 0;
     function handleTabViolation(triggerSource) {
@@ -15223,7 +15448,7 @@ function renderCompilerWorkspace(opts = {}) {
       lastViolationTime = now;
       state2.currentTabViolations = (state2.currentTabViolations || 0) + 1;
       const count = state2.currentTabViolations;
-      request10("/api/exam/log-activity", {
+      request11("/api/exam/log-activity", {
         method: "POST",
         body: JSON.stringify({
           assessmentId: labExamId ? `labexam:${labExamId}` : assessmentId || "EXAM",
@@ -15370,7 +15595,7 @@ function renderCompilerWorkspace(opts = {}) {
       isSpeaking = true;
       triggerAiAvatarState("speaking", text);
       try {
-        const ttsRes = await request10("/api/ai/tts", {
+        const ttsRes = await request11("/api/ai/tts", {
           method: "POST",
           body: JSON.stringify({
             text: text.replace(/[*_#`]/g, ""),
@@ -15488,7 +15713,7 @@ function renderCompilerWorkspace(opts = {}) {
       isEvaluatingStep = true;
       triggerAiAvatarState("thinking", "Checking your code line...");
       try {
-        const res2 = await request10("/api/compiler/check-step", {
+        const res2 = await request11("/api/compiler/check-step", {
           method: "POST",
           body: JSON.stringify({
             questionId: q.id,
@@ -15584,7 +15809,7 @@ function renderCompilerWorkspace(opts = {}) {
       if (isExamMode) return;
       triggerAiAvatarState("thinking", "Consulting AI mentor...");
       try {
-        const res2 = await request10("/api/compiler/ai-hint", {
+        const res2 = await request11("/api/compiler/ai-hint", {
           method: "POST",
           body: JSON.stringify({
             questionId: q.id,
@@ -15607,7 +15832,7 @@ function renderCompilerWorkspace(opts = {}) {
       if (voiceSelect) {
         voiceSelect.onchange = (e) => {
           currentSpeaker = e.target.value;
-          toast9(`Sweet Voice changed to ${e.target.options[e.target.selectedIndex].text}`);
+          toast10(`Sweet Voice changed to ${e.target.options[e.target.selectedIndex].text}`);
         };
       }
       const toggleBubbleBtn = $9("#siri-toggle-bubble-btn");
@@ -15659,7 +15884,7 @@ function renderCompilerWorkspace(opts = {}) {
     async function executeAndEvaluate(isFullSubmit = false) {
       const code = textarea.value.trim();
       if (!code) {
-        toast9("Please write code in the editor before executing.", "error");
+        toast10("Please write code in the editor before executing.", "error");
         return;
       }
       $9("#eval-status-pill").textContent = "Evaluating sandbox...";
@@ -15667,7 +15892,7 @@ function renderCompilerWorkspace(opts = {}) {
       $9("#raw-console-output").textContent = "Sending payload to isolated compiler sandbox...";
       if (!isExamMode) triggerAiAvatarState("thinking", "Compiling and verifying test cases...");
       try {
-        const evalRes = await request10("/api/compiler/evaluate", {
+        const evalRes = await request11("/api/compiler/evaluate", {
           method: "POST",
           body: JSON.stringify({
             questionId: q.id,
@@ -15791,11 +16016,11 @@ Verdict: ${evalRes.status}`;
             modalFinishBtn.onclick = () => {
               closeModal();
               cleanupAndExitAssessment();
-              toast9("Assessment submitted successfully! Final results recorded.");
+              toast10("Assessment submitted successfully! Final results recorded.");
             };
           }
         } else {
-          toast9(`Run complete: ${evalRes.totalPassed}/${evalRes.totalTests} passed.`);
+          toast10(`Run complete: ${evalRes.totalPassed}/${evalRes.totalTests} passed.`);
         }
       } catch (err) {
         if (err.offline) {
@@ -15812,10 +16037,10 @@ Verdict: ${evalRes.status}`;
             pill.className = `pill ${kept.queued ? "orange" : "red"}`;
           }
           $9("#raw-console-output").textContent = kept.message;
-          toast9(kept.message, kept.queued ? "info" : "error");
+          toast10(kept.message, kept.queued ? "info" : "error");
           return;
         }
-        toast9(err.message, "error");
+        toast10(err.message, "error");
         $9("#raw-console-output").textContent = `Execution error: ${err.message}`;
       }
     }
@@ -15861,7 +16086,7 @@ Verdict: ${evalRes.status}`;
         }
         if (secondsLeft <= 0) {
           clearInterval(examTimerInterval);
-          toast9("Assessment duration expired! Automatically submitting solutions.", "error");
+          toast10("Assessment duration expired! Automatically submitting solutions.", "error");
           executeAndEvaluate(true);
         }
       }, 1e3);
@@ -15871,16 +16096,16 @@ Verdict: ${evalRes.status}`;
 async function renderStudentAssessments(kindFilter) {
   try {
     const [{ assessments }, subsRes, coursesRes] = await Promise.all([
-      request10("/api/assessments"),
-      request10("/api/submissions").catch(() => null),
-      request10("/api/courses").catch(() => null)
+      request11("/api/assessments"),
+      request11("/api/submissions").catch(() => null),
+      request11("/api/courses").catch(() => null)
     ]);
     const filtered = kindFilter ? assessments.filter((a) => a.kind === kindFilter) : assessments;
     const submissions = subsRes && subsRes.submissions || [];
     const courseOf = (id) => (coursesRes && coursesRes.courses || []).find((c) => c.id === id);
     const now = Date.now();
     const fmt = (iso) => new Date(iso).toLocaleString(void 0, { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
-    const STATUS = {
+    const STATUS2 = {
       active: { label: "Active", cls: "green" },
       upcoming: { label: "Upcoming", cls: "orange" },
       completed: { label: "Completed", cls: "purple" },
@@ -15919,7 +16144,7 @@ async function renderStudentAssessments(kindFilter) {
                 <div class="lv-tile" style="background:${tile2}">
                   <svg width="120" height="84" viewBox="0 0 120 84" aria-hidden="true"><rect x="18" y="8" width="84" height="54" rx="6" fill="#ffffff" opacity="0.92"></rect><rect x="26" y="16" width="68" height="38" rx="3" fill="${tile2}" opacity="0.35"></rect><rect x="8" y="64" width="104" height="8" rx="4" fill="#ffffff" opacity="0.92"></rect><rect x="34" y="24" width="30" height="5" rx="2" fill="#ffffff"></rect><rect x="34" y="34" width="46" height="5" rx="2" fill="#ffffff"></rect><rect x="34" y="44" width="22" height="5" rx="2" fill="#ffffff"></rect></svg>
                 </div>
-                <div class="lv-tile-head"><h2>${esc(a.title)}</h2><span class="pill ${STATUS[status].cls}">${STATUS[status].label}</span></div>
+                <div class="lv-tile-head"><h2>${esc(a.title)}</h2><span class="pill ${STATUS2[status].cls}">${STATUS2[status].label}</span></div>
                 <p class="lv-tile-meta"><span>${courseName ? esc(courseName) : "No subject recorded"}</span><i></i><span>${esc(plural((a.questionIds || []).length, "question"))}</span>${Number.isFinite(a.durationMinutes) ? `<i></i><span>${esc(plural(a.durationMinutes, "min"))}</span>` : ""}</p>
                 <p class="lv-tile-meta">${icon("calendar", 12)} ${status === "upcoming" && a.startsAt ? esc("Opens " + fmt(a.startsAt)) : status === "completed" ? best === null ? "Submitted, not marked yet" : esc("Best score " + best + "%") : a.endsAt ? esc((status === "closed" ? "Closed " : "Closes ") + fmt(a.endsAt)) : "No closing date set"}</p>
                 ${status === "active" ? `<button type="button" class="btn btn-sm start-asm-btn" data-id="${esc(a.id)}">${a.kind === "EXAMINATION" ? "Start exam" : "Open"}</button>` : status === "completed" ? `<button type="button" class="btn btn-sm btn-light view-result-btn">View result</button>` : `<button type="button" class="btn btn-sm btn-light" disabled>${status === "upcoming" ? "Not open yet" : "Closed"}</button>`}
@@ -15965,7 +16190,7 @@ async function renderStudentAssessments(kindFilter) {
       };
     });
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 function startAssessmentFlow(a) {
@@ -16019,9 +16244,9 @@ function startAssessmentFlow(a) {
 async function renderStudentResults() {
   try {
     const [{ submissions }, questionsRes, certsRes] = await Promise.all([
-      request10("/api/submissions"),
-      request10("/api/questions").catch(() => null),
-      request10("/api/certificates").catch(() => null)
+      request11("/api/submissions"),
+      request11("/api/questions").catch(() => null),
+      request11("/api/certificates").catch(() => null)
     ]);
     const questions = questionsRes && questionsRes.questions || [];
     const certificates = certsRes && certsRes.certificates || [];
@@ -16158,14 +16383,14 @@ async function renderStudentResults() {
       shell();
     };
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 async function renderStudentCertificates() {
   try {
     const [{ certificates }, coursesRes] = await Promise.all([
-      request10("/api/certificates"),
-      request10("/api/courses").catch(() => null)
+      request11("/api/certificates"),
+      request11("/api/courses").catch(() => null)
     ]);
     const held = new Set(certificates.map((c) => c.courseId));
     const claimable = (coursesRes && coursesRes.courses || []).filter((c) => !held.has(c.id));
@@ -16229,21 +16454,21 @@ async function renderStudentCertificates() {
     if ($9("#claim-cert-btn")) $9("#claim-cert-btn").onclick = async () => {
       const courseId = $9("#claim-cert-course") ? $9("#claim-cert-course").value : "";
       if (!courseId) {
-        toast9("Choose the subject you are claiming for.", "error");
+        toast10("Choose the subject you are claiming for.", "error");
         return;
       }
       try {
-        await request10("/api/certificates/generate", {
+        await request11("/api/certificates/generate", {
           method: "POST",
           // `courseName` used to be sent alongside. The server takes the title from the
           // course record and ignores it, which is right: a name supplied by the person
           // claiming the certificate is not evidence of what they completed.
           body: JSON.stringify({ courseId })
         });
-        toast9("Certificate issued.");
+        toast10("Certificate issued.");
         renderStudentCertificates();
       } catch (err) {
-        toast9(err.message, "error");
+        toast10(err.message, "error");
       }
     };
     $$5(".print-cert-btn").forEach((b) => {
@@ -16257,12 +16482,12 @@ async function renderStudentCertificates() {
       };
     });
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 function downloadOfficialCertificate(cert) {
   if (!cert || !cert.certificateId) {
-    toast9("That certificate is not on record, so there is nothing to download.", "error");
+    toast10("That certificate is not on record, so there is nothing to download.", "error");
     return;
   }
   const canvas = document.createElement("canvas");
@@ -16364,7 +16589,7 @@ function downloadOfficialCertificate(cert) {
   link.download = `Certificate_${cert.certificateId}.png`;
   link.href = canvas.toDataURL("image/png");
   link.click();
-  toast9("Certificate downloaded.");
+  toast10("Certificate downloaded.");
 }
 async function renderCoursesManagement() {
   try {
@@ -16454,7 +16679,7 @@ async function renderCoursesManagement() {
       if ($9("#courses-mgmt-sort")) $9("#courses-mgmt-sort").value = "COMPLETION_DESC";
       renderFilteredCourses();
     };
-    const { courses: rawCourses } = await request10("/api/courses");
+    const { courses: rawCourses } = await request11("/api/courses");
     const courses = (rawCourses || []).map((c) => ({
       ...c,
       completionRate: Number.isFinite(c.completionRate) ? Number(c.completionRate) : null,
@@ -16564,7 +16789,7 @@ async function renderCoursesManagement() {
     $9("#courses-mgmt-reset-btn")?.addEventListener("click", resetCoursesFilters);
     renderFilteredCourses();
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 function openCreateCourseModal() {
@@ -16604,23 +16829,23 @@ function openCreateCourseModal() {
     const title = $9("#crs-title").value.trim();
     const language = $9("#crs-lang").value;
     const description = $9("#crs-desc").value.trim();
-    if (!code || !title) return toast9("Course code and title are required.", "error");
+    if (!code || !title) return toast10("Course code and title are required.", "error");
     try {
-      await request10("/api/courses", {
+      await request11("/api/courses", {
         method: "POST",
         body: JSON.stringify({ code, title, language, description })
       });
-      toast9(`Course "${title}" created.`);
+      toast10(`Course "${title}" created.`);
       closeModal();
       renderCoursesManagement();
     } catch (err) {
-      toast9(err.message, "error");
+      toast10(err.message, "error");
     }
   };
 }
 async function renderStudentProfileSettings() {
   try {
-    const { profile } = await request10("/api/student/profile");
+    const { profile } = await request11("/api/student/profile");
     $9("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -16754,22 +16979,22 @@ async function renderStudentProfileSettings() {
       const password = $9("#stu-new-password").value.trim();
       const body = { editorTheme, fontSize };
       if (password) {
-        if (password.length < 6) return toast9("Password must be at least 6 characters long.", "error");
+        if (password.length < 6) return toast10("Password must be at least 6 characters long.", "error");
         body.password = password;
       }
       try {
-        await request10("/api/student/profile", {
+        await request11("/api/student/profile", {
           method: "PUT",
           body: JSON.stringify(body)
         });
-        toast9("Preferences saved successfully!");
+        toast10("Preferences saved successfully!");
         if (password) $9("#stu-new-password").value = "";
       } catch (err) {
-        toast9(err.message, "error");
+        toast10(err.message, "error");
       }
     };
   } catch (err) {
-    toast9(err.message, "error");
+    toast10(err.message, "error");
   }
 }
 function render2() {
@@ -16779,7 +17004,7 @@ function render2() {
 async function initialize() {
   if (!state2.authToken) return login();
   try {
-    const result = await request10("/api/auth/me");
+    const result = await request11("/api/auth/me");
     state2.user = normaliseUser(result.user);
     render2();
   } catch {
@@ -16792,7 +17017,7 @@ initialize();
 initOffline({
   sender: async (item2) => {
     try {
-      const data = await request10("/api/compiler/evaluate", {
+      const data = await request11("/api/compiler/evaluate", {
         method: "POST",
         body: JSON.stringify({
           questionId: item2.questionId,
@@ -16813,8 +17038,8 @@ if (typeof window !== "undefined") {
   window.$ = $9;
   window.$$ = $$5;
   window.esc = esc;
-  window.toast = toast9;
-  window.request = request10;
+  window.toast = toast10;
+  window.request = request11;
   window.closeModal = closeModal;
   window.showModal = showModal;
   window.login = login;
