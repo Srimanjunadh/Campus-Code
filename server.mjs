@@ -60,6 +60,9 @@ import { cohortFor, courseCompletion, deriveEnrolments } from './lib/enrolment.m
 import { studentSnapshot, isSolved, labsAssignedTo } from './lib/student-progress.mjs';
 import { temporaryPassword as temporaryPassword_ } from './lib/temporary-password.mjs';
 import { submissionPct } from './lib/grading-scale.mjs';
+import { extractExperiments, OCR_PROMPT } from './lib/syllabus-extract.mjs';
+import { createGroqChat, ocrPage } from './lib/groq-chat.mjs';
+import { buildSyllabusDraft, applyFacultyEdits, confirmSyllabus, syllabusSummary } from './lib/syllabus-store.mjs';
 
 // When this process came up, and how long its recent requests took. Both are needed because
 // the overview used to report "99.9% uptime" and "245 ms" without measuring either. A single
@@ -734,6 +737,15 @@ async function readBody(req) {
     });
     req.on('error', reject);
   });
+}
+
+/** Faculty manage their own labs, a HOD their department's, a super admin any. */
+function canManageLab(user, lab) {
+  if (user.role === 'SUPER_ADMIN') return true;
+  const tenant = lab.tenantId ?? (dbStore.departments || []).find(d => d.id === lab.departmentId)?.tenantId ?? null;
+  if (tenant && user.tenant_id && tenant !== user.tenant_id) return false;
+  if (user.role === 'HOD') return lab.departmentId === user.department_id;
+  return user.role === 'FACULTY' && lab.facultyId === user.id;
 }
 
 function recordAuditLog({ actorId, actorEmail, actorRole, action, entityType, entityId, details, status = 'SUCCESS', metadata = {} }) {
@@ -7024,7 +7036,8 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       const prevCompleted = prevExp ? submissions.some(s => s.experimentId === prevExp.id && s.score >= 5) : true;
       const isUnlocked = idx === 0 || prevCompleted;
 
-      const isOpen = exp.openAt ? now >= new Date(exp.openAt) : true;
+      // A syllabus experiment opens only in a scheduled lab session, never by default.
+      const isOpen = exp.openAt ? now >= new Date(exp.openAt) : exp.source !== 'SYLLABUS';
       const isExpired = exp.closeAt ? now > new Date(exp.closeAt) : false;
       const scheduleStatus = isExpired ? 'EXPIRED' : (!isOpen ? 'NOT_STARTED' : 'OPEN');
 
@@ -7676,6 +7689,74 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     };
 
     return json(res, 200, { syllabus });
+  },
+
+  // Syllabus upload -> experiments extracted word for word -> faculty review -> confirm.
+  // The browser reads the PDF (pdf.js) and sends page text; scanned pages come one at a
+  // time as images to the OCR route, which keeps each request well under the body limit.
+  'POST /api/faculty/syllabus/ocr-page': async (req, res) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const { image } = await readBody(req);
+    if (typeof image !== 'string' || !/^data:image\/(png|jpeg);base64,/.test(image)) return json(res, 400, { error: 'Send one page as a PNG or JPEG data URL.' });
+    const chat = createGroqChat();
+    if (!chat) return json(res, 503, { error: 'Text recognition needs GROQ_API_KEY to be set.' });
+    try {
+      return json(res, 200, { text: await ocrPage(chat, image, OCR_PROMPT) });
+    } catch (err) {
+      return json(res, 502, { error: `Text recognition failed: ${err.message}` });
+    }
+  },
+
+  'POST /api/faculty/syllabus/extract': async (req, res) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const { labId, pageTexts, fileName, university, regulation, ocrUsed } = await readBody(req);
+    const lab = (dbStore.labs || []).find(l => l.id === labId);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'That lab was not found among yours.' });
+    if (!Array.isArray(pageTexts) || !pageTexts.length) return json(res, 400, { error: 'No text was read from the PDF.' });
+
+    const rawText = pageTexts.map(t => String(t || '')).join('\n');
+    const chat = createGroqChat();
+    const extraction = await extractExperiments(rawText, { ai: chat, university, courseTitle: lab.name });
+    const draft = buildSyllabusDraft({ extraction, rawText, lab, meta: { fileName, university, regulation, pageCount: pageTexts.length, ocrUsed }, user });
+    if (!chat) draft.warnings.unshift('AI is not configured (GROQ_API_KEY), so only the built-in parser was used.');
+    (dbStore.syllabi ||= []).push(draft);
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'SYLLABUS_UPLOADED', entityType: 'SYLLABUS', entityId: draft.id, details: `${draft.fileName}: ${draft.experiments.length} experiments extracted for ${lab.code || lab.id}.` });
+    return json(res, 201, { syllabus: syllabusSummary(draft) });
+  },
+
+  'GET /api/faculty/labs/:id/syllabi': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'That lab was not found among yours.' });
+    const syllabi = (dbStore.syllabi || []).filter(s => s.labId === lab.id).map(syllabusSummary).reverse();
+    return json(res, 200, { lab: { id: lab.id, code: lab.code, name: lab.name }, syllabi });
+  },
+
+  'PUT /api/faculty/syllabus/:id': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const draft = (dbStore.syllabi || []).find(s => s.id === params.id);
+    const lab = draft && (dbStore.labs || []).find(l => l.id === draft.labId);
+    if (!draft || !lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Syllabus not found.' });
+    const { experiments } = await readBody(req);
+    const { error } = applyFacultyEdits(draft, experiments);
+    if (error) return json(res, 400, { error });
+    return json(res, 200, { syllabus: syllabusSummary(draft) });
+  },
+
+  'POST /api/faculty/syllabus/:id/confirm': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const draft = (dbStore.syllabi || []).find(s => s.id === params.id);
+    const lab = draft && (dbStore.labs || []).find(l => l.id === draft.labId);
+    if (!draft || !lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Syllabus not found.' });
+    const result = confirmSyllabus(dbStore, draft.id, user);
+    if (result.error) return json(res, result.status || 400, { error: result.error });
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'SYLLABUS_CONFIRMED', entityType: 'SYLLABUS', entityId: draft.id, details: `${result.created.length} experiments confirmed for ${lab.code || lab.id}.`, metadata: { archived: result.archived, removed: result.removed } });
+    return json(res, 200, { syllabus: syllabusSummary(result.syllabus), experiments: result.created.length, archived: result.archived });
   },
 
   // PAGE 6: AI Question Bank & Generation

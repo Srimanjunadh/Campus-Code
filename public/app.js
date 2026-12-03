@@ -8,6 +8,7 @@ import {
   renderStudentGuardians, renderFacultyGuardians,
   renderFacultyLiveLab, labObservationBanner
 } from './screens.mjs';
+import { renderFacultySyllabus } from './syllabus-screen.mjs';
 
 // The pure part of the rendering layer, moved out so it can be tested. This file had one
 // test for fourteen thousand lines, and every defect found in the last two rounds was in it.
@@ -690,6 +691,7 @@ function shell() {
     {
       group: 'AI & CURRICULUM',
       items: [
+        { name: 'Syllabus & Experiments', icon: '📄', badge: 'NEW', badgeClass: 'ai' },
         { name: 'AI Question Bank', icon: '🧠', badge: 'AI', badgeClass: 'ai' }
       ]
     },
@@ -973,6 +975,7 @@ function loadCurrentView() {
     if (view === 'My Subjects') return renderFacultySubjects();
     if (view === 'Academic Resources') return renderFacultyAcademicResources();
     if (view === 'Student Credentials & Onboarding' || view === 'Student Credentials' || view === 'Student Onboarding') return renderFacultyStudentCredentials();
+    if (view === 'Syllabus & Experiments') return renderFacultySyllabus();
     if (view === 'AI Question Bank') return renderFacultyAIQuestionBank();
     if (view === 'Lab Assignments') return renderFacultyLabAssignments();
     if (view === 'Live Lab') return renderFacultyLiveLab();
@@ -11230,7 +11233,9 @@ async function openLabWorkspace(labId) {
             const scheduleBadge = isExpired
               ? `<span class="pill red">⛔ Closed (${new Date(exp.closeAt).toLocaleDateString([], { month: 'short', day: 'numeric' })})</span>`
               : (!isOpen
-                ? `<span class="pill orange">⏱ Scheduled (Opens ${new Date(exp.openAt).toLocaleDateString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })})</span>`
+                ? (exp.openAt
+                  ? `<span class="pill orange">⏱ Scheduled (Opens ${new Date(exp.openAt).toLocaleDateString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })})</span>`
+                  : `<span class="pill orange">🔒 Opens in its lab session</span>`)
                 : `<span class="pill green">🟢 Open until ${new Date(exp.closeAt).toLocaleDateString([], { month: 'short', day: 'numeric' })}</span>`);
 
             return `
@@ -11241,7 +11246,7 @@ async function openLabWorkspace(labId) {
                 <div style="flex:1;min-width:0">
                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
                     <strong style="font-size:14px;color:var(--ink)">${esc(exp.title)}</strong>
-                    <span class="badge ${exp.difficulty.toLowerCase()}">${esc(exp.difficulty)}</span>
+                    ${exp.difficulty ? `<span class="badge ${exp.difficulty.toLowerCase()}">${esc(exp.difficulty)}</span>` : ''}
                     ${scheduleBadge}
                     ${!isUnlocked ? `<span class="pill orange" style="font-weight:700">🔒 Locked (Complete Exp #0${exp.prevRequiredExpNumber} first)</span>` : ''}
                     ${exp.status === 'SUBMITTED' ? `<span class="pill green" style="font-size:10px">Evaluated (${exp.marksAwarded}/${exp.marks} Marks)</span>` : ''}
