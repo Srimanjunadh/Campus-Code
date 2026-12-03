@@ -1336,6 +1336,35 @@ async function labObservationBanner(labId) {
 }
 
 // public/app.js
+var subjectCache = null;
+async function mySubjects({ refresh = false } = {}) {
+  if (subjectCache && !refresh) return subjectCache;
+  try {
+    const { subjects } = await request2("/api/faculty/subjects");
+    subjectCache = Array.isArray(subjects) ? subjects : [];
+  } catch {
+    subjectCache = [];
+  }
+  return subjectCache;
+}
+var classCache = null;
+async function myClasses({ refresh = false } = {}) {
+  if (classCache && !refresh) return classCache;
+  try {
+    const { classes } = await request2("/api/faculty/classes");
+    classCache = Array.isArray(classes) ? classes : [];
+  } catch {
+    classCache = [];
+  }
+  return classCache;
+}
+function subjectOptions(subjects, { selected = "", empty: empty2 = "You have no subjects assigned" } = {}) {
+  if (!subjects.length) return `<option value="">${esc(empty2)}</option>`;
+  return subjects.map((s) => {
+    const label = [s.code, s.name ?? s.title].filter(Boolean).join(" \u2014 ") || s.id;
+    return `<option value="${esc(s.id)}"${s.id === selected ? " selected" : ""}>${esc(label)}</option>`;
+  }).join("");
+}
 var state2 = {
   user: null,
   authToken: localStorage.getItem("auth_token"),
@@ -7388,7 +7417,8 @@ async function renderFacultyAcademicResources() {
     toast2(err.message, "error");
   }
 }
-function openUploadResourceModal() {
+async function openUploadResourceModal() {
+  const subjects = await mySubjects();
   showModal(
     "Upload Academic Curriculum Document",
     `
@@ -7411,8 +7441,7 @@ function openUploadResourceModal() {
           <div class="form-group">
             <label>Assigned Subject</label>
             <select id="up-subject">
-              <option value="crs-1">Programming Fundamentals (CS101)</option>
-              <option value="crs-2">Data Structures & Algorithms (CS201)</option>
+              ${subjectOptions(subjects)}
             </select>
           </div>
         </div>
@@ -7695,7 +7724,8 @@ async function renderFacultyAIQuestionBank() {
     toast2(err.message, "error");
   }
 }
-function openAiQuestionGenModal() {
+async function openAiQuestionGenModal() {
+  const subjects = await mySubjects();
   showModal(
     "\u2728 AI Question Generator (Approved Curriculum Grounded)",
     `
@@ -7707,8 +7737,7 @@ function openAiQuestionGenModal() {
           <div class="form-group">
             <label>Select Subject</label>
             <select id="gen-sub">
-              <option value="crs-1">Programming Fundamentals (CS101)</option>
-              <option value="crs-2">Data Structures & Algorithms (CS201)</option>
+              ${subjectOptions(subjects)}
             </select>
           </div>
           <div class="form-group">
@@ -7971,7 +8000,8 @@ async function renderFacultyPracticeSessions() {
     toast2(err.message, "error");
   }
 }
-function openCreatePracticeWizard() {
+async function openCreatePracticeWizard() {
+  const subjects = await mySubjects();
   let step = 1;
   const formData = {
     title: "",
@@ -8004,8 +8034,7 @@ function openCreatePracticeWizard() {
             <div class="form-group">
               <label>Subject</label>
               <select id="wiz-sub">
-                <option value="crs-1">Programming Fundamentals (CS101)</option>
-                <option value="crs-2">Data Structures & Algorithms (CS201)</option>
+                ${subjectOptions(subjects)}
               </select>
             </div>
             <div class="form-group">
@@ -9538,7 +9567,8 @@ async function renderFacultyExaminations() {
     toast2(err.message, "error");
   }
 }
-function openCreateFormalAssessmentModal(kind = "ASSIGNMENT") {
+async function openCreateFormalAssessmentModal(kind = "ASSIGNMENT") {
+  const [subjects, classes] = await Promise.all([mySubjects(), myClasses()]);
   const isExam = kind === "EXAMINATION";
   showModal(
     isExam ? "Schedule Formal Examination" : "Create Formal Assignment",
@@ -9552,16 +9582,17 @@ function openCreateFormalAssessmentModal(kind = "ASSIGNMENT") {
           <div class="form-group">
             <label>Subject</label>
             <select id="form-asm-sub">
-              <option value="crs-1">Programming Fundamentals (CS101)</option>
-              <option value="crs-2">Data Structures & Algorithms (CS201)</option>
+              ${subjectOptions(subjects)}
             </select>
           </div>
           <div class="form-group">
             <label>Target Sections</label>
+            <!-- Was three fixed options: "All Assigned Sections (126 Students)", "Section A
+                 Only (64 Students)" and "Section B Only (62 Students)". Those are the same
+                 invented 64 and 62 the analytics route used to report, and the sections were
+                 CampusCode's. These are the lecturer's own classes and their real cohorts. -->
             <select id="form-asm-sec">
-              <option value="All Sections">All Assigned Sections (126 Students)</option>
-              <option value="Section A">Section A Only (64 Students)</option>
-              <option value="Section B">Section B Only (62 Students)</option>
+              ${classes.length ? `<option value="">All of your classes</option>` + classes.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}${Number.isFinite(c.studentCount) ? ` (${plural(c.studentCount, "student")})` : ""}</option>`).join("") : '<option value="">You have no classes assigned</option>'}
             </select>
           </div>
         </div>
