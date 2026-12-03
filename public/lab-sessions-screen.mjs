@@ -41,8 +41,10 @@ const STATE_TEXT = { DRAFT: ['orange', 'Being prepared'], UPCOMING: ['blue', 'Re
 export function boardTable(board) {
   if (!board.rows.length) return '<p style="margin:0;color:var(--muted)">Nobody has entered yet.</p>';
   const ids = board.questionIds;
-  return `<div style="overflow-x:auto"><table class="table" style="width:100%"><thead><tr><th>Rank</th><th>Student</th><th>Solved</th><th>Penalty</th>${ids.map((_, i) => `<th>P${i + 1}</th>`).join('')}</tr></thead><tbody>
-    ${board.rows.map(r => `<tr><td>${esc(r.rank)}</td><td>${r.rollNumber ? `${esc(r.rollNumber)} ` : ''}${esc(r.name)}</td><td>${esc(r.solved)}</td><td>${esc(r.penalty)}</td>
+  // A Global Contest board says which college each student is from.
+  const college = board.rows.some(r => 'college' in r);
+  return `<div style="overflow-x:auto"><table class="table" style="width:100%"><thead><tr><th>Rank</th><th>Student</th>${college ? '<th>College</th>' : ''}<th>Solved</th><th>Penalty</th>${ids.map((_, i) => `<th>P${i + 1}</th>`).join('')}</tr></thead><tbody>
+    ${board.rows.map(r => `<tr><td>${esc(r.rank)}</td><td>${r.rollNumber ? `${esc(r.rollNumber)} ` : ''}${esc(r.name)}</td>${college ? `<td>${esc(r.college)}</td>` : ''}<td>${esc(r.solved)}</td><td>${esc(r.penalty)}</td>
       ${ids.map(id => { const p = r.problems[id]; return `<td>${p?.solved ? `<span class="pill green">✓ ${esc(p.atMinute)}′${p.wrongBefore ? ` (+${esc(p.wrongBefore)})` : ''}</span>` : p?.attempts ? `<span class="pill orange">−${esc(p.attempts)}</span>` : ''}</td>`; }).join('')}</tr>`).join('')}
   </tbody></table></div>${board.frozen ? '<small style="color:var(--muted)">The leaderboard is frozen for the last minutes. Your own results still update.</small>' : ''}`;
 }
