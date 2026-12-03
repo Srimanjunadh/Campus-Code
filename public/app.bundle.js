@@ -1546,6 +1546,38 @@ var CELL = {
   COMPLETED: ["green", "Completed"],
   REPRACTICE: ["orange", "Re-practice"]
 };
+var KEY_TEXT = {
+  NOT_STARTED: "Waiting for the AI",
+  READY: "Ready",
+  NEEDS_FACULTY: "Needs your one-click check",
+  FAILED: "The AI could not prepare it yet"
+};
+var REASON_TEXT = {
+  VERSIONS_DISAGREE: "The three answer programs gave different outputs for these inputs. Which column is right?",
+  MULTIPLE_ANSWERS: "More than one output can be correct for this experiment, so automatic checking needs your confirmation.",
+  NOTHING_RAN: "None of the answer programs could run. Ask the AI to try again."
+};
+var pre = (t) => `<pre style="margin:0;white-space:pre-wrap;font-size:12px">${esc(t ?? "(no output)")}</pre>`;
+function keyRow(e) {
+  const k = e.key;
+  const pill = { READY: "green", NEEDS_FACULTY: "orange", FAILED: "red" }[k.status] || "";
+  const build = ["NOT_STARTED", "FAILED"].includes(k.status) ? `<button class="btn btn-sm btn-light ak-build" data-id="${esc(e.id)}">Prepare now</button>` : "";
+  const ready = k.status === "READY" ? `<small style="color:var(--muted)">${k.caseCount} test cases \xB7 ${k.studentsAssigned} students have theirs</small>` : "";
+  const head = `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${esc(e.number)}. ${esc(e.title)}</strong><span class="pill ${pill}">${esc(KEY_TEXT[k.status] || k.status)}</span>${ready}${build}</div>`;
+  if (k.status !== "NEEDS_FACULTY") {
+    return `<div style="border-top:1px solid var(--line);padding-top:10px">${head}${k.error ? `<small style="color:var(--muted)">${esc(k.error)}</small>` : ""}</div>`;
+  }
+  const versions = [0, 1, 2];
+  const table = k.examples.length ? `<div style="overflow-x:auto"><table class="table" style="width:100%"><thead><tr><th>Input</th>${versions.map((v) => `<th>Output ${v + 1}</th>`).join("")}</tr></thead><tbody>
+      ${k.examples.map((x) => `<tr><td>${pre(x.input)}</td>${versions.map((v) => `<td>${pre(x.outputs[v])}</td>`).join("")}</tr>`).join("")}
+    </tbody></table></div>` : "";
+  const picks = k.reason !== "NOTHING_RAN" ? versions.map((v) => `<button class="btn btn-sm ak-choose" data-id="${esc(e.id)}" data-version="${v}">Output ${v + 1} is right</button>`).join("") : "";
+  return `<div style="border-top:1px solid var(--line);padding-top:10px;display:grid;gap:8px">${head}
+    <small>${esc(REASON_TEXT[k.reason] || "")}</small>
+    ${table}
+    <div style="display:flex;gap:8px;flex-wrap:wrap">${picks}<button class="btn btn-sm btn-light ak-choose" data-id="${esc(e.id)}" data-version="retry">None is right, try again</button></div>
+  </div>`;
+}
 var when2 = (t) => new Date(t).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 async function renderFacultyLabSessions() {
   let labs = [];
@@ -1581,11 +1613,12 @@ async function renderFacultyLabSessions() {
 }
 async function load2(labId) {
   const box = $2("#ls-body");
-  let info, grid;
+  let info, grid, keys;
   try {
-    [info, grid] = await Promise.all([
+    [info, grid, keys] = await Promise.all([
       request3(`/api/faculty/labs/${encodeURIComponent(labId)}/sessions`),
-      request3(`/api/faculty/labs/${encodeURIComponent(labId)}/progress`)
+      request3(`/api/faculty/labs/${encodeURIComponent(labId)}/progress`),
+      request3(`/api/faculty/labs/${encodeURIComponent(labId)}/answer-keys`)
     ]);
   } catch (err) {
     box.innerHTML = `<div class="panel"><p style="margin:0;color:var(--muted)">${esc(err.message)}</p></div>`;
@@ -1612,7 +1645,7 @@ async function load2(labId) {
         <label style="display:grid;gap:4px;font-size:12.5px" id="ls-class-wrap">Class
           <select id="ls-class">${info.classes.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("")}</select>
         </label>
-        <label style="display:grid;gap:4px;font-size:12.5px" id="ls-exp-wrap" hidden>Experiment
+        <label style="display:grid;gap:4px;font-size:12.5px" id="ls-exp-wrap">Experiment
           <select id="ls-exp">${info.experiments.map((e) => `<option value="${esc(e.id)}">${esc(expTitle[e.id])}</option>`).join("")}</select>
         </label>
         <label style="display:grid;gap:4px;font-size:12.5px">Starts
@@ -1623,7 +1656,7 @@ async function load2(labId) {
         </label>
         <button class="btn" id="ls-add">Add to timetable</button>
       </div>
-      <label id="ls-students-wrap" style="display:grid;gap:4px;font-size:12.5px" hidden>Students (hold Ctrl to pick several)
+      <label id="ls-students-wrap" style="display:grid;gap:4px;font-size:12.5px">Students (hold Ctrl to pick several)
         <select id="ls-students" multiple size="6">${info.students.map((s) => `<option value="${esc(s.id)}">${esc(s.rollNumber)} ${esc(s.name)}</option>`).join("")}</select>
       </label>
     </div>
@@ -1640,6 +1673,12 @@ async function load2(labId) {
     return `<tr><td>${esc(when2(s.startsAt))} to ${esc(new Date(s.endsAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }))}</td><td>${who}</td><td>${esc(expTitle[s.experimentId] || "Removed experiment")}</td><td>${state3}</td><td>${action}</td></tr>`;
   }).join("")}
       </tbody></table>` : '<p style="margin:0;color:var(--muted)">No sessions yet. Add the weekly plan above.</p>'}
+    </div>
+
+    <div class="panel" style="display:grid;gap:12px">
+      <div class="panel-title">Test cases</div>
+      <p style="margin:0;font-size:12.5px;color:var(--muted)">The AI prepares each experiment's test cases by itself. It writes three separate answer programs and compares their outputs. You only step in when they disagree: pick the column of outputs that is right.</p>
+      ${keys.experiments.map(keyRow).join("")}
     </div>
 
     <div class="panel" style="display:grid;gap:12px">
@@ -1664,11 +1703,38 @@ async function load2(labId) {
       </div>
     </div>
   `;
+  $$(".ak-build").forEach((b) => {
+    b.onclick = async () => {
+      b.disabled = true;
+      b.textContent = "Preparing\u2026 (a minute or two)";
+      try {
+        const { key } = await request3(`/api/faculty/experiments/${encodeURIComponent(b.dataset.id)}/answer-key/generate`, { method: "POST" });
+        toast3(KEY_TEXT[key.status] || "Done.", "success");
+        load2(labId);
+      } catch (err) {
+        toast3(err.message, "error");
+        b.disabled = false;
+        b.textContent = "Prepare now";
+      }
+    };
+  });
+  $$(".ak-choose").forEach((b) => {
+    b.onclick = async () => {
+      const body = b.dataset.version === "retry" ? { retry: true } : { version: Number(b.dataset.version) };
+      try {
+        await request3(`/api/faculty/experiments/${encodeURIComponent(b.dataset.id)}/answer-key/choose`, { method: "POST", body: JSON.stringify(body) });
+        toast3(body.retry ? "The AI will try again shortly." : "Saved. Students now get their test cases.", "success");
+        load2(labId);
+      } catch (err) {
+        toast3(err.message, "error");
+      }
+    };
+  });
   const syncMode = () => {
     const mode = $2("#ls-mode").value;
-    $2("#ls-class-wrap").hidden = mode === "MAKEUP";
-    $2("#ls-exp-wrap").hidden = mode === "WEEKLY";
-    $2("#ls-students-wrap").hidden = mode !== "MAKEUP";
+    $2("#ls-class-wrap").style.display = mode === "MAKEUP" ? "none" : "grid";
+    $2("#ls-exp-wrap").style.display = mode === "WEEKLY" ? "none" : "grid";
+    $2("#ls-students-wrap").style.display = mode === "MAKEUP" ? "grid" : "none";
   };
   $2("#ls-mode").onchange = syncMode;
   syncMode();
@@ -12822,7 +12888,7 @@ function renderStudentPlayground() {
   return renderCompilerWorkspace({ mode: "PRACTICE" });
 }
 function renderCompilerWorkspace(opts = {}) {
-  const {
+  let {
     questionId = "q-1",
     mode = "PRACTICE",
     topic = null,
@@ -12862,16 +12928,24 @@ function renderCompilerWorkspace(opts = {}) {
     "Java": "Read two integers from stdin using Scanner (e.g. sc.nextInt())"
   };
   let currentLang = state2.language || "Python";
-  const fetchPromises = [request5("/api/questions")];
-  if (assessmentId) {
-    fetchPromises.push(request5("/api/assessments"));
-  }
-  Promise.all(fetchPromises).then(([res, asmRes]) => {
+  const fetchPromises = [
+    request5("/api/questions"),
+    assessmentId ? request5("/api/assessments") : null,
+    // A syllabus experiment brings its own statement and the student's own test cases.
+    labId && experimentId ? request5(`/api/student/labs/${encodeURIComponent(labId)}/experiments/${encodeURIComponent(experimentId)}`).catch(() => null) : null
+  ];
+  Promise.all(fetchPromises).then(([res, asmRes, labDetail]) => {
     if (thisSessionId !== activePracticeSessionId) {
       stopAllVoice();
       return;
     }
     const questions = res.questions || [];
+    const labQ = labDetail?.question?.id?.startsWith("exp:") ? { ...labDetail.question, problemDescription: labDetail.question.statement } : null;
+    if (labQ) {
+      questions.unshift(labQ);
+      questionId = labQ.id;
+      if (!labQ.testsReady) toast5("Your test cases for this experiment are still being prepared. Please check back in a few minutes.");
+    }
     let activeAssessment = null;
     if (asmRes && asmRes.assessments) {
       activeAssessment = asmRes.assessments.find((x) => x.id === assessmentId);
