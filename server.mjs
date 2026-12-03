@@ -833,38 +833,38 @@ function recordAuditLog(fields) {
   return logEntry;
 }
 
-/**
- * Apply the retention policy, and record it if it did anything.
- *
- * The audit entry is written after the sweep, not before, so it says what happened rather
- * than what was about to. It is skipped when nothing was removed: a daily "removed 0 records"
- * entry for a year would be 365 entries of noise in the record retention exists to protect.
- */
-function runRetentionSweep({ trigger = 'Scheduled' } = {}) {
-  const report = sweepRetention(dbStore);
-
-  dbStore.lastRetentionSweep = {
-    at: new Date().toISOString(),
-    trigger,
-    notificationsRemoved: report.notificationsRemoved,
-    auditLogsExpired: report.auditLogsExpired,
-    auditLogsEvicted: report.auditLogsEvicted
-  };
-
-  if (sweepDidSomething(report)) {
-    recordAuditLog({
-      action: 'DATA_RETENTION_SWEEP',
-      entityType: 'SETTINGS',
-      status: report.auditLogsEvicted ? 'WARNING' : 'SUCCESS',
-      details: `${trigger}: ${describeSweep(report)}`,
-      metadata: report
-    });
-  }
-
-  stateStore.scheduleSave();
-  return report;
-}
-
+/**
+ * Apply the retention policy, and record it if it did anything.
+ *
+ * The audit entry is written after the sweep, not before, so it says what happened rather
+ * than what was about to. It is skipped when nothing was removed: a daily "removed 0 records"
+ * entry for a year would be 365 entries of noise in the record retention exists to protect.
+ */
+function runRetentionSweep({ trigger = 'Scheduled' } = {}) {
+  const report = sweepRetention(dbStore);
+
+  dbStore.lastRetentionSweep = {
+    at: new Date().toISOString(),
+    trigger,
+    notificationsRemoved: report.notificationsRemoved,
+    auditLogsExpired: report.auditLogsExpired,
+    auditLogsEvicted: report.auditLogsEvicted
+  };
+
+  if (sweepDidSomething(report)) {
+    recordAuditLog({
+      action: 'DATA_RETENTION_SWEEP',
+      entityType: 'SETTINGS',
+      status: report.auditLogsEvicted ? 'WARNING' : 'SUCCESS',
+      details: `${trigger}: ${describeSweep(report)}`,
+      metadata: report
+    });
+  }
+
+  stateStore.scheduleSave();
+  return report;
+}
+
 // Returns the student's open attempt at an assessment, starting one if there is none.
 // The deadline is the sooner of the assessment's duration and its closing time.
 function openAttempt(userId, assessment) {
