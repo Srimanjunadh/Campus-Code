@@ -414,6 +414,12 @@ function tokensUsedThisMonth(store) {
   return total;
 }
 
+/** "1 submission" / "2 submissions". The same rule as the browser's plural() in
+ *  public/view-helpers.mjs, so a count and its noun agree on both sides. */
+function plural(n, singular, pluralForm = singular + 's') {
+  return `${n} ${n === 1 ? singular : pluralForm}`;
+}
+
 function publicUser(u) {
   if (!u) return null;
   const { password, passwordHash, ...rest } = u;
@@ -1444,23 +1450,35 @@ const routes = {
   },
 
   // 2. Authentication & Public Registration
-  'GET /api/auth/registration-options': async (_req, res) => {
-    const universities = dbStore.tenants.filter(t => t.active && t.instanceStatus !== 'STOPPED').map(t => ({
-      id: t.id,
-      name: t.name,
-      code: t.code
-    }));
-    const departments = dbStore.departments.filter(d => d.active).map(d => ({
-      id: d.id,
-      tenantId: d.tenantId,
-      name: d.name,
-      code: d.code
-    }));
-    const classes = dbStore.classes.map(c => ({
-      id: c.id,
-      tenantId: c.tenantId,
-      name: c.name
-    }));
+  'GET /api/auth/registration-options': async (req, res, { query }) => {
+    // This is the one route that answers without a session, because a student registering
+    // has no session yet. It used to return every active university, every department and
+    // every class on the platform to any anonymous caller -- so anyone could enumerate each
+    // customer's internal structure, and the signup form's department list offered every
+    // other university's departments alongside the chosen one's.
+    //
+    // It is now two steps. Without a university, it returns the universities only, which is
+    // the least a chooser can work with. With one, it returns that university's departments
+    // and classes and nothing else.
+    const universities = dbStore.tenants
+      .filter(t => t.active && t.instanceStatus !== 'STOPPED')
+      .map(t => ({ id: t.id, name: t.name, code: t.code }));
+
+    const wanted = query?.get('tenantId');
+    if (!wanted) {
+      return json(res, 200, { universities, departments: [], classes: [] });
+    }
+
+    const tenant = universities.find(t => t.id === wanted || t.code === wanted);
+    if (!tenant) return json(res, 404, { error: 'That university could not be found.' });
+
+    const departments = dbStore.departments
+      .filter(d => d.active && (d.tenantId ?? d.tenant_id) === tenant.id)
+      .map(d => ({ id: d.id, tenantId: tenant.id, name: d.name, code: d.code }));
+
+    const classes = dbStore.classes
+      .filter(c => (c.tenantId ?? c.tenant_id) === tenant.id)
+      .map(c => ({ id: c.id, tenantId: tenant.id, name: c.name, departmentId: c.departmentId ?? null }));
 
     return json(res, 200, { universities, departments, classes });
   },
@@ -7355,44 +7373,145 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const pendingSubs = facultySubs.filter(s => s.status !== 'EVALUATED');
     const questionsAwaitingApproval = dbStore.questions.filter(q => courseIds.includes(q.courseId) && q.status === 'PENDING_APPROVAL');
 
+    // Everything below this line used to be a literal.
+    //
+    // Every member of staff at every university opened their main screen each morning and
+    // saw the same three classes in Lab 402 and Lab 405, the same 126-student cohort, a
+    // 91.2% pass rate, a 78.4% average score, and a feed of four named students -- Arjun
+    // Sharma CS2026-042 with 10/10, Priya Patel CS2026-088 on an 8-day streak, Rohit Mehta
+    // CS2026-104 flagged for low consistency, Kavya Nair AIT2026-019 running C++ tests. None
+    // of those four people exists in the data, and a lecturer at Apex was being shown three
+    // of them as her own students by name and roll number.
+    //
+    // Two of the summary figures also had invented floors -- Math.max(pendingSubs.length, 3)
+    // and Math.max(questionsAwaitingApproval.length, 2) -- so a lecturer with nothing
+    // outstanding was told she had three submissions and two questions waiting.
+    //
+    // All of it is now counted from the records this member of staff is entitled to see, and
+    // anything the system does not record is null rather than a plausible number.
+    const myClassIds = new Set(
+      facultyCourses.map(c => c.classId ?? c.class_id).filter(Boolean)
+    );
+    const myClasses = scopeToTenant(user, dbStore.classes).filter(c =>
+      myClassIds.size ? myClassIds.has(c.id) : true
+    );
+    const myStudents = scopeToTenant(user, dbStore.users).filter(u => u.role === 'STUDENT');
+
+    // submissionPct from lib/grading-scale.mjs, rather than score/maxScore worked out here.
+    // It is the one definition of what a submission scored, and it copes with all three
+    // shapes a submission can have -- scorePct, score out of maxScore, or passCount out of
+    // totalCount. My first version of this divided score by maxScore directly and so scored
+    // nothing at all for a submission recorded only as test cases passed.
+    const graded = facultySubs
+      .map(sub => ({ sub, pct: submissionPct(sub) }))
+      .filter(({ pct }) => Number.isFinite(pct));
+    const gradedSubs = graded.map(({ sub }) => sub);
+    const averageScore = graded.length
+      ? Math.round((graded.reduce((t, { pct }) => t + pct, 0) / graded.length) * 10) / 10
+      : null;
+    const passed = graded.filter(({ pct }) => pct >= PASS_MARK).length;
+    const passRate = graded.length ? Math.round((passed / graded.length) * 1000) / 10 : null;
+
+    // A deadline in the future, from the assessments this person owns. The three-item
+    // literal that was here named dates in March 2026 whatever the actual calendar held.
+    const now = Date.now();
+    // endsAt, not dueAt: an assessment records startsAt and endsAt. I wrote dueAt first,
+    // which no assessment has, so this list would have been permanently empty and looked
+    // like an honest "nothing scheduled" rather than a field name I had guessed.
+    const upcomingActivities = facultyAsms
+      .filter(a => a.published && a.endsAt && new Date(a.endsAt).getTime() >= now)
+      .sort((a, b) => new Date(a.endsAt) - new Date(b.endsAt))
+      .slice(0, 8)
+      .map(a => {
+        const forThis = facultySubs.filter(sub => sub.assessmentId === a.id);
+        const cls = dbStore.classes.find(c => c.id === a.classId);
+        const cohort = cls
+          ? myStudents.filter(u => u.classId === cls.id).length
+          : myStudents.length;
+        return {
+          id: a.id,
+          title: a.title,
+          type: a.kind,
+          subject: (dbStore.courses.find(c => c.id === a.courseId) || {}).code || null,
+          deadline: a.endsAt,
+          submissionsCount: forThis.length,
+          // Null rather than 126 where there is no cohort to be part of.
+          totalStudents: cohort || null,
+          status: forThis.length ? 'Open' : 'Awaiting first submission'
+        };
+      });
+
+    // The most recent real submissions to this person's own assessments.
+    const recentStudentActivity = [...facultySubs]
+      .filter(sub => sub.submittedAt)
+      .sort((a, b) => new Date(b.submittedAt) - new Date(a.submittedAt))
+      .slice(0, 8)
+      .map(sub => {
+        const student = dbStore.users.find(u => u.id === sub.userId);
+        const asm = dbStore.assessments.find(a => a.id === sub.assessmentId);
+        const rawPct = submissionPct(sub);
+        const pct = Number.isFinite(rawPct) ? Math.round(rawPct) : null;
+        return {
+          id: sub.id,
+          studentName: student ? student.fullName : null,
+          rollNumber: student ? (student.rollNumber || null) : null,
+          action: asm ? `Submitted ${asm.title}` : 'Submitted work',
+          score: Number.isFinite(sub.score) && Number.isFinite(sub.maxScore)
+            ? `${sub.score}/${sub.maxScore}`
+            : null,
+          scorePct: pct,
+          submittedAt: sub.submittedAt,
+          status: pct === null ? 'INFO' : (pct >= PASS_MARK ? 'SUCCESS' : 'WARNING')
+        };
+      });
+
+    const sectionComparison = myClasses.map(cls => {
+      const inClass = myStudents.filter(u => u.classId === cls.id);
+      const ids = new Set(inClass.map(u => u.id));
+      const theirGraded = graded.filter(({ sub }) => ids.has(sub.userId));
+      const theirPassed = theirGraded.filter(({ pct }) => pct >= PASS_MARK).length;
+      return {
+        section: cls.name,
+        students: inClass.length,
+        avgScore: theirGraded.length
+          ? Math.round((theirGraded.reduce((t, { pct }) => t + pct, 0) / theirGraded.length) * 10) / 10
+          : null,
+        gradedSubmissions: theirGraded.length,
+        passRate: theirGraded.length ? Math.round((theirPassed / theirGraded.length) * 1000) / 10 : null
+      };
+    });
+
     return json(res, 200, {
       summary: {
-        totalAssignedClasses: 2,
-        totalSections: 4,
+        // Were 2, 4 and 126 regardless of what was assigned to anybody.
+        totalAssignedClasses: myClasses.length,
+        totalSections: myClasses.length,
         totalSubjects: facultyCourses.length,
-        totalStudents: 126,
+        totalStudents: myStudents.length,
         activePracticeSessions: activePractice.length,
         upcomingAssignments: upcomingAsms.length,
         upcomingExaminations: upcomingExams.length,
-        pendingSubmissions: Math.max(pendingSubs.length, 3),
-        questionsAwaitingApproval: Math.max(questionsAwaitingApproval.length, 2)
+        pendingSubmissions: pendingSubs.length,
+        questionsAwaitingApproval: questionsAwaitingApproval.length
       },
-      todaysSchedule: [
-        { id: 'sch-1', time: '09:30 AM - 11:00 AM', subject: 'Programming Fundamentals', code: 'CS101', className: 'B.Tech CSE - 2nd Year', section: 'Section A', room: 'Lab 402', sessionType: 'Hands-on Lab', status: 'LIVE', studentsCount: 64 },
-        { id: 'sch-2', time: '11:30 AM - 01:00 PM', subject: 'Data Structures & Algorithms', code: 'CS201', className: 'B.Tech CSE - 2nd Year', section: 'Section B', room: 'Lab 405', sessionType: 'Lecture & Practice', status: 'UPCOMING', studentsCount: 62 },
-        { id: 'sch-3', time: '02:30 PM - 04:00 PM', subject: 'Programming Fundamentals', code: 'CS101', className: 'B.Tech CSE - 2nd Year', section: 'Section A & B', room: 'Virtual Coding Sandbox', sessionType: 'AI Mentor Practice Session', status: 'UPCOMING', studentsCount: 126 }
-      ],
-      upcomingActivities: [
-        { id: 'act-1', title: 'Python Functions & Algorithmic Logic Practice', type: 'PRACTICE', subject: 'CS101', deadline: 'Active until Dec 31, 2026', submissionsCount: 42, totalStudents: 126, status: 'Active' },
-        { id: 'act-2', title: 'Lab Assessment 01: Arrays and Strings', type: 'ASSIGNMENT', subject: 'CS101', deadline: 'March 20, 2026, 11:59 PM', submissionsCount: 28, totalStudents: 126, status: 'Due Soon' },
-        { id: 'act-3', title: 'Mid-Term Coding Examination 2026', type: 'EXAMINATION', subject: 'CS201', deadline: 'March 25, 2026 (10:00 AM - 12:00 PM)', submissionsCount: 0, totalStudents: 126, status: 'Scheduled' }
-      ],
-      recentStudentActivity: [
-        { id: 'rec-1', studentName: 'Arjun Sharma', rollNumber: 'CS2026-042', section: 'Section A', action: 'Submitted Lab Assessment 01', score: '10/10', timestamp: '12 mins ago', status: 'SUCCESS' },
-        { id: 'rec-2', studentName: 'Priya Patel', rollNumber: 'CS2026-088', section: 'Section A', action: 'Completed Practice Session 03', streak: '8 days', timestamp: '45 mins ago', status: 'SUCCESS' },
-        { id: 'rec-3', studentName: 'Rohit Mehta', rollNumber: 'CS2026-104', section: 'Section B', action: 'Low submission consistency (< 50%)', alert: 'Needs Attention', timestamp: '2 hours ago', status: 'WARNING' },
-        { id: 'rec-4', studentName: 'Kavya Nair', rollNumber: 'AIT2026-019', section: 'Section A', action: 'Executed 14 C++ test runs', timestamp: '3 hours ago', status: 'INFO' }
-      ],
+      // Nothing in this system records a timetable: there is no room, no period and no
+      // teaching slot anywhere in the data. The three lab sessions that were here were
+      // invented whole, so this is empty with a reason rather than filled with a guess.
+      todaysSchedule: [],
+      todaysScheduleNote: 'No timetable is recorded in Campus Code yet, so there is nothing to show for today.',
+      upcomingActivities,
+      recentStudentActivity,
       performanceOverview: {
-        averageScore: 78.4,
-        completionPct: 84.6,
-        passRate: 91.2,
-        submissionRate: 93.8,
-        practiceParticipation: 88.0,
-        sectionComparison: [
-          { section: 'Section A', students: 64, avgScore: 82.5, submissionRate: 96.0, passRate: 93.5 },
-          { section: 'Section B', students: 62, avgScore: 74.2, submissionRate: 91.5, passRate: 88.8 }
-        ]
+        averageScore,
+        passRate,
+        gradedSubmissions: gradedSubs.length,
+        totalSubmissions: facultySubs.length,
+        // Were 84.6, 93.8 and 88.0. Nothing counts a completion, a submission rate against
+        // an expected total, or practice participation, so they are not reported.
+        completionPct: null,
+        submissionRate: null,
+        practiceParticipation: null,
+        sectionComparison
       }
     });
   },
@@ -7447,48 +7566,39 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    const subjects = [
-      {
-        id: 'crs-1',
-        name: 'Programming Fundamentals',
-        code: 'CS101',
-        department: 'Computer Science',
-        academicYear: '2025-2026',
-        semester: 'Semester 3',
-        credits: 4,
-        language: 'Python',
-        assignedClasses: ['B.Tech CSE - 2nd Year', 'B.Tech AIML - 2nd Year'],
-        assignedSections: ['Section A', 'Section B', 'Section A (AIML)'],
-        totalStudents: 186,
-        syllabusStatus: 'APPROVED',
-        labManualStatus: 'APPROVED',
-        questionsCount: 38,
-        activeSessionsCount: 3,
-        unitsCount: 5,
-        completionRate: 74,
-        description: 'Core procedural and object-oriented programming concepts, algorithmic logic, and automated testing.'
-      },
-      {
-        id: 'crs-2',
-        name: 'Data Structures & Algorithms',
-        code: 'CS201',
-        department: 'Computer Science',
-        academicYear: '2025-2026',
-        semester: 'Semester 3',
-        credits: 4,
-        language: 'C++',
-        assignedClasses: ['B.Tech CSE - 2nd Year'],
-        assignedSections: ['Section A', 'Section B'],
-        totalStudents: 126,
-        syllabusStatus: 'APPROVED',
-        labManualStatus: 'APPROVED',
-        questionsCount: 32,
-        activeSessionsCount: 2,
-        unitsCount: 5,
-        completionRate: 58,
-        description: 'Linear & non-linear structures, complexity estimation, dynamic programming, recursion, and graph algorithms.'
-      }
-    ];
+    // Two subjects were written into this route as a literal -- CS101 and CS201, with 186
+    // and 126 students, 38 and 32 questions, 74% and 58% complete, five syllabus units each
+    // and an APPROVED syllabus. Every member of staff at every university was shown those
+    // two, because nothing here read the courses table at all. A lecturer at Apex saw
+    // CampusCode's curriculum and none of her own.
+    //
+    // Now built from the courses this person is actually entitled to, with each figure
+    // counted. Where the system holds no answer the field is null rather than a plausible
+    // number: nothing in this codebase records credits, semesters, syllabus units or a
+    // syllabus approval state, so those are null until something does.
+    const subjects = coursesForStaff(user, dbStore.courses).map(course => {
+      const dept = dbStore.departments.find(d => d.id === (course.departmentId ?? course.department_id));
+      const courseQuestions = dbStore.questions.filter(q => q.courseId === course.id);
+      const coursePractice = dbStore.assessments.filter(a =>
+        a.courseId === course.id && a.kind === 'PRACTICE' && a.published
+      );
+
+      return {
+        id: course.id,
+        name: course.title,
+        code: course.code,
+        language: course.language || null,
+        department: dept ? dept.name : null,
+        description: course.description || null,
+        questionsCount: courseQuestions.length,
+        activeSessionsCount: coursePractice.length,
+        // Not recorded anywhere in this system. They were 4, 'Semester 3', 5 and 'APPROVED'.
+        credits: null,
+        semester: null,
+        unitsCount: null,
+        syllabusStatus: null
+      };
+    });
 
     return json(res, 200, { subjects });
   },
@@ -7545,82 +7655,30 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    const docs = [
-      {
-        id: 'doc-syl-cs101',
-        title: 'CS101 Official University Syllabus 2025-26.pdf',
-        type: 'Syllabus',
-        subjectName: 'Programming Fundamentals (CS101)',
-        subjectId: 'crs-1',
-        academicYear: '2025-2026',
-        semester: 'Semester 3',
-        uploadDate: '2026-01-15T10:00:00Z',
-        fileSize: '1.8 MB',
-        version: 'v1.2',
-        status: 'APPROVED',
-        uploadedBy: user.full_name || 'Prof. Anjali Singh',
-        unitsIdentified: 5,
-        topicsIdentified: 32,
-        learningObjectives: 18,
-        description: 'Official Board of Studies approved curriculum for foundational university programming.'
-      },
-      {
-        id: 'doc-lab-cs101',
-        title: 'CS101 Programming Lab Practical Manual.pdf',
-        type: 'Lab Manual',
-        subjectName: 'Programming Fundamentals (CS101)',
-        subjectId: 'crs-1',
-        academicYear: '2025-2026',
-        semester: 'Semester 3',
-        uploadDate: '2026-01-18T14:30:00Z',
-        fileSize: '3.4 MB',
-        version: 'v1.0',
-        status: 'APPROVED',
-        uploadedBy: user.full_name || 'Prof. Anjali Singh',
-        experimentsIdentified: 14,
-        practicalExercises: 28,
-        languages: ['Python 3.12'],
-        description: 'University coding laboratory exercises, step-by-step problem specifications, and test criteria.'
-      },
-      {
-        id: 'doc-syl-cs201',
-        title: 'CS201 Data Structures & Algorithms Syllabus.pdf',
-        type: 'Syllabus',
-        subjectName: 'Data Structures & Algorithms (CS201)',
-        subjectId: 'crs-2',
-        academicYear: '2025-2026',
-        semester: 'Semester 3',
-        uploadDate: '2026-01-20T11:15:00Z',
-        fileSize: '2.1 MB',
-        version: 'v1.0',
-        status: 'APPROVED',
-        uploadedBy: user.full_name || 'Prof. Anjali Singh',
-        unitsIdentified: 5,
-        topicsIdentified: 35,
-        learningObjectives: 22,
-        description: 'Curriculum breakdown for theoretical complexity and practical algorithmic implementations.'
-      },
-      {
-        id: 'doc-lab-cs201',
-        title: 'CS201 Advanced DSA Lab Handbook 2026.pdf',
-        type: 'Lab Manual',
-        subjectName: 'Data Structures & Algorithms (CS201)',
-        subjectId: 'crs-2',
-        academicYear: '2025-2026',
-        semester: 'Semester 3',
-        uploadDate: '2026-02-01T09:40:00Z',
-        fileSize: '4.2 MB',
-        version: 'v1.1',
-        status: 'NEEDS_FACULTY_REVIEW',
-        uploadedBy: user.full_name || 'Prof. Anjali Singh',
-        experimentsIdentified: 12,
-        practicalExercises: 24,
-        languages: ['C++ 20'],
-        description: 'Lab handbook with memory tracing tasks, benchmark suites, and unit tests.'
-      }
-    ];
+    // A list of documents was written into this route as a literal -- CS101's syllabus at
+    // 1.8 MB, version v1.2, APPROVED, with 5 units, 32 topics and 18 learning objectives
+    // identified by an extraction that never ran. The `uploadedBy` field read
+    // `user.full_name || 'Prof. Anjali Singh'`, so whoever opened the screen was shown as
+    // the author of somebody else's syllabus, and every university saw CampusCode's.
+    //
+    // The documents table is real and POST /api/documents/upload writes to it, so this now
+    // reads that, scoped to the university. Nothing counts units, topics or learning
+    // objectives, so those fields are gone rather than invented.
+    const documents = scopeToTenant(user, dbStore.documents || []).map(doc => {
+      const course = dbStore.courses.find(c => c.id === (doc.courseId ?? doc.course_id));
+      return {
+        ...doc,
+        subjectId: course ? course.id : null,
+        subjectName: course ? `${course.title}${course.code ? ` (${course.code})` : ''}` : null
+      };
+    });
 
-    return json(res, 200, { documents: docs });
+    return json(res, 200, {
+      documents,
+      note: documents.length
+        ? null
+        : 'No academic resources have been uploaded for your university yet.'
+    });
   },
 
   'POST /api/faculty/resources/upload': async (req, res) => {
@@ -8836,12 +8894,77 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    const notifications = [
-      { id: 'fn-1', title: 'New Lab Submission Awaiting Review', body: 'Arjun Sharma submitted Lab Assessment 01 (Score: 10/10).', category: 'SUBMISSION', createdAt: '2026-03-08T11:20:00Z', read: false },
-      { id: 'fn-2', title: 'AI Syllabus Extraction Completed', body: 'CS201 Data Structures manual extraction completed. 5 units and 12 experiments ready for approval.', category: 'AI_PROCESSING', createdAt: '2026-03-07T16:45:00Z', read: false },
-      { id: 'fn-3', title: 'Upcoming Examination Deadline', body: 'Mid-Term Coding Examination is scheduled for March 25, 2026. 126 students enrolled.', category: 'ASSESSMENT', createdAt: '2026-03-06T10:00:00Z', read: true },
-      { id: 'fn-4', title: 'HoD Department Notice', body: 'Dr. Ravi Kumar published midterm assessment guidelines for faculty evaluation.', category: 'SYSTEM', createdAt: '2026-03-05T09:15:00Z', read: true }
-    ];
+    // Four notices were written into this route as a literal, so every member of staff at
+    // every university was told the same four things for ever: that Arjun Sharma had scored
+    // 10/10, that a CS201 syllabus extraction was ready for approval, that an examination
+    // was scheduled for 25 March 2026 with 126 students enrolled, and that Dr. Ravi Kumar --
+    // CampusCode's head of department -- had published guidelines. Marking one read did
+    // nothing, because they were rebuilt on every request.
+    //
+    // Now generated from the records this person is entitled to see. Where there is nothing
+    // to say, the list is empty, which is the honest answer for a quiet morning.
+    const myCourses = coursesForStaff(user, dbStore.courses);
+    const myCourseIds = new Set(myCourses.map(c => c.id));
+    const myAsms = dbStore.assessments.filter(a => myCourseIds.has(a.courseId));
+    const myAsmIds = new Set(myAsms.map(a => a.id));
+
+    const notifications = [];
+
+    // Work waiting to be marked, newest first.
+    const awaiting = dbStore.submissions
+      .filter(sub => myAsmIds.has(sub.assessmentId) && sub.status !== 'EVALUATED')
+      .sort((a, b) => new Date(b.submittedAt || 0) - new Date(a.submittedAt || 0));
+
+    for (const sub of awaiting.slice(0, 10)) {
+      const student = dbStore.users.find(u => u.id === sub.userId);
+      const asm = dbStore.assessments.find(a => a.id === sub.assessmentId);
+      notifications.push({
+        id: `sub-${sub.id}`,
+        title: 'Submission awaiting review',
+        body: `${student ? student.fullName : 'A student'} submitted ${asm ? asm.title : 'work'}.`,
+        category: 'SUBMISSION',
+        createdAt: sub.submittedAt || null,
+        read: false
+      });
+    }
+
+    // Questions this person's courses have waiting for approval.
+    const pendingQs = dbStore.questions.filter(q =>
+      myCourseIds.has(q.courseId) && q.status === 'PENDING_APPROVAL'
+    );
+    if (pendingQs.length) {
+      notifications.push({
+        id: 'questions-pending',
+        title: plural(pendingQs.length, 'question') + ' awaiting approval',
+        body: `${plural(pendingQs.length, 'question')} in your subjects ${pendingQs.length === 1 ? 'is' : 'are'} waiting for approval.`,
+        category: 'SYSTEM',
+        createdAt: null,
+        read: false
+      });
+    }
+
+    // Assessments of this person's that close in the next week.
+    const now = Date.now();
+    const soon = myAsms.filter(a => {
+      if (!a.published || !a.endsAt) return false;
+      const at = new Date(a.endsAt).getTime();
+      return Number.isFinite(at) && at >= now && at <= now + 7 * 86400_000;
+    });
+    for (const a of soon) {
+      const cohort = a.classId
+        ? scopeToTenant(user, dbStore.users).filter(u => u.role === 'STUDENT' && u.classId === a.classId).length
+        : null;
+      notifications.push({
+        id: `asm-${a.id}`,
+        title: 'Closing within a week',
+        body: cohort === null
+          ? `${a.title} closes on ${new Date(a.endsAt).toDateString()}.`
+          : `${a.title} closes on ${new Date(a.endsAt).toDateString()}, for ${plural(cohort, 'student')}.`,
+        category: 'ASSESSMENT',
+        createdAt: null,
+        read: false
+      });
+    }
 
     return json(res, 200, { notifications });
   },

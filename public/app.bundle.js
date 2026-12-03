@@ -527,6 +527,10 @@ function activityChartMarkup(chart) {
       ${series.undated ? esc(`${series.undated} submissions carry no date and are not counted here.`) : ""}
     </p>`;
 }
+function figure(value, { suffix = "", absent = "\u2014", format } = {}) {
+  if (!Number.isFinite(value)) return `<span style="color:var(--muted)">${esc(absent)}</span>`;
+  return esc((format ? format(value) : String(value)) + suffix);
+}
 
 // public/screens.mjs
 var w = () => typeof window !== "undefined" ? window : {};
@@ -1605,15 +1609,12 @@ function speakText(text) {
 async function login(error = "", mode = "signin") {
   document.body.classList.remove("role-student");
   let regOptions = { universities: [], departments: [], classes: [] };
+  let regOptionsError = "";
   if (mode === "register") {
     try {
       regOptions = await request2("/api/auth/registration-options");
     } catch (_) {
-      regOptions = {
-        universities: [{ id: "ten-1", name: "CampusCode University", code: "CCU" }],
-        departments: [{ id: "dept-cs", name: "Computer Science & Engineering", code: "CS" }],
-        classes: [{ id: "cls-1", name: "CS Section A" }, { id: "cls-2", name: "CS Section B" }]
-      };
+      regOptionsError = "The list of universities could not be loaded. Please try again.";
     }
   }
   $("#app").innerHTML = `
@@ -1687,23 +1688,27 @@ async function login(error = "", mode = "signin") {
               <div class="field">
                 <label for="reg-uni">University Campus</label>
                 <select id="reg-uni" name="tenantId" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:12px">
+                  <option value="">Choose your university\u2026</option>
                   ${(regOptions.universities || []).map((u) => `<option value="${esc(u.id)}">${esc(u.name)} (${esc(u.code)})</option>`).join("")}
                 </select>
+                ${regOptionsError ? `<small style="color:var(--text-danger,#b91c1c);font-size:11px">${esc(regOptionsError)}</small>` : ""}
               </div>
 
               <div class="field">
                 <label for="reg-dept">Department</label>
-                <select id="reg-dept" name="departmentId" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:12px">
-                  ${(regOptions.departments || []).map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join("")}
+                <select id="reg-dept" name="departmentId" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:12px" disabled>
+                  <option value="">Choose a university first</option>
                 </select>
               </div>
             </div>
 
             <div class="field">
               <label for="reg-class">Class Section</label>
-              <select id="reg-class" name="className" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:12px">
-                <option value="CS Section A">CS Section A</option>
-                <option value="CS Section B">CS Section B</option>
+              <!-- These two options were hard-coded CS Section A and CS Section B, which are
+                   classes of one particular university. A student at any other one was
+                   offered a section that does not exist on their campus. -->
+              <select id="reg-class" name="className" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:12px" disabled>
+                <option value="">Choose a university first</option>
               </select>
             </div>
 
@@ -1762,6 +1767,37 @@ async function login(error = "", mode = "signin") {
   }
   const regForm = $("#student-register-form");
   if (regForm) {
+    const uniSelect = $("#reg-uni");
+    const deptSelect = $("#reg-dept");
+    const classSelect = $("#reg-class");
+    if (uniSelect && deptSelect && classSelect) {
+      const placeholder = (select, text) => {
+        select.innerHTML = `<option value="">${esc(text)}</option>`;
+        select.disabled = true;
+      };
+      uniSelect.onchange = async () => {
+        const tenantId = uniSelect.value;
+        if (!tenantId) {
+          placeholder(deptSelect, "Choose a university first");
+          placeholder(classSelect, "Choose a university first");
+          return;
+        }
+        placeholder(deptSelect, "Loading\u2026");
+        placeholder(classSelect, "Loading\u2026");
+        try {
+          const opts = await request2(`/api/auth/registration-options?tenantId=${encodeURIComponent(tenantId)}`);
+          const depts = opts.departments || [];
+          const classes = opts.classes || [];
+          deptSelect.innerHTML = depts.length ? depts.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join("") : '<option value="">No departments are listed for this university</option>';
+          deptSelect.disabled = !depts.length;
+          classSelect.innerHTML = classes.length ? classes.map((c) => `<option value="${esc(c.name)}">${esc(c.name)}</option>`).join("") : '<option value="">No class sections are listed for this university</option>';
+          classSelect.disabled = !classes.length;
+        } catch (_) {
+          placeholder(deptSelect, "Could not load departments. Please try again.");
+          placeholder(classSelect, "Could not load class sections. Please try again.");
+        }
+      };
+    }
     regForm.onsubmit = async (e) => {
       e.preventDefault();
       const f = new FormData(e.currentTarget);
@@ -6949,6 +6985,7 @@ async function renderFacultyClasses() {
 async function renderFacultySubjects() {
   try {
     const { subjects } = await request2("/api/faculty/subjects");
+    const subjectsEmpty = !subjects || !subjects.length;
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -6957,6 +6994,13 @@ async function renderFacultySubjects() {
           <p class="sub">Assigned university subjects, curriculum alignment, syllabus completion, and workspaces.</p>
         </div>
       </div>
+
+      ${subjectsEmpty ? `
+        <div class="empty">
+          No subjects are assigned to you yet. A subject appears here once a course in your
+          department names you as its faculty member.
+        </div>
+      ` : ""}
 
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:20px">
         ${subjects.map((s) => `
@@ -6967,13 +7011,17 @@ async function renderFacultySubjects() {
                   <span class="pill blue" style="font-weight:700">${esc(s.code)}</span>
                   <span class="pill green" style="margin-left:6px">${esc(s.language)}</span>
                   <h2 style="font-size:18px;margin:8px 0 4px;color:var(--ink)">${esc(s.name)}</h2>
-                  <small style="color:var(--muted)">${esc(s.department)} \xB7 ${s.credits} Credits \xB7 ${esc(s.semester)}</small>
+                  <small style="color:var(--muted)">${[
+      s.department && esc(s.department),
+      Number.isFinite(s.credits) ? `${s.credits} Credits` : null,
+      s.semester && esc(s.semester)
+    ].filter(Boolean).join(" \xB7 ") || "Course details not recorded"}</small>
                 </div>
                 <div style="text-align:right">
-                  <span class="pill green" title="Syllabus Status">Syllabus: ${esc(s.syllabusStatus)}</span>
+                  ${s.syllabusStatus ? `<span class="pill green" title="Syllabus Status">Syllabus: ${esc(s.syllabusStatus)}</span>` : ""}
                 </div>
               </div>
-              <p style="font-size:12.5px;color:var(--ink-secondary);line-height:1.6;margin-bottom:16px">${esc(s.description)}</p>
+              <p style="font-size:12.5px;color:var(--ink-secondary);line-height:1.6;margin-bottom:16px">${esc(s.description || "No description recorded for this course.")}</p>
 
               <div style="background:var(--paper-soft);padding:14px;border-radius:10px;border:1px solid var(--line);margin-bottom:16px">
                 <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;text-align:center">
@@ -6986,7 +7034,7 @@ async function renderFacultySubjects() {
                     <small style="display:block;color:var(--muted);font-size:11px">Active Sessions</small>
                   </div>
                   <div>
-                    <strong style="font-size:16px;color:var(--ink)">${s.unitsCount}</strong>
+                    <strong style="font-size:16px;color:var(--ink)">${figure(s.unitsCount)}</strong>
                     <small style="display:block;color:var(--muted);font-size:11px">Syllabus Units</small>
                   </div>
                 </div>

@@ -469,6 +469,11 @@ const MARKER_PATTERNS = CAMPUSCODE_MARKERS.map(marker => ({
 // Roll numbers of the CampusCode cohort: CS2026-001 and the like. Apex's are AIT2026-.
 const FOREIGN_ROLL = /\bCS2026-\d+/;
 
+// The one route that must answer without a session, because a student registering has
+// no session yet. Listing universities by name is its entire purpose, so the sweeps
+// skip it and the test below holds it to a tighter rule instead.
+const SIGNUP_ROUTE = '/api/auth/registration-options';
+
 function findForeignMarkers(body) {
   const found = MARKER_PATTERNS.filter(({ re }) => re.test(body)).map(({ marker }) => marker);
   const roll = FOREIGN_ROLL.exec(body);
@@ -491,6 +496,7 @@ test('a head of department at one university sees nothing from another', async (
   let answered = 0;
 
   for (const path of PARAMETERLESS_GETS) {
+    if (path === SIGNUP_ROUTE) continue;   // see the test below: names are its whole purpose
     const res = await fetch(base + path, { headers: { Authorization: `Bearer ${token}` } });
     if (res.status !== 200) continue;
     answered++;
@@ -510,6 +516,7 @@ test('a faculty member at one university sees nothing from another', async () =>
   const breaches = [];
   let answered = 0;
   for (const path of PARAMETERLESS_GETS) {
+    if (path === SIGNUP_ROUTE) continue;   // see the test below: names are its whole purpose
     const res = await fetch(base + path, { headers: { Authorization: `Bearer ${token}` } });
     if (res.status !== 200) continue;
     answered++;
@@ -529,6 +536,7 @@ test('a student at one university sees nothing from another', async () => {
   const breaches = [];
   let answered = 0;
   for (const path of PARAMETERLESS_GETS) {
+    if (path === SIGNUP_ROUTE) continue;   // see the test below: names are its whole purpose
     const res = await fetch(base + path, { headers: { Authorization: `Bearer ${token}` } });
     if (res.status !== 200) continue;
     answered++;
@@ -538,4 +546,43 @@ test('a student at one university sees nothing from another', async () => {
 
   assert.ok(answered >= 8, `only ${answered} routes answered for an Apex student`);
   assert.deepEqual(breaches, [], 'no route may hand over another university\'s records');
+});
+
+test('signup lists universities, and nothing else about them, until one is chosen', async () => {
+  // This route used to return every active university, every department and every class on
+  // the platform to any anonymous caller. A competitor could enumerate each customer's
+  // internal structure, and the signup form's own department list offered every other
+  // university's departments alongside the right ones.
+  const base = await startServer(3211, DEMO);
+
+  const anon = await fetch(`${base}${SIGNUP_ROUTE}`);
+  assert.equal(anon.status, 200, 'it must answer without a session');
+  const first = await anon.json();
+
+  assert.ok(first.universities.length >= 2, 'the chooser needs the universities');
+  assert.deepEqual(first.departments, [], 'but not their departments');
+  assert.deepEqual(first.classes, [], 'nor their class sections');
+
+  // Asking about one university returns that one's structure and no other's.
+  const apex = first.universities.find(u => u.name.includes('Apex'));
+  assert.ok(apex, 'Apex is listed');
+
+  const scoped = await (await fetch(`${base}${SIGNUP_ROUTE}?tenantId=${apex.id}`)).json();
+  assert.ok(scoped.departments.length >= 1, 'Apex has departments');
+  assert.ok(
+    scoped.departments.every(d => d.tenantId === apex.id),
+    'every department returned belongs to the university asked about'
+  );
+  assert.ok(
+    scoped.classes.every(c => c.tenantId === apex.id),
+    'and every class section does too'
+  );
+  assert.ok(
+    !JSON.stringify(scoped.departments.concat(scoped.classes)).includes('dept-cs'),
+    'no department of another university comes back'
+  );
+
+  // An id that is not a university is refused rather than answered with the first one.
+  const bogus = await fetch(`${base}${SIGNUP_ROUTE}?tenantId=ten-does-not-exist`);
+  assert.equal(bogus.status, 404);
 });
