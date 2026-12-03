@@ -67,6 +67,7 @@ import { makeSession, planWeekly, clashes, experimentStatus, decide } from './li
 import { seatState, placeStudent, fillFromWaitlist, setCapacity, waitlistOf } from './lib/class-seats.mjs';
 import { generateAnswerKey, chooseVersion, testsFor, keySummary, PROGRAM_LANGUAGE } from './lib/answer-key.mjs';
 import { questionCountFor, setQuestionCount, questionsPrompt, parseQuestions, markingPrompt, parseMarking, confirmMark, vivaStateFor } from './lib/viva-marks.mjs';
+import { practiceState, makeExam, examState, startAttempt as startLabExamAttempt, recordEvent as recordLabExamEvent, examMark, PRACTICE_MODES } from './lib/lab-exams.mjs';
 
 // When this process came up, and how long its recent requests took. Both are needed because
 // the overview used to report "99.9% uptime" and "245 ms" without measuring either. A single
@@ -806,6 +807,23 @@ function vivaForViewer(viva, user) {
   if (user.role !== 'STUDENT' || !viva.marking) return viva;
   const { suggestedMark, perQuestion, ...rest } = viva.marking;
   return { ...viva, marking: { ...rest, perQuestion: (perQuestion || []).map(p => ({ feedback: p.feedback })) } };
+}
+
+/** Practice for one student in one lab. */
+function labPractice(lab, student) {
+  return practiceState({ lab, experiments: labExperiments(lab), sessions: dbStore.labSessions || [], student, submissions: dbStore.submissions || [] });
+}
+
+/** An exam uses its own pair of test cases for each student, different from the lab pair. */
+function examTests(experiment, user, exam) {
+  const key = (dbStore.answerKeys || []).find(k => k.experimentId === experiment.id);
+  if (!key || key.status !== 'READY') return null;
+  return testsFor(key, `${user.id}@${exam.id}`);
+}
+
+function examResult(exam, attempt) {
+  const runs = (dbStore.submissions || []).filter(s => s.labExamId === exam.id && s.userId === attempt.studentId);
+  return examMark(exam, runs);
 }
 
 /** HOD of the department, faculty who teach the class (a lab or an assigned section), or a super admin. */
@@ -6500,7 +6518,7 @@ const routes = {
   'POST /api/compiler/evaluate': async (req, res) => {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });
-    const { questionId, language = 'python', code = '', mode = 'PRACTICE', assessmentId = null, experimentId = null } = await readBody(req);
+    const { questionId, language = 'python', code = '', mode = 'PRACTICE', assessmentId = null, experimentId = null, labExamId = null } = await readBody(req);
     if (!code || !code.trim()) return json(res, 400, { error: 'Code cannot be empty.' });
 
     // A syllabus experiment is checked against its AI answer key, not a question bank item.
@@ -6508,25 +6526,41 @@ const routes = {
     let q = labExp?.source === 'SYLLABUS' ? null : dbStore.questions.find(item => item.id === questionId);
     if (!q && labExp?.source !== 'SYLLABUS') return json(res, 404, { error: 'Question not found.' });
 
-    // A syllabus experiment takes work only while its lab session is running.
-    if (user.role === 'STUDENT' && labExp?.source === 'SYLLABUS') {
-      const labStatus = labStatusFor(labExp, user);
-      if (!labStatus.open) {
-        const message = labStatus.status === 'COMPLETED'
-          ? 'Your faculty have already marked this experiment as completed.'
-          : 'This experiment opens in its lab session. You can work on it then.';
-        return json(res, 403, { error: message, labStatus });
-      }
-    }
+    // A syllabus experiment takes work in its running lab session, in practice once practice
+    // is open, or in a lab exam the student is sitting. Each stage has its own test cases.
+    let labStage = null;
+    let labExam = null;
     if (labExp?.source === 'SYLLABUS') {
-      const tests = syllabusTests(labExp, user);
+      let tests;
+      if (labExamId) {
+        labExam = (dbStore.labExams || []).find(x => x.id === labExamId && x.labId === labExp.labId);
+        const attempt = labExam && (dbStore.labExamAttempts || []).find(a => a.examId === labExam.id && a.studentId === user.id);
+        if (!attempt || attempt.experimentId !== labExp.id) return json(res, 403, { error: 'This is not the experiment you drew for this exam.' });
+        if (attempt.status === 'SUBMITTED' || Date.parse(attempt.expiresAt) <= Date.now()) return json(res, 403, { error: 'Your exam time is over, so this answer was not recorded.' });
+        labStage = labExam.kind;
+        tests = examTests(labExp, user, labExam);
+      } else if (user.role === 'STUDENT') {
+        const labStatus = labStatusFor(labExp, user);
+        const lab = (dbStore.labs || []).find(l => l.id === labExp.labId);
+        if (labStatus.open) labStage = 'LAB';
+        else if (lab && labPractice(lab, user).unlocked) labStage = 'PRACTICE';
+        else {
+          const message = labStatus.status === 'COMPLETED'
+            ? 'Your faculty have already marked this experiment as completed. You can practise it again once practice opens.'
+            : 'This experiment opens in its lab session. You can work on it then.';
+          return json(res, 403, { error: message, labStatus });
+        }
+        tests = syllabusTests(labExp, user);
+      } else {
+        tests = syllabusTests(labExp, user);
+      }
       if (!tests) return json(res, 409, { error: 'The test cases for this experiment are still being prepared. Please try again in a few minutes.' });
       q = { id: `exp:${labExp.id}`, title: labExp.title, antiCheatEnabled: false, testCases: [...tests.visible, ...tests.hidden] };
     }
 
     // Graded work goes through the same gate as a submission: the right campus, a
     // published assessment, inside its window, and within the attempts allowed.
-    const graded = assessmentId !== null || ['ASSIGNMENT', 'EXAMINATION', 'EXAM', 'LAB_EXAM'].includes(mode);
+    const graded = labExp?.source !== 'SYLLABUS' && (assessmentId !== null || ['ASSIGNMENT', 'EXAMINATION', 'EXAM', 'LAB_EXAM'].includes(mode));
     if (graded) {
       const assessment = dbStore.assessments.find(x => x.id === assessmentId);
       const allowed = checkAttempt(dbStore, { user, assessment, question: q });
@@ -6613,6 +6647,8 @@ const routes = {
       questionTitle: q.title,
       assessmentId: assessmentId || null,
       experimentId: experimentId || null,
+      stage: labStage,
+      labExamId: labExam ? labExam.id : null,
       mode,
       language,
       sourceCode: code,
@@ -7185,6 +7221,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const submissions = (dbStore.submissions || []).filter(s => s.userId === user.id && experiments.some(e => e.id === s.experimentId));
 
     const now = new Date();
+    const practiceOpen = user.role === 'STUDENT' && labPractice(lab, user).unlocked;
     // Compute sequential unlock: Exp 1 is always unlocked. Exp N unlocks only if Exp N-1 is submitted.
     const enrichedExperiments = experiments.map((exp, idx) => {
       const prevExp = idx > 0 ? experiments[idx - 1] : null;
@@ -7194,13 +7231,15 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       // A syllabus experiment opens only while its timetabled lab session is running.
       if (exp.source === 'SYLLABUS') {
         const labStatus = labStatusFor(exp, user);
+        const canWork = labStatus.open || practiceOpen;
         return {
           ...exp,
-          isUnlocked: labStatus.open,
+          isUnlocked: canWork,
           prevRequiredExpNumber: null,
-          isOpen: labStatus.open,
+          isOpen: canWork,
           isExpired: false,
-          scheduleStatus: labStatus.open ? 'OPEN' : 'NOT_STARTED',
+          scheduleStatus: canWork ? 'OPEN' : 'NOT_STARTED',
+          practiceOpen,
           labStatus,
           viva: vivaStateFor({ experimentId: exp.id, studentId: user.id, submissions: dbStore.submissions, vivas: dbStore.vivas }),
           practiceCompleted: false,
@@ -7233,7 +7272,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     });
   },
 
-  'GET /api/student/labs/:id/experiments/:expId': async (req, res, { params } = {}) => {
+  'GET /api/student/labs/:id/experiments/:expId': async (req, res, { params, query } = {}) => {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });
     const expId = params?.expId || req.params?.expId;
@@ -7250,7 +7289,10 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     if (exp.source === 'SYLLABUS') {
       // The statement is the syllabus text; the student sees only their own 2 test cases.
       const key = (dbStore.answerKeys || []).find(k => k.experimentId === exp.id);
-      const tests = syllabusTests(exp, user);
+      const examId = query?.get('labExamId');
+      const exam = examId && (dbStore.labExams || []).find(x => x.id === examId);
+      const sitting = exam && (dbStore.labExamAttempts || []).some(a => a.examId === exam.id && a.studentId === user.id && a.experimentId === exp.id);
+      const tests = sitting ? examTests(exp, user, exam) : syllabusTests(exp, user);
       return json(res, 200, {
         experiment: exp,
         question: {
@@ -7287,6 +7329,12 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     };
     if (!dbStore.auditLogs) dbStore.auditLogs = [];
     dbStore.auditLogs.unshift(log);
+    // A lab exam keeps its own count of proctoring events per student.
+    if (String(assessmentId || '').startsWith('labexam:')) {
+      const examId = String(assessmentId).slice('labexam:'.length);
+      const attempt = (dbStore.labExamAttempts || []).find(a => a.examId === examId && a.studentId === user.id && a.status !== 'SUBMITTED');
+      if (attempt) recordLabExamEvent(attempt, eventType);
+    }
     return json(res, 201, { success: true, logId: log.id });
   },
 
@@ -8059,6 +8107,120 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     for (const v of waiting) v.mark = { ...confirmMark(v, { lecturerId: user.id, mark: v.marking.suggestedMark }).mark, lecturerName: user.fullName };
     recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'VIVA_MARKS_ACCEPTED', entityType: 'LAB', entityId: lab.id, details: `Accepted ${waiting.length} suggested viva mark(s) in ${lab.code || lab.id}.`, metadata: { vivaIds: waiting.map(v => v.id) } });
     return json(res, 200, { accepted: waiting.length });
+  },
+
+  // After the lab sessions: practice, then the internal exam, then the external exam.
+  'PUT /api/faculty/labs/:id/practice': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const { mode } = await readBody(req);
+    if (!PRACTICE_MODES.includes(mode)) return json(res, 400, { error: 'Choose automatic, open now or closed.' });
+    lab.practiceMode = mode;
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_PRACTICE_MODE', entityType: 'LAB', entityId: lab.id, details: `Practice for ${lab.code || lab.id} set to ${mode}.` });
+    return json(res, 200, { practiceMode: mode });
+  },
+
+  'GET /api/faculty/labs/:id/exams': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const titles = Object.fromEntries(labExperiments(lab).map(e => [e.id, `${e.number}. ${e.title}`]));
+    const students = labStudents(lab);
+    const practiceDone = students.filter(s => labPractice(lab, s).done).length;
+    const exams = (dbStore.labExams || []).filter(x => x.labId === lab.id).sort((a, b) => a.startsAt.localeCompare(b.startsAt)).map(exam => ({
+      ...exam,
+      results: (dbStore.labExamAttempts || []).filter(a => a.examId === exam.id).map(a => {
+        const s = students.find(u => u.id === a.studentId) || dbStore.users.find(u => u.id === a.studentId);
+        const events = {};
+        for (const e of a.events || []) events[e.type] = (events[e.type] || 0) + 1;
+        return { studentId: a.studentId, name: s?.fullName || '', rollNumber: s?.rollNumber || '', experiment: titles[a.experimentId] || '', startedAt: a.startedAt, ...examResult(exam, a), events };
+      })
+    }));
+    return json(res, 200, { practiceMode: lab.practiceMode || 'AUTO', students: students.length, practiceDone, exams });
+  },
+
+  'POST /api/faculty/labs/:id/exams': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    if (!labExperiments(lab).length) return json(res, 400, { error: 'Confirm the syllabus first.' });
+    const body = await readBody(req);
+    const result = makeExam({ lab, kind: body.kind, startsAt: body.startsAt, durationMinutes: body.durationMinutes, marks: body.marks, partialMarks: body.partialMarks !== false, createdBy: user.id });
+    if (result.error) return json(res, 400, { error: result.error });
+    (dbStore.labExams ||= []).push(result.exam);
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_EXAM_SCHEDULED', entityType: 'LAB', entityId: lab.id, details: `${result.exam.kind} exam for ${lab.code || lab.id} on ${result.exam.startsAt}, ${result.exam.durationMinutes} minutes, ${result.exam.marks} marks.` });
+    return json(res, 201, { exam: result.exam });
+  },
+
+  'DELETE /api/faculty/lab-exams/:id': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const exam = (dbStore.labExams || []).find(x => x.id === params.id);
+    const lab = exam && (dbStore.labs || []).find(l => l.id === exam.labId);
+    if (!exam || !lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Exam not found.' });
+    if (Date.parse(exam.startsAt) <= Date.now()) return json(res, 409, { error: 'This exam has already started, so it stays on the record.' });
+    dbStore.labExams = dbStore.labExams.filter(x => x !== exam);
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_EXAM_CANCELLED', entityType: 'LAB', entityId: lab.id, details: `${exam.kind} exam on ${exam.startsAt} cancelled.` });
+    return json(res, 200, { success: true });
+  },
+
+  'GET /api/student/labs/:id/stages': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || (user.role === 'STUDENT' && !labsAssignedTo(user, [lab]).length)) return json(res, 404, { error: 'Lab not found.' });
+    const practice = labPractice(lab, user);
+    const now = Date.now();
+    const exams = (dbStore.labExams || []).filter(x => x.labId === lab.id).sort((a, b) => a.startsAt.localeCompare(b.startsAt)).map(exam => {
+      const attempt = (dbStore.labExamAttempts || []).find(a => a.examId === exam.id && a.studentId === user.id);
+      const state = examState(exam, { practiceDone: practice.done, attempt, now });
+      return {
+        id: exam.id, kind: exam.kind, startsAt: exam.startsAt, endsAt: exam.endsAt, durationMinutes: exam.durationMinutes, marks: exam.marks, state,
+        experimentId: attempt && state === 'IN_PROGRESS' ? attempt.experimentId : null,
+        // Results appear once the exam window has closed for everyone.
+        result: attempt && now >= Date.parse(exam.endsAt) ? examResult(exam, attempt) : null
+      };
+    });
+    return json(res, 200, { practice, exams });
+  },
+
+  'POST /api/student/lab-exams/:id/start': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || user.role !== 'STUDENT') return json(res, 403, { error: 'Only students sit lab exams.' });
+    const exam = (dbStore.labExams || []).find(x => x.id === params.id);
+    const lab = exam && (dbStore.labs || []).find(l => l.id === exam.labId);
+    if (!exam || !lab || !labsAssignedTo(user, [lab]).length) return json(res, 404, { error: 'Exam not found.' });
+    const attempts = (dbStore.labExamAttempts ||= []);
+    const existing = attempts.find(a => a.examId === exam.id && a.studentId === user.id);
+    const state = examState(exam, { practiceDone: labPractice(lab, user).done, attempt: existing });
+    const messages = { NOT_ELIGIBLE: 'Finish practice for every experiment first. The internal exam opens for you after that.', UPCOMING: `This exam opens at ${exam.startsAt}.`, MISSED: 'This exam has closed.', SUBMITTED: 'You have already handed this exam in.' };
+    if (messages[state]) return json(res, 403, { error: messages[state] });
+    const result = startLabExamAttempt({ exam, student: user, experiments: labExperiments(lab), attempts });
+    if (result.error) return json(res, 400, { error: result.error });
+    const attempt = result.attempt;
+    if (attempt.created) {
+      delete attempt.created;
+      attempts.push(attempt);
+      recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_EXAM_STARTED', entityType: 'LAB_EXAM', entityId: exam.id, details: `Drew experiment ${attempt.experimentId}.` });
+    }
+    return json(res, 200, { attempt: { examId: exam.id, experimentId: attempt.experimentId, expiresAt: attempt.expiresAt }, remainingSeconds: Math.max(0, Math.floor((Date.parse(attempt.expiresAt) - Date.now()) / 1000)) });
+  },
+
+  'POST /api/student/lab-exams/:id/hand-in': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    const attempt = (dbStore.labExamAttempts || []).find(a => a.examId === params.id && a.studentId === user.id);
+    if (!attempt) return json(res, 404, { error: 'You have not started this exam.' });
+    if (attempt.status !== 'SUBMITTED') {
+      attempt.status = 'SUBMITTED';
+      attempt.submittedAt = new Date().toISOString();
+      recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_EXAM_HANDED_IN', entityType: 'LAB_EXAM', entityId: params.id, details: 'Handed in.' });
+    }
+    return json(res, 200, { status: attempt.status });
   },
 
   // Class seats: faculty set the class strength; a full class keeps a waitlist.
