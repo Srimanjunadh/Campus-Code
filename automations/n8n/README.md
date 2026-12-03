@@ -5,7 +5,7 @@ Eleven importable workflows that connect n8n to the Campus Code API. Import each
 | File | Trigger | What it does | Campus Code routes |
 | --- | --- | --- | --- |
 | `01-error-alerts.json` | Any workflow fails | Sends the failed workflow, node and error to Telegram and email | none |
-| `02-health-monitor.json` | Every 5 minutes | Alerts on Telegram when `/api/health` fails or is not `ok` | `GET /api/health` |
+| `02-health-monitor.json` | Every 5 minutes | Alerts on Telegram when `/api/health` fails or does not answer `ok: true` (or `status: "ok"`) | `GET /api/health` |
 | `03-weekly-platform-report.json` | Mondays 8 AM | Emails the platform CSV report as an attachment | `POST /api/auth/login`, `GET /api/reports/export/csv` |
 | `04-security-alert-digest.json` | Hourly | Sends the last hour's blocked logins, failed access and exam activity events to Telegram | `POST /api/auth/login`, `GET /api/audit-logs` |
 | `05-pending-questions-reminder.json` | Weekdays 9 AM | Emails faculty a count, by topic, of questions waiting for approval | `POST /api/auth/login`, `GET /api/questions` |
