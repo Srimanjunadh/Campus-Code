@@ -197,3 +197,175 @@ test('the fallback check above can actually fail', () => {
       `and does not flag: ${line.trim()}`);
   }
 });
+
+// ---------------------------------------------------------------------------------------
+// A dangling reference must not be given a plausible name.
+//
+// A record whose parent could not be found was handed a made-up name for that parent, and
+// not consistently: a missing university came back as 'CodeLab Campus System',
+// 'CampusCode University', 'University', 'Unknown University', 'All Campuses' or 'Platform
+// Wide' depending on the route, so one absence read as six different institutions. The worse
+// ones named something specific that exists -- a submission whose course was missing came
+// back as CS101 "Programming Lab", class "CS Section A" -- so somebody reading that screen
+// was reading a course code this system invented for them.
+//
+// No runtime test reaches these: in the seeded campus every record's parent is present, so
+// the branch never runs. This is a source-level check for the same reason the demo-id
+// fallback check is.
+//
+// `absent` describes an absence rather than inventing an identity, which is the distinction
+// that matters. 'Unassigned' is allowed; 'Prof. Unassigned' was not, because it invents a
+// person with a title.
+// Describing an absence is allowed; inventing an identity is not. 'Unassigned' says a post is
+// vacant. 'Prof. Unassigned' invents a person, and 'CS Section A' names a class that exists.
+const ABSENCE_WORDS = new Set(['Unassigned', 'Not recorded', 'None', 'A student', 'work']);
+
+const NAME_FIELD =
+  /\b(tenantName|tenantCode|courseTitle|courseCode|className|departmentName|facultyName|assessmentTitle|subjectName|labName)\s*:/;
+
+/**
+ * Lines with the carriage return taken off first.
+ *
+ * `.` does not match `\r` in a JavaScript regex, so on a CRLF line `//.*$` never matches and
+ * the comment is not stripped. Every check in this file strips comments that way, so a file
+ * saved with CRLF endings quietly turned its own prose into findings -- which is how this
+ * check first reported one of its own explanatory comments.
+ */
+function sourceLines(source) {
+  return source.split('\n').map(l => l.replace(/\r$/, ''));
+}
+
+/**
+ * The first version of this matched only `? 'Literal'`, which is the one shape these defects
+ * did not take: in a ternary the invented name sits in the else branch, after the colon. The
+ * self-test below caught it. So rather than guess at the shape, look at every string literal
+ * on a line that assigns one of these fields.
+ */
+function nameFallbackLines(source) {
+  const flagged = [];
+  sourceLines(source).forEach((raw, i) => {
+    const line = raw.replace(/\/\/.*$/, '');
+    if (!NAME_FIELD.test(line)) return;
+    for (const literal of line.match(/'[^']*'/g) || []) {
+      const text = literal.slice(1, -1);
+      // A capital and some length: an id like 'ten-1' is the other check's business, and a
+      // separator like ' ' or ', ' is not a name at all.
+      if (text.length < 3 || !/^[A-Z]/.test(text)) continue;
+      if (ABSENCE_WORDS.has(text)) continue;
+      flagged.push(`${i + 1}: ${line.trim()}`);
+      break;
+    }
+  });
+  return flagged;
+}
+
+test('a missing related record is not given a plausible name', () => {
+  for (const file of ['server.mjs', 'public/app.js']) {
+    const source = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
+    const flagged = nameFallbackLines(source);
+    assert.deepEqual(flagged, [],
+      `${file} names a related record that may not exist:\n  ${flagged.join('\n  ')}\n`
+      + 'Return null and let the screen say so -- nameText() in public/view-helpers.mjs.');
+  }
+});
+
+test('the invented-name check above can actually fail', () => {
+  const bad = [
+    "        tenantName: tenant ? tenant.name : 'Unknown University',",
+    "        courseTitle: course ? course.title : 'General Coding',",
+    "        className: cls ? cls.name : 'CS Section A',",
+    "          tenantName: tenant?.name || 'University',",
+    "        departmentName: dept ? dept.name : 'Engineering',",
+    "        facultyName: faculty ? faculty.fullName : 'Prof. Unassigned'",
+    "                tenantName: 'CampusCode University'".replace('tenantName:', 'tenantName: x ??'),
+    "        assessmentTitle: asm ? asm.title : 'Coding Evaluation',"
+  ];
+  for (const line of bad) {
+    assert.ok(nameFallbackLines(line).length === 1, `the check recognises: ${line.trim()}`);
+  }
+
+  const fine = [
+    "        tenantName: tenant ? tenant.name : null,",
+    "        courseTitle: course ? course.title : null,",
+    "      tenantName: hodUser ? hodUser.fullName : 'Unassigned',",
+    "        className: cls ? cls.name : null,",
+    "  { id: 'ten-1', name: 'CampusCode University' },",
+    "        tenantName: user.tenant_name ?? null,"
+  ];
+  for (const line of fine) {
+    assert.deepEqual(nameFallbackLines(line), [], `and does not flag: ${line.trim()}`);
+  }
+});
+
+// ---------------------------------------------------------------------------------------
+// A counted figure must not fall back to a stored one.
+//
+// `depts.length || t.departmentsCount || 1` cannot tell "I counted nothing" from "I counted
+// zero", so a university with no departments reported one, and an assessment nobody had
+// submitted to reported whatever the stale denormalised field last held. The counted value
+// is the answer; the stored field is a cache of it, not a better source for it.
+function countFallbackLines(source) {
+  const flagged = [];
+  sourceLines(source).forEach((raw, i) => {
+    const line = raw.replace(/\/\/.*$/, '');
+    if (/\.length\s*\|\|\s*[A-Za-z_$][\w$.]*/.test(line)) flagged.push(`${i + 1}: ${line.trim()}`);
+  });
+  return flagged;
+}
+
+test('a counted figure is not discarded when it comes to zero', () => {
+  for (const file of ['server.mjs', 'public/app.js']) {
+    const source = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
+    const flagged = countFallbackLines(source);
+    assert.deepEqual(flagged, [],
+      `${file} throws away a counted zero:\n  ${flagged.join('\n  ')}\n`
+      + 'Use the counted value; a real 0 is an answer.');
+  }
+});
+
+test('the counted-zero check above can actually fail', () => {
+  const bad = [
+    "        departmentsCount: depts.length || t.departmentsCount || 1,",
+    "        submissionsCount: subs.length || a.submissionsCount || 0,",
+    "        facultyCount: faculty.length || tenant.facultyCount || 0,"
+  ];
+  for (const line of bad) {
+    assert.equal(countFallbackLines(line).length, 1, `the check recognises: ${line.trim()}`);
+  }
+
+  const fine = [
+    "        departmentsCount: depts.length,",
+    "        total: rows.length || 0,",
+    "  if (!list.length) return null;"
+  ];
+  for (const line of fine) {
+    assert.deepEqual(countFallbackLines(line), [], `and does not flag: ${line.trim()}`);
+  }
+});
+
+test('a comment is stripped on a CRLF line as well as an LF one', () => {
+  // This is not hypothetical. The invented-name check above reported one of its own
+  // explanatory comments as a finding, because `.` does not match `\r` in a JavaScript
+  // regex: on a CRLF line `//.*$` never matches, the comment survives the strip, and prose
+  // about a defect is indistinguishable from the defect.
+  //
+  // The failure mode that matters is the other direction. These checks scan for text, so a
+  // comment that is not stripped can only ever ADD findings -- but the same `\r` would
+  // defeat any check written as `^...$` over a line, and every check in this file strips
+  // comments the same way. So the strip is tested on both endings.
+  const defect = "        tenantName: tenant ? tenant.name : 'Unknown University',";
+  const prose = "        // tenantName was 'Unknown University' here, which invented an institution.";
+  const counted = '        submissionsCount: subs.length || a.submissionsCount || 0,';
+  const countProse = '        // was `subs.length || a.submissionsCount`, which discarded a real zero';
+
+  for (const [label, eol] of [['LF', '\n'], ['CRLF', '\r\n']]) {
+    assert.equal(nameFallbackLines(defect + eol).length, 1,
+      `${label}: the defect is still found`);
+    assert.deepEqual(nameFallbackLines(prose + eol), [],
+      `${label}: a comment describing the defect is not a finding`);
+    assert.equal(countFallbackLines(counted + eol).length, 1,
+      `${label}: the discarded count is still found`);
+    assert.deepEqual(countFallbackLines(countProse + eol), [],
+      `${label}: nor is a comment describing that one`);
+  }
+});

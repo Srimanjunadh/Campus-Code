@@ -80,7 +80,12 @@ test('the mirrored columns carry the fields the application filters on', async (
   const store = { users: seed() };
   await createUsersStore(pool, store, { log: quiet }).init();
   const row = pool.table.get('u1');
-  assert.deepEqual(row.slice(0, 10), ['u1', 't1', 'd1', null, 'STUDENT', 'a@example.test', 'CS-1', 'A', null, true]);
+  // Positional, so a new column in the spec shows up here as a failure rather than
+  // silently. must_change_password sits between password_hash and active: without it the
+  // sign-in route reading Postgres could not tell an account was still on its temporary
+  // password, so nobody was ever prompted to change one.
+  assert.deepEqual(row.slice(0, 11),
+    ['u1', 't1', 'd1', null, 'STUDENT', 'a@example.test', 'CS-1', 'A', null, false, true]);
   assert.deepEqual(JSON.parse(row[row.length - 1]).id, 'u1'); // the whole record is kept too
 });
 

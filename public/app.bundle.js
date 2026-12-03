@@ -546,6 +546,11 @@ function dateText(iso, { absent = "No closing date", withTime = false } = {}) {
 function plural(n, singular, pluralForm = singular + "s") {
   return `${n} ${n === 1 ? singular : pluralForm}`;
 }
+function nameText(value, absent = "Not recorded") {
+  const text = String(value ?? "").trim();
+  if (text) return esc(text);
+  return `<span style="color:var(--muted)">${esc(absent)}</span>`;
+}
 
 // public/screens.mjs
 var w = () => typeof window !== "undefined" ? window : {};
@@ -3231,7 +3236,7 @@ async function renderSuperAdminDepartments() {
                 <tr>
                   <td><strong>${esc(d.name)}</strong></td>
                   <td><code>${esc(d.code)}</code></td>
-                  <td>${esc(d.tenantName)}</td>
+                  <td>${nameText(d.tenantName, "No university recorded")}</td>
                   <td>
                     ${d.hodName && d.hodName !== "Unassigned" ? `<strong>${esc(d.hodName)}</strong>` : '<span class="pill orange">Unassigned</span>'}
                   </td>
@@ -3286,7 +3291,7 @@ function renderDepartmentRows(departments) {
     <tr>
       <td><strong>${esc(d.name)}</strong></td>
       <td><code>${esc(d.code)}</code></td>
-      <td>${esc(d.tenantName)}</td>
+      <td>${nameText(d.tenantName, "No university recorded")}</td>
       <td>${d.hodName ? `<strong>${esc(d.hodName)}</strong>` : '<span class="pill orange">Unassigned</span>'}</td>
       <td>${d.facultyCount || 0}</td>
       <td>${d.studentCount || 0}</td>
@@ -4192,7 +4197,7 @@ async function renderSuperAdminAssessments() {
                       ${esc(a.kind)}
                     </span>
                   </td>
-                  <td><code>${esc(a.courseCode)}</code></td>
+                  <td><code>${nameText(a.courseCode, "No subject")}</code></td>
                   <td>${esc(a.tenantName)}</td>
                   <td>${a.durationMinutes}m</td>
                   <td>${a.attemptsAllowed}</td>
@@ -4456,7 +4461,7 @@ async function renderSuperAdminQuestionBank() {
                     </span>
                   </td>
                   <td><strong>${q.marks} pts</strong></td>
-                  <td><code>${esc(q.courseCode || "CS101")}</code></td>
+                  <td><code>${nameText(q.courseCode, "No subject")}</code></td>
                   <td>
                     <span class="pill ${q.approvalStatus === "APPROVED" ? "green" : q.approvalStatus === "PENDING" ? "orange" : "red"}">
                       ${esc(q.approvalStatus)}
@@ -6547,7 +6552,7 @@ async function renderFacultyDashboard() {
                     </div>
                     <div>
                       <strong style="font-size:14px;display:block;color:var(--ink)">${esc(sc.subject)} (${esc(sc.code)})</strong>
-                      <small style="color:var(--muted)">${esc(sc.className)} \xB7 <strong>${esc(sc.section)}</strong> \xB7 ${sc.studentsCount} Students</small>
+                      <small style="color:var(--muted)">${nameText(sc.className, "No class")} \xB7 <strong>${esc(sc.section)}</strong> \xB7 ${sc.studentsCount} Students</small>
                       <div style="font-size:11px;margin-top:2px;color:var(--teal-accent)">${esc(sc.sessionType)}</div>
                     </div>
                   </div>
@@ -6826,7 +6831,7 @@ async function renderFacultyClasses() {
                   <div style="background:var(--white);padding:14px;border-radius:10px;border:2px solid var(--line)" class="section-card">
                     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
                       <strong style="font-size:15px;color:var(--ink)">${esc(sec.name)}</strong>
-                      <span class="pill green">${allStudents.filter((st) => st.section === sec.name || st.className.includes(sec.name)).length || sec.studentCount} Students</span>
+                      <span class="pill green">${allStudents.filter((st) => st.section === sec.name || (st.className || "").includes(sec.name)).length} Students</span>
                     </div>
                     <div style="font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px">
                       <div>Lab Venue: <strong>${esc(sec.room)}</strong></div>
@@ -8456,8 +8461,10 @@ async function renderFacultyLabAssignments() {
       // was 24
       targetStudentsCount: Number.isFinite(a.targetStudentsCount) ? Number(a.targetStudentsCount) : null,
       // was 64
-      className: a.className || "CS Section A",
-      courseCode: a.courseCode || "CS101"
+      // Were 'CS Section A' and 'CS101' -- a class section and a subject code that both
+      // exist, named for a lab assignment whose own class and subject were not recorded.
+      className: a.className || null,
+      courseCode: a.courseCode || null
     }));
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
@@ -8989,6 +8996,12 @@ async function renderFacultyStudentCredentials() {
           <div id="ocr-preview-wrap" style="margin-top:20px;display:none">
             <h4 style="margin:0 0 10px;font-size:14px;color:var(--ink)">Extracted Candidate Roster \u2014 Review Before Provisioning</h4>
             <div id="ocr-candidates-table-wrap"></div>
+            <div style="margin-top:14px">
+              <label style="font-size:11px;font-weight:700">Assign all of these students to</label>
+              <select id="ocr-class" class="select" style="width:100%;max-width:320px">
+                ${classes.length ? classes.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("") : '<option value="">No class sections are assigned to you</option>'}
+              </select>
+            </div>
             <div style="margin-top:14px;display:flex;gap:10px">
               <button class="btn" id="btn-confirm-ocr-register">\u26A1 Confirm & Generate Official Student Credentials</button>
             </div>
@@ -9186,13 +9199,20 @@ Temporary password: ${res.temporaryPassword}`;
         rollNumber: $(`#ocr-roll-${idx}`) ? $(`#ocr-roll-${idx}`).value.trim() : c.rollNumber,
         fullName: $(`#ocr-name-${idx}`) ? $(`#ocr-name-${idx}`).value.trim() : c.fullName,
         email: $(`#ocr-email-${idx}`) ? $(`#ocr-email-${idx}`).value.trim() : c.email,
-        generatedPassword: c.generatedPassword,
-        className: "CS Section A"
+        generatedPassword: c.generatedPassword
+        // `className: 'CS Section A'` used to sit here, on every candidate, whoever was
+        // registering them. The route takes one class for the batch, which the picker
+        // above now supplies, and ignored this field anyway.
       }));
+      const classId = $("#ocr-class") ? $("#ocr-class").value : "";
+      if (!classId) {
+        toast2("Choose the class these students belong to first.", "error");
+        return;
+      }
       try {
         const res = await request2("/api/faculty/students/ocr-confirm", {
           method: "POST",
-          body: JSON.stringify({ candidates: finalized })
+          body: JSON.stringify({ candidates: finalized, classId })
         });
         toast2(`Successfully provisioned ${res.createdCount} student accounts from OCR!`);
         renderFacultyStudentCredentials();
@@ -9627,7 +9647,7 @@ async function renderFacultySubmissionsEvaluation() {
             <td><strong>${esc(s.studentName)}</strong></td>
             <td><code>${esc(s.rollNumber)}</code></td>
             <td><span class="pill blue">${esc(s.section)}</span></td>
-            <td>${esc(s.assessmentTitle)}</td>
+            <td>${nameText(s.assessmentTitle, "No assessment recorded")}</td>
             <td><span class="pill blue">${esc(s.language)}</span></td>
             <td>${new Date(s.submittedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</td>
             <td>
@@ -9815,7 +9835,7 @@ function openEvaluateSubmissionModal(s) {
       <div style="font-size:12.5px;display:flex;flex-direction:column;gap:12px">
         <div style="display:flex;justify-content:space-between;padding:10px;background:var(--paper-soft);border-radius:8px">
           <div><strong>Student:</strong> ${esc(s.studentName)} (${esc(s.rollNumber)})</div>
-          <div><strong>Assessment:</strong> ${esc(s.assessmentTitle)}</div>
+          <div><strong>Assessment:</strong> ${nameText(s.assessmentTitle, "No assessment recorded")}</div>
         </div>
         <div>
           <label style="font-weight:700">Submitted Code (${esc(s.language)})</label>
@@ -11426,7 +11446,7 @@ async function renderFacultySubmissions() {
             ${submissions.map((s) => `
               <tr>
                 <td><strong>${esc(s.studentName)}</strong></td>
-                <td>${esc(s.assessmentTitle)}</td>
+                <td>${nameText(s.assessmentTitle, "No assessment recorded")}</td>
                 <td><span class="pill blue">${esc(s.language)}</span></td>
                 <td>${new Date(s.submittedAt).toLocaleString()}</td>
                 <td><span class="pill ${s.passCount === s.totalCount ? "green" : "orange"}">${s.passCount}/${s.totalCount} passed</span></td>
@@ -11452,7 +11472,7 @@ function openGradeSubmissionModal(subId, subs) {
     `Review Submission: ${s.studentName}`,
     `
       <div style="font-size:12px;display:flex;flex-direction:column;gap:12px">
-        <div><strong>Assessment:</strong> ${esc(s.assessmentTitle)} \xB7 <span class="pill blue">${esc(s.language)}</span></div>
+        <div><strong>Assessment:</strong> ${nameText(s.assessmentTitle, "No assessment recorded")} \xB7 <span class="pill blue">${esc(s.language)}</span></div>
         <div><strong>Submitted Source Code:</strong></div>
         <pre class="example" style="max-height:180px;overflow-y:auto;background:#111d28;color:#2bb6a5">${esc(s.sourceCode)}</pre>
         <div class="form-row">
@@ -11767,7 +11787,7 @@ async function renderStudentOverview() {
                 ${certificates.slice(0, 3).map((c) => `
                   <div style="padding:12px 14px;background:#f8fafc;border-radius:10px;border:1px solid #e2e8f0">
                     <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                      <strong style="font-size:13px;color:var(--ink)">${esc(c.courseName || c.courseTitle || "Course")}</strong>
+                      <strong style="font-size:13px;color:var(--ink)">${nameText(c.courseName || c.courseTitle, "No subject recorded")}</strong>
                       ${(c.gradeCheck || {}).status === "confirmed" ? '<span class="pill green" style="font-size:10px;padding:2px 6px">Issued</span>' : '<span class="pill amber" style="font-size:10px;padding:2px 6px">Issued, grade unconfirmed</span>'}
                     </div>
                     <div style="font-size:11.5px;color:var(--muted);margin-top:2px">
@@ -11926,7 +11946,7 @@ async function openLabWorkspace(labId) {
         <div>
           <button class="text-link" id="back-to-labs" style="margin-bottom:4px">\u2190 Back to All Laboratories</button>
           <h1 class="h1" style="margin:0">${esc(lab.name)} (${esc(lab.code)})</h1>
-          <p class="sub" style="margin:2px 0 0;color:var(--muted)">Department of ${esc(lab.department)} \xB7 Incharge: ${esc(lab.facultyName)}</p>
+          <p class="sub" style="margin:2px 0 0;color:var(--muted)">Department of ${esc(lab.department)} \xB7 Incharge: ${nameText(lab.facultyName, "Not assigned")}</p>
         </div>
         <div style="display:flex;gap:8px">
           <button class="btn btn-sm btn-light" id="lab-quick-compiler">\u26A1 Launch Compiler</button>
@@ -12444,10 +12464,12 @@ async function renderPracticeTopics() {
     `;
     const [topicsRes, questionsRes] = await Promise.all([
       request2("/api/practice/topics").catch(() => null),
-      request2("/api/questions").catch(() => ({ questions: [] }))
+      // Was `.catch(() => ({ questions: [] }))`, which made a failed request
+      // indistinguishable from a subject with no questions in it.
+      request2("/api/questions").catch(() => null)
     ]);
     let topics = topicsRes?.topics;
-    const allQuestions = questionsRes.questions || [];
+    const allQuestions = questionsRes?.questions || [];
     if (!topics || topics.length === 0) {
       const grouped = {};
       allQuestions.forEach((q) => {
@@ -12470,7 +12492,7 @@ async function renderPracticeTopics() {
       });
       topics = Object.values(grouped);
     }
-    const totalProblems = allQuestions.length || topics.reduce((acc, t) => acc + (t.questions?.length || 0), 0);
+    const totalProblems = questionsRes ? allQuestions.length : topics.reduce((acc, t) => acc + (t.questions?.length || 0), 0);
     let activeFilter = "ALL";
     let searchQuery = "";
     renderUI();
@@ -14151,7 +14173,7 @@ async function renderStudentResults() {
           <tbody>
             ${submissions.map((s) => `
               <tr>
-                <td><strong>${esc(s.assessmentTitle)}</strong></td>
+                <td><strong>${nameText(s.assessmentTitle, "No assessment recorded")}</strong></td>
                 <td>${new Date(s.submittedAt).toLocaleDateString()}</td>
                 <td><span class="pill blue">${esc(s.language)}</span></td>
                 <td><span class="pill ${s.passCount === s.totalCount ? "green" : "orange"}">${s.passCount}/${s.totalCount} passed</span></td>

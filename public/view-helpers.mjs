@@ -231,3 +231,20 @@ export function dateText(iso, { absent = 'No closing date', withTime = false } =
 export function plural(n, singular, pluralForm = singular + 's') {
   return `${n} ${n === 1 ? singular : pluralForm}`;
 }
+
+/**
+ * The name of a related record, where that record may not be there.
+ *
+ * The server used to answer a dangling reference with a plausible name -- a submission whose
+ * course could not be found came back as "CS101 Programming Lab", a department with no
+ * university as "Unknown University", a class as "CS Section A". Those are gone and the
+ * routes return null, which `esc` renders as an empty string: safe, but a blank cell does not
+ * say whether nothing was recorded or the screen failed to ask.
+ *
+ * So an absence is rendered as an absence, in muted text, saying which thing is missing.
+ */
+export function nameText(value, absent = 'Not recorded') {
+  const text = String(value ?? '').trim();
+  if (text) return esc(text);
+  return `<span style="color:var(--muted)">${esc(absent)}</span>`;
+}

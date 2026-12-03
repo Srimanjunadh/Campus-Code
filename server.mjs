@@ -2257,7 +2257,7 @@ const routes = {
         const tenant = dbStore.tenants.find(t => t.id === p.tenantId);
         return {
           tenantId: p.tenantId,
-          tenantName: tenant?.name || 'University',
+          tenantName: tenant?.name ?? null,
           label: p.buttonLabel || `Sign in with your ${PROVIDER_KINDS[p.kind]?.label || 'college'} account`,
           domains: p.allowedDomains || []
         };
@@ -2771,7 +2771,9 @@ const routes = {
             role: u.role,
             tenantId: u.tenantId,
             departmentId: u.departmentId,
-            tenantName: tenant ? tenant.name : 'CodeLab Campus System',
+            // Was 'CodeLab Campus System'. A SUPER_ADMIN has no university by design,
+            // and GET /api/profile returns null for them, so this route contradicted it.
+            tenantName: tenant ? tenant.name : null,
             mustChangePassword: !!u.mustChangePassword
           }
         });
@@ -2781,8 +2783,18 @@ const routes = {
     // 2. Check PostgreSQL database if pool is configured
     if (pool) {
       try {
+        // The university is joined rather than named by hand below, and roll_number and
+        // must_change_password are selected because the in-memory branch of this same route
+        // returns them. The two branches used to answer the same sign-in with different
+        // fields, which is how a person signing in against the hosted database was never
+        // asked to change the temporary password they had just been issued.
         const result = await pool.query(
-          'SELECT id,email,full_name,role,tenant_id,department_id,password_hash FROM users WHERE (LOWER(email)=$1 OR LOWER(roll_number)=$1) AND active=true',
+          `SELECT u.id, u.email, u.full_name, u.role, u.tenant_id, u.department_id,
+                  u.roll_number, u.password_hash, u.must_change_password,
+                  t.name AS tenant_name
+             FROM users u
+             LEFT JOIN tenants t ON t.id = u.tenant_id
+            WHERE (LOWER(u.email) = $1 OR LOWER(u.roll_number) = $1) AND u.active = true`,
           [cleanInput]
         );
         const user = result.rows[0];
@@ -2800,14 +2812,20 @@ const routes = {
 
             return json(res, 200, {
               token,
+              // The same fields, spelt the same way, as the in-memory branch above.
+              // `tenantName` was the literal 'CampusCode University' with no lookup at all,
+              // so everybody signing in against the hosted database was told they belonged
+              // to that one institution whichever their own was.
               user: {
                 id: user.id,
                 email: user.email,
                 name: user.full_name,
+                rollNumber: user.roll_number || null,
                 role: user.role,
                 tenantId: user.tenant_id,
                 departmentId: user.department_id,
-                tenantName: 'CampusCode University'
+                tenantName: user.tenant_name ?? null,
+                mustChangePassword: user.must_change_password === true
               }
             });
           }
@@ -2982,8 +3000,8 @@ const routes = {
         id: a.id,
         title: a.title,
         kind: a.kind,
-        courseCode: course ? course.code : 'CS',
-        university: tenant ? tenant.name : 'All Campuses',
+        courseCode: course ? course.code : null,
+        university: tenant ? tenant.name : null,
         startsAt: a.startsAt,
         durationMinutes: a.durationMinutes,
         attemptsAllowed: a.attemptsAllowed
@@ -3063,7 +3081,8 @@ const routes = {
         maxStudents: t.maxStudents || 1000,
         facultyCount: liveFaculty || t.facultyCount || 0,
         studentsCount: liveStudents || t.studentsCount || 0,
-        departmentsCount: depts.length || t.departmentsCount || 1,
+        // Was `|| t.departmentsCount || 1`: a university with no departments reported 1.
+        departmentsCount: depts.length,
         monthlyRevenue: t.monthlyRevenue || 9500
       };
     });
@@ -3096,8 +3115,8 @@ const routes = {
       university: {
         ...tenant,
         departments,
-        facultyCount: faculty.length || tenant.facultyCount || 0,
-        studentsCount: students.length || tenant.studentsCount || 0,
+        facultyCount: faculty.length,
+        studentsCount: students.length,
         coursesCount: courses.length,
         assessmentsCount: assessments.length
       }
@@ -3746,13 +3765,13 @@ const routes = {
       const courses = dbStore.courses.filter(c => c.tenantId === d.tenantId && c.departmentId === d.id);
       return {
         ...d,
-        tenantName: tenant ? tenant.name : 'Unknown University',
-        tenantCode: tenant ? tenant.code : 'UNIV',
+        tenantName: tenant ? tenant.name : null,
+        tenantCode: tenant ? tenant.code : null,
         hodName: hod ? hod.fullName : (d.hodName || 'Unassigned'),
         hodEmail: hod ? hod.email : '',
-        facultyCount: faculty.length || d.facultyCount || 0,
-        studentCount: students.length || d.studentCount || 0,
-        coursesCount: courses.length || d.coursesCount || 0
+        facultyCount: faculty.length,
+        studentCount: students.length,
+        coursesCount: courses.length
       };
     });
 
@@ -3775,7 +3794,7 @@ const routes = {
     return json(res, 200, {
       department: {
         ...dept,
-        tenantName: tenant ? tenant.name : 'Unknown University',
+        tenantName: tenant ? tenant.name : null,
         hod: hod ? { id: hod.id, name: hod.fullName, email: hod.email } : null,
         faculty,
         students,
@@ -4429,10 +4448,12 @@ const routes = {
         completionText: completion.text,
         gradedSubmissions: score.graded,
         averagePct: score.hasData ? score.averagePct : null,
-        tenantName: tenant ? tenant.name : 'All Campuses',
-        tenantCode: tenant ? tenant.code : 'UNIV',
-        departmentName: dept ? dept.name : 'Engineering',
-        facultyName: faculty ? faculty.fullName : 'Prof. Unassigned'
+        // Were 'All Campuses', 'UNIV', 'Engineering' and 'Prof. Unassigned'. The last
+        // two name a department and a member of staff that may not exist.
+        tenantName: tenant ? tenant.name : null,
+        tenantCode: tenant ? tenant.code : null,
+        departmentName: dept ? dept.name : null,
+        facultyName: faculty ? faculty.fullName : null
       };
     });
 
@@ -4724,11 +4745,13 @@ const routes = {
       const subs = dbStore.submissions.filter(s => s.assessmentId === a.id);
       return {
         ...a,
-        courseTitle: course ? course.title : 'General Coding',
-        courseCode: course ? course.code : 'GEN',
-        tenantName: tenant ? tenant.name : 'Platform Wide',
-        submissionsCount: subs.length || a.submissionsCount || 0,
-        evaluatedCount: subs.filter(s => s.status === 'EVALUATED').length || a.evaluatedCount || 0
+        courseTitle: course ? course.title : null,
+        courseCode: course ? course.code : null,
+        tenantName: tenant ? tenant.name : null,
+        // Was `|| a.submissionsCount || 0`: an assessment nobody had submitted to
+        // reported whatever the stale denormalised field last held.
+        submissionsCount: subs.length,
+        evaluatedCount: subs.filter(s => s.status === 'EVALUATED').length
       };
     });
 
@@ -4839,8 +4862,8 @@ const routes = {
       const course = dbStore.courses.find(c => c.id === finalQ.courseId);
       return {
         ...finalQ,
-        courseCode: course ? course.code : 'CS101',
-        courseTitle: course ? course.title : 'General Coding'
+        courseCode: course ? course.code : null,
+        courseTitle: course ? course.title : null
       };
     });
 
@@ -5401,7 +5424,14 @@ const routes = {
     const { title, body, targetTenantId, targetRole = 'ALL', type = 'ANNOUNCEMENT' } = await readBody(req);
     if (!title || !body) return json(res, 400, { error: 'Broadcast title and message body are required.' });
 
+    // No target is a deliberate platform-wide broadcast, so that label is accurate. But a
+    // target that cannot be found used to take the same label while the recipient list below
+    // was still filtered to the unknown id -- so the administrator was told the message had
+    // gone to every university when it had in fact gone to nobody.
     const tenant = targetTenantId ? dbStore.tenants.find(t => t.id === targetTenantId) : null;
+    if (targetTenantId && !tenant) {
+      return json(res, 404, { error: 'No university with that id, so nothing was sent.' });
+    }
     const targetTenantName = tenant ? tenant.name : 'All Universities (Platform-Wide)';
 
     // Find recipient users
@@ -7900,24 +7930,39 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    const { title, type, subjectId, academicYear = '2025-2026', semester = 'Semester 3', unit = '', description = '', fileName = 'document.pdf', fileSize = '2.4 MB' } = await readBody(req);
+    const { title, type, subjectId, academicYear = null, semester = null, unit = '', description = '', fileName = null, fileSize = null } = await readBody(req);
     if (!title || !type || !subjectId) return json(res, 400, { error: 'Title, document type, and subject are required.' });
+
+    // The subject is resolved against what this person is entitled to, and refused if it is
+    // not one of theirs. `subjectName` below used to be
+    //   subjectId === 'crs-1' ? 'Programming Fundamentals (CS101)' : 'Data Structures ...'
+    // so every subject in the system other than that one demo course was recorded under
+    // CampusCode's CS201, whichever university the uploader belonged to and whichever
+    // subject they had actually chosen.
+    const subject = coursesForStaff(user, dbStore.courses).find(c => c.id === subjectId);
+    if (!subject) {
+      return json(res, 404, { error: 'That subject is not one of yours, so nothing was uploaded.' });
+    }
 
     const newDoc = {
       id: 'doc-' + Date.now(),
       title: title.trim(),
       type,
       subjectId,
-      subjectName: subjectId === 'crs-1' ? 'Programming Fundamentals (CS101)' : 'Data Structures & Algorithms (CS201)',
+      subjectName: [subject.title, subject.code && `(${subject.code})`].filter(Boolean).join(' ') || null,
       academicYear,
       semester,
       unit,
       description,
       uploadDate: new Date().toISOString(),
-      fileSize,
-      version: 'v1.0',
-      status: 'EXTRACTION_COMPLETED',
-      uploadedBy: user.full_name || 'Faculty Member',
+      // Was defaulted to '2.4 MB' for a file whose size nobody measured, and 'v1.0' for a
+      // document with no version history. Null says so.
+      fileSize: fileSize || null,
+      version: null,
+      // Was 'EXTRACTION_COMPLETED'. Nothing in this route reads the file, so nothing has
+      // been extracted from it at the point this record is written.
+      status: 'UPLOADED',
+      uploadedBy: user.full_name ?? null,
       unitsIdentified: 5,
       topicsIdentified: 24,
       learningObjectives: 12,
@@ -8605,9 +8650,12 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       const cls = dbStore.classes.find(c => c.id === a.classId);
       return {
         ...a,
-        courseCode: crs ? crs.code : 'CS101',
-        courseTitle: crs ? crs.title : 'Programming Lab',
-        className: cls ? cls.name : 'CS Section A',
+        // Were 'CS101', 'Programming Lab' and 'CS Section A' -- a course code, a
+        // subject and a class section that all exist in this system, named for a
+        // submission whose own course and class could not be found.
+        courseCode: crs ? crs.code : null,
+        courseTitle: crs ? crs.title : null,
+        className: cls ? cls.name : null,
         antiCheatingEnabled: a.antiCheatingEnabled !== false
       };
     });
@@ -8941,7 +8989,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       const asm = dbStore.assessments.find(a => a.id === s.assessmentId);
       return {
         ...s,
-        assessmentTitle: asm ? asm.title : 'Coding Evaluation',
+        assessmentTitle: asm ? asm.title : null,
         assessmentKind: asm ? asm.kind : 'PRACTICE',
         maxScore: 10,
         section: s.section || 'Section A',
