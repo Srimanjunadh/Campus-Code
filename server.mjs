@@ -59,6 +59,7 @@ import { isActive, isDeactivated, normaliseActor } from './lib/people.mjs';
 import { audienceFor, notificationsFor } from './lib/audience.mjs';
 import { ownershipFor, rollNumberTaken, emailTaken } from './lib/ownership.mjs';
 import { syllabusFor } from './lib/curriculum.mjs';
+import { enforcePosture } from './lib/deployment-posture.mjs';
 import { substantiateAll } from './lib/certificate-check.mjs';
 import { cohortFor, courseCompletion, deriveEnrolments, classesTeachingCourse } from './lib/enrolment.mjs';
 import { studentSnapshot, isSolved, labsAssignedTo, testCasePassRate, codingStreak } from './lib/student-progress.mjs';
@@ -103,18 +104,20 @@ const mime = {
   '.jpg': 'image/jpeg'
 };
 
-const IS_PRODUCTION = process.env.NODE_ENV === 'production';
-if (!process.env.JWT_SECRET && IS_PRODUCTION) {
-  console.error('JWT_SECRET must be set in production. Refusing to start.');
-  process.exit(1);
-}
-if (!process.env.JWT_SECRET) {
-  console.warn('JWT_SECRET is not set: using a random per-process secret (sessions end on restart).');
-}
+// Which kind of deployment this is, decided from the evidence rather than from NODE_ENV
+// alone. The three switches below used to read a missing NODE_ENV as permission, so a deploy
+// that set DATABASE_URL and carried a developer's env file over accepted the shared password
+// "1122" for every account on the server and ran student-submitted code on the host. See
+// lib/deployment-posture.mjs: an undeclared server with a hosted database is now refused
+// rather than guessed at.
+const POSTURE = enforcePosture(process.env, { exit: code => process.exit(code) });
+const IS_PRODUCTION = POSTURE.posture === 'production';
 const JWT_SECRET = new TextEncoder().encode(process.env.JWT_SECRET || randomBytes(32).toString('hex'));
 
 // Shared demo passwords ('1122', 'CampusCode2026!') only work when explicitly enabled outside production.
 const DEMO_LOGIN_ENABLED = process.env.ALLOW_DEMO_LOGIN === 'true' && !IS_PRODUCTION;
+// enforcePosture has already refused to start if this is true on a real deployment, so
+// reaching here with it on means somebody declared a workbench deliberately.
 const isDemoPassword = (pw) => DEMO_LOGIN_ENABLED && (pw === '1122' || pw === 'CampusCode2026!');
 
 // Running student code directly on this host is unsafe; only allowed when explicitly enabled outside production.
