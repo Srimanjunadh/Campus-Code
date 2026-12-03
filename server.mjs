@@ -12,6 +12,7 @@ import bcrypt from 'bcryptjs';
 import { createStateStore } from './lib/state-store.mjs';
 import { seedData } from './lib/seed-data.mjs';
 import { scrubSecrets } from './lib/response-guard.mjs';
+import { scopeToTenant, scopeByParent, coursesForStaff } from './lib/tenant-scope.mjs';
 import { createCollectionStore } from './lib/collection-store.mjs';
 import { COLLECTIONS } from './lib/collections.mjs';
 import { recount } from './lib/derived-counts.mjs';
@@ -57,7 +58,7 @@ import { departmentReport, scoreSummary, PASS_MARK } from './lib/department-repo
 import { isActive, isDeactivated } from './lib/people.mjs';
 import { substantiateAll } from './lib/certificate-check.mjs';
 import { cohortFor, courseCompletion, deriveEnrolments } from './lib/enrolment.mjs';
-import { studentSnapshot, isSolved, labsAssignedTo } from './lib/student-progress.mjs';
+import { studentSnapshot, isSolved, labsAssignedTo, testCasePassRate, codingStreak } from './lib/student-progress.mjs';
 import { temporaryPassword as temporaryPassword_ } from './lib/temporary-password.mjs';
 import { submissionPct } from './lib/grading-scale.mjs';
 
@@ -3504,6 +3505,16 @@ const routes = {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Unauthorized.' });
 
+    // This route had no role check, so a lecturer or a head of department got a 200 from it
+    // -- and because every field below fell back to a hard-coded default, what they got was
+    // their own name attached to somebody else's academic record. An Apex head of department
+    // was reported as holding roll number CS2026-042, in class CS Section A, with a 68%
+    // progress figure: a roll number and a class belonging to a different university
+    // entirely. Staff have GET /api/faculty/profile.
+    if (user.role !== 'STUDENT') {
+      return json(res, 403, { error: 'This is a student profile. Staff profiles are at /api/faculty/profile.' });
+    }
+
     const studentUser = dbStore.users.find(u => u.id === user.id);
     if (!studentUser) return json(res, 404, { error: 'User not found.' });
 
@@ -3511,18 +3522,47 @@ const routes = {
     const dept = dbStore.departments.find(d => d.id === studentUser.departmentId);
     const cls = dbStore.classes.find(c => c.id === studentUser.classId);
 
+    // Six fallbacks used to sit in this object:
+    //   rollNumber     || 'CS2026-042'
+    //   departmentName  : 'Computer Science & Engineering'
+    //   className      || 'CS Section A'
+    //   tenantName      : 'CodeLab Campus University'
+    //   streakDays     || 5
+    //   progressPct    || 68
+    // Each one turned a record this server does not hold into a confident statement about
+    // the person reading the screen, and two of them named another customer's data. Null
+    // means the app shows nothing there, which is the truth.
+    //
+    // Both figures are measured from the student's own submissions rather than read off the
+    // record, because the stored fields are seeded on some accounts and absent on others,
+    // and a figure that disagrees with the work it claims to summarise is worse than none.
+    //
+    // lib/student-progress.mjs already does both, with tests, so this calls them instead of
+    // doing its own arithmetic. My first attempt here averaged a `scorePct` field that does
+    // not exist on a submission -- they carry score/maxScore and passCount/totalCount -- so
+    // it would have reported "not measured" for every student who had in fact done the work.
+    const mySubs = dbStore.submissions.filter(sub => sub.userId === studentUser.id);
+    const passRate = testCasePassRate(mySubs);
+    const streak = codingStreak(mySubs);
+
     return json(res, 200, {
       profile: {
         id: studentUser.id,
         fullName: studentUser.fullName,
         email: studentUser.email,
-        rollNumber: studentUser.rollNumber || 'CS2026-042',
+        rollNumber: studentUser.rollNumber || null,
         role: studentUser.role,
-        departmentName: dept ? dept.name : 'Computer Science & Engineering',
-        className: cls ? cls.name : (studentUser.className || 'CS Section A'),
-        tenantName: tenant ? tenant.name : 'CodeLab Campus University',
-        streakDays: studentUser.streakDays || 5,
-        progressPct: studentUser.progressPct || 68,
+        departmentName: dept ? dept.name : null,
+        className: cls ? cls.name : (studentUser.className || null),
+        tenantName: tenant ? tenant.name : null,
+        // It was `|| 5`, so every account with no streak reported five days of one.
+        // codingStreak reports zero with the last active day named when a streak has been
+        // broken, rather than the length of one that ended in March.
+        streakDays: streak.hasData ? streak.days : null,
+        streakText: streak.text,
+        progressPct: passRate.pct,
+        progressText: passRate.text,
+        gradedSubmissions: passRate.submissions,
         createdAt: studentUser.createdAt,
         isIdentityLocked: true,
         lockNotice: 'Legal identity attributes (Full Name, Roll Number, Official Email) are institutionally locked by university administration and cannot be modified by students.'
@@ -4645,7 +4685,11 @@ const routes = {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });
 
-    let list = [...dbStore.questions];
+    // A question belongs to a course. Before this, the whole bank was returned to anyone
+    // signed in, so a lecturer at one university could read another's examination
+    // questions -- and a student could read any of them.
+    const questionCourseIds = new Set(scopeToTenant(user, dbStore.courses).map(c => c.id));
+    let list = dbStore.questions.filter(q => !q.courseId || questionCourseIds.has(q.courseId));
     const language = query?.get('language');
     const difficulty = query?.get('difficulty');
     const status = query?.get('status');
@@ -5491,7 +5535,7 @@ const routes = {
   'GET /api/documents': async (req, res) => {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });
-    return json(res, 200, { documents: dbStore.documents });
+    return json(res, 200, { documents: scopeToTenant(user, dbStore.documents) });
   },
 
   'POST /api/documents/upload': async (req, res) => {
@@ -6255,7 +6299,10 @@ const routes = {
   'GET /api/certificates': async (req, res) => {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });
-    let list = dbStore.certificates;
+    // Scoped to the signed-in person's university before anything else. Without this, a
+    // lecturer at one university was handed certificates belonging to another's students,
+    // with their names, roll numbers and grades on them.
+    let list = scopeToTenant(user, dbStore.certificates);
     if (user.role === 'STUDENT') list = list.filter(c => c.userId === user.id);
 
     // Each certificate's grade is restated against the holder's own submissions. Newly
@@ -6493,9 +6540,14 @@ const routes = {
       return json(res, 403, { error: 'AI Review & Help voice assistant is strictly disabled during examinations and graded assessments.' });
     }
 
-    const q = dbStore.questions.find(item => item.id === questionId) || dbStore.questions[0];
-    const qTitle = q ? q.title : 'Coding Problem';
-    const qDesc = q ? (q.problemDescription || q.statement) : '';
+    // This read `|| dbStore.questions[0]`. When the question asked for did not exist,
+    // the route quietly answered about the first question in the whole store instead --
+    // which belongs to whichever university was seeded first. So a wrong or stale id got
+    // confident help about somebody else's problem rather than an error.
+    const q = dbStore.questions.find(item => item.id === questionId);
+    if (!q) return json(res, 404, { error: 'That question could not be found.' });
+    const qTitle = q.title;
+    const qDesc = q.problemDescription || q.statement || '';
 
     const lines = (code || '').split('\n').map(l => l.trimEnd()).filter(Boolean);
     const nonCommentLines = lines.filter(l => !l.trim().startsWith('#') && !l.trim().startsWith('//'));
@@ -6653,9 +6705,14 @@ Goal:
       return json(res, 403, { error: 'AI Mentor is strictly disabled during examinations and graded assessments.' });
     }
 
-    const q = dbStore.questions.find(item => item.id === questionId) || dbStore.questions[0];
-    const qTitle = q ? q.title : 'Coding Problem';
-    const qDesc = q ? (q.problemDescription || q.statement) : '';
+    // This read `|| dbStore.questions[0]`. When the question asked for did not exist,
+    // the route quietly answered about the first question in the whole store instead --
+    // which belongs to whichever university was seeded first. So a wrong or stale id got
+    // confident help about somebody else's problem rather than an error.
+    const q = dbStore.questions.find(item => item.id === questionId);
+    if (!q) return json(res, 404, { error: 'That question could not be found.' });
+    const qTitle = q.title;
+    const qDesc = q.problemDescription || q.statement || '';
 
     const apiKey = process.env.GROQ_API_KEY || dbStore.integrations.groq.apiKey;
     if (apiKey && apiKey !== 'your_groq_api_key_here' && !apiKey.includes('mock')) {
@@ -6785,7 +6842,12 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       return json(res, 403, { error: 'AI step guidance is strictly forbidden during examinations.' });
     }
 
-    const q = dbStore.questions.find(item => item.id === questionId) || dbStore.questions[0];
+    // This read `|| dbStore.questions[0]`. When the question asked for did not exist,
+    // the route quietly answered about the first question in the whole store instead --
+    // which belongs to whichever university was seeded first. So a wrong or stale id got
+    // confident help about somebody else's problem rather than an error.
+    const q = dbStore.questions.find(item => item.id === questionId);
+    if (!q) return json(res, 404, { error: 'That question could not be found.' });
     const isPy = language.toLowerCase().includes('python');
     const isC = language === 'C';
     const isCpp = language.toLowerCase().includes('c++');
@@ -7064,7 +7126,13 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         questionId: 'q-1'
       };
     }
-    let question = dbStore.questions.find(q => q.id === exp.questionId) || dbStore.questions[0];
+    // Was `|| dbStore.questions[0]`, so an experiment pointing at a question that has been
+    // deleted showed the first question in the store -- another university's, and not the
+    // one the experiment is about.
+    let question = dbStore.questions.find(q => q.id === exp.questionId);
+    if (!question) {
+      return json(res, 404, { error: 'The question for this experiment could not be found.' });
+    }
     if (user.role === 'STUDENT' && question && question.antiCheatEnabled !== false) {
       question = generateStudentQuestionVariant(question, user);
     }
@@ -7266,7 +7334,14 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden: Faculty privileges required.' });
 
-    const facultyCourses = dbStore.courses.filter(c => c.facultyId === user.id || user.role === 'SUPER_ADMIN' || user.role === 'HOD');
+    // This read:
+    //   c.facultyId === user.id || user.role === 'SUPER_ADMIN' || user.role === 'HOD'
+    // which matched every course in every university for anyone holding either role, and
+    // was the cause of most of the thirteen cross-tenant leaks a sweep of this server
+    // found. coursesForStaff gives a lecturer the courses they teach, a head of
+    // department their own department's within their own university, and a super
+    // administrator all of them.
+    const facultyCourses = coursesForStaff(user, dbStore.courses);
     const courseIds = facultyCourses.map(c => c.id);
     const facultyAsms = dbStore.assessments.filter(a => courseIds.includes(a.courseId));
     const activePractice = facultyAsms.filter(a => a.kind === 'PRACTICE' && a.published);
@@ -7423,8 +7498,13 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    const courseId = params.id || 'crs-1';
-    const course = dbStore.courses.find(c => c.id === courseId) || dbStore.courses[0];
+    // Was `params.id || 'crs-1'` falling back to `dbStore.courses[0]`, so a request with no
+    // id, or an id from another university, opened CampusCode's first course. The course is
+    // now looked up within what this member of staff is entitled to see, and a miss is a 404.
+    const courseId = params.id;
+    if (!courseId) return json(res, 400, { error: 'A subject id is required.' });
+    const course = coursesForStaff(user, dbStore.courses).find(c => c.id === courseId);
+    if (!course) return json(res, 404, { error: 'That subject could not be found.' });
 
     const syllabusUnits = [
       { unit: 1, title: 'Foundations & Algorithmic Problem Solving', topicsCount: 6, completedTopics: 6, mappedQuestions: 12, hours: 9, status: 'COMPLETED' },
@@ -8143,7 +8223,11 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    const labAssignments = dbStore.assessments.filter(a => a.kind === 'ASSIGNMENT' || a.kind === 'LAB_ASSIGNMENT').map(a => {
+    // Scoped through the course, as above.
+    const myCourseIds = new Set(coursesForStaff(user, dbStore.courses).map(c => c.id));
+    const labAssignments = dbStore.assessments.filter(a =>
+      (a.kind === 'ASSIGNMENT' || a.kind === 'LAB_ASSIGNMENT') && myCourseIds.has(a.courseId)
+    ).map(a => {
       const crs = dbStore.courses.find(c => c.id === a.courseId);
       const cls = dbStore.classes.find(c => c.id === a.classId);
       return {
@@ -8265,11 +8349,26 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    const asm = dbStore.assessments.find(a => a.id === params.id) || dbStore.assessments[0];
-    const qId = asm.questionIds?.[0] || 'q-1';
-    const originalQ = dbStore.questions.find(q => q.id === qId) || dbStore.questions[0];
+    // Three substitutions used to sit in these four lines: an assessment that was not found
+    // became the first assessment in the store, its first question became 'q-1', and a
+    // question that was not found became the first question in the store. All three belong
+    // to whichever university was seeded first, so a bad id produced a confident matrix of
+    // the wrong students against the wrong question.
+    const myCourseIds = new Set(coursesForStaff(user, dbStore.courses).map(c => c.id));
+    const asm = dbStore.assessments.find(a => a.id === params.id && myCourseIds.has(a.courseId));
+    if (!asm) return json(res, 404, { error: 'That assessment could not be found.' });
 
-    const students = dbStore.users.filter(u => u.role === 'STUDENT');
+    const qId = asm.questionIds?.[0];
+    const originalQ = qId ? dbStore.questions.find(q => q.id === qId) : null;
+    if (!originalQ) {
+      return json(res, 404, { error: 'This assessment has no question to build a variant matrix from.' });
+    }
+
+    // Was every student on the platform. Now the students of this university, and where the
+    // assessment names a class, only that class's.
+    const students = scopeToTenant(user, dbStore.users)
+      .filter(u => u.role === 'STUDENT')
+      .filter(u => !asm.classId || u.classId === asm.classId);
     const matrix = students.map(s => {
       const variant = generateStudentQuestionVariant(originalQ, s);
       return {
@@ -8294,7 +8393,13 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    return json(res, 200, { assessments: dbStore.assessments });
+    // An assessment belongs to a course, and the course holds the tenant, so the scope is
+    // taken through the course rather than from the assessment itself -- an assessment
+    // whose course has gone is dropped rather than shown to everybody.
+    const courseIds = new Set(coursesForStaff(user, dbStore.courses).map(c => c.id));
+    return json(res, 200, {
+      assessments: dbStore.assessments.filter(a => courseIds.has(a.courseId))
+    });
   },
 
   'POST /api/faculty/assessments': async (req, res) => {
@@ -8387,7 +8492,17 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    const submissions = dbStore.submissions.map(s => {
+    // A submission carries no tenant of its own: it belongs to an assessment, which
+    // belongs to a course, which holds one. scopeByParent resolves that chain and drops a
+    // submission whose assessment or course cannot be found, rather than keeping it.
+    const visibleCourseIds = new Set(coursesForStaff(user, dbStore.courses).map(c => c.id));
+    const mySubmissions = scopeByParent(user, dbStore.submissions, sub => {
+      const asm = dbStore.assessments.find(a => a.id === sub.assessmentId);
+      if (!asm || !visibleCourseIds.has(asm.courseId)) return null;
+      return dbStore.courses.find(c => c.id === asm.courseId) || null;
+    });
+
+    const submissions = mySubmissions.map(s => {
       const asm = dbStore.assessments.find(a => a.id === s.assessmentId);
       return {
         ...s,
@@ -8672,7 +8787,10 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     // grades, for four people who do not exist, shown to teaching staff as their students
     // record. Of everything this work has turned up, this is the one I would least want a
     // registrar to find.
-    const baseCerts = [...(dbStore.certificates || [])];
+    // Scoped to the signed-in person's university. Without this, teaching staff at one
+    // university were shown certificates issued to another's students, complete with names,
+    // roll numbers and grades -- the same leak as GET /api/certificates had.
+    const baseCerts = scopeToTenant(user, dbStore.certificates || []);
     // Remove duplicates by rollNumber + courseName
     const seen = new Set();
     const certs = baseCerts.filter(c => {

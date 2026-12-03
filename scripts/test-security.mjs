@@ -430,3 +430,112 @@ test('registering one student still hands its one-time credential to the staff m
   assert.ok(!('password' in data.student), 'the student record has no password');
   assert.ok(!('passwordHash' in data.student), 'nor a hash');
 });
+
+// ---------------------------------------------------------------------------------------
+// Tenant isolation.
+//
+// The test above called 'demo mode: faculty only see students from their own university'
+// did not test that. It compared two list lengths with <=, so it passed if the faculty
+// member saw none of the other university's students and equally if they saw all of them,
+// and both accounts it signed in as belonged to the same university anyway, so no request
+// in it ever crossed a tenant boundary.
+//
+// It could not be fixed in place, because lib/seed-data.mjs had one solitary faculty member
+// in tenant ten-2 and no students at all -- there was no second university to cross into.
+// Apex Institute of Technology now has a head of department, two faculty and six students
+// of its own, and these tests sign in as Apex staff and assert that nothing belonging to
+// CampusCode University comes back from anywhere.
+
+// Matched on a word boundary, not as a substring. The first version of this list used
+// String.includes, which reported `usr-faculty` against `usr-faculty3` -- an Apex faculty
+// member, correctly returned to Apex staff -- and so accused routes that were filtering
+// properly. I nearly reported fifteen cross-tenant breaches on the strength of it.
+//
+// The marker list holds only letters, digits, hyphens, spaces, dots and an @, so the only
+// character needing an escape is the dot; nothing here needs a general regex escaper.
+const CAMPUSCODE_MARKERS = [
+  'usr-hod', 'usr-faculty', 'dept-cs', 'dept-ds', 'dept-it', 'cls-1', 'crs-1',
+  'hod@gmail.com', 'faculty@gmail.com', 'campuscode.edu',
+  'CampusCode University', 'Dr. Ravi Kumar'
+];
+
+const MARKER_PATTERNS = CAMPUSCODE_MARKERS.map(marker => ({
+  marker,
+  // A hyphen counts as part of an identifier here, so usr-faculty does not match
+  // usr-faculty3 and dept-cs does not match dept-cse.
+  re: new RegExp('(?<![\\w-])' + marker.replace(/\./g, '\\.') + '(?![\\w-])')
+}));
+
+// Roll numbers of the CampusCode cohort: CS2026-001 and the like. Apex's are AIT2026-.
+const FOREIGN_ROLL = /\bCS2026-\d+/;
+
+function findForeignMarkers(body) {
+  const found = MARKER_PATTERNS.filter(({ re }) => re.test(body)).map(({ marker }) => marker);
+  const roll = FOREIGN_ROLL.exec(body);
+  if (roll) found.push(roll[0]);
+  return found;
+}
+
+test('a head of department at one university sees nothing from another', async () => {
+  const base = await startServer(3208, DEMO);
+  const apex = await login(base, 'hod@apex.edu', '1122');
+  assert.equal(apex.status, 200, JSON.stringify(apex.data));
+  const token = apex.data.token;
+
+  // Proof the account is who we think, and in the tenant we think.
+  const me = await call(base, '/api/auth/me', { token });
+  assert.equal(me.data.user.role, 'HOD');
+  assert.equal(me.data.user.tenantId ?? me.data.user.tenant_id, 'ten-2');
+
+  const breaches = [];
+  let answered = 0;
+
+  for (const path of PARAMETERLESS_GETS) {
+    const res = await fetch(base + path, { headers: { Authorization: `Bearer ${token}` } });
+    if (res.status !== 200) continue;
+    answered++;
+    const found = findForeignMarkers(await res.text());
+    if (found.length) breaches.push(`${path} -> ${found.join(', ')}`);
+  }
+
+  assert.ok(answered >= 20, `only ${answered} routes answered for an Apex head of department`);
+  assert.deepEqual(breaches, [], 'no route may hand over another university\'s records');
+});
+
+test('a faculty member at one university sees nothing from another', async () => {
+  const base = await startServer(3209, DEMO);
+  const token = (await login(base, 'arjun.nair@apex.edu', '1122')).data.token;
+  assert.ok(token, 'the Apex faculty member signed in');
+
+  const breaches = [];
+  let answered = 0;
+  for (const path of PARAMETERLESS_GETS) {
+    const res = await fetch(base + path, { headers: { Authorization: `Bearer ${token}` } });
+    if (res.status !== 200) continue;
+    answered++;
+    const found = findForeignMarkers(await res.text());
+    if (found.length) breaches.push(`${path} -> ${found.join(', ')}`);
+  }
+
+  assert.ok(answered >= 15, `only ${answered} routes answered for an Apex faculty member`);
+  assert.deepEqual(breaches, [], 'no route may hand over another university\'s records');
+});
+
+test('a student at one university sees nothing from another', async () => {
+  const base = await startServer(3210, DEMO);
+  const token = (await login(base, 'AIT2026-001', '1122')).data.token;
+  assert.ok(token, 'the Apex student signed in by roll number');
+
+  const breaches = [];
+  let answered = 0;
+  for (const path of PARAMETERLESS_GETS) {
+    const res = await fetch(base + path, { headers: { Authorization: `Bearer ${token}` } });
+    if (res.status !== 200) continue;
+    answered++;
+    const found = findForeignMarkers(await res.text());
+    if (found.length) breaches.push(`${path} -> ${found.join(', ')}`);
+  }
+
+  assert.ok(answered >= 8, `only ${answered} routes answered for an Apex student`);
+  assert.deepEqual(breaches, [], 'no route may hand over another university\'s records');
+});
