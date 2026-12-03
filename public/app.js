@@ -12,6 +12,7 @@ import { renderFacultySyllabus } from './syllabus-screen.mjs';
 import { renderFacultyLabSessions } from './lab-sessions-screen.mjs';
 import { renderExaminerExams } from './examiner-screen.mjs';
 import { renderLabAuditLog } from './lab-audit-screen.mjs';
+import { renderLicence, prependLicenceBanner } from './licence-screen.mjs';
 import { renderLabDashboard } from './lab-dashboard-screen.mjs';
 import { renderFacultyClassSeats } from './class-seats-screen.mjs';
 import { renderVivaTake } from './viva-take-screen.mjs';
@@ -153,6 +154,7 @@ const state = {
       'Global Contests',
       'Regulations',
       'Settings',
+      'Licence',
       'Account security'
     ],
     HOD: ['Overview', 'Faculty', 'Courses', 'Classes', 'Students', 'Assessments',
@@ -814,6 +816,7 @@ function shell() {
     'Audit Logs': '📜',
     'Reports & Analytics': '📊',
     'Settings': '🛠',
+    'Licence': '🔑',
     'Account security': '🔐',
     'Faculty': '👨‍🏫',
     'Classes': '🏫',
@@ -1150,7 +1153,7 @@ function loadCurrentView() {
 
   // Super Admin 13 Modules
   if (role === 'SUPER_ADMIN') {
-    if (view === 'Overview') return renderSuperAdminOverview();
+    if (view === 'Overview') return Promise.resolve(renderSuperAdminOverview()).then(prependLicenceBanner);
     if (view === 'Universities') return renderSuperAdminUniversities();
     if (view === 'Departments') return renderSuperAdminDepartments();
     if (view === 'Users') return renderSuperAdminUsers();
@@ -1165,6 +1168,7 @@ function loadCurrentView() {
     if (view === 'Regulations') return renderRegulations();
     if (view === 'Global Contests') return renderAdminGlobalContests();
     if (view === 'Settings') return renderSuperAdminSettings();
+    if (view === 'Licence') return renderLicence();
   }
 
   // The one screen that is the same for everybody: your own password and your own second
