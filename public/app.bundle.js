@@ -1558,6 +1558,20 @@ var REASON_TEXT = {
   NOTHING_RAN: "None of the answer programs could run. Ask the AI to try again."
 };
 var pre = (t) => `<pre style="margin:0;white-space:pre-wrap;font-size:12px">${esc(t ?? "(no output)")}</pre>`;
+var EVENT_TEXT = { TAB_SWITCH: "left the exam tab", PASTE_ATTEMPT: "tried to paste", FULLSCREEN_EXIT: "left full screen", COPY_ATTEMPT: "tried to copy" };
+function examBlock(x) {
+  const future = Date.parse(x.startsAt) > Date.now();
+  const rows = x.results.map((r) => {
+    const events = Object.entries(r.events).map(([k, n]) => `${n}\xD7 ${EVENT_TEXT[k] || k}`).join(", ");
+    return `<tr><td>${esc(r.rollNumber)} ${esc(r.name)}</td><td>${esc(r.experiment)}</td><td>${esc(r.bestPct)}%</td><td><strong>${esc(r.mark)}/${esc(r.outOf)}</strong></td><td>${events ? `<span class="pill orange">${esc(events)}</span>` : '<small style="color:var(--muted)">none</small>'}</td></tr>`;
+  }).join("");
+  return `<div style="border-top:1px solid var(--line);padding-top:10px;display:grid;gap:8px">
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${x.kind === "INTERNAL" ? "Internal" : "External"} exam</strong>
+      <small style="color:var(--muted)">${esc(when2(x.startsAt))} \xB7 ${esc(x.durationMinutes)} minutes \xB7 ${esc(x.marks)} marks${x.partialMarks ? ", partial marks" : ", all or nothing"}</small>
+      ${future ? `<button class="btn btn-sm btn-light ex-cancel" data-id="${esc(x.id)}">Cancel</button>` : ""}</div>
+    ${x.results.length ? `<div style="overflow-x:auto"><table class="table" style="width:100%"><thead><tr><th>Student</th><th>Experiment drawn</th><th>Best run</th><th>Mark</th><th>Proctoring</th></tr></thead><tbody>${rows}</tbody></table></div>` : ""}
+  </div>`;
+}
 function vivaRow(v) {
   const status = v.mark ? `<span class="pill green">Confirmed ${esc(v.mark.value)}/5</span>` : v.suggestedMark !== null ? `<span class="pill orange">Suggested ${esc(v.suggestedMark)}/5</span>` : '<span class="pill orange">Needs your mark</span>';
   const edit = v.mark ? "" : `<input type="number" class="vv-mark" data-id="${esc(v.id)}" min="0" max="5" step="0.5" value="${v.suggestedMark ?? ""}" style="width:60px">
@@ -1627,13 +1641,14 @@ async function renderFacultyLabSessions() {
 }
 async function load2(labId) {
   const box = $2("#ls-body");
-  let info, grid, keys, vivas;
+  let info, grid, keys, vivas, exams;
   try {
-    [info, grid, keys, vivas] = await Promise.all([
+    [info, grid, keys, vivas, exams] = await Promise.all([
       request3(`/api/faculty/labs/${encodeURIComponent(labId)}/sessions`),
       request3(`/api/faculty/labs/${encodeURIComponent(labId)}/progress`),
       request3(`/api/faculty/labs/${encodeURIComponent(labId)}/answer-keys`),
-      request3(`/api/faculty/labs/${encodeURIComponent(labId)}/vivas`)
+      request3(`/api/faculty/labs/${encodeURIComponent(labId)}/vivas`),
+      request3(`/api/faculty/labs/${encodeURIComponent(labId)}/exams`)
     ]);
   } catch (err) {
     box.innerHTML = `<div class="panel"><p style="margin:0;color:var(--muted)">${esc(err.message)}</p></div>`;
@@ -1697,6 +1712,33 @@ async function load2(labId) {
     </div>
 
     <div class="panel" style="display:grid;gap:12px">
+      <div class="panel-title">Practice &amp; exams</div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+        <label style="font-size:12.5px">Practice
+          <select id="px-mode">
+            ${[["AUTO", "Opens by itself after all lab sessions"], ["OPEN", "Open now"], ["CLOSED", "Closed"]].map(([v, t]) => `<option value="${v}" ${exams.practiceMode === v ? "selected" : ""}>${t}</option>`).join("")}
+          </select>
+        </label>
+        <button class="btn btn-sm btn-light" id="px-save">Save</button>
+        <small style="color:var(--muted)">${exams.practiceDone} of ${exams.students} students have finished practice.</small>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
+        <label style="display:grid;gap:4px;font-size:12.5px">Exam
+          <select id="ex-kind"><option value="INTERNAL">Internal</option><option value="EXTERNAL">External</option></select>
+        </label>
+        <label style="display:grid;gap:4px;font-size:12.5px">Starts <input id="ex-start" type="datetime-local"></label>
+        <label style="display:grid;gap:4px;font-size:12.5px">Length
+          <select id="ex-len"><option value="60">1 hour</option><option value="120">2 hours</option><option value="180" selected>3 hours</option></select>
+        </label>
+        <label style="display:grid;gap:4px;font-size:12.5px">Marks <input id="ex-marks" type="number" min="1" max="100" value="20" style="width:70px"></label>
+        <label style="font-size:12.5px;display:flex;gap:6px;align-items:center"><input id="ex-partial" type="checkbox" checked> Partial marks</label>
+        <button class="btn" id="ex-add">Schedule exam</button>
+      </div>
+      <p style="margin:0;font-size:12.5px;color:var(--muted)">Each student draws one experiment and gets their own test cases. The exam opens and closes by itself at the set time. The internal exam is only for students who finished practice; the external exam is for everyone.</p>
+      ${exams.exams.map(examBlock).join("") || '<p style="margin:0;color:var(--muted)">No exams scheduled yet.</p>'}
+    </div>
+
+    <div class="panel" style="display:grid;gap:12px">
       <div class="panel-title">Viva marks</div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
         <label style="font-size:12.5px">Questions per viva <input id="vv-count" type="number" min="5" max="10" value="${vivas.questionCount}" style="width:60px"></label>
@@ -1750,6 +1792,36 @@ async function load2(labId) {
       try {
         await request3(`/api/faculty/experiments/${encodeURIComponent(b.dataset.id)}/answer-key/choose`, { method: "POST", body: JSON.stringify(body) });
         toast3(body.retry ? "The AI will try again shortly." : "Saved. Students now get their test cases.", "success");
+        load2(labId);
+      } catch (err) {
+        toast3(err.message, "error");
+      }
+    };
+  });
+  $2("#px-save").onclick = async () => {
+    try {
+      await request3(`/api/faculty/labs/${encodeURIComponent(labId)}/practice`, { method: "PUT", body: JSON.stringify({ mode: $2("#px-mode").value }) });
+      toast3("Practice setting saved.", "success");
+      load2(labId);
+    } catch (err) {
+      toast3(err.message, "error");
+    }
+  };
+  $2("#ex-add").onclick = async () => {
+    if (!$2("#ex-start").value) return toast3("Choose when the exam starts.", "error");
+    try {
+      await request3(`/api/faculty/labs/${encodeURIComponent(labId)}/exams`, { method: "POST", body: JSON.stringify({ kind: $2("#ex-kind").value, startsAt: new Date($2("#ex-start").value).toISOString(), durationMinutes: Number($2("#ex-len").value), marks: Number($2("#ex-marks").value), partialMarks: $2("#ex-partial").checked }) });
+      toast3("Exam scheduled. It opens by itself at that time.", "success");
+      load2(labId);
+    } catch (err) {
+      toast3(err.message, "error");
+    }
+  };
+  $$(".ex-cancel").forEach((b) => {
+    b.onclick = async () => {
+      try {
+        await request3(`/api/faculty/lab-exams/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
+        toast3("Exam cancelled.", "success");
         load2(labId);
       } catch (err) {
         toast3(err.message, "error");
@@ -2017,6 +2089,48 @@ function showDone(feedback, onDone) {
     ${feedback ? `<div class="panel"><div class="panel-title">Feedback</div><p style="margin:0;line-height:1.6">${esc(feedback)}</p></div>` : ""}
     <button class="btn" id="vt-back" style="margin-top:14px">Back to the lab</button>`;
   $4("#vt-back").onclick = () => onDone && onDone();
+}
+
+// public/lab-stages.mjs
+var when3 = (t) => new Date(t).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+var KIND = { INTERNAL: "Internal lab exam", EXTERNAL: "External lab exam" };
+function examLine(x) {
+  const result = x.result ? `<span class="pill green">${esc(x.result.mark)}/${esc(x.result.outOf)}</span>` : "";
+  const body = {
+    NOT_ELIGIBLE: '<span class="pill orange">Opens for you after practice</span>',
+    UPCOMING: `<span class="pill blue">Opens ${esc(when3(x.startsAt))}</span>`,
+    OPEN: `<button class="btn btn-sm lx-start" data-id="${esc(x.id)}">Start exam</button><small style="color:var(--muted)">Closes ${esc(when3(x.endsAt))}</small>`,
+    IN_PROGRESS: `<button class="btn btn-sm lx-start" data-id="${esc(x.id)}">Continue exam</button><small style="color:var(--muted)">Closes ${esc(when3(x.endsAt))}</small>`,
+    SUBMITTED: x.result ? "" : '<span class="pill green">Handed in. Marks appear when the exam closes.</span>',
+    MISSED: '<span class="pill">Closed</span>'
+  }[x.state] || "";
+  return `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:8px 0;border-top:1px solid var(--line)">
+    <strong>${esc(KIND[x.kind] || x.kind)}</strong><small style="color:var(--muted)">${esc(x.durationMinutes)} minutes \xB7 ${esc(x.marks)} marks</small>${body}${result}</div>`;
+}
+function stagesPanel(stages) {
+  if (!stages) return "";
+  const p = stages.practice;
+  const practice = p.unlocked ? `<span class="pill ${p.done ? "green" : "blue"}">${p.done ? "\u2713 Practice complete" : `Practice open: ${p.passed} of ${p.total} passed`}</span>` : '<span class="pill">Practice opens after all lab sessions</span>';
+  return `<div class="panel" style="margin-bottom:16px;display:grid;gap:6px">
+    <div class="panel-title" style="margin:0">Your lab journey</div>
+    <small style="color:var(--muted)">Lab sessions, then practice (pass every experiment once), then the internal exam, then the external exam.</small>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding-top:6px">${practice}</div>
+    ${stages.exams.map(examLine).join("")}
+  </div>`;
+}
+function wireStages({ request: request7, toast: toast7, open }) {
+  document.querySelectorAll(".lx-start").forEach((b) => {
+    b.onclick = async () => {
+      b.disabled = true;
+      try {
+        const { attempt, remainingSeconds } = await request7(`/api/student/lab-exams/${encodeURIComponent(b.dataset.id)}/start`, { method: "POST" });
+        open(attempt, remainingSeconds);
+      } catch (err) {
+        toast7(err.message, "error");
+        b.disabled = false;
+      }
+    };
+  });
 }
 
 // public/app.js
@@ -12460,6 +12574,7 @@ async function renderStudentLabs() {
 async function openLabWorkspace(labId) {
   try {
     const data = await request6(`/api/student/labs/${labId}`);
+    const stages = state2.user?.role === "STUDENT" ? await request6(`/api/student/labs/${encodeURIComponent(labId)}/stages`).catch(() => null) : null;
     const lab = data.lab || {};
     const experiments = data.experiments || [];
     const submissions = data.submissions || [];
@@ -12475,6 +12590,8 @@ async function openLabWorkspace(labId) {
           <button class="btn btn-sm btn-light" id="lab-quick-compiler">\u26A1 Launch Compiler</button>
         </div>
       </div>
+
+      ${stagesPanel(stages)}
 
       <!-- Laboratory Navigation Tabs -->
       <div class="terminal-tabs" style="margin-bottom:18px;border-radius:8px;border:1px solid var(--line);overflow:hidden">
@@ -12501,15 +12618,15 @@ async function openLabWorkspace(labId) {
       const isExpired = Boolean(exp.isExpired);
       const canAttemptPractice = isUnlocked && isOpen && !isExpired;
       const canAttemptExam = isUnlocked && isOpen && !isExpired && (exp.labExamUnlocked || isFacultyOrAdmin);
-      const when3 = (t) => new Date(t).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+      const when4 = (t) => new Date(t).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
       const LAB_BADGE = {
-        OPEN: (ls) => `<span class="pill green">\u{1F7E2} Open now, until ${esc(when3(ls.closesAt))}</span>`,
-        LOCKED: (ls) => `<span class="pill orange">\u{1F512} ${ls.nextOpensAt ? `Opens ${esc(when3(ls.nextOpensAt))}` : "Opens in its lab session"}</span>`,
+        OPEN: (ls) => `<span class="pill green">\u{1F7E2} Open now, until ${esc(when4(ls.closesAt))}</span>`,
+        LOCKED: (ls) => `<span class="pill orange">\u{1F512} ${ls.nextOpensAt ? `Opens ${esc(when4(ls.nextOpensAt))}` : "Opens in its lab session"}</span>`,
         AWAITING_REVIEW: () => `<span class="pill blue">\u23F3 Submitted. Waiting for your faculty to review</span>`,
         COMPLETED: () => `<span class="pill green">\u2705 Completed</span>`,
-        REPRACTICE: (ls) => `<span class="pill orange">\u{1F501} Re-practice${ls.nextOpensAt ? `, next session ${esc(when3(ls.nextOpensAt))}` : ""}</span>`
+        REPRACTICE: (ls) => `<span class="pill orange">\u{1F501} Re-practice${ls.nextOpensAt ? `, next session ${esc(when4(ls.nextOpensAt))}` : ""}</span>`
       };
-      const scheduleBadge = exp.labStatus ? LAB_BADGE[exp.labStatus.status](exp.labStatus) : isExpired ? `<span class="pill red">\u26D4 Closed (${new Date(exp.closeAt).toLocaleDateString([], { month: "short", day: "numeric" })})</span>` : !isOpen ? exp.openAt ? `<span class="pill orange">\u23F1 Scheduled (Opens ${new Date(exp.openAt).toLocaleDateString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })})</span>` : `<span class="pill orange">\u{1F512} Opens in its lab session</span>` : `<span class="pill green">\u{1F7E2} Open until ${new Date(exp.closeAt).toLocaleDateString([], { month: "short", day: "numeric" })}</span>`;
+      const scheduleBadge = exp.labStatus ? LAB_BADGE[exp.labStatus.status](exp.labStatus) + (exp.practiceOpen && exp.labStatus.status !== "OPEN" ? ' <span class="pill blue">\u{1F4DD} Practice open</span>' : "") : isExpired ? `<span class="pill red">\u26D4 Closed (${new Date(exp.closeAt).toLocaleDateString([], { month: "short", day: "numeric" })})</span>` : !isOpen ? exp.openAt ? `<span class="pill orange">\u23F1 Scheduled (Opens ${new Date(exp.openAt).toLocaleDateString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })})</span>` : `<span class="pill orange">\u{1F512} Opens in its lab session</span>` : `<span class="pill green">\u{1F7E2} Open until ${new Date(exp.closeAt).toLocaleDateString([], { month: "short", day: "numeric" })}</span>`;
       return `
               <div class="experiment-row" style="${!isUnlocked ? "opacity:0.65;background:#f8fafc;border:1px dashed #cbd5e1" : ""}">
                 <div style="width:44px;height:44px;border-radius:10px;background:${isUnlocked ? "#e4f3f0" : "#e2e8f0"};color:${isUnlocked ? "var(--teal-primary)" : "#64748b"};display:grid;place-items:center;font-weight:800;font-size:15px;flex-shrink:0">
@@ -12666,6 +12783,11 @@ async function openLabWorkspace(labId) {
     $5("#lab-quick-compiler").onclick = () => renderCompilerWorkspace({ mode: "PRACTICE", labId });
     $$3(".run-exp-practice").forEach((b) => {
       b.onclick = () => renderCompilerWorkspace({ questionId: b.dataset.qId, mode: "PRACTICE", labId, experimentId: b.dataset.expId });
+    });
+    wireStages({
+      request: request6,
+      toast: toast6,
+      open: (attempt, remainingSeconds) => renderCompilerWorkspace({ mode: "LAB_EXAM", labId, experimentId: attempt.experimentId, labExamId: attempt.examId, durationMinutes: remainingSeconds / 60 })
     });
     $$3(".run-viva").forEach((b) => {
       b.onclick = () => renderVivaTake({ submissionId: b.dataset.subId || null, vivaId: b.dataset.vivaId || null, onDone: () => openLabWorkspace(labId) });
@@ -13049,6 +13171,7 @@ function renderCompilerWorkspace(opts = {}) {
     topic = null,
     labId = null,
     experimentId = null,
+    labExamId = null,
     assessmentId = null,
     assessmentTitle = null,
     durationMinutes = 90,
@@ -13087,7 +13210,7 @@ function renderCompilerWorkspace(opts = {}) {
     request6("/api/questions"),
     assessmentId ? request6("/api/assessments") : null,
     // A syllabus experiment brings its own statement and the student's own test cases.
-    labId && experimentId ? request6(`/api/student/labs/${encodeURIComponent(labId)}/experiments/${encodeURIComponent(experimentId)}`).catch(() => null) : null
+    labId && experimentId ? request6(`/api/student/labs/${encodeURIComponent(labId)}/experiments/${encodeURIComponent(experimentId)}${labExamId ? `?labExamId=${encodeURIComponent(labExamId)}` : ""}`).catch(() => null) : null
   ];
   Promise.all(fetchPromises).then(([res, asmRes, labDetail]) => {
     if (thisSessionId !== activePracticeSessionId) {
@@ -13095,7 +13218,13 @@ function renderCompilerWorkspace(opts = {}) {
       return;
     }
     const questions = res.questions || [];
-    const labQ = labDetail?.question?.id?.startsWith("exp:") ? { ...labDetail.question, problemDescription: labDetail.question.statement } : null;
+    const labQ = labDetail?.question?.id?.startsWith("exp:") ? {
+      ...labDetail.question,
+      problemDescription: labDetail.question.statement,
+      // The examples are the student's own visible test cases, not made-up ones.
+      example1: labDetail.question.testCases?.[0] ? { input: labDetail.question.testCases[0].input, output: labDetail.question.testCases[0].expected } : void 0,
+      example2: labDetail.question.testCases?.[1] ? { input: labDetail.question.testCases[1].input, output: labDetail.question.testCases[1].expected } : void 0
+    } : null;
     if (labQ) {
       questions.unshift(labQ);
       questionId = labQ.id;
@@ -13108,7 +13237,9 @@ function renderCompilerWorkspace(opts = {}) {
     let filteredQuestions = [];
     const uniqueTopics = [...new Set(questions.map((item2) => item2.topic).filter(Boolean))];
     const activeTopic = topic || null;
-    if (isExamMode) {
+    if (isExamMode && labQ) {
+      filteredQuestions = [labQ];
+    } else if (isExamMode) {
       const targetQids = activeAssessment?.questionIds || assessmentQuestionIds || [];
       if (targetQids.length > 0) {
         filteredQuestions = targetQids.map((qid) => questions.find((item2) => item2.id === qid)).filter(Boolean);
@@ -13917,7 +14048,7 @@ function renderCompilerWorkspace(opts = {}) {
         if (isExamMode) {
           request6("/api/exam/log-activity", {
             method: "POST",
-            body: JSON.stringify({ assessmentId: assessmentId || "EXAM", eventType: "PASTE_ATTEMPT", details: "Student attempted Ctrl+V in exam editor." })
+            body: JSON.stringify({ assessmentId: labExamId ? `labexam:${labExamId}` : assessmentId || "EXAM", eventType: "PASTE_ATTEMPT", details: "Student attempted Ctrl+V in exam editor." })
           });
         }
       }
@@ -13950,7 +14081,7 @@ function renderCompilerWorkspace(opts = {}) {
       request6("/api/exam/log-activity", {
         method: "POST",
         body: JSON.stringify({
-          assessmentId: assessmentId || "EXAM",
+          assessmentId: labExamId ? `labexam:${labExamId}` : assessmentId || "EXAM",
           eventType: "TAB_SWITCH",
           violationNumber: count,
           details: `Tab switch or window defocus detected (${triggerSource}). Violation ${count} of 3.`
@@ -14400,6 +14531,7 @@ function renderCompilerWorkspace(opts = {}) {
             mode,
             labId,
             experimentId,
+            labExamId,
             assessmentId
           })
         });
