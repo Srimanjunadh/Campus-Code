@@ -7,3 +7,7 @@ npm-debug.log*
 
 # Temporary passwords issued by scripts/issue-passwords.mjs — live credentials
 temp-passwords-*.csv
+
+# Output of scripts/load-test.mjs
+load-test-report.md
+load-test-report.json
