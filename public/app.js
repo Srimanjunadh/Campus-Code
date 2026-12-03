@@ -16,6 +16,10 @@ import { renderLabDashboard } from './lab-dashboard-screen.mjs';
 import { renderFacultyClassSeats } from './class-seats-screen.mjs';
 import { renderVivaTake } from './viva-take-screen.mjs';
 import { stagesPanel, wireStages } from './lab-stages.mjs';
+import {
+  navIcon, icon as uiIcon, groupStudentNav, greeting, averageScore, scorePct, submissionSeries,
+  resultsByCourseDifficulty, DIFFICULTIES, ringMarkup, lineChartMarkup
+} from './ui-theme.mjs';
 
 // The pure part of the rendering layer, moved out so it can be tested. This file had one
 // test for fourteen thousand lines, and every defect found in the last two rounds was in it.
@@ -843,6 +847,10 @@ function shell() {
   };
 
   const isSuperAdmin = u.role === 'SUPER_ADMIN';
+  // Students and faculty get the lavender look from the design canvas: white card sidebar,
+  // stroke icons, search in the sidebar and a greeting in the header. Other roles keep theirs.
+  const lavender = u.role === 'STUDENT' || u.role === 'FACULTY';
+  const navGlyph = (name, emoji) => lavender ? navIcon(name) : emoji;
 
   const facultyNavSections = [
     {
@@ -899,25 +907,32 @@ function shell() {
   ];
 
   $('#app').innerHTML = `
-    <div class="layout ${isStudent ? 'role-student student-portal' : ''}">
+    <div class="layout ${isStudent ? 'role-student student-portal' : ''} ${lavender ? 'ui-lavender' : ''}">
       <aside class="sidebar ${state.sidebarCollapsed ? 'collapsed' : ''}" id="sidebar">
         <button class="sidebar-toggle-btn" id="sidebar-toggle" title="${state.sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}">
           ${state.sidebarCollapsed ? '▶' : '◀'}
         </button>
         <div class="brand">
-          <span class="brand-mark">❖</span>
+          <span class="brand-mark">${lavender ? 'C' : '❖'}</span>
           <div class="brand-text">
-            <strong>CodeLab Campus</strong>
-            <span>Enterprise Platform</span>
+            <strong>${lavender ? 'CampusCode' : 'CodeLab Campus'}</strong>
+            ${lavender ? '' : '<span>Enterprise Platform</span>'}
           </div>
         </div>
+        ${lavender ? `
+          <label class="search-bar sidebar-search">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
+            <input id="global-search" type="search" aria-label="Search" placeholder="Search" autocomplete="off">
+            <span class="kbd">⌘K</span>
+          </label>
+        ` : ''}
 
         <div class="org">
           <small>${isSuperAdmin ? 'PLATFORM ADMINISTRATION' : 'UNIVERSITY TENANT'}</small>
           <strong>${esc(u.tenantName || (isSuperAdmin ? 'Platform Command Center' : 'Campus Workspace'))}</strong>
         </div>
 
-        ${u.role !== 'FACULTY' ? `<span class="section-label">${esc(roleLabel(u.role))} portal</span>` : ''}
+        ${u.role !== 'FACULTY' && !lavender ? `<span class="section-label">${esc(roleLabel(u.role))} portal</span>` : ''}
 
         <div class="sidebar-scrollable" id="sidebar-nav">
           ${u.role === 'FACULTY' ? facultyNavSections.map(sec => `
@@ -925,9 +940,19 @@ function shell() {
             <div class="nav">
               ${sec.items.map(item => `
                 <button class="${state.view === item.name ? 'active' : ''}" data-view="${esc(item.name)}" title="${esc(item.name)}">
-                  <span class="ico">${item.icon}</span>
+                  <span class="ico">${navGlyph(item.name, item.icon)}</span>
                   <span class="nav-label">${esc(item.name)}</span>
                   ${item.badge ? `<span class="nav-badge ${item.badgeClass || ''}">${esc(item.badge)}</span>` : ''}
+                </button>
+              `).join('')}
+            </div>
+          `).join('') : isStudent && lavender ? groupStudentNav(nav).map(sec => `
+            <div class="nav-group-header">${esc(sec.group)}</div>
+            <div class="nav">
+              ${sec.items.map(n => `
+                <button class="${state.view === n ? 'active' : ''}" data-view="${esc(n)}" title="${esc(n)}">
+                  <span class="ico">${navIcon(n)}</span>
+                  <span class="nav-label">${esc(n)}</span>
                 </button>
               `).join('')}
             </div>
@@ -965,20 +990,26 @@ function shell() {
         <header class="topbar">
           <div class="top-left" style="display:flex;align-items:center;gap:12px;flex:1">
             <button class="icon-btn mobile-menu" id="menu" aria-label="Open menu">☰</button>
-            ${u.role === 'FACULTY' ? `
+            ${lavender ? `
+              <div class="top-greeting">
+                <strong>${esc(greeting())}, ${esc((u.name || '').replace(/^(Dr|Prof|Mr|Ms|Mrs)\.?\s+/i, '').split(' ')[0] || 'there')}</strong>
+                <small>${esc([u.role === 'FACULTY' ? 'Faculty' : (u.rollNumber || 'Student'), u.tenantName].filter(Boolean).join(' · '))}</small>
+              </div>
+            ` : u.role === 'FACULTY' ? `
               <div class="academic-year-badge" style="background:#eaf4f2;border:1px solid #cad8d4;padding:6px 14px;border-radius:20px;font-size:12px;font-weight:700;color:var(--teal-primary);display:flex;align-items:center;gap:6px">
                 <span>🎓</span> 2025–2026 Academic Year • Semester 2
               </div>
             ` : ''}
+            ${lavender ? '' : `
             <div class="search-bar" style="max-width:380px">
               <span style="color:#8c9e9b">🔍</span>
               <input id="global-search" placeholder="Search subjects, classes, students, questions..." autocomplete="off">
               <span class="kbd">⌘K</span>
-            </div>
+            </div>`}
           </div>
           <div class="top-actions">
             <button class="icon-btn" id="notifications" title="Notifications" aria-label="Notifications">
-              🔔
+              ${lavender ? uiIcon('bell') : '🔔'}
               <span class="notif-badge"></span>
             </button>
             <button class="icon-btn" id="help-btn" title="Platform Documentation" aria-label="Help">?</button>
@@ -11732,309 +11763,250 @@ function openGradeSubmissionModal(subId, subs) {
 // ----------------------------------------------------
 async function renderStudentOverview() {
   try {
-    const [coursesRes, asmsRes, subsRes, labsRes, snapRes, certsRes] = await Promise.all([
+    const [coursesRes, asmsRes, subsRes, labsRes, snapRes, certsRes, questionsRes] = await Promise.all([
       request('/api/courses'),
       request('/api/assessments'),
       request('/api/submissions'),
       request('/api/student/labs').catch(() => ({ labs: [] })),
       request('/api/student/snapshot'),
-      request('/api/certificates').catch(() => ({ certificates: [] }))
+      request('/api/certificates').catch(() => ({ certificates: [] })),
+      request('/api/questions').catch(() => ({ questions: [] }))
     ]);
     const certificates = certsRes.certificates || [];
 
     const snap = snapRes.snapshot;
-    // Falling back to 'Arjun Sharma' put another student's name on this page.
-    const studentName = snap.who.name || state.user?.name || 'there';
     const labs = labsRes.labs || [];
     const assessments = asmsRes.assessments || [];
     const submissions = subsRes.submissions || [];
+    const questions = questionsRes.questions || [];
+
+    // Every figure below is counted from this student's own records. The design this page
+    // follows also shows practice hours, timings and hidden-test pips; nothing records those,
+    // so they are left out rather than drawn from sample numbers.
+    const avg = averageScore(submissions);
+    const weeks = submissionSeries(submissions, { period: 'weeks' });
+    const weekPeak = Math.max(1, ...weeks.map(w => w.solved));
+    const byCourse = resultsByCourseDifficulty(submissions, questions);
+    const recent = [...submissions]
+      .sort((a, b) => String(b.submittedAt || '').localeCompare(String(a.submittedAt || '')))
+      .slice(0, 8);
+    const upcoming = assessments
+      .filter(a => a.startsAt && new Date(a.startsAt).getTime() > Date.now())
+      .sort((a, b) => String(a.startsAt).localeCompare(String(b.startsAt)))[0];
+    const diffColour = { Easy: '#7c5ce0', Medium: '#2ec4b6', Hard: '#e8842f' };
+    const initialsOf = t => String(t || '?').split(/\s+/).filter(Boolean).slice(0, 2).map(w => w[0]).join('').toUpperCase();
+    const avatarTint = ['#7c5ce0', '#2ec4b6', '#e8842f', '#5b8cff', '#f06292'];
 
     $('#page').innerHTML = `
-      <!-- EXECUTIVE STUDENT HERO BANNER -->
-      <section class="student-hero-banner">
-        <div class="student-hero-left">
-          <div class="student-hero-badges">
-            ${snap.who.rollNumber ? `<span class="student-hero-badge">\u2726 Roll no. ${esc(snap.who.rollNumber)}</span>` : ''}
-            ${snap.who.section ? `<span class="student-hero-badge" style="color:#6ee7b7">\u2713 ${esc(snap.who.section)}</span>` : ''}
-            ${snap.who.departmentName ? `<span class="student-hero-badge" style="color:#93c5fd">\u2756 ${esc(snap.who.departmentName)}</span>` : ''}
-            ${snap.who.tenantName ? `<span class="student-hero-badge">\u{1F393} ${esc(snap.who.tenantName)}</span>` : ''}
-          </div>
-          <h1 class="student-hero-title">Welcome back, ${esc(studentName.split(' ')[0])} 👋</h1>
-          <p class="student-hero-sub">
-            Your labs, practice problems and assessments in one place, with AI hints while you practise and a full editor when you sit an assessment.
-          </p>
-          <div class="student-hero-actions">
-            <button class="btn btn-accent" id="hero-open-full-compiler">
-              ⚡ Practice by Topics →
-            </button>
-            <button class="btn btn-light" id="hero-goto-labs" style="background:rgba(255,255,255,0.14);border-color:rgba(255,255,255,0.22);color:#fff">
-              🔬 University Laboratories (${labs.length})
-            </button>
-            <button class="btn btn-light" id="hero-goto-asms" style="background:rgba(255,255,255,0.14);border-color:rgba(255,255,255,0.22);color:#fff">
-              📝 Assessments & Exams (${assessments.length})
-            </button>
-          </div>
-        </div>
-
-        <div class="student-hero-right">
-          <div class="student-academic-card">
-            <span class="cgpa-label">Problems solved</span>
-            <span class="cgpa-val">${snap.problems.solved}${snap.problems.available ? '<span style="font-size:14px;opacity:.7"> / ' + snap.problems.available + '</span>' : ''}</span>
-            <span class="standing-label">${esc(snap.problems.text)}</span>
-            <div style="font-size:10.5px;color:#a7f3d0;margin-top:4px">${esc(snap.streak.text)}</div>
-          </div>
-        </div>
-      </section>
-
-      <!-- Four figures, each counted from this student's own submissions. -->
-      <section class="cards">
-        <article class="stat">
-          <div class="stat-head">
-            <span class="stat-icon">\u{1F52C}</span>
-            <span>Lab experiments complete</span>
-          </div>
-          <div class="stat-number-wrap">
-            <!-- This read "Labs with work submitted", counted through courses, and could only
-                 ever be zero: a lab carries no course id, so the two sets of ids never met.
-                 It is now counted through experiments, which is the link the records actually
-                 hold, and the figure can reach a hundred. -->
-            <div class="stat-number">${snap.labs.totalExperiments
-              ? snap.labs.experimentsPassed + ' <span style="font-size:14px;color:var(--muted)">/ ' + snap.labs.totalExperiments + '</span>'
-              : '\u2014'}</div>
-          </div>
-          ${snap.labs.totalExperiments ? `
-            <div class="progress" style="margin-top:8px">
-              <i style="width:${Math.max(snap.labs.pct, 1.5)}%"></i>
-            </div>` : ''}
-          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">${esc(snap.labs.text)}</p>
-        </article>
-
-        <article class="stat">
-          <div class="stat-head">
-            <span class="stat-icon gold">\u{1F4BB}</span>
-            <span>Problems solved</span>
-          </div>
-          <div class="stat-number-wrap">
-            <div class="stat-number">${snap.problems.solved}${snap.problems.available ? ` <span style="font-size:14px;color:var(--muted)">/ ${snap.problems.available}</span>` : ''}</div>
-          </div>
-          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">
-            ${esc(snap.problems.text)}${snap.problems.attempted > snap.problems.solved ? esc(`. ${snap.problems.attempted} attempted in all.`) : ''}
-          </p>
-        </article>
-
-        <article class="stat">
-          <div class="stat-head">
-            <span class="stat-icon">\u{1F3AF}</span>
-            <span>Test case pass rate</span>
-          </div>
-          <div class="stat-number-wrap">
-            <div class="stat-number">${snap.testCases.hasData ? snap.testCases.pct + '%' : '\u2014'}</div>
-          </div>
-          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">${esc(snap.testCases.text)}</p>
-        </article>
-
-        <article class="stat">
-          <div class="stat-head">
-            <span class="stat-icon gold">\u{1F525}</span>
-            <span>Coding streak</span>
-          </div>
-          <div class="stat-number-wrap">
-            <div class="stat-number">${snap.streak.days || '\u2014'}</div>
-            ${snap.streak.days >= 3 ? '<span class="trend-pill" style="color:#f59e0b;background:#fef3c7">Keep going</span>' : ''}
-          </div>
-          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">${esc(snap.streak.text)}</p>
-        </article>
-      </section>
-
-      <!-- UNIVERSITY LABORATORIES SHOWCASE (SECTION 2.3) -->
-      <section style="margin-bottom:28px">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px">
+      <div class="lv-home">
+        <div class="lv-home-head">
           <div>
-            <h2 style="font-family:var(--serif);font-weight:700;font-size:20px;margin:0 0 4px;color:var(--ink)">Assigned University Laboratories</h2>
-            <p style="margin:0;font-size:13px;color:var(--muted)">Official laboratory subjects assigned to your class and section by faculty incharge.</p>
+            <h1 class="lv-title">My dashboard</h1>
+            <p class="lv-sub">${upcoming
+              ? esc('Next: ' + upcoming.title + ' on ' + new Date(upcoming.startsAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }))
+              : esc([snap.who.rollNumber, snap.who.section, snap.who.departmentName].filter(Boolean).join(' · ') || 'Your labs, practice and assessments in one place')}</p>
           </div>
-          <button class="view-all-btn" id="view-all-labs-link">View All Labs (${labs.length}) →</button>
+          <div class="lv-actions">
+            <button class="btn btn-sm btn-light" id="hero-goto-labs">${uiIcon('flask', 13)} Labs (${labs.length})</button>
+            <button class="btn btn-sm btn-light" id="hero-goto-asms">${uiIcon('clipboard', 13)} Assessments (${assessments.length})</button>
+            <button class="btn btn-sm" id="hero-open-full-compiler">${uiIcon('book', 13)} Practice by topics</button>
+          </div>
         </div>
 
-        <div class="lab-grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">
-          ${labs.slice(0, 3).map(l => `
-            <div class="panel lab-card" style="padding:20px;display:flex;flex-direction:column;justify-content:space-between">
+        <section class="lv-figures">
+          <article class="lv-card lv-figure">
+            <div style="flex:1;min-width:0">
+              <p class="lv-label">Average score</p>
+              <p class="lv-value">${avg.pct === null ? '—' : avg.pct + '%'}</p>
+              <p class="lv-note">${avg.marked ? esc(`Across ${avg.marked} marked submission${avg.marked === 1 ? '' : 's'}`) : 'No marked work yet'}</p>
+            </div>
+            ${ringMarkup(avg.pct, { label: avg.pct === null ? 'No marked work yet' : 'Average score ' + avg.pct + '%' })}
+          </article>
+
+          <article class="lv-card">
+            <div class="lv-figure-top">
               <div>
-                <div class="lab-card-header" style="margin-bottom:10px">
-                  <span class="lab-code-pill">${esc(l.code)}</span>
-                  <span class="pill green">${[l.department && esc(l.department), Number.isFinite(l.semester) ? `Sem ${l.semester}` : null].filter(Boolean).join(' · ') || 'Department and semester not recorded'}</span>
-                </div>
-                <h3 style="font:700 16px 'Manrope',sans-serif;margin:0 0 6px;color:var(--ink)">${esc(l.name)}</h3>
-                <p style="font-size:12.5px;color:var(--muted);margin:0 0 14px;line-height:1.45">${esc(l.description || 'Hands-on practical laboratory programming.')}</p>
-                <div class="lab-incharge" style="margin-bottom:14px">
-                  <span>👨‍🏫</span> ${l.facultyIncharge || l.facultyName ? `Lab in charge: <strong>${esc(l.facultyIncharge || l.facultyName)}</strong>` : '<span style="color:var(--muted)">No lecturer assigned yet</span>'}
-                </div>
+                <p class="lv-label">Problems solved</p>
+                <p class="lv-value">${snap.problems.solved}${snap.problems.available ? `<span class="lv-of"> / ${snap.problems.available}</span>` : ''}</p>
               </div>
+              <span class="lv-chip orange">${uiIcon('target', 14)}</span>
+            </div>
+            <div class="lv-minibars" role="img" aria-label="${esc('Problems solved per week over the last fourteen weeks: ' + weeks.map(w => w.solved).join(', '))}">
+              ${weeks.map(w => `<span style="height:${w.solved ? Math.max(8, Math.round((w.solved / weekPeak) * 100)) : 6}%;background:${w.solved ? '#7c5ce0' : '#ece7fb'}"></span>`).join('')}
+            </div>
+            <p class="lv-note">${esc(snap.problems.text)}${snap.problems.attempted > snap.problems.solved ? esc(`. ${snap.problems.attempted} attempted in all.`) : ''}</p>
+          </article>
+
+          <article class="lv-card">
+            <div class="lv-figure-top">
               <div>
-                <!-- The fallback used to print the stored experimentsCount, a number
-                     nothing keeps right: four of the five labs claim six experiments each
-                     and have none on record. It now shows what is actually set. A backtick
-                     cannot appear in this comment: it would close the template literal. -->
-                ${Number.isFinite(l.completedExperiments) && Number.isFinite(l.totalExperiments) && l.totalExperiments > 0 ? `
-                  <div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:700;margin-bottom:6px">
-                    <span>Experiments completed</span>
-                    <span style="color:var(--teal-primary)">${l.completedExperiments} / ${l.totalExperiments}</span>
-                  </div>
-                  <div class="progress" style="height:6px;margin-bottom:14px"><i style="width:${Math.round((l.completedExperiments / l.totalExperiments) * 100)}%"></i></div>
-                ` : `
-                  <div style="font-size:11.5px;color:var(--muted);margin-bottom:14px">
-                    ${l.totalExperiments > 0 ? esc(l.totalExperiments + ' experiment' + (l.totalExperiments === 1 ? '' : 's') + ' in this lab. You have not submitted on any of them yet.') : 'No experiments have been set on this lab yet.'}
-                  </div>
-                `}
-                <div style="display:flex;gap:8px">
-                  <button class="btn btn-sm btn-light open-lab-ide-btn" data-lab="${esc(l.id)}" style="flex:1">Open in IDE</button>
-                  <button class="btn btn-sm open-lab-detail-btn" data-lab="${esc(l.id)}" style="flex:1">View Experiments</button>
-                </div>
+                <p class="lv-label">Lab experiments complete</p>
+                <p class="lv-value">${snap.labs.totalExperiments ? `${snap.labs.experimentsPassed}<span class="lv-of"> / ${snap.labs.totalExperiments}</span>` : '—'}</p>
               </div>
+              <span class="lv-chip teal">${uiIcon('flask', 14)}</span>
             </div>
-          `).join('')}
-        </div>
-      </section>
-
-      <!-- TWO-COLUMN WORKSPACE: ASSESSMENTS & ACTIVITY ANALYTICS -->
-      <div class="grid-main">
-        <div>
-          <!-- ACTIVE ASSESSMENTS & PRACTICE -->
-          <article class="panel">
-            <div class="panel-head">
-              <div class="panel-title">Active Assessments & Practice</div>
-              <button class="view-all-btn" id="goto-all-asms">View All (${assessments.length}) →</button>
-            </div>
-            ${assessments.length > 0 ? assessments.slice(0, 3).map(a => `
-              <div class="task">
-                <div class="task-icon">${a.kind === 'EXAMINATION' ? '⏱' : '📝'}</div>
-                <div class="task-main">
-                  <div style="display:flex;align-items:center;gap:8px">
-                    <strong style="color:var(--ink)">${esc(a.title)}</strong>
-                    <span class="pill ${a.kind === 'EXAMINATION' ? 'orange' : 'blue'}" style="font-size:10.5px">${esc(a.kind)}</span>
-                  </div>
-                  <div class="task-meta">Duration: <strong>${Number.isFinite(a.durationMinutes) ? plural(a.durationMinutes, 'min') : 'not set'}</strong> · Closes: ${new Date(a.endsAt).toLocaleDateString()}</div>
-                </div>
-                <button class="btn btn-sm start-direct-exam-btn" data-id="${esc(a.id)}" style="font-size:12px;white-space:nowrap;padding:6px 14px">
-                  ${a.kind === 'EXAMINATION' ? 'Start Exam' : 'Start Assignment'}
-                </button>
-              </div>
-            `).join('') : `
-              <div class="empty" style="padding:20px;text-align:center;color:var(--muted)">No pending assessments. All current modules submitted.</div>
-            `}
+            ${snap.labs.totalExperiments ? `<div class="progress lv-progress"><i style="width:${Math.max(snap.labs.pct, 1.5)}%"></i></div>` : ''}
+            <p class="lv-note">${esc(snap.labs.text)}</p>
           </article>
 
-          <!-- RECENT CODE SUBMISSIONS & EVALUATION -->
-          <article class="panel">
-            <div class="panel-head">
-              <div class="panel-title">Recent Submissions & Automated Evaluation</div>
-              <div style="display:flex;align-items:center;gap:10px">
-                <span class="pill green" style="font-size:11px;font-weight:600">Verifiable Audit</span>
-                <button class="view-all-btn" id="goto-all-subs">View All (${submissions.length}) →</button>
+          <article class="lv-card">
+            <div class="lv-figure-top">
+              <div>
+                <p class="lv-label">Test case pass rate</p>
+                <p class="lv-value">${snap.testCases.hasData ? snap.testCases.pct + '%' : '—'}</p>
               </div>
+              <span class="lv-chip purple">${uiIcon('chart', 14)}</span>
             </div>
-            ${submissions.slice(0, 3).map(s => `
-              <div class="task">
-                <div class="task-icon">💻</div>
-                <div class="task-main">
-                  <div style="display:flex;align-items:center;gap:8px">
-                    <strong style="color:var(--ink)">${esc(s.assessmentTitle || 'Programming Experiment')}</strong>
-                    <span class="pill blue" style="font-size:10.5px">${esc(s.language || 'Python')}</span>
-                  </div>
-                  <!-- This said "7/7 Tests Passed" and a score of 10 out of 10 for any
-                       submission whose counts were missing: the student was shown a perfect
-                       result on their own work on the strength of two fallbacks. -->
-                  <div class="task-meta">${Number.isFinite(s.passCount) && Number.isFinite(s.totalCount)
-                    ? `Pass Rate: <strong>${s.passCount}/${s.totalCount} Tests Passed</strong>`
-                    : 'Pass rate not recorded'} · ${Number.isFinite(s.score)
-                    ? `Score: <strong>${s.score}/10</strong>`
-                    : 'Not yet marked'}</div>
-                </div>
-                <span class="pill green" style="font-size:11px;font-weight:700">EVALUATED</span>
-              </div>
-            `).join('')}
+            <p class="lv-note">${esc(snap.testCases.text)}</p>
+            <p class="lv-note">Streak: ${esc(snap.streak.text)}</p>
           </article>
-        </div>
+        </section>
 
-        <div>
-          <!-- Submissions over the last seven days, counted. The chart here was seven pairs of
-               numbers written into the source -- 55/40, 82/60, 95/70 and so on -- and it showed
-               the same busy week to every student, including one who had never submitted
-               anything. There is no record of hours spent in the editor at all, so that series
-               is gone rather than estimated. -->
-          <article class="panel">
-            <div class="panel-head">
-              <div class="panel-title">Your last seven days</div>
+        <div class="lv-row">
+          <section class="lv-card lv-grow" aria-label="Practice sessions">
+            <div class="lv-card-head">
+              <h2 class="lv-h2">Practice sessions</h2>
+              <button type="button" class="btn btn-sm btn-light" id="lv-period">Monthly</button>
             </div>
-            ${(() => {
-              const days = [];
-              for (let i = 6; i >= 0; i--) {
-                const d = new Date(Date.now() - i * 86400000);
-                const key = d.toISOString().slice(0, 10);
-                days.push({
-                  key,
-                  label: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getDay()],
-                  count: submissions.filter(sub => (sub.submittedAt || '').slice(0, 10) === key).length
-                });
-              }
-              const max = Math.max(...days.map(d => d.count));
-              if (!max) {
-                return `<div class="empty" style="margin:0">
-                  You have not submitted anything in the last seven days.
-                  ${snap.streak.lastActive ? esc('Your last submission was on ' + snap.streak.lastActive + '.') : ''}
-                </div>`;
-              }
-              return `
-                <div class="chart">
-                  ${days.map(d => `
-                    <div class="bar-group" title="${esc(d.label)}: ${d.count} submission${d.count === 1 ? '' : 's'}">
-                      <i class="bar dark" style="height:${Math.round((d.count / max) * 85)}%;background:#155EEF"></i>
-                      <span class="bar-label">${esc(d.label)}</span>
-                    </div>
-                  `).join('')}
-                </div>
-                <div class="chart-legend">
-                  <span><i class="legend-dot" style="background:#155EEF"></i> Submissions</span>
-                </div>`;
-            })()}
-          </article>
+            <div class="lv-card-sub">
+              <span id="lv-period-note">Records of the last year</span>
+              <span class="lv-radios">
+                <label><input type="radio" name="lv-series" value="total" checked> Submissions</label>
+                <label><input type="radio" name="lv-series" value="solved"> Problems solved</label>
+              </span>
+            </div>
+            <div id="lv-chart"></div>
+          </section>
 
-          <!-- The student's own certificates. This panel used to list two fixed entries:
-               "Programming Fundamentals (Python) - Verified - ID: CERT-CC-2026-PY042 - Grade:
-               Distinction (94%)" and "Data Structures & Algorithms - Module Completion: 88% -
-               Projected Grade: A+", shown to every student whether or not they had passed
-               anything. Its Download button then minted a certificate carrying that grade. -->
-          <article class="panel">
-            <div class="panel-head">
-              <div class="panel-title">Your certificates</div>
-              <button class="view-all-btn" id="goto-student-certs">View all \u2192</button>
+          <section class="lv-card lv-grow" aria-label="Average results by difficulty">
+            <h2 class="lv-h2">Average results by difficulty</h2>
+            <div class="lv-legend">
+              ${DIFFICULTIES.map(d => `<span><i style="border-color:${diffColour[d]}"></i>${esc(d)}</span>`).join('')}
             </div>
-            ${certificates.length ? `
-              <div style="display:flex;flex-direction:column;gap:10px">
-                ${certificates.slice(0, 3).map(c => `
-                  <div style="padding:12px 14px;background:#f8fafc;border-radius:10px;border:1px solid #e2e8f0">
-                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                      <strong style="font-size:13px;color:var(--ink)">${nameText(c.courseName || c.courseTitle, "No subject recorded")}</strong>
-                      ${(c.gradeCheck || {}).status === 'confirmed'
-                        ? '<span class="pill green" style="font-size:10px;padding:2px 6px">Issued</span>'
-                        : '<span class="pill amber" style="font-size:10px;padding:2px 6px">Issued, grade unconfirmed</span>'}
-                    </div>
-                    <div style="font-size:11.5px;color:var(--muted);margin-top:2px">
-                      ${esc(c.certificateNumber || c.certificateId || '')}${c.grade ? esc(' \u00b7 ' + c.grade) : ''}
+            ${byCourse.length ? `
+              <div class="lv-diff">
+                ${byCourse.map(c => `
+                  <div class="lv-diff-row">
+                    <span class="lv-diff-name" title="${esc(c.course)}">${esc(c.course)}</span>
+                    <div class="lv-diff-bars">
+                      ${c.levels.map(l => `
+                        <div class="lv-diff-track" role="img" aria-label="${esc(`${c.course}, ${l.level}: ${l.avg === null ? 'no marked work' : l.avg + '% over ' + l.count}`)}">
+                          ${l.avg === null ? '' : `<span style="width:${Math.max(l.avg, 2)}%;background:${diffColour[l.level]}"></span>`}
+                        </div>
+                      `).join('')}
                     </div>
                   </div>
                 `).join('')}
+                <div class="lv-diff-row lv-axis"><span class="lv-diff-name">Score %</span><div>${[0, 20, 40, 60, 80, 100].map(v => `<span>${v}</span>`).join('')}</div></div>
               </div>
-            ` : `
-              <div class="empty" style="margin:0">
-                You have no certificates yet. One is issued for a course once your graded work on
-                it averages ${state.passMark ?? 50}% or more.
-              </div>
-            `}
-          </article>
+            ` : `<div class="empty" style="margin:14px 0 0">Your results by difficulty appear here once some of your work has been marked.</div>`}
+          </section>
         </div>
+
+        <section class="lv-card" aria-label="Recent results">
+          <div class="lv-card-head">
+            <h2 class="lv-h2">Browse my results</h2>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button type="button" class="btn btn-sm btn-light" id="goto-student-certs">${uiIcon('award', 13)} Certificates (${certificates.length})</button>
+              <button type="button" class="btn btn-sm btn-light" id="goto-all-subs">View all (${submissions.length})</button>
+            </div>
+          </div>
+          ${recent.length ? `
+            <div class="table-wrap lv-table-wrap">
+              <table class="table lv-table">
+                <thead><tr><th>Experiment</th><th>Course</th><th>Total score</th><th>Visible tests</th><th>Date</th><th>Status</th></tr></thead>
+                <tbody>
+                  ${recent.map((s, i) => {
+                    const pct = scorePct(s);
+                    const tests = Number.isFinite(s.passCount) && Number.isFinite(s.totalCount) && s.totalCount > 0;
+                    const solved = tests ? s.passCount === s.totalCount : pct === 100;
+                    return `
+                      <tr>
+                        <td><span class="lv-who"><span class="lv-avatar" style="background:${avatarTint[i % avatarTint.length]}">${esc(initialsOf(s.assessmentTitle))}</span><span>${nameText(s.assessmentTitle, 'No assessment recorded')}</span></span></td>
+                        <td>${nameText(s.courseTitle, 'No subject recorded')}</td>
+                        <td>${pct === null ? '<span class="lv-muted">Not marked</span>' : `<span class="lv-score ${pct >= (state.passMark ?? PASS_MARK) ? 'ok' : 'low'}">${pct}%</span>`}</td>
+                        <td>${tests ? `<span class="lv-tests">${s.passCount} of ${s.totalCount}</span>` : '<span class="lv-muted">Not recorded</span>'}</td>
+                        <td>${s.submittedAt ? esc(new Date(s.submittedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })) : '—'}</td>
+                        <td><span class="pill ${solved ? 'green' : tests || pct !== null ? 'orange' : 'blue'}">${solved ? 'Solved' : tests || pct !== null ? 'Partly passed' : 'Submitted'}</span></td>
+                      </tr>`;
+                  }).join('')}
+                </tbody>
+              </table>
+            </div>
+          ` : `<div class="empty" style="margin:12px 0 0">You have not submitted anything yet. Your results will be listed here.</div>`}
+        </section>
+
+        <section class="lv-card" aria-label="Your laboratories">
+          <div class="lv-card-head">
+            <h2 class="lv-h2">Your laboratories</h2>
+            <button type="button" class="btn btn-sm btn-light" id="view-all-labs-link">View all labs (${labs.length})</button>
+          </div>
+          ${labs.length ? `
+            <div class="lv-labs">
+              ${labs.slice(0, 3).map(l => `
+                <div class="lv-lab">
+                  <div class="lv-lab-tags"><span class="pill purple">${esc(l.code)}</span><span class="lv-muted">${[l.department && esc(l.department), Number.isFinite(l.semester) ? `Sem ${l.semester}` : null].filter(Boolean).join(' · ') || 'Department and semester not recorded'}</span></div>
+                  <h3 class="lv-h3">${esc(l.name)}</h3>
+                  <p class="lv-note">${l.facultyIncharge || l.facultyName ? `Lab in charge: <strong>${esc(l.facultyIncharge || l.facultyName)}</strong>` : 'No lecturer assigned yet'}</p>
+                  ${Number.isFinite(l.completedExperiments) && Number.isFinite(l.totalExperiments) && l.totalExperiments > 0 ? `
+                    <div class="lv-lab-progress"><span>Experiments completed</span><strong>${l.completedExperiments} / ${l.totalExperiments}</strong></div>
+                    <div class="progress lv-progress"><i style="width:${Math.round((l.completedExperiments / l.totalExperiments) * 100)}%"></i></div>
+                  ` : `
+                    <p class="lv-note">${l.totalExperiments > 0 ? esc(l.totalExperiments + ' experiment' + (l.totalExperiments === 1 ? '' : 's') + ' in this lab. You have not submitted on any of them yet.') : 'No experiments have been set on this lab yet.'}</p>
+                  `}
+                  <div class="lv-lab-actions">
+                    <button class="btn btn-sm btn-light open-lab-ide-btn" data-lab="${esc(l.id)}">Open in IDE</button>
+                    <button class="btn btn-sm open-lab-detail-btn" data-lab="${esc(l.id)}">View experiments</button>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          ` : `<div class="empty" style="margin:12px 0 0">No laboratories have been assigned to your class yet.</div>`}
+        </section>
+
+        <section class="lv-card" aria-label="Active assessments">
+          <div class="lv-card-head">
+            <h2 class="lv-h2">Active assessments and practice</h2>
+            <button type="button" class="btn btn-sm btn-light" id="goto-all-asms">View all (${assessments.length})</button>
+          </div>
+          ${assessments.length ? assessments.slice(0, 3).map(a => `
+            <div class="task">
+              <div class="task-icon">${uiIcon(a.kind === 'EXAMINATION' ? 'timer' : 'clipboard', 16)}</div>
+              <div class="task-main">
+                <div style="display:flex;align-items:center;gap:8px">
+                  <strong>${esc(a.title)}</strong>
+                  <span class="pill ${a.kind === 'EXAMINATION' ? 'orange' : 'blue'}">${esc(a.kind)}</span>
+                </div>
+                <div class="task-meta">Duration: <strong>${Number.isFinite(a.durationMinutes) ? plural(a.durationMinutes, 'min') : 'not set'}</strong> · Closes: ${new Date(a.endsAt).toLocaleDateString()}</div>
+              </div>
+              <button class="btn btn-sm start-direct-exam-btn" data-id="${esc(a.id)}">
+                ${a.kind === 'EXAMINATION' ? 'Start exam' : 'Start assignment'}
+              </button>
+            </div>
+          `).join('') : `
+            <div class="empty" style="margin:12px 0 0">No pending assessments. All current modules submitted.</div>
+          `}
+        </section>
       </div>
     `;
+
+    // The chart redraws in place when the period or the series changes.
+    let period = 'monthly';
+    let series = 'total';
+    const drawChart = () => {
+      const data = submissionSeries(submissions, { period });
+      const name = series === 'total' ? 'Submissions' : 'Problems solved';
+      $('#lv-chart').innerHTML = data.some(d => d.total)
+        ? lineChartMarkup(data.map(d => ({ label: d.label, value: d[series] })), {
+            label: `${name} per ${period === 'monthly' ? 'month' : 'day'}, peaking at ${Math.max(...data.map(d => d[series]))}`
+          })
+        : `<div class="empty" style="margin:14px 0 0">You have not submitted anything in the last ${period === 'monthly' ? 'year' : 'seven days'}.${snap.streak.lastActive ? esc(' Your last submission was on ' + snap.streak.lastActive + '.') : ''}</div>`;
+      $('#lv-period').textContent = period === 'monthly' ? 'Monthly' : 'Weekly';
+      $('#lv-period-note').textContent = period === 'monthly' ? 'Records of the last year' : 'Records of the last seven days';
+    };
+    drawChart();
+    $('#lv-period').onclick = () => { period = period === 'monthly' ? 'weekly' : 'monthly'; drawChart(); };
+    $$('input[name="lv-series"]').forEach(r => { r.onchange = () => { series = r.value; drawChart(); }; });
 
     // Wire Up Handlers
     $('#hero-open-full-compiler').onclick = () => { state.view = 'Practice Topics'; shell(); };
@@ -12042,9 +12014,8 @@ async function renderStudentOverview() {
     $('#hero-goto-asms').onclick = () => { state.view = 'Assignments'; shell(); };
     $('#view-all-labs-link').onclick = () => { state.view = 'University Lab'; shell(); };
     $('#goto-all-asms').onclick = () => { state.view = 'Assignments'; shell(); };
-    if ($('#goto-all-subs')) $('#goto-all-subs').onclick = () => { state.view = 'Results'; shell(); };
+    $('#goto-all-subs').onclick = () => { state.view = 'Results'; shell(); };
     $('#goto-student-certs').onclick = () => { state.view = 'Certificates'; shell(); };
-    if ($('#quick-track-cert')) $('#quick-track-cert').onclick = () => { state.view = 'Certificates'; shell(); };
 
     $$('.open-lab-ide-btn').forEach(b => {
       b.onclick = () => renderCompilerWorkspace({ mode: 'PRACTICE', labId: b.dataset.lab });
