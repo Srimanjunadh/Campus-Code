@@ -22,6 +22,7 @@ import {
 import {
   generateSecret, verifyCode, otpauthUrl, generateRecoveryCodes, normaliseRecoveryCode
 } from './lib/totp.mjs';
+import { sweepRetention, sweepDidSomething, describeSweep } from './lib/retention.mjs';
 import { createCollectionStore } from './lib/collection-store.mjs';
 import { COLLECTIONS } from './lib/collections.mjs';
 import { recount } from './lib/derived-counts.mjs';
@@ -783,8 +784,8 @@ async function readBody(req) {
   });
 }
 
-function recordAuditLog({ actorId, actorEmail, actorRole, action, entityType, entityId, details, status = 'SUCCESS', metadata = {} }) {
-  const logEntry = {
+function buildAuditEntry({ actorId, actorEmail, actorRole, action, entityType, entityId, details, status = 'SUCCESS', metadata = {} }) {
+  return {
     // Math.random gave four base-36 characters here. Two audit entries written in the same
     // millisecond collided about once in 840,000, and the audit trail is the one record that
     // has to be able to account for itself.
@@ -801,11 +802,69 @@ function recordAuditLog({ actorId, actorEmail, actorRole, action, entityType, en
     status,
     metadata
   };
+}
+
+function recordAuditLog(fields) {
+  const logEntry = buildAuditEntry(fields);
   dbStore.auditLogs.unshift(logEntry);
-  if (dbStore.auditLogs.length > 500) dbStore.auditLogs.pop();
+
+  // This line used to read `if (dbStore.auditLogs.length > 500) dbStore.auditLogs.pop();`.
+  // Every sign-in writes an entry, so on a real campus that held a few hours of trail and
+  // discarded the rest without a word -- the one record that has to be able to account for
+  // itself could not account for yesterday. Trimming now belongs to the retention sweep,
+  // which records what it removed and why (lib/retention.mjs).
+  //
+  // What stays here is a backstop for a burst between sweeps, with headroom above the
+  // configured ceiling so that it fires rarely, and it writes its own entry when it does.
+  // An eviction nobody is told about is the defect this replaces.
+  const ceiling = platformSetting(dbStore, 'auditLogMaxEntries');
+  if (dbStore.auditLogs.length > ceiling + 1000) {
+    const dropped = dbStore.auditLogs.length - ceiling;
+    dbStore.auditLogs.length = ceiling;
+    dbStore.auditLogs.unshift(buildAuditEntry({
+      action: 'AUDIT_TRAIL_TRUNCATED',
+      entityType: 'SETTINGS',
+      status: 'WARNING',
+      details: `${dropped} oldest audit entries were removed because the trail passed its ${ceiling}-entry limit between retention sweeps. Raise the limit or shorten the retention period.`,
+      metadata: { dropped, ceiling }
+    }));
+  }
+
   return logEntry;
 }
 
+/**
+ * Apply the retention policy, and record it if it did anything.
+ *
+ * The audit entry is written after the sweep, not before, so it says what happened rather
+ * than what was about to. It is skipped when nothing was removed: a daily "removed 0 records"
+ * entry for a year would be 365 entries of noise in the record retention exists to protect.
+ */
+function runRetentionSweep({ trigger = 'Scheduled' } = {}) {
+  const report = sweepRetention(dbStore);
+
+  dbStore.lastRetentionSweep = {
+    at: new Date().toISOString(),
+    trigger,
+    notificationsRemoved: report.notificationsRemoved,
+    auditLogsExpired: report.auditLogsExpired,
+    auditLogsEvicted: report.auditLogsEvicted
+  };
+
+  if (sweepDidSomething(report)) {
+    recordAuditLog({
+      action: 'DATA_RETENTION_SWEEP',
+      entityType: 'SETTINGS',
+      status: report.auditLogsEvicted ? 'WARNING' : 'SUCCESS',
+      details: `${trigger}: ${describeSweep(report)}`,
+      metadata: report
+    });
+  }
+
+  stateStore.scheduleSave();
+  return report;
+}
+
 // Returns the student's open attempt at an assessment, starting one if there is none.
 // The deadline is the sooner of the assessment's duration and its closing time.
 function openAttempt(userId, assessment) {
@@ -6169,12 +6228,12 @@ const routes = {
     if (!user) return;
 
     const body = await readBody(req);
-    const { platform, academicDefaults, rolePermissions, notifications, security, branding } = body;
+    const { platform, academicDefaults, rolePermissions, notifications, security, branding, dataRetention } = body;
 
     // Refused rather than stored and then ignored on read. A session timeout of 0 saved
     // successfully and displayed as 0 while the system used the default would be the same
     // defect this whole change is about, moved one step along.
-    const problem = settingsProblem({ academicDefaults, security });
+    const problem = settingsProblem({ academicDefaults, security, dataRetention });
     if (problem) return json(res, 400, { error: problem });
 
     if (platform) dbStore.settings.platform = { ...dbStore.settings.platform, ...platform };
@@ -6183,6 +6242,7 @@ const routes = {
     if (notifications) dbStore.settings.notifications = { ...dbStore.settings.notifications, ...notifications };
     if (security) dbStore.settings.security = { ...dbStore.settings.security, ...security };
     if (branding) dbStore.settings.branding = { ...dbStore.settings.branding, ...branding };
+    if (dataRetention) dbStore.settings.dataRetention = { ...dbStore.settings.dataRetention, ...dataRetention };
 
     recordAuditLog({
       actorId: user.id,
@@ -6194,6 +6254,57 @@ const routes = {
     });
 
     return json(res, 200, { success: true, settings: dbStore.settings });
+  },
+
+  // What is held, for how long, and what the last sweep removed. Read-only, and separate
+  // from the settings screen, because the question an administrator actually has is "is my
+  // retention policy being applied" -- which the stored numbers cannot answer on their own.
+  'GET /api/settings/retention': async (req, res) => {
+    const user = await requireSuperAdmin(req, res);
+    if (!user) return;
+
+    const logs = dbStore.auditLogs || [];
+    const oldest = logs[logs.length - 1];
+
+    return json(res, 200, {
+      policy: {
+        auditLogDays: platformSetting(dbStore, 'auditLogDays'),
+        auditLogMaxEntries: platformSetting(dbStore, 'auditLogMaxEntries'),
+        notificationDays: platformSetting(dbStore, 'notificationDays')
+      },
+      held: {
+        auditLogs: logs.length,
+        notifications: (dbStore.notifications || []).length,
+        oldestAuditLog: oldest ? (oldest.timestamp ?? null) : null
+      },
+      // Said plainly, because the absence of a setting for it is itself the policy.
+      keptIndefinitely: [
+        'Student submissions, attempts and results',
+        'Certificates and viva records',
+        'Accounts, classes and courses'
+      ],
+      lastSweep: dbStore.lastRetentionSweep ?? null
+    });
+  },
+
+  // Running the sweep by hand, for an administrator who has just shortened the policy and
+  // wants it applied now rather than at the next daily run.
+  'POST /api/settings/retention/sweep': async (req, res) => {
+    const user = await requireSuperAdmin(req, res);
+    if (!user) return;
+
+    const report = runRetentionSweep({ trigger: `${user.email} (${user.role})` });
+    return json(res, 200, {
+      success: true,
+      report,
+      message: describeSweep(report),
+      // Read back out of the store rather than inferred from the report, so the answer is
+      // what is actually held now.
+      held: {
+        auditLogs: dbStore.auditLogs.length,
+        notifications: dbStore.notifications.length
+      }
+    });
   },
 
   // 14. Document Upload & Extraction
@@ -10226,6 +10337,12 @@ const numbered = backfillNumbers(dbStore, () => randomBytes(4).toString('hex').t
 // class derives nobody and stays honestly empty.
 dbStore.serverStarts = [...(dbStore.serverStarts || []), new Date(SERVER_STARTED_AT).toISOString()]
   .slice(-200);
+
+// The retention policy, applied at boot and then daily. unref() so the timer does not hold
+// the process open: a sweep is not a reason to refuse to shut down.
+const bootSweep = runRetentionSweep({ trigger: 'Boot' });
+if (sweepDidSomething(bootSweep)) console.log(`Boot: ${describeSweep(bootSweep)}`);
+setInterval(() => runRetentionSweep({ trigger: 'Daily' }), 24 * 60 * 60 * 1000).unref();
 
 // Accounts that only ever had a plaintext password are hashed here, once, and the plaintext
 // column is dropped. Until this runs those credentials sit in the clear in the database.

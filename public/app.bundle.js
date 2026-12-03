@@ -5334,7 +5334,12 @@ async function renderSuperAdminReports() {
 }
 async function renderSuperAdminSettings() {
   try {
-    const { settings } = await request2("/api/settings/platform");
+    const [{ settings }, retention] = await Promise.all([
+      request2("/api/settings/platform"),
+      // Live, not stored: how much is held and when the policy last ran is the part an
+      // administrator cannot work out from the numbers they typed in.
+      request2("/api/settings/retention")
+    ]);
     const { platform, academicDefaults, security, branding } = settings;
     $("#page").innerHTML = `
       <div class="page-head">
@@ -5427,6 +5432,47 @@ async function renderSuperAdminSettings() {
           </div>
         </article>
 
+        <!-- Data Retention -->
+        <article class="panel">
+          <div class="panel-head">
+            <h3 class="panel-title">\u{1F5C4} &nbsp;Data Retention</h3>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label>Keep Audit Trail (Days)</label>
+              <input type="number" id="set-ret-audit" value="${retention.policy.auditLogDays}" min="30" max="3650">
+            </div>
+            <div class="form-group">
+              <label>Keep Notifications (Days)</label>
+              <input type="number" id="set-ret-notif" value="${retention.policy.notificationDays}" min="7" max="1095">
+            </div>
+          </div>
+          <div class="form-group">
+            <label>Audit Trail Entry Limit</label>
+            <input type="number" id="set-ret-cap" value="${retention.policy.auditLogMaxEntries}" min="1000" max="500000">
+            <div style="font-size:11.5px;color:var(--muted);margin-top:4px">
+              A safety limit on the size of the record, not a policy. Reaching it before the
+              retention period expires means entries are removed sooner than you intended, and
+              the trail will say so when that happens.
+            </div>
+          </div>
+
+          <div style="border-top:1px solid var(--line);padding-top:14px;margin-top:4px;font-size:12.5px;display:flex;flex-direction:column;gap:6px">
+            <div><strong>Held now:</strong> ${retention.held.auditLogs.toLocaleString()} audit entries, ${retention.held.notifications.toLocaleString()} notifications</div>
+            <div><strong>Oldest audit entry:</strong> ${esc(dateText(retention.held.oldestAuditLog) ?? "None held")}</div>
+            <div><strong>Last sweep:</strong> ${retention.lastSweep ? esc(`${dateText(retention.lastSweep.at) ?? "Unknown"} (${retention.lastSweep.trigger}) \u2014 ${retention.lastSweep.auditLogsExpired + retention.lastSweep.auditLogsEvicted} audit entries, ${retention.lastSweep.notificationsRemoved} notifications removed`) : "Not run yet"}</div>
+          </div>
+
+          <div style="margin-top:12px;background:var(--paper-soft);border:1px solid var(--line);border-radius:8px;padding:12px;font-size:11.5px;color:var(--muted);line-height:1.6">
+            <strong style="color:var(--ink)">Never deleted on a timer:</strong>
+            ${retention.keptIndefinitely.map(esc).join(", ")}. A student's academic record
+            outlives their time on the course, so nothing here removes coursework, results or
+            certificates, and there is no setting that offers to.
+          </div>
+
+          <button class="btn btn-light btn-sm" id="run-retention-sweep-btn" style="margin-top:12px">Apply retention policy now</button>
+        </article>
+
         <!-- Branding & Theme Customization -->
         <article class="panel">
           <div class="panel-head">
@@ -5475,10 +5521,25 @@ async function renderSuperAdminSettings() {
               portalTitle: $("#set-brand-title").value.trim(),
               primaryColor: $("#set-brand-primary").value,
               accentColor: $("#set-brand-accent").value
+            },
+            dataRetention: {
+              auditLogDays: Number($("#set-ret-audit").value),
+              notificationDays: Number($("#set-ret-notif").value),
+              auditLogMaxEntries: Number($("#set-ret-cap").value)
             }
           })
         });
-        toast2("Settings saved. Session length, lockout threshold, password rules, pass mark, assessment defaults and execution timeout all take effect immediately.");
+        toast2("Settings saved. Session length, lockout threshold, password rules, pass mark, assessment defaults, execution timeout and retention periods all take effect immediately.");
+      } catch (err) {
+        toast2(err.message, "error");
+      }
+    };
+    $("#run-retention-sweep-btn").onclick = async () => {
+      if (!confirm("Apply the retention policy now? Records past their period will be deleted. Coursework, results and certificates are not affected.")) return;
+      try {
+        const res = await request2("/api/settings/retention/sweep", { method: "POST" });
+        toast2(res.message || "Retention policy applied.");
+        renderSuperAdminSettings();
       } catch (err) {
         toast2(err.message, "error");
       }

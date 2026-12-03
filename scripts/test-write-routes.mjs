@@ -12,6 +12,11 @@
 //   POST /api/faculty/resources/:id/approve answered "Extracted curriculum approved and
 //   synchronized with Subject Syllabus." and changed no document's status.
 //
+// Known limit: a route that stores only through a helper it calls has nothing in its own
+// body to match on, so this sweep reads it as a route that writes nothing. That is a false
+// positive rather than a miss, which is the safe direction -- but it means a clean result
+// here is not a promise that every route writes, only that every route can be seen to.
+//
 // Run: node --test scripts/test-write-routes.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
