@@ -5,9 +5,81 @@ import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import pg from 'pg';
 import { SignJWT, jwtVerify } from 'jose';
 import bcrypt from 'bcryptjs';
+import { createStateStore } from './lib/state-store.mjs';
+import { seedData } from './lib/seed-data.mjs';
+import { scrubSecrets } from './lib/response-guard.mjs';
+import { createCollectionStore } from './lib/collection-store.mjs';
+import { COLLECTIONS } from './lib/collections.mjs';
+import { recount } from './lib/derived-counts.mjs';
+import { outputMatches, checkAttempt, clampScore, certificateStanding, attemptDeadline, remainingSeconds, checkClock } from './lib/exam-rules.mjs';
+import { findCertificate, publicView, verifyUrl, verifyPage, normaliseNumber, backfillNumbers } from './lib/certificates.mjs';
+import { planImport } from './lib/user-import.mjs';
+import { badgesOf, leaderboard, atRiskStudents, riskOf, streaks, submissionsOf } from './lib/engagement.mjs';
+import { similarPairs, similarity, fingerprint, aiSignals } from './lib/similarity.mjs';
+import { createRunner, canonicalLanguage, LANGUAGES } from './lib/runner.mjs';
+import { stateOf, isOpen, clockOf, standings, standingsVersion, myProgress, validateContest, visibleContests } from './lib/contests.mjs';
+import { practicePath, topicStanding, nextSteps } from './lib/practice.mjs';
+import { TRACKS, findTrack, readiness, allTracks, mockPaper, DISCLAIMER as DISCLAIMER_TEXT } from './lib/placement.mjs';
+import {
+  beginLogin, validateLaunch, validateRegistration, findRegistration, toolConfiguration,
+  LOGIN_TTL_SECONDS as LTI_LOGIN_TTL
+} from './lib/lti.mjs';
+import {
+  validateProvider, findProvider, providerForEmail, beginSignIn, validateIdentity,
+  safeReturnTo, roleForNewUser, auditLine, PROVIDER_KINDS, SIGN_IN_TTL_SECONDS
+} from './lib/sso.mjs';
+import { createHash } from 'node:crypto';
+import {
+  validateLink as validateGuardianLink, sendableLinks, whyNot, withinSendingHours,
+  studentWeek, composeMessage, planRun, recordDelivery, needingAttention, maskContact,
+  LINK_STATES, CHANNELS as GUARDIAN_CHANNELS, LANGUAGES as GUARDIAN_LANGUAGES
+} from './lib/guardians.mjs';
+import {
+  readRoom as readLabRoom, readOwnRow as readOwnLabRow, mayWatch as mayWatchLab,
+  observationNotice as labObservationNotice, STATES as LAB_STATES
+} from './lib/lab-view.mjs';
+import {
+  readCode as readVivaCode, questionsFor as vivaQuestionsFor, readAnswer as readVivaAnswer,
+  summarise as summariseViva, confirmOutcome as confirmVivaOutcome,
+  LANGUAGES as VIVA_LANGUAGES, OUTCOMES as VIVA_OUTCOMES, QUESTION_COUNT as VIVA_QUESTION_COUNT,
+  DISCLAIMER as VIVA_DISCLAIMER
+} from './lib/viva.mjs';
+import { trendsFor, showsAsPercentage } from './lib/trends.mjs';
+import {
+  dailySeries, seriesPath, breakdown, donutArcs,
+  participation, responseTimes, uptimeSince
+} from './lib/admin-metrics.mjs';
+import { departmentReport, scoreSummary, PASS_MARK } from './lib/department-report.mjs';
+import { isActive, isDeactivated } from './lib/people.mjs';
+import { substantiateAll } from './lib/certificate-check.mjs';
+import { cohortFor, courseCompletion, deriveEnrolments } from './lib/enrolment.mjs';
+import { studentSnapshot, isSolved, labsAssignedTo } from './lib/student-progress.mjs';
+import { temporaryPassword as temporaryPassword_ } from './lib/temporary-password.mjs';
+import { submissionPct } from './lib/grading-scale.mjs';
+
+// When this process came up, and how long its recent requests took. Both are needed because
+// the overview used to report "99.9% uptime" and "245 ms" without measuring either. A single
+// process cannot know its own availability over time, so it reports how long it has been up
+// instead, which is something it does know.
+const SERVER_STARTED_AT = Date.now();
+const RESPONSE_SAMPLES = [];
+const RESPONSE_SAMPLE_LIMIT = 500;
+// Each sample carries the route it came from. Without that, the median was dominated by
+// health-check polling -- a fixed object, no data touched, answered in under a millisecond --
+// so "2 ms median" was a measurement of how fast this process can answer a question about
+// itself rather than of how the application performs. The route also lets the panel say
+// which part is slow instead of only that something is.
+function recordResponseTime(ms, route = null, method = null) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return;
+  RESPONSE_SAMPLES.push({ ms, route, method });
+  if (RESPONSE_SAMPLES.length > RESPONSE_SAMPLE_LIMIT) RESPONSE_SAMPLES.shift();
+}
+import { generateKeyPair, exportJWK, importPKCS8, createRemoteJWKSet, calculateJwkThumbprint } from 'jose';
+import QRCode from 'qrcode';
 
 const { Pool } = pg;
 const connectionString = process.env.DATABASE_URL;
@@ -20,1697 +92,630 @@ const mime = {
   '.css': 'text/css; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.jpg': 'image/jpeg'
 };
 
-const JWT_SECRET = new TextEncoder().encode(process.env.JWT_SECRET || 'codelab-campus-secure-jwt-secret-key-32-chars-min');
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+if (!process.env.JWT_SECRET && IS_PRODUCTION) {
+  console.error('JWT_SECRET must be set in production. Refusing to start.');
+  process.exit(1);
+}
+if (!process.env.JWT_SECRET) {
+  console.warn('JWT_SECRET is not set: using a random per-process secret (sessions end on restart).');
+}
+const JWT_SECRET = new TextEncoder().encode(process.env.JWT_SECRET || randomBytes(32).toString('hex'));
 
-// Shared password hash for demo accounts ('1122')
-const DEMO_PASSWORD_HASH = '$2a$10$wT0l/eW6b2yQOaW/Zg2mQODVwYVv6O0hI8/XpP7/45rY3s4m2G5Q.';
+// Shared demo passwords ('1122', 'CampusCode2026!') only work when explicitly enabled outside production.
+const DEMO_LOGIN_ENABLED = process.env.ALLOW_DEMO_LOGIN === 'true' && !IS_PRODUCTION;
+const isDemoPassword = (pw) => DEMO_LOGIN_ENABLED && (pw === '1122' || pw === 'CampusCode2026!');
+
+// Running student code directly on this host is unsafe; only allowed when explicitly enabled outside production.
+const LOCAL_EXEC_ENABLED = process.env.ALLOW_LOCAL_CODE_EXECUTION === 'true' && !IS_PRODUCTION;
+
+// Minimal fixed-window rate limiter (per key, in memory).
+const rateBuckets = new Map();
+function rateLimited(key, limit, windowMs) {
+  const now = Date.now();
+  const bucket = rateBuckets.get(key);
+  if (!bucket || now - bucket.start > windowMs) {
+    rateBuckets.set(key, { start: now, count: 1 });
+    return false;
+  }
+  bucket.count += 1;
+  return bucket.count > limit;
+}
+
+// A DEMO_PASSWORD_HASH constant used to sit here, a bcrypt hash of '1122'. Nothing read it:
+// the demo accounts are let in by isDemoPassword above, which compares the string directly.
+// A hash nobody checks reads as though hashing is happening somewhere, which is the opposite
+// of what the code does, so it is gone rather than left to mislead the next person.
 
 // Comprehensive In-Memory Data Store with production-ready multi-tenant relational data
-const dbStore = {
-  tenants: [
-    {
-      id: 'ten-1',
-      name: 'CampusCode University',
-      slug: 'campuscode',
-      code: 'CCU',
-      officialEmail: 'contact@campuscode.edu',
-      address: 'Academic City, Tech Corridor, Block 4, Innovation Park',
-      phone: '+1 (555) 234-5678',
-      website: 'https://campuscode.edu',
-      active: true,
-      status: 'ACTIVE',
-      instanceStatus: 'RUNNING',
-      adminName: 'Super Admin',
-      adminEmail: 'smn@gmail.com',
-      studentsCount: 1240,
-      facultyCount: 48,
-      maxFaculty: 60,
-      maxStudents: 1500,
-      monthlyRevenue: 14500,
-      tier: 'Enterprise Platinum Tier',
-      departmentsCount: 3,
-      createdAt: '2026-01-10T08:00:00Z'
-    },
-    {
-      id: 'ten-2',
-      name: 'Apex Institute of Technology',
-      slug: 'apex-tech',
-      code: 'AIT',
-      officialEmail: 'info@apex.edu',
-      address: '42 Innovation Highway, West Campus',
-      phone: '+1 (555) 876-5432',
-      website: 'https://apex.edu',
-      active: true,
-      status: 'ACTIVE',
-      instanceStatus: 'RUNNING',
-      adminName: 'Dr. Vikram Seth',
-      adminEmail: 'admin@apex.edu',
-      studentsCount: 890,
-      facultyCount: 36,
-      maxFaculty: 45,
-      maxStudents: 1000,
-      monthlyRevenue: 9800,
-      tier: 'Institutional Gold Tier',
-      departmentsCount: 2,
-      createdAt: '2026-02-14T09:30:00Z'
-    },
-    {
-      id: 'ten-3',
-      name: 'Rivermount University',
-      slug: 'rivermount',
-      code: 'RMU',
-      officialEmail: 'admin@rivermount.edu',
-      address: '100 University Crest, North River Campus',
-      phone: '+1 (555) 432-1098',
-      website: 'https://rivermount.edu',
-      active: true,
-      status: 'ONBOARDING',
-      instanceStatus: 'RUNNING',
-      adminName: 'Dr. Helen Vance',
-      adminEmail: 'provost@rivermount.edu',
-      studentsCount: 650,
-      facultyCount: 28,
-      maxFaculty: 35,
-      maxStudents: 800,
-      monthlyRevenue: 7200,
-      tier: 'Academic Silver Tier',
-      departmentsCount: 2,
-      createdAt: '2026-03-01T10:00:00Z'
-    },
-    {
-      id: 'ten-4',
-      name: 'Lakeside College of Engineering',
-      slug: 'lakeside',
-      code: 'lakeside',
-      officialEmail: 'contact@lakeside.edu',
-      address: '88 Lakeview Boulevard, South District',
-      phone: '+1 (555) 345-6789',
-      website: 'https://lakeside.edu',
-      active: false,
-      status: 'STOPPED',
-      instanceStatus: 'STOPPED',
-      adminName: 'Dr. Alan Mercer',
-      adminEmail: 'dean@lakeside.edu',
-      studentsCount: 420,
-      facultyCount: 22,
-      maxFaculty: 25,
-      maxStudents: 500,
-      monthlyRevenue: 4500,
-      tier: 'Standard Bronze Tier',
-      departmentsCount: 1,
-      createdAt: '2026-02-01T12:00:00Z'
-    }
-  ],
-  departments: [
-    { id: 'dept-cs', tenantId: 'ten-1', name: 'Computer Science & Engineering', code: 'CS', active: true, hodId: 'usr-hod', hodName: 'Dr. Ravi Kumar', hodEmail: 'hod@gmail.com', facultyCount: 24, studentCount: 640, coursesCount: 4 },
-    { id: 'dept-ds', tenantId: 'ten-1', name: 'Data Science & AI', code: 'DS', active: true, hodId: null, hodName: 'Unassigned', hodEmail: '', facultyCount: 14, studentCount: 380, coursesCount: 2 },
-    { id: 'dept-it', tenantId: 'ten-1', name: 'Information Technology', code: 'IT', active: true, hodId: null, hodName: 'Unassigned', hodEmail: '', facultyCount: 10, studentCount: 220, coursesCount: 2 },
-    { id: 'dept-ait-cs', tenantId: 'ten-2', name: 'Computer Engineering', code: 'CE', active: true, hodId: null, hodName: 'Dr. Vikram Seth', hodEmail: 'admin@apex.edu', facultyCount: 20, studentCount: 510, coursesCount: 3 },
-    { id: 'dept-ait-ee', tenantId: 'ten-2', name: 'Electrical & Electronics', code: 'EE', active: true, hodId: null, hodName: 'Unassigned', hodEmail: '', facultyCount: 16, studentCount: 380, coursesCount: 1 },
-    { id: 'dept-rmu-cs', tenantId: 'ten-3', name: 'School of Computing', code: 'SOC', active: true, hodId: null, hodName: 'Dr. Helen Vance', hodEmail: 'provost@rivermount.edu', facultyCount: 18, studentCount: 420, coursesCount: 2 },
-    { id: 'dept-rmu-ai', tenantId: 'ten-3', name: 'AI & Robotics', code: 'AIR', active: true, hodId: null, hodName: 'Unassigned', hodEmail: '', facultyCount: 10, studentCount: 230, coursesCount: 1 }
-  ],
-  users: [
-    { id: 'usr-admin', email: 'smn@gmail.com', fullName: 'Super Admin', role: 'SUPER_ADMIN', tenantId: null, departmentId: null, active: true, createdAt: '2026-01-01T00:00:00Z', phone: '+1 (555) 001-0000', employeeId: 'SA-001' },
-    { id: 'usr-hod', email: 'hod@gmail.com', fullName: 'Dr. Ravi Kumar', role: 'HOD', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-01-15T00:00:00Z', phone: '+1 (555) 002-1001', employeeId: 'EMP-HOD-01' },
-    { id: 'usr-faculty', email: 'faculty@gmail.com', fullName: 'Prof. Anjali Singh', role: 'FACULTY', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-01-16T00:00:00Z', phone: '+1 (555) 002-1002', employeeId: 'EMP-FAC-01', assignedSections: ['CS Section A', 'CS Section B'] },
-    { id: 'usr-faculty2', email: 'faculty.raj@gmail.com', fullName: 'Dr. Rajesh Verma', role: 'FACULTY', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-01-18T00:00:00Z', phone: '+1 (555) 002-1003', employeeId: 'EMP-FAC-02', assignedSections: ['CS Section C'] },
-    { id: 'usr-faculty3', email: 'meera.iyer@apex.edu', fullName: 'Prof. Meera Iyer', role: 'FACULTY', tenantId: 'ten-2', departmentId: 'dept-ait-cs', active: true, createdAt: '2026-02-15T00:00:00Z', phone: '+1 (555) 003-1001', employeeId: 'AIT-FAC-01', assignedSections: ['AIT Section 1'] },
-    { id: 'usr-faculty4', email: 'sunita.rao@campuscode.edu', fullName: 'Dr. Sunita Rao', role: 'FACULTY', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-16T00:00:00Z', phone: '+1 (555) 002-1004', employeeId: 'EMP-FAC-04', assignedSections: ['CS Section D (AI & Data Science)'] },
+// The demonstration campus lives in lib/seed-data.mjs -- seventeen hundred lines of pure
+// data that used to sit here, between the rate limiter and the LTI code. The store is still
+// this object: everything mutates dbStore in place and the two persistence layers read it
+// from here, so only the seed moved, not the shape.
+const dbStore = seedData;
 
-    // SECTION A STUDENTS
-    { id: 'usr-student', email: 'student@gmail.com', fullName: 'Arjun Sharma', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-01T00:00:00Z', classId: 'cls-1', className: 'CS Section A', rollNumber: 'CS2026-001', streakDays: 21, progressPct: 95, labsCompleted: 15, totalLabs: 16, overallAvgScore: 96, academicSupport: 'HIGH_PERFORMER' },
-    { id: 'usr-student-02', email: 'priya.patel@gmail.com', fullName: 'Priya Patel', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-01T00:00:00Z', classId: 'cls-1', className: 'CS Section A', rollNumber: 'CS2026-002', streakDays: 18, progressPct: 90, labsCompleted: 14, totalLabs: 16, overallAvgScore: 92, academicSupport: 'HIGH_PERFORMER' },
-    { id: 'usr-student-03', email: 'rohan.deshmukh@campuscode.edu', fullName: 'Rohan Deshmukh', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-01T00:00:00Z', classId: 'cls-1', className: 'CS Section A', rollNumber: 'CS2026-003', streakDays: 14, progressPct: 84, labsCompleted: 13, totalLabs: 16, overallAvgScore: 86, academicSupport: 'HIGH_PERFORMER' },
-    { id: 'usr-student-04', email: 'ananya.roy@campuscode.edu', fullName: 'Ananya Roy', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-02T00:00:00Z', classId: 'cls-1', className: 'CS Section A', rollNumber: 'CS2026-004', streakDays: 8, progressPct: 76, labsCompleted: 11, totalLabs: 16, overallAvgScore: 78, academicSupport: 'ON_TRACK' },
-    { id: 'usr-student-05', email: 'siddharth.rao@campuscode.edu', fullName: 'Siddharth Rao', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-02T00:00:00Z', classId: 'cls-1', className: 'CS Section A', rollNumber: 'CS2026-005', streakDays: 6, progressPct: 70, labsCompleted: 10, totalLabs: 16, overallAvgScore: 74, academicSupport: 'ON_TRACK' },
-    { id: 'usr-student-06', email: 'sneha.mukherjee@campuscode.edu', fullName: 'Sneha Mukherjee', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-03T00:00:00Z', classId: 'cls-1', className: 'CS Section A', rollNumber: 'CS2026-006', streakDays: 5, progressPct: 64, labsCompleted: 9, totalLabs: 16, overallAvgScore: 68, academicSupport: 'ON_TRACK' },
-    { id: 'usr-student-07', email: 'vikram.singh@campuscode.edu', fullName: 'Vikramaditya Singh', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-04T00:00:00Z', classId: 'cls-1', className: 'CS Section A', rollNumber: 'CS2026-007', streakDays: 2, progressPct: 48, labsCompleted: 5, totalLabs: 16, overallAvgScore: 58, academicSupport: 'NEEDS_SUPPORT' },
-    { id: 'usr-student-08', email: 'pooja.reddy@campuscode.edu', fullName: 'Pooja Reddy', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-04T00:00:00Z', classId: 'cls-1', className: 'CS Section A', rollNumber: 'CS2026-008', streakDays: 1, progressPct: 38, labsCompleted: 4, totalLabs: 16, overallAvgScore: 52, academicSupport: 'NEEDS_SUPPORT' },
-    { id: 'usr-student-09', email: 'tanmay.kulkarni@campuscode.edu', fullName: 'Tanmay Kulkarni', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-05T00:00:00Z', classId: 'cls-1', className: 'CS Section A', rollNumber: 'CS2026-009', streakDays: 0, progressPct: 20, labsCompleted: 2, totalLabs: 16, overallAvgScore: 44, academicSupport: 'CRITICAL_SUPPORT' },
+// ===========================================================================
+// LTI 1.3 — a college's Moodle or Canvas launching Campus Code
+//
+// lib/lti.mjs decides whether a launch is genuine. This part does the things a pure file
+// cannot: fetch the platform's keys, hold the handful of in-flight logins, and turn an
+// accepted launch into a Campus Code session.
+// ===========================================================================
 
-    // SECTION B STUDENTS
-    { id: 'usr-student-10', email: 'aditya.verma@campuscode.edu', fullName: 'Aditya Verma', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-01T00:00:00Z', classId: 'cls-2', className: 'CS Section B', rollNumber: 'CS2026-010', streakDays: 24, progressPct: 98, labsCompleted: 16, totalLabs: 16, overallAvgScore: 97, academicSupport: 'HIGH_PERFORMER' },
-    { id: 'usr-student-11', email: 'megha.bhatt@campuscode.edu', fullName: 'Megha Bhatt', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-01T00:00:00Z', classId: 'cls-2', className: 'CS Section B', rollNumber: 'CS2026-011', streakDays: 16, progressPct: 88, labsCompleted: 14, totalLabs: 16, overallAvgScore: 89, academicSupport: 'HIGH_PERFORMER' },
-    { id: 'usr-student-12', email: 'rohit.mehta@gmail.com', fullName: 'Rohit Mehta', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-02T00:00:00Z', classId: 'cls-2', className: 'CS Section B', rollNumber: 'CS2026-012', streakDays: 10, progressPct: 82, labsCompleted: 12, totalLabs: 16, overallAvgScore: 82, academicSupport: 'ON_TRACK' },
-    { id: 'usr-student-13', email: 'divya.nair@campuscode.edu', fullName: 'Divya Nair', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-02T00:00:00Z', classId: 'cls-2', className: 'CS Section B', rollNumber: 'CS2026-013', streakDays: 7, progressPct: 74, labsCompleted: 11, totalLabs: 16, overallAvgScore: 76, academicSupport: 'ON_TRACK' },
-    { id: 'usr-student-14', email: 'harsh.vardhan@campuscode.edu', fullName: 'Harsh Vardhan', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-03T00:00:00Z', classId: 'cls-2', className: 'CS Section B', rollNumber: 'CS2026-014', streakDays: 4, progressPct: 66, labsCompleted: 9, totalLabs: 16, overallAvgScore: 71, academicSupport: 'ON_TRACK' },
-    { id: 'usr-student-15', email: 'ritu.sen@campuscode.edu', fullName: 'Ritu Sen', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-03T00:00:00Z', classId: 'cls-2', className: 'CS Section B', rollNumber: 'CS2026-015', streakDays: 3, progressPct: 56, labsCompleted: 7, totalLabs: 16, overallAvgScore: 63, academicSupport: 'NEEDS_SUPPORT' },
-    { id: 'usr-student-16', email: 'nikhil.joshi@campuscode.edu', fullName: 'Nikhil Joshi', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-04T00:00:00Z', classId: 'cls-2', className: 'CS Section B', rollNumber: 'CS2026-016', streakDays: 1, progressPct: 44, labsCompleted: 5, totalLabs: 16, overallAvgScore: 56, academicSupport: 'NEEDS_SUPPORT' },
-    { id: 'usr-student-17', email: 'akash.deep@campuscode.edu', fullName: 'Akash Deep', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-05T00:00:00Z', classId: 'cls-2', className: 'CS Section B', rollNumber: 'CS2026-017', streakDays: 0, progressPct: 18, labsCompleted: 2, totalLabs: 16, overallAvgScore: 38, academicSupport: 'CRITICAL_SUPPORT' },
-    { id: 'usr-student-18', email: 'swati.swaminathan@campuscode.edu', fullName: 'Swati Swaminathan', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-05T00:00:00Z', classId: 'cls-2', className: 'CS Section B', rollNumber: 'CS2026-018', streakDays: 0, progressPct: 10, labsCompleted: 1, totalLabs: 16, overallAvgScore: 31, academicSupport: 'CRITICAL_SUPPORT' },
+// Logins we have started and not yet finished. In memory on purpose: they live for ten
+// minutes, and a restart losing them means a student clicks the activity again, which is a
+// far better failure than a table of half-finished logins accumulating for ever.
+const ltiPendingLogins = new Map();     // state -> pending
+const ltiUsedNonces = new Map();        // nonce -> when it may be forgotten
 
-    // SECTION C STUDENTS
-    { id: 'usr-student-19', email: 'varun.pillai@campuscode.edu', fullName: 'Varun Pillai', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-01T00:00:00Z', classId: 'cls-3', className: 'CS Section C', rollNumber: 'CS2026-019', streakDays: 19, progressPct: 92, labsCompleted: 15, totalLabs: 16, overallAvgScore: 94, academicSupport: 'HIGH_PERFORMER' },
-    { id: 'usr-student-20', email: 'kritika.saxena@campuscode.edu', fullName: 'Kritika Saxena', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-01T00:00:00Z', classId: 'cls-3', className: 'CS Section C', rollNumber: 'CS2026-020', streakDays: 13, progressPct: 86, labsCompleted: 13, totalLabs: 16, overallAvgScore: 88, academicSupport: 'HIGH_PERFORMER' },
-    { id: 'usr-student-21', email: 'gaurav.mishra@campuscode.edu', fullName: 'Gaurav Mishra', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-02T00:00:00Z', classId: 'cls-3', className: 'CS Section C', rollNumber: 'CS2026-021', streakDays: 8, progressPct: 78, labsCompleted: 11, totalLabs: 16, overallAvgScore: 80, academicSupport: 'ON_TRACK' },
-    { id: 'usr-student-22', email: 'neha.choudhary@campuscode.edu', fullName: 'Neha Choudhary', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-02T00:00:00Z', classId: 'cls-3', className: 'CS Section C', rollNumber: 'CS2026-022', streakDays: 5, progressPct: 69, labsCompleted: 10, totalLabs: 16, overallAvgScore: 73, academicSupport: 'ON_TRACK' },
-    { id: 'usr-student-23', email: 'karan.malhotra@campuscode.edu', fullName: 'Karan Malhotra', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-03T00:00:00Z', classId: 'cls-3', className: 'CS Section C', rollNumber: 'CS2026-023', streakDays: 4, progressPct: 62, labsCompleted: 8, totalLabs: 16, overallAvgScore: 66, academicSupport: 'ON_TRACK' },
-    { id: 'usr-student-24', email: 'bhavna.kapoor@campuscode.edu', fullName: 'Bhavna Kapoor', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-04T00:00:00Z', classId: 'cls-3', className: 'CS Section C', rollNumber: 'CS2026-024', streakDays: 2, progressPct: 46, labsCompleted: 5, totalLabs: 16, overallAvgScore: 54, academicSupport: 'NEEDS_SUPPORT' },
-    { id: 'usr-student-25', email: 'ayush.goyal@campuscode.edu', fullName: 'Ayush Goyal', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-05T00:00:00Z', classId: 'cls-3', className: 'CS Section C', rollNumber: 'CS2026-025', streakDays: 0, progressPct: 24, labsCompleted: 3, totalLabs: 16, overallAvgScore: 47, academicSupport: 'CRITICAL_SUPPORT' },
-    { id: 'usr-student-26', email: 'sanya.mirza@campuscode.edu', fullName: 'Sanya Mirza', role: 'STUDENT', tenantId: 'ten-1', departmentId: 'dept-cs', active: true, createdAt: '2026-02-05T00:00:00Z', classId: 'cls-3', className: 'CS Section C', rollNumber: 'CS2026-026', streakDays: 0, progressPct: 14, labsCompleted: 1, totalLabs: 16, overallAvgScore: 34, academicSupport: 'CRITICAL_SUPPORT' }
-  ],
-  classes: [
-    { id: 'cls-1', tenantId: 'ten-1', departmentId: 'dept-cs', name: 'CS Section A', academicYear: '2025-2026', semester: 'Semester 2', studentCount: 64, maxCapacity: 70, active: true },
-    { id: 'cls-2', tenantId: 'ten-1', departmentId: 'dept-cs', name: 'CS Section B', academicYear: '2025-2026', semester: 'Semester 2', studentCount: 62, maxCapacity: 70, active: true },
-    { id: 'cls-3', tenantId: 'ten-1', departmentId: 'dept-cs', name: 'CS Section C', academicYear: '2025-2026', semester: 'Semester 2', studentCount: 58, maxCapacity: 70, active: true },
-    { id: 'cls-4', tenantId: 'ten-1', departmentId: 'dept-cs', name: 'CS Section D (AI & Data Science)', academicYear: '2025-2026', semester: 'Semester 2', studentCount: 45, maxCapacity: 60, active: true },
-    { id: 'cls-5', tenantId: 'ten-1', departmentId: 'dept-cs', name: 'CS Section E (Systems & Cloud)', academicYear: '2025-2026', semester: 'Semester 4', studentCount: 55, maxCapacity: 65, active: true },
-    { id: 'cls-6', tenantId: 'ten-1', departmentId: 'dept-cs', name: 'CS Section F (Cybersecurity & Networks)', academicYear: '2025-2026', semester: 'Semester 4', studentCount: 48, maxCapacity: 60, active: true },
-    { id: 'cls-7', tenantId: 'ten-1', departmentId: 'dept-cs', name: 'CS Section G (Software Architecture)', academicYear: '2024-2025', semester: 'Semester 6', studentCount: 50, maxCapacity: 60, active: true },
-    { id: 'cls-8', tenantId: 'ten-1', departmentId: 'dept-cs', name: 'CS Section H (Foundations Cohort)', academicYear: '2024-2025', semester: 'Semester 1', studentCount: 28, maxCapacity: 40, active: false }
-  ],
-  courses: [
-    { id: 'crs-1', tenantId: 'ten-1', departmentId: 'dept-cs', code: 'CS101', title: 'Programming Fundamentals', language: 'Python', category: 'Core Programming', description: 'Core programming constructs, functions, data structures and algorithmic problem solving.', active: true, facultyId: 'usr-faculty', completionRate: 74, enrolledStudents: 126 },
-    { id: 'crs-2', tenantId: 'ten-1', departmentId: 'dept-cs', code: 'CS201', title: 'Data Structures & Algorithms', language: 'C++', category: 'Algorithms', description: 'Arrays, linked lists, trees, graphs, sorting and searching techniques with complexity analysis.', active: true, facultyId: 'usr-faculty', completionRate: 58, enrolledStudents: 118 },
-    { id: 'crs-3', tenantId: 'ten-1', departmentId: 'dept-cs', code: 'CS102', title: 'System Programming in C', language: 'C', category: 'Systems', description: 'Pointers, memory allocation, system calls, and performance optimization in POSIX environments.', active: true, facultyId: 'usr-faculty2', completionRate: 62, enrolledStudents: 94 },
-    { id: 'crs-4', tenantId: 'ten-1', departmentId: 'dept-cs', code: 'CS301', title: 'Database Engineering', language: 'SQL', category: 'Database Systems', description: 'Relational schema design, normalization, complex queries, indexing and transaction control.', active: true, facultyId: 'usr-faculty2', completionRate: 81, enrolledStudents: 102 },
-    { id: 'crs-6', tenantId: 'ten-1', departmentId: 'dept-cs', code: 'CS305', title: 'Machine Learning & Intelligent Systems', language: 'Python', category: 'Artificial Intelligence', description: 'Supervised and unsupervised learning, model training, validation pipelines, and neural networks.', active: true, facultyId: 'usr-faculty', completionRate: 88, enrolledStudents: 140 },
-    { id: 'crs-7', tenantId: 'ten-1', departmentId: 'dept-cs', code: 'CS204', title: 'Web Development & Cloud APIs', language: 'JavaScript', category: 'Web Systems', description: 'Asynchronous event architecture, REST APIs, JSON data contracts, and client-server synchronization.', active: true, facultyId: 'usr-faculty', completionRate: 92, enrolledStudents: 155 },
-    { id: 'crs-8', tenantId: 'ten-1', departmentId: 'dept-cs', code: 'CS402', title: 'Distributed Systems & Network Architecture', language: 'Go', category: 'Distributed Systems', description: 'Concurrency primitives, RPC, consensus protocols, horizontal scalability, and fault tolerance.', active: true, facultyId: 'usr-faculty2', completionRate: 46, enrolledStudents: 82 },
-    { id: 'crs-9', tenantId: 'ten-1', departmentId: 'dept-cs', code: 'CS105', title: 'Microarchitecture & Assembly Computing', language: 'C', category: 'Hardware Foundations', description: 'Instruction sets, CPU register allocation, cache hierarchies, and assembly level optimization.', active: false, facultyId: 'usr-faculty2', completionRate: 35, enrolledStudents: 60 },
-    { id: 'crs-5', tenantId: 'ten-2', departmentId: 'dept-ait-cs', code: 'CE210', title: 'Object-Oriented Software Design', language: 'Java', category: 'Software Engineering', description: 'Enterprise OOP principles, inheritance, design patterns, and multithreaded architecture.', active: true, facultyId: 'usr-faculty3', completionRate: 67, enrolledStudents: 85 }
-  ],
-  questions: [
-    {
-      id: 'q-1',
-      courseId: 'crs-1',
-      title: 'Sum of Two Numbers',
-      statement: 'Write a program that reads two space-separated integers A and B from standard input and prints their sum.',
-      problemDescription: 'Write a program that reads two space-separated integers A and B from standard input and prints their sum.',
-      inputFormat: 'The first line contains two space-separated integers A and B.',
-      outputFormat: 'Print one integer representing the sum of A and B.',
-      constraints: '-100000 <= A, B <= 100000',
-      difficulty: 'EASY',
-      topic: 'Basic I/O & Arithmetic',
-      language: 'Multi-Language (Python, C, C++, Java)',
-      marks: 10,
-      example1: { input: '10 20', output: '30', explanation: 'Add the two input numbers: 10 + 20 = 30.' },
-      example2: { input: '-5 15', output: '10', explanation: 'Add the negative and positive values: -5 + 15 = 10.' },
-      sampleInput: '10 20',
-      sampleOutput: '30',
-      approvalStatus: 'APPROVED',
-      approvedBy: 'Prof. Anjali Singh',
-      usageCount: 24,
-      testCases: [
-        { id: 'tc-1', input: '10 20', expected: '30', hidden: false, weight: 1 },
-        { id: 'tc-2', input: '-5 15', expected: '10', hidden: false, weight: 1 },
-        { id: 'tc-3', input: '0 0', expected: '0', hidden: true, weight: 1 },
-        { id: 'tc-4', input: '-100 -200', expected: '-300', hidden: true, weight: 1 },
-        { id: 'tc-5', input: '99999 1', expected: '100000', hidden: true, weight: 1 },
-        { id: 'tc-6', input: '-100000 100000', expected: '0', hidden: true, weight: 1 },
-        { id: 'tc-7', input: '42 -42', expected: '0', hidden: true, weight: 1 }
-      ]
-    },
-    {
-      id: 'q-2',
-      courseId: 'crs-1',
-      title: 'Check Palindrome Number',
-      statement: 'An integer is a palindrome when it reads the same forward and backward. Write a program that takes an integer N and prints "YES" if N is a palindrome, or "NO" otherwise.',
-      problemDescription: 'An integer is a palindrome when it reads the same forward and backward. Write a program that takes an integer N and prints "YES" if N is a palindrome, or "NO" otherwise.',
-      inputFormat: 'A single integer N.',
-      outputFormat: 'Print YES or NO.',
-      constraints: '-10^9 <= N <= 10^9 (Note that negative numbers are not palindromes due to the leading minus sign).',
-      difficulty: 'EASY',
-      topic: 'Control Structures & Numbers',
-      language: 'Multi-Language (Python, C, C++, Java)',
-      marks: 10,
-      example1: { input: '121', output: 'YES', explanation: '121 reads 121 from left to right and right to left.' },
-      example2: { input: '-121', output: 'NO', explanation: 'From left to right it reads -121. From right to left it becomes 121-.' },
-      sampleInput: '121',
-      sampleOutput: 'YES',
-      approvalStatus: 'APPROVED',
-      approvedBy: 'Prof. Anjali Singh',
-      usageCount: 19,
-      testCases: [
-        { id: 'tc-8', input: '121', expected: 'YES', hidden: false, weight: 1 },
-        { id: 'tc-9', input: '-121', expected: 'NO', hidden: false, weight: 1 },
-        { id: 'tc-10', input: '10', expected: 'NO', hidden: true, weight: 1 },
-        { id: 'tc-11', input: '0', expected: 'YES', hidden: true, weight: 1 },
-        { id: 'tc-12', input: '12321', expected: 'YES', hidden: true, weight: 1 },
-        { id: 'tc-13', input: '123456', expected: 'NO', hidden: true, weight: 1 },
-        { id: 'tc-14', input: '999999', expected: 'YES', hidden: true, weight: 1 }
-      ]
-    },
-    {
-      id: 'q-3',
-      courseId: 'crs-2',
-      title: 'Find Maximum Element and Index',
-      statement: 'Given an array of N integers, find the maximum element and its 0-based index. If there are duplicates of the maximum element, return the index of its first occurrence.',
-      problemDescription: 'Given an array of N integers, find the maximum element and its 0-based index. If there are duplicates of the maximum element, return the index of its first occurrence.',
-      inputFormat: 'First line contains integer N. Second line contains N space-separated integers.',
-      outputFormat: 'Print two space-separated integers: the maximum value and its 0-based index.',
-      constraints: '1 <= N <= 10000, -10^6 <= array[i] <= 10^6',
-      difficulty: 'EASY',
-      topic: 'Arrays & Indexing',
-      language: 'Multi-Language (Python, C, C++, Java)',
-      marks: 15,
-      example1: { input: '5\n1 9 3 9 2', output: '9 1', explanation: 'Max value is 9, first occurring at index 1.' },
-      example2: { input: '3\n-5 -2 -10', output: '-2 1', explanation: 'Max value is -2, located at index 1.' },
-      sampleInput: '5\n1 9 3 9 2',
-      sampleOutput: '9 1',
-      approvalStatus: 'APPROVED',
-      approvedBy: 'Dr. Ravi Kumar',
-      usageCount: 15,
-      testCases: [
-        { id: 'tc-15', input: '5\n1 9 3 9 2', expected: '9 1', hidden: false, weight: 1 },
-        { id: 'tc-16', input: '3\n-5 -2 -10', expected: '-2 1', hidden: false, weight: 1 },
-        { id: 'tc-17', input: '1\n42', expected: '42 0', hidden: true, weight: 1 },
-        { id: 'tc-18', input: '4\n10 10 10 10', expected: '10 0', hidden: true, weight: 1 },
-        { id: 'tc-19', input: '6\n-1 -2 -3 -4 -5 0', expected: '0 5', hidden: true, weight: 1 },
-        { id: 'tc-20', input: '5\n100 200 500 400 300', expected: '500 2', hidden: true, weight: 1 },
-        { id: 'tc-21', input: '4\n-1000 -2000 -500 -3000', expected: '-500 2', hidden: true, weight: 1 }
-      ]
-    },
-    {
-      id: 'q-4',
-      courseId: 'crs-3',
-      title: 'Reverse String Without Builtins',
-      statement: 'Write a program that reads a string S and prints the reversed string without using builtin reverse functions.',
-      problemDescription: 'Write a program that reads a string S and prints the reversed string without using builtin reverse functions.',
-      inputFormat: 'A single line containing string S.',
-      outputFormat: 'Print the reversed string.',
-      constraints: '1 <= length(S) <= 1000',
-      difficulty: 'EASY',
-      topic: 'Strings & Text Processing',
-      language: 'Multi-Language (Python, C, C++, Java)',
-      marks: 10,
-      example1: { input: 'hello', output: 'olleh', explanation: 'Characters are mirrored around the center.' },
-      example2: { input: 'University', output: 'ytisrevinU', explanation: 'Reversed case and order preserved.' },
-      sampleInput: 'hello',
-      sampleOutput: 'olleh',
-      approvalStatus: 'APPROVED',
-      approvedBy: 'Prof. Anjali Singh',
-      usageCount: 11,
-      testCases: [
-        { id: 'tc-22', input: 'hello', expected: 'olleh', hidden: false, weight: 1 },
-        { id: 'tc-23', input: 'University', expected: 'ytisrevinU', hidden: false, weight: 1 },
-        { id: 'tc-24', input: 'a', expected: 'a', hidden: true, weight: 1 },
-        { id: 'tc-25', input: 'CodeLab', expected: 'baLedoC', hidden: true, weight: 1 },
-        { id: 'tc-26', input: '12345', expected: '54321', hidden: true, weight: 1 },
-        { id: 'tc-27', input: 'radar', expected: 'radar', hidden: true, weight: 1 },
-        { id: 'tc-28', input: 'A man a plan', expected: 'nalp a nam A', hidden: true, weight: 1 }
-      ]
-    },
-    {
-      id: 'q-5',
-      courseId: 'crs-1',
-      title: 'Trailing Zeroes in Factorial',
-      statement: 'Given an integer N, return the number of trailing zeroes in N! (N factorial). Your solution should run in logarithmic time O(log5 N).',
-      problemDescription: 'Given an integer N, return the number of trailing zeroes in N! (N factorial). Your solution should run in logarithmic time O(log5 N).',
-      inputFormat: 'A single integer N.',
-      outputFormat: 'Print an integer representing the number of trailing zeroes in N!.',
-      constraints: '0 <= N <= 10^9',
-      difficulty: 'MODERATE',
-      topic: 'Math & Prime Factors',
-      language: 'Multi-Language (Python, C, C++, Java)',
-      marks: 15,
-      example1: { input: '5', output: '1', explanation: '5! = 120, which has 1 trailing zero.' },
-      example2: { input: '10', output: '2', explanation: '10! = 3628800, which has 2 trailing zeroes.' },
-      sampleInput: '5',
-      sampleOutput: '1',
-      approvalStatus: 'APPROVED',
-      approvedBy: 'Dr. Ravi Kumar',
-      usageCount: 8,
-      testCases: [
-        { id: 'tc-29', input: '5', expected: '1', hidden: false, weight: 1 },
-        { id: 'tc-30', input: '10', expected: '2', hidden: false, weight: 1 },
-        { id: 'tc-31', input: '0', expected: '0', hidden: true, weight: 1 },
-        { id: 'tc-32', input: '25', expected: '6', hidden: true, weight: 1 },
-        { id: 'tc-33', input: '100', expected: '24', hidden: true, weight: 1 },
-        { id: 'tc-34', input: '1000', expected: '249', hidden: true, weight: 1 },
-        { id: 'tc-35', input: '5000', expected: '1249', hidden: true, weight: 1 }
-      ]
-    },
-    {
-      id: 'q-6',
-      courseId: 'crs-2',
-      title: 'Balanced Parentheses Validator',
-      statement: 'Given a string containing just the characters "(", ")", "{", "}", "[" and "]", determine if the input string is valid. Open brackets must be closed by the same type of brackets in the correct order.',
-      problemDescription: 'Given a string containing just the characters "(", ")", "{", "}", "[" and "]", determine if the input string is valid. Open brackets must be closed by the same type of brackets in the correct order.',
-      inputFormat: 'A single line containing the bracket string.',
-      outputFormat: 'Print YES if valid, or NO otherwise.',
-      constraints: '1 <= length <= 10^4',
-      difficulty: 'MODERATE',
-      topic: 'Stack & Queue Data Structures',
-      language: 'Multi-Language (Python, C, C++, Java)',
-      marks: 20,
-      example1: { input: '()[]{}', output: 'YES', explanation: 'All opening brackets have corresponding matching closures.' },
-      example2: { input: '(]', output: 'NO', explanation: 'Parenthesis closed with square bracket is invalid.' },
-      sampleInput: '()[]{}',
-      sampleOutput: 'YES',
-      approvalStatus: 'APPROVED',
-      approvedBy: 'Dr. Ravi Kumar',
-      usageCount: 14,
-      testCases: [
-        { id: 'tc-36', input: '()[]{}', expected: 'YES', hidden: false, weight: 1 },
-        { id: 'tc-37', input: '(]', expected: 'NO', hidden: false, weight: 1 },
-        { id: 'tc-38', input: '([{}])', expected: 'YES', hidden: true, weight: 1 },
-        { id: 'tc-39', input: '(((', expected: 'NO', hidden: true, weight: 1 },
-        { id: 'tc-40', input: ']', expected: 'NO', hidden: true, weight: 1 },
-        { id: 'tc-41', input: '{[()()]}', expected: 'YES', hidden: true, weight: 1 },
-        { id: 'tc-42', input: '{[}]', expected: 'NO', hidden: true, weight: 1 }
-      ]
-    },
-    {
-      id: 'q-7',
-      courseId: 'crs-1',
-      title: 'Sum of Digits of an Integer',
-      statement: 'Given a non-negative integer N, compute and print the sum of its individual digits.',
-      problemDescription: 'Given a non-negative integer N, compute and print the sum of its individual digits.',
-      inputFormat: 'A single non-negative integer N.',
-      outputFormat: 'Print one integer representing the sum of the digits of N.',
-      constraints: '0 <= N <= 10^12',
-      difficulty: 'EASY',
-      topic: 'Loops & Iteration',
-      language: 'Multi-Language (Python, C, C++, Java)',
-      marks: 10,
-      example1: { input: '1234', output: '10', explanation: '1 + 2 + 3 + 4 = 10.' },
-      example2: { input: '905', output: '14', explanation: '9 + 0 + 5 = 14.' },
-      sampleInput: '1234',
-      sampleOutput: '10',
-      approvalStatus: 'APPROVED',
-      approvedBy: 'Prof. Anjali Singh',
-      usageCount: 16,
-      testCases: [
-        { id: 'tc-43', input: '1234', expected: '10', hidden: false, weight: 1 },
-        { id: 'tc-44', input: '905', expected: '14', hidden: false, weight: 1 },
-        { id: 'tc-45', input: '0', expected: '0', hidden: true, weight: 1 },
-        { id: 'tc-46', input: '7', expected: '7', hidden: true, weight: 1 },
-        { id: 'tc-47', input: '9999', expected: '36', hidden: true, weight: 1 },
-        { id: 'tc-48', input: '100000', expected: '1', hidden: true, weight: 1 },
-        { id: 'tc-49', input: '54321', expected: '15', hidden: true, weight: 1 }
-      ]
-    },
-    {
-      id: 'q-8',
-      courseId: 'crs-1',
-      title: 'Check Prime Number',
-      statement: 'Given a positive integer N, determine whether it is a prime number. Print "PRIME" if it is prime, or "NOT PRIME" otherwise.',
-      problemDescription: 'Given a positive integer N, determine whether it is a prime number. Print "PRIME" if it is prime, or "NOT PRIME" otherwise.',
-      inputFormat: 'A single positive integer N.',
-      outputFormat: 'Print PRIME or NOT PRIME.',
-      constraints: '1 <= N <= 10^8',
-      difficulty: 'EASY',
-      topic: 'Math & Prime Factors',
-      language: 'Multi-Language (Python, C, C++, Java)',
-      marks: 10,
-      example1: { input: '7', output: 'PRIME', explanation: '7 has only two distinct positive divisors: 1 and 7.' },
-      example2: { input: '12', output: 'NOT PRIME', explanation: '12 is divisible by 1, 2, 3, 4, 6, and 12.' },
-      sampleInput: '7',
-      sampleOutput: 'PRIME',
-      approvalStatus: 'APPROVED',
-      approvedBy: 'Dr. Ravi Kumar',
-      usageCount: 22,
-      testCases: [
-        { id: 'tc-50', input: '7', expected: 'PRIME', hidden: false, weight: 1 },
-        { id: 'tc-51', input: '12', expected: 'NOT PRIME', hidden: false, weight: 1 },
-        { id: 'tc-52', input: '1', expected: 'NOT PRIME', hidden: true, weight: 1 },
-        { id: 'tc-53', input: '2', expected: 'PRIME', hidden: true, weight: 1 },
-        { id: 'tc-54', input: '97', expected: 'PRIME', hidden: true, weight: 1 },
-        { id: 'tc-55', input: '100', expected: 'NOT PRIME', hidden: true, weight: 1 },
-        { id: 'tc-56', input: '541', expected: 'PRIME', hidden: true, weight: 1 }
-      ]
-    },
-    {
-      id: 'q-9',
-      courseId: 'crs-2',
-      title: 'Binary Search in Sorted Array',
-      statement: 'Given a sorted array of N integers and a target key K, find the 0-based index of K using Binary Search. If K is not present in the array, print -1.',
-      problemDescription: 'Given a sorted array of N integers and a target key K, find the 0-based index of K using Binary Search. If K is not present in the array, print -1.',
-      inputFormat: 'The first line contains two space-separated integers N and K. The second line contains N space-separated sorted integers.',
-      outputFormat: 'Print the 0-based index of target K, or -1 if not found.',
-      constraints: '1 <= N <= 10^5, -10^6 <= K, array[i] <= 10^6',
-      difficulty: 'MODERATE',
-      topic: 'Searching & Sorting Algorithms',
-      language: 'Multi-Language (Python, C, C++, Java)',
-      marks: 15,
-      example1: { input: '5 7\n1 3 5 7 9', output: '3', explanation: '7 is located at index 3.' },
-      example2: { input: '4 10\n2 4 6 8', output: '-1', explanation: '10 is not in the array.' },
-      sampleInput: '5 7\n1 3 5 7 9',
-      sampleOutput: '3',
-      approvalStatus: 'APPROVED',
-      approvedBy: 'Prof. Anjali Singh',
-      usageCount: 17,
-      testCases: [
-        { id: 'tc-57', input: '5 7\n1 3 5 7 9', expected: '3', hidden: false, weight: 1 },
-        { id: 'tc-58', input: '4 10\n2 4 6 8', expected: '-1', hidden: false, weight: 1 },
-        { id: 'tc-59', input: '1 5\n5', expected: '0', hidden: true, weight: 1 },
-        { id: 'tc-60', input: '6 1\n1 2 3 4 5 6', expected: '0', hidden: true, weight: 1 },
-        { id: 'tc-61', input: '6 6\n1 2 3 4 5 6', expected: '5', hidden: true, weight: 1 },
-        { id: 'tc-62', input: '5 4\n1 2 3 5 6', expected: '-1', hidden: true, weight: 1 },
-        { id: 'tc-63', input: '7 15\n10 11 12 13 14 15 16', expected: '5', hidden: true, weight: 1 }
-      ]
-    },
-    {
-      id: 'q-10',
-      courseId: 'crs-3',
-      title: 'Count Vowels and Consonants',
-      statement: 'Given a single word or text containing English alphabet letters, count and print the total number of vowels and consonants separated by a space.',
-      problemDescription: 'Given a single word or text containing English alphabet letters, count and print the total number of vowels and consonants separated by a space.',
-      inputFormat: 'A single line containing string S without spaces.',
-      outputFormat: 'Print two space-separated integers: the count of vowels and the count of consonants.',
-      constraints: '1 <= length(S) <= 1000',
-      difficulty: 'EASY',
-      topic: 'Strings & Text Processing',
-      language: 'Multi-Language (Python, C, C++, Java)',
-      marks: 10,
-      example1: { input: 'University', output: '4 6', explanation: 'Vowels: U, i, e, i (4). Consonants: n, v, r, s, t, y (6).' },
-      example2: { input: 'CodeLab', output: '3 4', explanation: 'Vowels: o, e, a (3). Consonants: C, d, L, b (4).' },
-      sampleInput: 'University',
-      sampleOutput: '4 6',
-      approvalStatus: 'APPROVED',
-      approvedBy: 'Prof. Anjali Singh',
-      usageCount: 13,
-      testCases: [
-        { id: 'tc-64', input: 'University', expected: '4 6', hidden: false, weight: 1 },
-        { id: 'tc-65', input: 'CodeLab', expected: '3 4', hidden: false, weight: 1 },
-        { id: 'tc-66', input: 'aeiou', expected: '5 0', hidden: true, weight: 1 },
-        { id: 'tc-67', input: 'xyz', expected: '0 3', hidden: true, weight: 1 },
-        { id: 'tc-68', input: 'Programming', expected: '3 8', hidden: true, weight: 1 },
-        { id: 'tc-69', input: 'A', expected: '1 0', hidden: true, weight: 1 },
-        { id: 'tc-70', input: 'Algorithm', expected: '3 6', hidden: true, weight: 1 }
-      ]
-    },
-    {
-      id: 'q-11',
-      courseId: 'crs-2',
-      title: 'Evaluate Postfix Expression',
-      statement: 'Given a space-separated postfix expression containing single-digit integers and arithmetic operators (+, -, *), evaluate the expression using a stack and print the resulting integer.',
-      problemDescription: 'Given a space-separated postfix expression containing single-digit integers and arithmetic operators (+, -, *), evaluate the expression using a stack and print the resulting integer.',
-      inputFormat: 'A single line of space-separated tokens representing a valid postfix expression.',
-      outputFormat: 'Print one integer representing the evaluated result.',
-      constraints: '1 <= number of tokens <= 100',
-      difficulty: 'MODERATE',
-      topic: 'Stack & Queue Data Structures',
-      language: 'Multi-Language (Python, C, C++, Java)',
-      marks: 15,
-      example1: { input: '2 3 + 4 *', output: '20', explanation: '(2 + 3) * 4 = 20.' },
-      example2: { input: '5 1 2 + 4 * + 3 -', output: '14', explanation: '5 + ((1 + 2) * 4) - 3 = 14.' },
-      sampleInput: '2 3 + 4 *',
-      sampleOutput: '20',
-      approvalStatus: 'APPROVED',
-      approvedBy: 'Dr. Ravi Kumar',
-      usageCount: 9,
-      testCases: [
-        { id: 'tc-71', input: '2 3 + 4 *', expected: '20', hidden: false, weight: 1 },
-        { id: 'tc-72', input: '5 1 2 + 4 * + 3 -', expected: '14', hidden: false, weight: 1 },
-        { id: 'tc-73', input: '9 3 - 2 *', expected: '12', hidden: true, weight: 1 },
-        { id: 'tc-74', input: '7 2 +', expected: '9', hidden: true, weight: 1 },
-        { id: 'tc-75', input: '3 4 + 5 * 6 -', expected: '29', hidden: true, weight: 1 },
-        { id: 'tc-76', input: '8 2 * 3 +', expected: '19', hidden: true, weight: 1 },
-        { id: 'tc-77', input: '6 2 - 4 *', expected: '16', hidden: true, weight: 1 }
-      ]
-    },
-    {
-      id: 'q-12',
-      courseId: 'crs-1',
-      title: 'Celsius to Fahrenheit Converter',
-      statement: 'Write a program that reads a temperature in Celsius C and prints its equivalent in Fahrenheit F using the formula F = (C * 9 / 5) + 32, formatted to 1 decimal place.',
-      problemDescription: 'Write a program that reads a temperature in Celsius C and prints its equivalent in Fahrenheit F using the formula F = (C * 9 / 5) + 32, formatted to 1 decimal place.',
-      inputFormat: 'A single integer or float C representing the temperature in Celsius.',
-      outputFormat: 'Print the temperature in Fahrenheit formatted to one decimal place.',
-      constraints: '-273 <= C <= 1000',
-      difficulty: 'EASY',
-      topic: 'Basic I/O & Arithmetic',
-      language: 'Multi-Language (Python, C, C++, Java)',
-      marks: 10,
-      example1: { input: '0', output: '32.0', explanation: '(0 * 9 / 5) + 32 = 32.0.' },
-      example2: { input: '100', output: '212.0', explanation: '(100 * 9 / 5) + 32 = 212.0.' },
-      sampleInput: '0',
-      sampleOutput: '32.0',
-      approvalStatus: 'APPROVED',
-      approvedBy: 'Prof. Anjali Singh',
-      usageCount: 15,
-      testCases: [
-        { id: 'tc-78', input: '0', expected: '32.0', hidden: false, weight: 1 },
-        { id: 'tc-79', input: '100', expected: '212.0', hidden: false, weight: 1 },
-        { id: 'tc-80', input: '25', expected: '77.0', hidden: true, weight: 1 },
-        { id: 'tc-81', input: '-40', expected: '-40.0', hidden: true, weight: 1 },
-        { id: 'tc-82', input: '37', expected: '98.6', hidden: true, weight: 1 },
-        { id: 'tc-83', input: '15', expected: '59.0', hidden: true, weight: 1 },
-        { id: 'tc-84', input: '50', expected: '122.0', hidden: true, weight: 1 }
-      ]
-    },
-    {
-      id: 'q-13',
-      courseId: 'crs-1',
-      title: 'Leap Year Classifier',
-      statement: 'Given a calendar year Y, determine if it is a leap year. A year is a leap year if it is divisible by 4, except for century years which must be divisible by 400. Print "LEAP YEAR" or "COMMON YEAR".',
-      problemDescription: 'Given a calendar year Y, determine if it is a leap year. A year is a leap year if it is divisible by 4, except for century years which must be divisible by 400. Print "LEAP YEAR" or "COMMON YEAR".',
-      inputFormat: 'A single integer Y representing the year.',
-      outputFormat: 'Print LEAP YEAR or COMMON YEAR.',
-      constraints: '1 <= Y <= 9999',
-      difficulty: 'EASY',
-      topic: 'Control Structures & Numbers',
-      language: 'Multi-Language (Python, C, C++, Java)',
-      marks: 10,
-      example1: { input: '2024', output: 'LEAP YEAR', explanation: '2024 is divisible by 4 and not a century year.' },
-      example2: { input: '1900', output: 'COMMON YEAR', explanation: '1900 is a century year not divisible by 400.' },
-      sampleInput: '2024',
-      sampleOutput: 'LEAP YEAR',
-      approvalStatus: 'APPROVED',
-      approvedBy: 'Prof. Anjali Singh',
-      usageCount: 18,
-      testCases: [
-        { id: 'tc-85', input: '2024', expected: 'LEAP YEAR', hidden: false, weight: 1 },
-        { id: 'tc-86', input: '1900', expected: 'COMMON YEAR', hidden: false, weight: 1 },
-        { id: 'tc-87', input: '2000', expected: 'LEAP YEAR', hidden: true, weight: 1 },
-        { id: 'tc-88', input: '2023', expected: 'COMMON YEAR', hidden: true, weight: 1 },
-        { id: 'tc-89', input: '2400', expected: 'LEAP YEAR', hidden: true, weight: 1 },
-        { id: 'tc-90', input: '1800', expected: 'COMMON YEAR', hidden: true, weight: 1 },
-        { id: 'tc-91', input: '2028', expected: 'LEAP YEAR', hidden: true, weight: 1 }
-      ]
-    },
-    {
-      id: 'q-14',
-      courseId: 'crs-1',
-      title: 'Print Nth Fibonacci Number',
-      statement: 'The Fibonacci sequence is defined as F(0) = 0, F(1) = 1, and F(N) = F(N-1) + F(N-2) for N >= 2. Given an integer N, compute and print F(N).',
-      problemDescription: 'The Fibonacci sequence is defined as F(0) = 0, F(1) = 1, and F(N) = F(N-1) + F(N-2) for N >= 2. Given an integer N, compute and print F(N).',
-      inputFormat: 'A single non-negative integer N.',
-      outputFormat: 'Print the Nth Fibonacci number.',
-      constraints: '0 <= N <= 35',
-      difficulty: 'EASY',
-      topic: 'Loops & Iteration',
-      language: 'Multi-Language (Python, C, C++, Java)',
-      marks: 10,
-      example1: { input: '6', output: '8', explanation: 'Fibonacci numbers: 0, 1, 1, 2, 3, 5, 8.' },
-      example2: { input: '0', output: '0', explanation: 'F(0) is 0.' },
-      sampleInput: '6',
-      sampleOutput: '8',
-      approvalStatus: 'APPROVED',
-      approvedBy: 'Dr. Ravi Kumar',
-      usageCount: 20,
-      testCases: [
-        { id: 'tc-92', input: '6', expected: '8', hidden: false, weight: 1 },
-        { id: 'tc-93', input: '0', expected: '0', hidden: false, weight: 1 },
-        { id: 'tc-94', input: '1', expected: '1', hidden: true, weight: 1 },
-        { id: 'tc-95', input: '2', expected: '1', hidden: true, weight: 1 },
-        { id: 'tc-96', input: '10', expected: '55', hidden: true, weight: 1 },
-        { id: 'tc-97', input: '15', expected: '610', hidden: true, weight: 1 },
-        { id: 'tc-98', input: '20', expected: '6765', hidden: true, weight: 1 }
-      ]
-    },
-    {
-      id: 'q-15',
-      courseId: 'crs-2',
-      title: 'Reverse Array in Place',
-      statement: 'Given an array of N space-separated integers, reverse the array in place and print the elements separated by a space.',
-      problemDescription: 'Given an array of N space-separated integers, reverse the array in place and print the elements separated by a space.',
-      inputFormat: 'First line contains integer N. Second line contains N space-separated integers.',
-      outputFormat: 'Print the reversed array with elements separated by a single space.',
-      constraints: '1 <= N <= 10000',
-      difficulty: 'EASY',
-      topic: 'Arrays & Indexing',
-      language: 'Multi-Language (Python, C, C++, Java)',
-      marks: 10,
-      example1: { input: '5\n1 2 3 4 5', output: '5 4 3 2 1', explanation: 'First element becomes last and vice-versa.' },
-      example2: { input: '3\n10 20 30', output: '30 20 10', explanation: 'Array elements are reversed.' },
-      sampleInput: '5\n1 2 3 4 5',
-      sampleOutput: '5 4 3 2 1',
-      approvalStatus: 'APPROVED',
-      approvedBy: 'Dr. Ravi Kumar',
-      usageCount: 12,
-      testCases: [
-        { id: 'tc-99', input: '5\n1 2 3 4 5', expected: '5 4 3 2 1', hidden: false, weight: 1 },
-        { id: 'tc-100', input: '3\n10 20 30', expected: '30 20 10', hidden: false, weight: 1 },
-        { id: 'tc-101', input: '1\n42', expected: '42', hidden: true, weight: 1 },
-        { id: 'tc-102', input: '4\n7 8 9 10', expected: '10 9 8 7', hidden: true, weight: 1 },
-        { id: 'tc-103', input: '6\n-1 -2 -3 -4 -5 -6', expected: '-6 -5 -4 -3 -2 -1', hidden: true, weight: 1 },
-        { id: 'tc-104', input: '2\n100 200', expected: '200 100', hidden: true, weight: 1 },
-        { id: 'tc-105', input: '5\n0 0 1 0 0', expected: '0 0 1 0 0', hidden: true, weight: 1 }
-      ]
-    }
-  ],
-  labs: [
-    {
-      id: 'lab-1',
-      code: 'CS101L',
-      name: 'Python Programming Lab',
-      department: 'Computer Science & Engineering',
-      departmentId: 'dept-cs',
-      semester: 'Semester 2',
-      academicYear: '2025-2026',
-      facultyId: 'usr-faculty',
-      facultyName: 'Prof. Anjali Singh',
-      facultyEmail: 'faculty@gmail.com',
-      credits: 2,
-      syllabus: [
-        'Unit 1: Basic Python Syntax, Variables, Types, Arithmetic and Logical Operators',
-        'Unit 2: Conditional Statements, Loops, and Control Transfer',
-        'Unit 3: Function Declarations, Recursion, and Variable Scope',
-        'Unit 4: Strings, Lists, Tuples, Dictionaries, and Sets',
-        'Unit 5: File Handling, Exceptions, and Object-Oriented Principles'
-      ],
-      experimentsCount: 6,
-      enrolledClasses: ['cls-1', 'cls-2']
-    },
-    {
-      id: 'lab-2',
-      code: 'CS102L',
-      name: 'C Programming & System Architecture Lab',
-      department: 'Computer Science & Engineering',
-      departmentId: 'dept-cs',
-      semester: 'Semester 2',
-      academicYear: '2025-2026',
-      facultyId: 'usr-hod',
-      facultyName: 'Dr. Ravi Kumar',
-      facultyEmail: 'hod@gmail.com',
-      credits: 2,
-      syllabus: [
-        'Unit 1: C Fundamentals, Standard I/O, Operators, and Expressions',
-        'Unit 2: Branching and Iterative Control Structures',
-        'Unit 3: 1D and 2D Arrays, String Manipulation Functions',
-        'Unit 4: Pointers, Memory Allocation, and Pointer Arithmetic',
-        'Unit 5: Structures, Unions, and File Processing'
-      ],
-      experimentsCount: 6,
-      enrolledClasses: ['cls-1', 'cls-2']
-    },
-    {
-      id: 'lab-3',
-      code: 'CS201L',
-      name: 'Data Structures & Algorithms Lab',
-      department: 'Computer Science & Engineering',
-      departmentId: 'dept-cs',
-      semester: 'Semester 2',
-      academicYear: '2025-2026',
-      facultyId: 'usr-faculty2',
-      facultyName: 'Dr. Rajesh Verma',
-      facultyEmail: 'faculty.raj@gmail.com',
-      credits: 3,
-      syllabus: [
-        'Unit 1: Array Operations, Searching, and Sorting Algorithms',
-        'Unit 2: Singly, Doubly, and Circular Linked List Implementations',
-        'Unit 3: Stack and Queue ADT using Arrays and Pointers',
-        'Unit 4: Binary Trees, BST Traversal, and Heap Data Structure',
-        'Unit 5: Graph Representations, BFS, DFS, and Shortest Paths'
-      ],
-      experimentsCount: 6,
-      enrolledClasses: ['cls-1', 'cls-2']
-    },
-    {
-      id: 'lab-4',
-      code: 'CS202L',
-      name: 'Java Programming Lab',
-      department: 'Computer Science & Engineering',
-      departmentId: 'dept-cs',
-      semester: 'Semester 2',
-      academicYear: '2025-2026',
-      facultyId: 'usr-faculty',
-      facultyName: 'Prof. Anjali Singh',
-      facultyEmail: 'faculty@gmail.com',
-      credits: 2,
-      syllabus: [
-        'Unit 1: Java Basics, Classes, Objects, and Constructors',
-        'Unit 2: Method Overloading, Inheritance, and Polymorphism',
-        'Unit 3: Packages, Interfaces, and Exception Handling',
-        'Unit 4: Multithreading and Synchronization',
-        'Unit 5: Java Collections Framework and Streams'
-      ],
-      experimentsCount: 6,
-      enrolledClasses: ['cls-1', 'cls-2']
-    },
-    {
-      id: 'lab-5',
-      code: 'CS301L',
-      name: 'Database Management Systems Lab',
-      department: 'Computer Science & Engineering',
-      departmentId: 'dept-cs',
-      semester: 'Semester 2',
-      academicYear: '2025-2026',
-      facultyId: 'usr-faculty2',
-      facultyName: 'Dr. Rajesh Verma',
-      facultyEmail: 'faculty.raj@gmail.com',
-      credits: 2,
-      syllabus: [
-        'Unit 1: DDL and DML Commands, Table Creation and Constraints',
-        'Unit 2: Nested Subqueries, Set Operations, and Aggregate Functions',
-        'Unit 3: Joins, Views, and Index Optimization',
-        'Unit 4: PL/SQL Blocks, Cursors, and Exception Handlers',
-        'Unit 5: Triggers and Stored Procedures'
-      ],
-      experimentsCount: 6,
-      enrolledClasses: ['cls-1']
-    }
-  ],
-  experiments: [
-    {
-      id: 'exp-1',
-      labId: 'lab-1',
-      number: 1,
-      title: 'Arithmetic Computations and Standard I/O',
-      aim: 'Write a program to read two integers from standard input and compute their sum with boundary testing.',
-      difficulty: 'EASY',
-      marks: 10,
-      questionId: 'q-1',
-      status: 'SUBMITTED',
-      marksAwarded: 10,
-      openAt: new Date(Date.now() - 7 * 86400000).toISOString(),
-      closeAt: new Date(Date.now() + 30 * 86400000).toISOString(),
-      practiceCompletedUsers: ['usr-student', 'usr-student2'],
-      examUnlockedUsers: ['usr-student', 'usr-student2'],
-      facultyOverrideUnlocked: false
-    },
-    {
-      id: 'exp-2',
-      labId: 'lab-1',
-      number: 2,
-      title: 'Palindrome Number Verification & Numerical Inversion',
-      aim: 'Implement an algorithm to verify whether a given integer is a palindrome without converting to a string.',
-      difficulty: 'EASY',
-      marks: 10,
-      questionId: 'q-2',
-      status: 'SUBMITTED',
-      marksAwarded: 10,
-      openAt: new Date(Date.now() - 5 * 86400000).toISOString(),
-      closeAt: new Date(Date.now() + 30 * 86400000).toISOString(),
-      practiceCompletedUsers: ['usr-student'],
-      examUnlockedUsers: ['usr-student'],
-      facultyOverrideUnlocked: false
-    },
-    {
-      id: 'exp-3',
-      labId: 'lab-1',
-      number: 3,
-      title: 'Array Extremes & Linear Traversal',
-      aim: 'Find the maximum integer in a dynamically sized sequence and determine its initial index.',
-      difficulty: 'EASY',
-      marks: 15,
-      questionId: 'q-3',
-      status: 'NOT_ATTEMPTED',
-      marksAwarded: null,
-      openAt: new Date(Date.now() - 2 * 86400000).toISOString(),
-      closeAt: new Date(Date.now() + 30 * 86400000).toISOString(),
-      practiceCompletedUsers: [],
-      examUnlockedUsers: [],
-      facultyOverrideUnlocked: false
-    },
-    {
-      id: 'exp-4',
-      labId: 'lab-1',
-      number: 4,
-      title: 'In-Place String Reversal & Pointer Mirroring',
-      aim: 'Reverse a sequence of characters without relying on builtin reverse functions.',
-      difficulty: 'EASY',
-      marks: 10,
-      questionId: 'q-4',
-      status: 'NOT_ATTEMPTED',
-      marksAwarded: null,
-      openAt: new Date(Date.now() - 1 * 86400000).toISOString(),
-      closeAt: new Date(Date.now() + 30 * 86400000).toISOString(),
-      practiceCompletedUsers: [],
-      examUnlockedUsers: [],
-      facultyOverrideUnlocked: false
-    },
-    {
-      id: 'exp-5',
-      labId: 'lab-1',
-      number: 5,
-      title: 'Logarithmic Factorial Trailing Zeroes Analysis',
-      aim: 'Calculate the number of trailing zeroes in factorial N using Legendre’s prime factor formula in O(log5 N).',
-      difficulty: 'MODERATE',
-      marks: 15,
-      questionId: 'q-5',
-      status: 'NOT_ATTEMPTED',
-      marksAwarded: null,
-      openAt: new Date(Date.now() + 2 * 86400000).toISOString(),
-      closeAt: new Date(Date.now() + 30 * 86400000).toISOString(),
-      practiceCompletedUsers: [],
-      examUnlockedUsers: [],
-      facultyOverrideUnlocked: false
-    },
-    {
-      id: 'exp-6',
-      labId: 'lab-1',
-      number: 6,
-      title: 'Stack ADT & Balanced Parentheses Expression Parsing',
-      aim: 'Implement a bracket validation checker using a Last-In First-Out (LIFO) stack data structure.',
-      difficulty: 'MODERATE',
-      marks: 20,
-      questionId: 'q-6',
-      status: 'NOT_ATTEMPTED',
-      marksAwarded: null,
-      openAt: new Date(Date.now() + 5 * 86400000).toISOString(),
-      closeAt: new Date(Date.now() + 30 * 86400000).toISOString(),
-      practiceCompletedUsers: [],
-      examUnlockedUsers: [],
-      facultyOverrideUnlocked: false
-    }
-  ],
-  documents: [
-    {
-      id: 'doc-1',
-      courseId: 'crs-1',
-      title: 'CS101 Python Programming Lab Manual.pdf',
-      version: 1,
-      status: 'APPROVED',
-      uploadedBy: 'Prof. Anjali Singh',
-      createdAt: '2026-02-10T10:00:00Z',
-      topicsExtracted: ['Functions & Scope', 'Recursion & Stack Frames', 'Dictionaries & Sets', 'File I/O & Exception Handling']
-    },
-    {
-      id: 'doc-2',
-      courseId: 'crs-2',
-      title: 'CS201 Data Structures & Algorithms Syllabus 2026.pdf',
-      version: 1,
-      status: 'APPROVED',
-      uploadedBy: 'Dr. Ravi Kumar',
-      createdAt: '2026-02-12T11:30:00Z',
-      topicsExtracted: ['Asymptotic Complexity', 'Divide & Conquer', 'Dynamic Programming', 'Graph Traversals (BFS/DFS)']
-    }
-  ],
-  assessments: [
-    // PRACTICE SESSIONS
-    {
-      id: 'asm-1',
-      tenantId: 'ten-1',
-      courseId: 'crs-1',
-      classId: 'cls-1',
-      title: 'Python Functions & Algorithmic Logic Practice',
-      kind: 'PRACTICE',
-      targetSections: ['CS Section A'],
-      startsAt: '2026-02-15T00:00:00Z',
-      endsAt: '2026-12-31T23:59:59Z',
-      durationMinutes: 60,
-      attemptsAllowed: 99,
-      published: true,
-      questionIds: ['q-1', 'q-2'],
-      createdBy: 'usr-faculty',
-      submissionsCount: 42,
-      targetStudentsCount: 64,
-      evaluatedCount: 42,
-      averageScore: 92
-    },
-    {
-      id: 'asm-p2',
-      tenantId: 'ten-1',
-      courseId: 'crs-2',
-      classId: 'cls-2',
-      title: 'Two-Pointer & Sliding Window Technique Practice',
-      kind: 'PRACTICE',
-      targetSections: ['CS Section B'],
-      startsAt: '2026-02-20T00:00:00Z',
-      endsAt: '2026-12-31T23:59:59Z',
-      durationMinutes: 75,
-      attemptsAllowed: 99,
-      published: true,
-      questionIds: ['q-3', 'q-4'],
-      createdBy: 'usr-faculty',
-      submissionsCount: 51,
-      targetStudentsCount: 62,
-      evaluatedCount: 51,
-      averageScore: 86
-    },
-    {
-      id: 'asm-p3',
-      tenantId: 'ten-1',
-      courseId: 'crs-2',
-      classId: 'cls-3',
-      title: 'Recursion & Backtracking Algorithmic Exploration',
-      kind: 'PRACTICE',
-      targetSections: ['CS Section C'],
-      startsAt: '2026-02-22T00:00:00Z',
-      endsAt: '2026-12-31T23:59:59Z',
-      durationMinutes: 90,
-      attemptsAllowed: 99,
-      published: true,
-      questionIds: ['q-5', 'q-6'],
-      createdBy: 'usr-faculty',
-      submissionsCount: 38,
-      targetStudentsCount: 58,
-      evaluatedCount: 38,
-      averageScore: 78
-    },
-    {
-      id: 'asm-p4',
-      tenantId: 'ten-1',
-      courseId: 'crs-4',
-      classId: 'cls-1',
-      title: 'SQL Relational Queries & Normalization Practice',
-      kind: 'PRACTICE',
-      targetSections: ['CS Section A', 'CS Section B'],
-      startsAt: '2026-02-25T00:00:00Z',
-      endsAt: '2026-12-31T23:59:59Z',
-      durationMinutes: 60,
-      attemptsAllowed: 99,
-      published: true,
-      questionIds: ['q-1', 'q-4'],
-      createdBy: 'usr-faculty',
-      submissionsCount: 59,
-      targetStudentsCount: 126,
-      evaluatedCount: 59,
-      averageScore: 89
-    },
-    {
-      id: 'asm-p5',
-      tenantId: 'ten-1',
-      courseId: 'crs-6',
-      classId: 'cls-4',
-      title: 'Graph BFS & DFS Traversal Mastery Practice',
-      kind: 'PRACTICE',
-      targetSections: ['CS Section D (AI & Data Science)'],
-      startsAt: '2026-03-05T00:00:00Z',
-      endsAt: '2026-12-31T23:59:59Z',
-      durationMinutes: 120,
-      attemptsAllowed: 99,
-      published: false,
-      questionIds: ['q-6', 'q-10'],
-      createdBy: 'usr-faculty',
-      submissionsCount: 12,
-      targetStudentsCount: 45,
-      evaluatedCount: 12,
-      averageScore: 68
-    },
+function ltiSweep(now = Date.now()) {
+  for (const [state, pending] of ltiPendingLogins) {
+    if (Date.parse(pending.expiresAt) <= now) ltiPendingLogins.delete(state);
+  }
+  for (const [nonce, until] of ltiUsedNonces) {
+    // A nonce only needs remembering for as long as a token carrying it could still be
+    // accepted; after that its own expiry check does the work.
+    if (until <= now) ltiUsedNonces.delete(nonce);
+  }
+}
+setInterval(() => ltiSweep(), 60_000).unref?.();
 
-    // LAB ASSIGNMENTS (PRACTICAL SYLLABUS EXPERIMENTS)
-    {
-      id: 'asm-2',
-      tenantId: 'ten-1',
-      courseId: 'crs-1',
-      classId: 'cls-1',
-      title: 'Lab Assessment 01: Arrays and Strings',
-      kind: 'ASSIGNMENT',
-      experimentNumber: 1,
-      moduleName: 'Approved Curriculum Module: Arrays & Memory Models',
-      targetSections: ['CS Section A'],
-      startsAt: '2026-03-01T09:00:00Z',
-      endsAt: '2026-03-21T23:59:59Z',
-      durationMinutes: 90,
-      attemptsAllowed: 2,
-      published: true,
-      questionIds: ['q-3', 'q-4', 'q-10'],
-      createdBy: 'usr-faculty',
-      submissionsCount: 28,
-      targetStudentsCount: 64,
-      pendingReviewCount: 4,
-      evaluatedCount: 24,
-      averageScore: 84,
-      antiCheatingEnabled: true
-    },
-    {
-      id: 'asm-l2',
-      tenantId: 'ten-1',
-      courseId: 'crs-2',
-      classId: 'cls-2',
-      title: 'Lab Assessment 02: Linked Lists & Node Reversals',
-      kind: 'ASSIGNMENT',
-      experimentNumber: 2,
-      moduleName: 'Approved Curriculum Module: Dynamic Linear Structures',
-      targetSections: ['CS Section B'],
-      startsAt: '2026-03-05T09:00:00Z',
-      endsAt: '2026-03-28T23:59:59Z',
-      durationMinutes: 90,
-      attemptsAllowed: 2,
-      published: true,
-      questionIds: ['q-5', 'q-6'],
-      createdBy: 'usr-faculty',
-      submissionsCount: 48,
-      targetStudentsCount: 62,
-      pendingReviewCount: 0,
-      evaluatedCount: 48,
-      averageScore: 88,
-      antiCheatingEnabled: true
-    },
-    {
-      id: 'asm-l3',
-      tenantId: 'ten-1',
-      courseId: 'crs-3',
-      classId: 'cls-3',
-      title: 'Lab Assessment 03: Pointers & Dynamic Memory Allocation in C',
-      kind: 'ASSIGNMENT',
-      experimentNumber: 3,
-      moduleName: 'Approved Curriculum Module: POSIX Memory Management',
-      targetSections: ['CS Section C'],
-      startsAt: '2026-03-10T09:00:00Z',
-      endsAt: '2026-04-05T23:59:59Z',
-      durationMinutes: 120,
-      attemptsAllowed: 2,
-      published: true,
-      questionIds: ['q-2', 'q-8'],
-      createdBy: 'usr-faculty',
-      submissionsCount: 34,
-      targetStudentsCount: 58,
-      pendingReviewCount: 8,
-      evaluatedCount: 26,
-      averageScore: 72,
-      antiCheatingEnabled: true
-    },
-    {
-      id: 'asm-l4',
-      tenantId: 'ten-1',
-      courseId: 'crs-4',
-      classId: 'cls-1',
-      title: 'Lab Assessment 04: Relational Indexing & Multi-Table Joins',
-      kind: 'ASSIGNMENT',
-      experimentNumber: 4,
-      moduleName: 'Approved Curriculum Module: High Performance Query Engine',
-      targetSections: ['CS Section A'],
-      startsAt: '2026-03-12T09:00:00Z',
-      endsAt: '2026-04-12T23:59:59Z',
-      durationMinutes: 90,
-      attemptsAllowed: 2,
-      published: true,
-      questionIds: ['q-1', 'q-4'],
-      createdBy: 'usr-faculty',
-      submissionsCount: 55,
-      targetStudentsCount: 64,
-      pendingReviewCount: 2,
-      evaluatedCount: 53,
-      averageScore: 91,
-      antiCheatingEnabled: true
-    },
-    {
-      id: 'asm-l5',
-      tenantId: 'ten-1',
-      courseId: 'crs-2',
-      classId: 'cls-4',
-      title: 'Lab Assessment 05: Binary Search Trees & AVL Balancing',
-      kind: 'ASSIGNMENT',
-      experimentNumber: 5,
-      moduleName: 'Approved Curriculum Module: Hierarchical Search Structures',
-      targetSections: ['CS Section D (AI & Data Science)'],
-      startsAt: '2026-03-15T09:00:00Z',
-      endsAt: '2026-04-20T23:59:59Z',
-      durationMinutes: 100,
-      attemptsAllowed: 2,
-      published: true,
-      questionIds: ['q-6', 'q-10'],
-      createdBy: 'usr-faculty',
-      submissionsCount: 18,
-      targetStudentsCount: 45,
-      pendingReviewCount: 15,
-      evaluatedCount: 3,
-      averageScore: 64,
-      antiCheatingEnabled: true
-    },
-    {
-      id: 'asm-l6',
-      tenantId: 'ten-1',
-      courseId: 'crs-3',
-      classId: 'cls-2',
-      title: 'Lab Assessment 06: POSIX Threads & Mutex Synchronization',
-      kind: 'ASSIGNMENT',
-      experimentNumber: 6,
-      moduleName: 'Approved Curriculum Module: Concurrent Systems',
-      targetSections: ['CS Section B'],
-      startsAt: '2026-03-18T09:00:00Z',
-      endsAt: '2026-04-25T23:59:59Z',
-      durationMinutes: 120,
-      attemptsAllowed: 2,
-      published: true,
-      questionIds: ['q-8', 'q-12'],
-      createdBy: 'usr-faculty',
-      submissionsCount: 10,
-      targetStudentsCount: 62,
-      pendingReviewCount: 0,
-      evaluatedCount: 10,
-      averageScore: 55,
-      antiCheatingEnabled: true
-    },
+// The platforms' key sets, cached by jose, which handles the refresh and the rate limiting.
+const ltiKeySets = new Map();
+function ltiKeysFor(registration) {
+  if (!ltiKeySets.has(registration.jwksUri)) {
+    ltiKeySets.set(registration.jwksUri, createRemoteJWKSet(new URL(registration.jwksUri), {
+      cooldownDuration: 30_000,
+      timeoutDuration: 8_000
+    }));
+  }
+  return ltiKeySets.get(registration.jwksUri);
+}
 
-    // FORMAL EXAMS
-    {
-      id: 'asm-3',
-      tenantId: 'ten-1',
-      courseId: 'crs-1',
-      classId: 'cls-1',
-      title: 'Mid-Term Coding Examination 2026',
-      kind: 'EXAMINATION',
-      startsAt: '2026-03-25T10:00:00Z',
-      endsAt: '2026-03-25T12:00:00Z',
-      durationMinutes: 120,
-      attemptsAllowed: 1,
-      published: true,
-      questionIds: ['q-1', 'q-2', 'q-7', 'q-9'],
-      createdBy: 'usr-faculty',
-      submissionsCount: 0,
-      evaluatedCount: 0,
-      averageScore: 0
-    },
-    {
-      id: 'asm-exam-2',
-      tenantId: 'ten-1',
-      courseId: 'crs-2',
-      classId: 'cls-1',
-      title: 'BIT Java Enterprise Design Benchmark',
-      kind: 'EXAMINATION',
-      startsAt: '2026-03-25T10:00:00Z',
-      endsAt: '2026-03-25T13:00:00Z',
-      durationMinutes: 180,
-      attemptsAllowed: 1,
-      published: true,
-      questionIds: ['q-4', 'q-5', 'q-8'],
-      createdBy: 'usr-faculty',
-      submissionsCount: 0,
-      evaluatedCount: 0,
-      averageScore: 0,
-      targetSections: ['Section A & B'],
-      window: 'March 25, 2026 (10:00 AM – 1:00 PM)',
-      negativeMarking: 'None',
-      status: 'Scheduled'
-    }
-  ],
-  submissions: [
-    {
-      id: 'sub-1',
-      assessmentId: 'asm-2',
-      userId: 'usr-student',
-      questionId: 'q-1',
-      studentName: 'Arjun Sharma',
-      rollNumber: 'CS2026-001',
-      section: 'Section A',
-      courseTitle: 'Programming Fundamentals',
-      assessmentTitle: 'Lab Assessment 01: Arrays and Strings',
-      language: 'Python',
-      sourceCode: 'def twoSum(nums, target):\n    seen = {}\n    for i, n in enumerate(nums):\n        comp = target - n\n        if comp in seen:\n            return f"{seen[comp]} {i}"\n        seen[n] = i\n\nimport sys\nlines = sys.stdin.read().splitlines()\nif len(lines) >= 3:\n    nums = list(map(int, lines[1].split()))\n    target = int(lines[2])\n    print(twoSum(nums, target))',
-      submittedAt: '2026-03-05T19:52:00Z',
-      passCount: 5,
-      totalCount: 5,
-      score: 10,
-      maxScore: 10,
-      status: 'EVALUATED'
-    },
-    {
-      id: 'sub-2',
-      assessmentId: 'asm-2',
-      userId: 'usr-student-02',
-      questionId: 'q-1',
-      studentName: 'Priya Patel',
-      rollNumber: 'CS2026-002',
-      section: 'Section A',
-      courseTitle: 'Programming Fundamentals',
-      assessmentTitle: 'Lab Assessment 01: Arrays and Strings',
-      language: 'Python',
-      sourceCode: 'def solve(): pass',
-      submittedAt: '2026-03-05T20:40:00Z',
-      passCount: 4,
-      totalCount: 5,
-      score: 9,
-      maxScore: 10,
-      status: 'EVALUATED'
-    },
-    {
-      id: 'sub-3',
-      assessmentId: 'asm-2',
-      userId: 'usr-student-03',
-      questionId: 'q-1',
-      studentName: 'Rohan Deshmukh',
-      rollNumber: 'CS2026-003',
-      section: 'Section A',
-      courseTitle: 'Programming Fundamentals',
-      assessmentTitle: 'Lab Assessment 01: Arrays and Strings',
-      language: 'Python',
-      sourceCode: 'def solve(): pass',
-      submittedAt: '2026-03-05T20:55:00Z',
-      passCount: 4,
-      totalCount: 5,
-      score: 8,
-      maxScore: 10,
-      status: 'EVALUATED'
-    },
-    {
-      id: 'sub-4',
-      assessmentId: 'asm-l2',
-      userId: 'usr-student-10',
-      questionId: 'q-3',
-      studentName: 'Aditya Verma',
-      rollNumber: 'CS2026-010',
-      section: 'Section B',
-      courseTitle: 'Data Structures & Algorithms',
-      assessmentTitle: 'Lab Assessment 02: Linked Lists & Node Reversals',
-      language: 'C++',
-      sourceCode: 'Node* reverseList(Node* head) { ... }',
-      submittedAt: '2026-03-06T21:12:00Z',
-      passCount: 5,
-      totalCount: 5,
-      score: 10,
-      maxScore: 10,
-      status: 'EVALUATED'
-    },
-    {
-      id: 'sub-5',
-      assessmentId: 'asm-l2',
-      userId: 'usr-student-11',
-      questionId: 'q-3',
-      studentName: 'Megha Bhatt',
-      rollNumber: 'CS2026-011',
-      section: 'Section B',
-      courseTitle: 'Data Structures & Algorithms',
-      assessmentTitle: 'Lab Assessment 02: Linked Lists & Node Reversals',
-      language: 'C++',
-      sourceCode: 'Node* reverseList(Node* head) { ... }',
-      submittedAt: '2026-03-06T21:30:00Z',
-      passCount: 4,
-      totalCount: 5,
-      score: 9,
-      maxScore: 10,
-      status: 'EVALUATED'
-    },
-    {
-      id: 'sub-6',
-      assessmentId: 'asm-l2',
-      userId: 'usr-student-12',
-      questionId: 'q-3',
-      studentName: 'Rohit Mehta',
-      rollNumber: 'CS2026-012',
-      section: 'Section B',
-      courseTitle: 'Data Structures & Algorithms',
-      assessmentTitle: 'Lab Assessment 02: Linked Lists & Node Reversals',
-      language: 'C++',
-      sourceCode: 'Node* reverseList(Node* head) { ... }',
-      submittedAt: '2026-03-06T22:05:00Z',
-      passCount: 3,
-      totalCount: 5,
-      score: 7,
-      maxScore: 10,
-      status: 'PENDING_REVIEW'
-    },
-    {
-      id: 'sub-7',
-      assessmentId: 'asm-l3',
-      userId: 'usr-student-19',
-      questionId: 'q-8',
-      studentName: 'Varun Pillai',
-      rollNumber: 'CS2026-019',
-      section: 'Section C',
-      courseTitle: 'System Programming in C',
-      assessmentTitle: 'Lab Assessment 03: Pointers & Dynamic Memory in C',
-      language: 'C',
-      sourceCode: 'int* allocateArray(int n) { ... }',
-      submittedAt: '2026-03-07T22:15:00Z',
-      passCount: 5,
-      totalCount: 5,
-      score: 10,
-      maxScore: 10,
-      status: 'EVALUATED'
-    },
-    {
-      id: 'sub-8',
-      assessmentId: 'asm-l3',
-      userId: 'usr-student-20',
-      questionId: 'q-8',
-      studentName: 'Kritika Saxena',
-      rollNumber: 'CS2026-020',
-      section: 'Section C',
-      courseTitle: 'System Programming in C',
-      assessmentTitle: 'Lab Assessment 03: Pointers & Dynamic Memory in C',
-      language: 'C',
-      sourceCode: 'int* allocateArray(int n) { ... }',
-      submittedAt: '2026-03-07T22:45:00Z',
-      passCount: 4,
-      totalCount: 5,
-      score: 9,
-      maxScore: 10,
-      status: 'EVALUATED'
-    },
-    {
-      id: 'sub-9',
-      assessmentId: 'asm-2',
-      userId: 'usr-student-09',
-      questionId: 'q-1',
-      studentName: 'Tanmay Kulkarni',
-      rollNumber: 'CS2026-009',
-      section: 'Section A',
-      courseTitle: 'Programming Fundamentals',
-      assessmentTitle: 'Lab Assessment 01: Arrays and Strings',
-      language: 'Python',
-      sourceCode: 'def twoSum(): pass',
-      submittedAt: '2026-03-08T23:00:00Z',
-      passCount: 2,
-      totalCount: 5,
-      score: 4,
-      maxScore: 10,
-      status: 'PENDING_REVIEW'
-    },
-    {
-      id: 'sub-10',
-      assessmentId: 'asm-l2',
-      userId: 'usr-student-17',
-      questionId: 'q-3',
-      studentName: 'Akash Deep',
-      rollNumber: 'CS2026-017',
-      section: 'Section B',
-      courseTitle: 'Data Structures & Algorithms',
-      assessmentTitle: 'Lab Assessment 02: Linked Lists & Node Reversals',
-      language: 'C++',
-      sourceCode: 'void reverse() {}',
-      submittedAt: '2026-03-08T23:20:00Z',
-      passCount: 1,
-      totalCount: 5,
-      score: 3,
-      maxScore: 10,
-      status: 'PENDING_REVIEW'
-    }
-  ],
-  certificates: [
-    {
-      id: 'cert-1',
-      userId: 'usr-student',
-      studentName: 'Arjun Sharma',
-      rollNumber: 'CS2026-001',
-      section: 'Section A',
-      courseId: 'crs-1',
-      courseName: 'Programming Fundamentals (Python)',
-      completionScorePct: 94.0,
-      eligible: true,
-      certificateId: 'CERT-CC-2026-PY042',
-      issuedAt: '2026-02-28T00:00:00Z',
-      grade: 'Distinction (94%)'
-    },
-    {
-      id: 'cert-2',
-      userId: 'usr-student-02',
-      studentName: 'Priya Patel',
-      rollNumber: 'CS2026-002',
-      section: 'Section A',
-      courseId: 'crs-1',
-      courseName: 'Programming Fundamentals (Python)',
-      completionScorePct: 88.5,
-      eligible: true,
-      certificateId: 'CERT-CC-2026-PY088',
-      issuedAt: '2026-02-28T00:00:00Z',
-      grade: 'Distinction (88.5%)'
-    },
-    {
-      id: 'cert-3',
-      userId: 'usr-student-03',
-      studentName: 'Rohan Deshmukh',
-      rollNumber: 'CS2026-003',
-      section: 'Section A',
-      courseId: 'crs-1',
-      courseName: 'Programming Fundamentals (Python)',
-      completionScorePct: 85.0,
-      eligible: true,
-      certificateId: 'CERT-CC-2026-PY003',
-      issuedAt: '2026-02-28T00:00:00Z',
-      grade: 'Distinction (85%)'
-    },
-    {
-      id: 'cert-4',
-      userId: 'usr-student-10',
-      studentName: 'Aditya Verma',
-      rollNumber: 'CS2026-010',
-      section: 'Section B',
-      courseId: 'crs-2',
-      courseName: 'Data Structures & Algorithms (C++)',
-      completionScorePct: 96.5,
-      eligible: true,
-      certificateId: 'CERT-CC-2026-DS010',
-      issuedAt: '2026-03-01T00:00:00Z',
-      grade: 'Honors (96.5%)'
-    },
-    {
-      id: 'cert-5',
-      userId: 'usr-student-11',
-      studentName: 'Megha Bhatt',
-      rollNumber: 'CS2026-011',
-      section: 'Section B',
-      courseId: 'crs-2',
-      courseName: 'Data Structures & Algorithms (C++)',
-      completionScorePct: 89.0,
-      eligible: true,
-      certificateId: 'CERT-CC-2026-DS011',
-      issuedAt: '2026-03-01T00:00:00Z',
-      grade: 'Distinction (89%)'
-    },
-    {
-      id: 'cert-6',
-      userId: 'usr-student-19',
-      studentName: 'Varun Pillai',
-      rollNumber: 'CS2026-019',
-      section: 'Section C',
-      courseId: 'crs-3',
-      courseName: 'System Programming in C',
-      completionScorePct: 92.0,
-      eligible: true,
-      certificateId: 'CERT-CC-2026-SP019',
-      issuedAt: '2026-03-02T00:00:00Z',
-      grade: 'Distinction (92%)'
-    },
-    {
-      id: 'cert-7',
-      userId: 'usr-student-20',
-      studentName: 'Kritika Saxena',
-      rollNumber: 'CS2026-020',
-      section: 'Section C',
-      courseId: 'crs-3',
-      courseName: 'System Programming in C',
-      completionScorePct: 87.5,
-      eligible: true,
-      certificateId: 'CERT-CC-2026-SP020',
-      issuedAt: '2026-03-02T00:00:00Z',
-      grade: 'Distinction (87.5%)'
-    },
-    {
-      id: 'cert-8',
-      userId: 'usr-student-12',
-      studentName: 'Rohit Mehta',
-      rollNumber: 'CS2026-012',
-      section: 'Section B',
-      courseId: 'crs-1',
-      courseName: 'Programming Fundamentals (Python)',
-      completionScorePct: 60.5,
-      eligible: false,
-      certificateId: '',
-      issuedAt: null,
-      grade: 'Ineligible (< 70%)'
-    },
-    {
-      id: 'cert-9',
-      userId: 'usr-student-07',
-      studentName: 'Vikramaditya Singh',
-      rollNumber: 'CS2026-007',
-      section: 'Section A',
-      courseId: 'crs-1',
-      courseName: 'Programming Fundamentals (Python)',
-      completionScorePct: 58.0,
-      eligible: false,
-      certificateId: '',
-      issuedAt: null,
-      grade: 'Ineligible (< 70%)'
-    },
-    {
-      id: 'cert-10',
-      userId: 'usr-student-09',
-      studentName: 'Tanmay Kulkarni',
-      rollNumber: 'CS2026-009',
-      section: 'Section A',
-      courseId: 'crs-1',
-      courseName: 'Programming Fundamentals (Python)',
-      completionScorePct: 44.0,
-      eligible: false,
-      certificateId: '',
-      issuedAt: null,
-      grade: 'Ineligible (< 70%)'
-    }
-  ],
-  notifications: [
-    { id: 'notif-1', userId: 'usr-student', title: 'New Assignment Published', body: 'Lab Assessment 01: Arrays and Strings is now open for submissions.', readAt: null, createdAt: '2026-03-01T09:05:00Z' },
-    { id: 'notif-2', userId: 'usr-student', title: 'Practice Milestone Reached', body: 'You completed 5 practice sessions this week. Streak: 5 days!', readAt: null, createdAt: '2026-03-04T18:00:00Z' },
-    { id: 'notif-3', userId: 'usr-faculty', title: 'Submissions Waiting Evaluation', body: '2 new student submissions received for Lab Assessment 01.', readAt: null, createdAt: '2026-03-05T15:15:00Z' },
-    { id: 'notif-4', userId: 'usr-hod', title: 'Department Assessment Schedule', body: 'Mid-Term Coding Examination scheduled for Computer Science on March 25.', readAt: null, createdAt: '2026-03-02T11:00:00Z' },
-    { id: 'notif-5', userId: 'usr-admin', title: 'Platform Operational Notice', body: 'All 8 core services and execution nodes verified operational.', readAt: null, createdAt: '2026-03-06T08:00:00Z' }
-  ],
-  broadcasts: [
-    {
-      id: 'bc-1',
-      title: 'Platform Maintenance Notice: Scheduled Upgrades',
-      body: 'CodeLab Campus core execution runner will undergo routine cluster maintenance on Saturday, 02:00 UTC. Zero downtime expected.',
-      targetTenantId: null,
-      targetTenantName: 'All Universities (Platform-Wide)',
-      targetRole: 'ALL',
-      type: 'ANNOUNCEMENT',
-      sentBy: 'Super Admin',
-      sentAt: '2026-03-05T10:00:00Z',
-      recipientCount: 3180,
-      readCount: 2450
-    },
-    {
-      id: 'bc-2',
-      title: 'Mid-Term Examination Window Opening',
-      body: 'CampusCode University examination sessions begin next week. Ensure student system permissions are verified.',
-      targetTenantId: 'ten-1',
-      targetTenantName: 'CampusCode University',
-      targetRole: 'STUDENT',
-      type: 'INFO',
-      sentBy: 'Super Admin',
-      sentAt: '2026-03-04T14:30:00Z',
-      recipientCount: 1240,
-      readCount: 980
-    }
-  ],
-  auditLogs: [
-    {
-      id: '101',
-      timestamp: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
-      actorId: 'usr-admin',
-      actor: 'Super Admin (smn@gmail.com)',
-      actorRole: 'SUPER_ADMIN',
-      action: 'UNIVERSITY_REGISTERED',
-      entityType: 'TENANT',
-      entity: 'Rivermount University',
-      entityId: 'ten-3',
-      details: 'New institution application approved and workspace provisioned.',
-      status: 'SUCCESS',
-      metadata: { slug: 'rivermount', plan: 'Enterprise' }
-    },
-    {
-      id: '102',
-      timestamp: new Date(Date.now() - 32 * 60 * 1000).toISOString(),
-      actorId: 'usr-faculty',
-      actor: 'Prof. Anjali Singh (faculty@gmail.com)',
-      actorRole: 'FACULTY',
-      action: 'ASSESSMENT_COMPLETED',
-      entityType: 'ASSESSMENT',
-      entity: 'Lab Assessment 01: Arrays and Strings',
-      entityId: 'asm-2',
-      details: 'Evaluated 24 student candidate submissions for placement drive benchmark.',
-      status: 'SUCCESS',
-      metadata: { candidates: 24, avgScore: 84.5 }
-    },
-    {
-      id: '103',
-      timestamp: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
-      actorId: 'usr-admin',
-      actor: 'Super Admin (smn@gmail.com)',
-      actorRole: 'SUPER_ADMIN',
-      action: 'USERS_BULK_IMPORT',
-      entityType: 'USER',
-      entity: 'Lakeside College of Engineering',
-      entityId: 'ten-4',
-      details: 'Imported 150 student candidate accounts via CSV.',
-      status: 'SUCCESS',
-      metadata: { importedCount: 150, role: 'STUDENT' }
-    },
-    {
-      id: '104',
-      timestamp: new Date(Date.now() - 3 * 3600 * 1000).toISOString(),
-      actorId: 'usr-hod',
-      actor: 'Dr. Ravi Kumar (hod@gmail.com)',
-      actorRole: 'HOD',
-      action: 'COURSE_ASSIGNED',
-      entityType: 'COURSE',
-      entity: 'CS201 Data Structures & Algorithms',
-      entityId: 'crs-2',
-      details: 'Assigned course curriculum to Computer Science Section A & B.',
-      status: 'SUCCESS',
-      metadata: { faculty: 'Prof. Anjali Singh' }
-    },
-    {
-      id: '105',
-      timestamp: new Date(Date.now() - 5 * 3600 * 1000).toISOString(),
-      actorId: 'usr-admin',
-      actor: 'Super Admin (smn@gmail.com)',
-      actorRole: 'SUPER_ADMIN',
-      action: 'ROLE_MODIFIED',
-      entityType: 'SECURITY',
-      entity: 'Dr. Vikram Seth (admin@apex.edu)',
-      entityId: 'usr-ait-admin',
-      details: 'Assigned privileged HOD and University Administrator role.',
-      status: 'SUCCESS',
-      metadata: { previousRole: 'FACULTY', newRole: 'HOD' }
-    },
-    {
-      id: '106',
-      timestamp: new Date(Date.now() - 8 * 3600 * 1000).toISOString(),
-      actorId: null,
-      actor: 'Anonymous (192.168.1.14)',
-      actorRole: 'ANONYMOUS',
-      action: 'FAILED_ACCESS_ATTEMPT',
-      entityType: 'SECURITY',
-      entity: '/api/tenants',
-      entityId: null,
-      details: 'Unauthorized attempt to query tenant records blocked by authorization middleware.',
-      status: 'BLOCKED',
-      metadata: { ip: '192.168.1.14', reason: 'Missing bearer authorization' }
-    }
-  ],
-  integrations: {
-    groq: {
-      apiKey: process.env.GROQ_API_KEY || 'gsk_mock_production_key_49f82a17cb20',
-      model: process.env.GROQ_MODEL || 'llama-3.3-70b-versatile',
-      temperature: 0.6,
-      maxTokens: 1024,
-      monthlyQuotaTokens: 5000000,
-      usedTokensThisMonth: 1420800,
-      status: 'ACTIVE'
-    },
-    compiler: {
-      provider: 'OneCompiler Cloud + Local Sandboxed Python Runner',
-      apiKey: process.env.ONECOMPILER_API_KEY || '',
-      defaultTimeoutSec: 8,
-      memoryLimitMb: 256,
-      supportedLanguages: ['Python', 'C', 'C++', 'Java', 'SQL', 'JavaScript'],
-      status: 'ACTIVE'
-    },
-    database: {
-      provider: 'Supabase PostgreSQL',
-      url: process.env.DATABASE_URL || 'postgresql://postgres.example.supabase.co:5432/postgres',
-      poolSize: 10,
-      ssl: true,
-      status: pool ? 'CONNECTED' : 'STANDALONE_FALLBACK'
-    },
-    limits: {
-      maxConcurrentSubmissions: 50,
-      dailyStudentAiQueries: 100,
-      rateLimitPerMinute: 120
-    }
-  },
-  settings: {
-    platform: {
-      name: 'CodeLab Campus',
-      supportEmail: 'support@codelabcampus.edu',
-      timezone: 'UTC+05:30 (Asia/Kolkata)',
-      academicYear: '2025-2026',
-      defaultLanguage: 'Python 3.12'
-    },
-    academicDefaults: {
-      passingScorePct: 50,
-      defaultAssessmentDurationMin: 90,
-      maxAttemptsAllowed: 2,
-      codeExecutionTimeoutSec: 8
-    },
-    rolePermissions: {
-      superAdmin: { manageTenants: true, manageRoles: true, manageIntegrations: true, viewAuditLogs: true },
-      hod: { createCourses: true, assignFaculty: true, approveQuestions: true, viewDeptReports: true },
-      faculty: { createQuestions: true, createAssessments: true, gradeSubmissions: true, uploadSyllabus: true },
-      student: { solvePractice: true, takeAssessments: true, runCode: true, requestAiTutor: true }
-    },
-    notifications: {
-      emailAlertsEnabled: true,
-      maintenanceBanner: false,
-      weeklyDigestEnabled: true
-    },
-    security: {
-      sessionTimeoutMinutes: 60,
-      enforceMfaSuperAdmin: false,
-      requireComplexPassword: true,
-      maxFailedLogins: 5
-    },
-    branding: {
-      logoUrl: '/favicon.ico',
-      primaryColor: '#0d3832',
-      accentColor: '#dfb76c',
-      portalTitle: 'CodeLab Campus — Enterprise Learning & Assessment'
+// Our own key, which platforms use to verify the calls we make back to them (sending a mark
+// to the gradebook). LTI_PRIVATE_KEY should be set in production: without it a restart
+// changes our key, and every platform then has to re-read our JWKS before grade passback
+// works again.
+let ltiOwnKey = null;
+async function ltiKey() {
+  if (ltiOwnKey) return ltiOwnKey;
+  const configured = process.env.LTI_PRIVATE_KEY;
+  if (configured) {
+    const privateKey = await importPKCS8(configured.replace(/\\n/g, '\n'), 'RS256');
+    const publicJwk = await exportJWK(privateKey);
+    ltiOwnKey = { privateKey, publicJwk };
+  } else {
+    const { privateKey, publicKey } = await generateKeyPair('RS256', { extractable: true });
+    ltiOwnKey = { privateKey, publicJwk: await exportJWK(publicKey) };
+    console.warn('🔑 LTI_PRIVATE_KEY is not set, so a key was generated for this run only. ' +
+      'Grade passback will stop working after a restart until each platform re-reads the JWKS.');
+  }
+  ltiOwnKey.publicJwk.alg = 'RS256';
+  ltiOwnKey.publicJwk.use = 'sig';
+  ltiOwnKey.publicJwk.kid = await calculateJwkThumbprint(ltiOwnKey.publicJwk);
+  return ltiOwnKey;
+}
+
+/** The page a student sees when a launch cannot be trusted. Says what to do, not what broke. */
+function ltiRefusal(res, reason) {
+  const safe = String(reason).replace(/[<>&"]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c]));
+  return htmlPage(res, 400, `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>Campus Code could not open</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;margin:0;padding:40px 24px;color:#102c28;background:#f6f8f7}
+main{max-width:34rem;margin:0 auto}h1{font-size:19px;margin:0 0 12px}p{margin:0 0 10px;color:#3c4f4b}</style></head>
+<body><main><h1>Campus Code could not open this activity</h1>
+<p>${safe}</p>
+<p>If it keeps happening, your college's Campus Code administrator can check the setup in their VLE.</p>
+</main></body></html>`, { frameable: true });
+}
+
+/**
+ * Hands the browser a Campus Code session and sends it to the right screen.
+ *
+ * The token goes in the page rather than in the URL: a URL ends up in the browser history,
+ * in the VLE's logs and in a Referer header, and this one signs someone in for a week.
+ */
+function ltiHandOver(res, token, target) {
+  const payload = JSON.stringify({ token, target }).replace(/</g, '\\u003c');
+  return htmlPage(res, 200, `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>Opening Campus Code…</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;margin:0;padding:40px 24px;color:#102c28;background:#f6f8f7}</style>
+</head><body><p>Opening Campus Code…</p><script>
+(function () {
+  var d = ${payload};
+  try { localStorage.setItem('auth_token', d.token); } catch (e) {}
+  location.replace(d.target);
+})();
+</script></body></html>`, { frameable: true });
+}
+
+/**
+ * Finds or creates the Campus Code user a launch is for.
+ *
+ * Matched first on the platform's own user id, which is the only identifier guaranteed to be
+ * stable — an email can change, and a name is not an identifier at all. An existing account
+ * is linked by email only within the registration's own university, so one college's Moodle
+ * can never attach itself to another college's student.
+ *
+ * Two deliberate limits:
+ *   * a launch never changes an existing user's role. Being an Instructor in one Moodle
+ *     course is not a reason to become faculty across Campus Code.
+ *   * a launch only creates staff when the administrator who registered the platform said
+ *     it may. By default it can create students and nothing else.
+ */
+async function ltiUserFor(launch, registration) {
+  const identity = `${launch.issuer}|${launch.platformUserId}`;
+  let user = dbStore.users.find(u => u.ltiIdentity === identity);
+  if (user) return { user, created: false };
+
+  if (launch.email) {
+    const match = dbStore.users.find(u =>
+      (u.email || '').toLowerCase() === launch.email && u.tenantId === registration.tenantId);
+    if (match) {
+      match.ltiIdentity = identity;
+      return { user: match, created: false, linked: true };
     }
   }
-};
 
-function json(res, status, value) {
+  if (!launch.email) {
+    return { error: 'Your college\'s system did not send an email address, so Campus Code ' +
+      'cannot tell which account is yours. Please sign in directly once, and the next launch will work.' };
+  }
+
+  const staff = ['FACULTY', 'HOD'].includes(launch.role);
+  if (staff && registration.allowStaffProvisioning !== true) {
+    return { error: 'Campus Code has no account for you yet, and this platform is not set up ' +
+      'to create staff accounts. Your department administrator can add you.' };
+  }
+
+  user = {
+    id: 'usr-lti-' + randomBytes(8).toString('hex'),
+    email: launch.email,
+    fullName: launch.name || launch.email.split('@')[0],
+    role: staff ? launch.role : 'STUDENT',
+    tenantId: registration.tenantId,
+    departmentId: registration.defaultDepartmentId || null,
+    active: true,
+    createdAt: new Date().toISOString(),
+    ltiIdentity: identity,
+    // There is no password: this account exists because a college's own system vouched for
+    // it, and giving it a blank or guessable one would be a second way in.
+    createdVia: 'LTI',
+    className: launch.context.title || launch.context.label || null
+  };
+  dbStore.users.push(user);
+  return { user, created: true };
+}
+
+// ===========================================================================
+// Telling a parent how their son or daughter is getting on
+//
+// lib/guardians.mjs decides who may be written to and what it says. Here is the sending,
+// and the one rule that cannot live in a pure file: every message is kept, word for word,
+// where the student it is about can read it.
+// ===========================================================================
+
+/**
+ * Sends one message.
+ *
+ * WhatsApp is through Meta's Cloud API, which needs a token and a phone number id. Without
+ * them nothing is sent and the run says so plainly, because a run that silently sends
+ * nothing and reports success is how a college finds out in March that no parent has heard
+ * from them since August.
+ */
+async function sendToGuardian(message) {
+  if (message.channel === 'whatsapp') {
+    const token = process.env.WHATSAPP_TOKEN;
+    const phoneId = process.env.WHATSAPP_PHONE_ID;
+    if (!token || !phoneId) {
+      return { ok: false, error: 'WhatsApp is not set up on this server (WHATSAPP_TOKEN and WHATSAPP_PHONE_ID).', notConfigured: true };
+    }
+    try {
+      const r = await fetch(`https://graph.facebook.com/v21.0/${phoneId}/messages`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          to: message.sendTo.replace(/^\+/, ''),
+          type: 'text',
+          text: { body: message.body }
+        }),
+        signal: AbortSignal.timeout(15_000)
+      });
+      const payload = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        return { ok: false, error: payload?.error?.message || `WhatsApp answered ${r.status}.` };
+      }
+      return { ok: true, id: payload?.messages?.[0]?.id || null };
+    } catch (err) {
+      return { ok: false, error: err.message || 'Could not reach WhatsApp.' };
+    }
+  }
+
+  if (message.channel === 'sms') {
+    return { ok: false, error: 'SMS is not set up on this server.', notConfigured: true };
+  }
+
+  if (message.channel === 'email') {
+    return { ok: false, error: 'Email to guardians is not set up on this server.', notConfigured: true };
+  }
+
+  return { ok: false, error: `Campus Code cannot send over ${message.channel}.` };
+}
+
+/** Which students a member of staff may set up or read guardian links for. */
+// Whose course this is. A super administrator manages any; a head of department manages
+// their own department's; a lecturer manages the ones they teach. Deliberately not "any
+// member of staff in the department", because enrolling students changes every figure the
+// department reports and the lecturer who teaches it is the one who knows the cohort.
+// The faculty a course is actually owned by, by id, or null. The downloaded certificate used
+// to carry two invented signatories; where it names anybody now it has to be somebody the
+// records hold, and an unassigned course names nobody rather than "Prof. Unassigned".
+// A user record as it may leave the server. Several routes returned the whole record,
+// which carried the password hash out to the browser -- and, before the plaintext field was
+// removed, the password itself. A hash is not a credential an attacker can use directly, but
+// it is one they can work on offline at their leisure, and no client has any use for it.
+/**
+ * Show enough of a secret to recognise it and no more. Four characters at each end only
+ * where there is enough to spare -- a short value is hidden completely rather than half
+ * revealed, since four of eight characters is most of a short key.
+ */
+function maskSecret(value) {
+  const s = String(value || '');
+  if (!s) return '';
+  if (s.length <= 12) return '\u2022'.repeat(8);
+  return s.slice(0, 4) + '\u2022'.repeat(8) + s.slice(-4);
+}
+
+/** Configured or not. Reachability is a separate question, answered by the test- routes. */
+function serviceStatus(apiKey) {
+  return apiKey ? 'CONFIGURED' : 'NOT_CONFIGURED';
+}
+
+/**
+ * The host and database we are actually connected to, with no credentials. Returns null
+ * where there is no connection string, so the screen can say so rather than show a host
+ * that was typed into the seed data.
+ */
+function describeDatabaseTarget() {
+  if (!connectionString) return null;
+  try {
+    const u = new URL(connectionString);
+    return `${u.hostname}${u.port ? ':' + u.port : ''}${u.pathname}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Tokens spent on the tutor this calendar month, counted from the audit log. Null where
+ * nothing has recorded a token count, because "none spent" and "never measured" are
+ * different answers and a quota gauge cannot show the second one.
+ */
+function tokensUsedThisMonth(store) {
+  const now = new Date();
+  const monthStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
+  let total = null;
+  for (const entry of store.auditLogs || []) {
+    const tokens = entry && entry.metadata && Number(entry.metadata.tokens);
+    if (!Number.isFinite(tokens)) continue;
+    const at = new Date(entry.timestamp || entry.createdAt || 0).getTime();
+    if (!Number.isFinite(at) || at < monthStart) continue;
+    total = (total || 0) + tokens;
+  }
+  return total;
+}
+
+function publicUser(u) {
+  if (!u) return null;
+  const { password, passwordHash, ...rest } = u;
+  return rest;
+}
+
+// Accounts created before the login route stopped accepting a plaintext comparison have a
+// `password` field and no hash. Leaving them would lock those people out; leaving the field
+// would keep the credential in the clear in the database. So each one is hashed into
+// `passwordHash` and the plaintext is deleted, once, at boot.
+async function migratePlaintextPasswords(store) {
+  const stale = (store.users || []).filter(u => u && u.password);
+  for (const u of stale) {
+    if (!u.passwordHash) u.passwordHash = await bcrypt.hash(String(u.password), 10);
+    delete u.password;
+  }
+  return stale.length;
+}
+
+// The address this portal is actually reachable at. Four responses used to hand the browser
+// the literal 'http://127.0.0.1:3101', which is correct only on the machine the server is
+// running on -- and it is the address an administrator copies and sends to a student.
+function portalUrl() {
+  if (process.env.PUBLIC_BASE_URL) return process.env.PUBLIC_BASE_URL.replace(/\/+$/, '');
+  // HOST defaults to 0.0.0.0, which is an address to listen on rather than one to visit.
+  const host = !HOST || HOST === '0.0.0.0' || HOST === '::' ? '127.0.0.1' : HOST;
+  return `http://${host}:${PORT}`;
+}
+
+function courseFacultyName(store, courseId) {
+  const course = (store.courses || []).find(c => c.id === courseId);
+  if (!course || !course.facultyId) return null;
+  const faculty = (store.users || []).find(u => u.id === course.facultyId);
+  return faculty ? (faculty.fullName || faculty.name || null) : null;
+}
+
+function mayManageCourse(actor, course) {
+  if (!actor || !course) return false;
+  if (actor.role === 'SUPER_ADMIN') return true;
+
+  const courseDept = course.departmentId ?? course.department_id ?? null;
+  const actorDept = actor.departmentId ?? actor.department_id ?? null;
+
+  if (actor.role === 'HOD') return courseDept !== null && courseDept === actorDept;
+  if (actor.role === 'FACULTY') return course.facultyId === actor.id;
+  return false;
+}
+
+function mayActForStudent(actor, student) {
+  if (!student) return false;
+  if (actor.role === 'SUPER_ADMIN') return true;
+  if (actor.id === student.id) return true;                                  // their own
+  if (!['FACULTY', 'HOD'].includes(actor.role)) return false;
+  if (actor.tenant_id !== student.tenantId) return false;
+  if (actor.role === 'HOD') return true;
+  return actor.department_id === student.departmentId;
+}
+
+// ===========================================================================
+// Single sign-on — signing in with the college's own account
+//
+// lib/sso.mjs holds the rules. Here are the parts that need a browser, a network and a
+// clock: the cookie that ties a sign-in to the browser that started it, the exchange of the
+// authorization code for an identity, and turning that identity into a Campus Code session.
+// ===========================================================================
+
+const ssoPending = new Map();          // state -> pending
+
+function ssoSweep(now = Date.now()) {
+  for (const [state, pending] of ssoPending) {
+    if (Date.parse(pending.expiresAt) <= now) ssoPending.delete(state);
+  }
+}
+setInterval(() => ssoSweep(), 60_000).unref?.();
+
+const ssoKeySets = new Map();
+function ssoKeysFor(provider) {
+  if (!ssoKeySets.has(provider.jwksUri)) {
+    ssoKeySets.set(provider.jwksUri, createRemoteJWKSet(new URL(provider.jwksUri), {
+      cooldownDuration: 30_000, timeoutDuration: 8_000
+    }));
+  }
+  return ssoKeySets.get(provider.jwksUri);
+}
+
+/** The PKCE challenge for a verifier: S256, which is the only method worth offering. */
+const ssoChallenge = verifier =>
+  createHash('sha256').update(verifier).digest('base64url');
+
+/**
+ * The cookie that ties a sign-in to one browser.
+ *
+ * state alone is only half the check: it proves the response matches a sign-in we started,
+ * not that it came back to the same browser. The cookie is the other half, and it is why
+ * SameSite is Lax rather than Strict — the browser is arriving from the provider's site, and
+ * Strict would drop it exactly when it is needed.
+ */
+function ssoCookie(state, { clear = false } = {}) {
+  const parts = [
+    `campus_sso=${clear ? '' : encodeURIComponent(state)}`,
+    'Path=/api/sso',
+    'HttpOnly',
+    'SameSite=Lax',
+    clear ? 'Max-Age=0' : `Max-Age=${SIGN_IN_TTL_SECONDS}`
+  ];
+  if (process.env.NODE_ENV === 'production') parts.push('Secure');
+  return parts.join('; ');
+}
+
+function ssoCookieFrom(req) {
+  const header = req.headers.cookie || '';
+  const match = /(?:^|;\s*)campus_sso=([^;]*)/.exec(header);
+  return match ? decodeURIComponent(match[1]) : null;
+}
+
+/** What someone sees when a sign-in cannot be completed. */
+function ssoRefusal(res, message) {
+  const safe = String(message).replace(/[<>&"]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c]));
+  res.setHeader('Set-Cookie', ssoCookie('', { clear: true }));
+  return htmlPage(res, 400, `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>Could not sign in</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;margin:0;padding:40px 24px;color:#102c28;background:#f6f8f7}
+main{max-width:34rem;margin:0 auto}h1{font-size:19px;margin:0 0 12px}p{margin:0 0 10px;color:#3c4f4b}
+a{color:#0d3832}</style></head>
+<body><main><h1>Could not sign in</h1><p>${safe}</p>
+<p><a href="/">Back to Campus Code</a></p></main></body></html>`);
+}
+
+async function ltiLogin(req, res, params) {
+  ltiSweep();
+  const registration = findRegistration(dbStore.ltiRegistrations, params.iss, params.client_id);
+  const started = beginLogin(params, registration);
+  if (started.error) {
+    recordAuditLog({
+      action: 'LTI_LOGIN_REJECTED', entityType: 'SECURITY', status: 'BLOCKED',
+      details: `A login from ${params.iss || 'an unnamed platform'} was refused: ${started.error}`
+    });
+    return ltiRefusal(res, started.error);
+  }
+  // A college with a lot of students clicking at once should not be able to fill memory.
+  if (ltiPendingLogins.size > 5000) ltiSweep(Date.now());
+  ltiPendingLogins.set(started.pending.state, started.pending);
+  return redirect(res, started.redirectTo);
+}
+
+/**
+ * Finds or creates the Campus Code user an SSO identity is for.
+ *
+ * Same shape as ltiUserFor and the same reasoning: matched on the provider's own subject,
+ * which is stable, then linked by email within that university only.
+ *
+ * The difference is that SSO may create any account, including staff, because the identity
+ * provider IS the college's own directory — that is the whole point of connecting it. What
+ * it may not do is decide the role: that comes from a list a Campus Code administrator
+ * wrote, and never from a claim.
+ */
+function ssoUserFor(identity, provider) {
+  const key = `${identity.issuer}|${identity.subject}`;
+  let user = dbStore.users.find(u => u.ssoIdentity === key);
+  if (user) return { user, created: false };
+
+  const match = dbStore.users.find(u =>
+    (u.email || '').toLowerCase() === identity.email && u.tenantId === provider.tenantId);
+  if (match) {
+    match.ssoIdentity = key;
+    // Their existing role stands. Someone who is a student here does not become faculty
+    // because they signed in a different way.
+    return { user: match, created: false, linked: true };
+  }
+
+  user = {
+    id: 'usr-sso-' + randomBytes(8).toString('hex'),
+    email: identity.email,
+    fullName: identity.name || identity.email.split('@')[0],
+    role: roleForNewUser(identity.email, provider),
+    tenantId: provider.tenantId,
+    departmentId: provider.defaultDepartmentId || null,
+    active: true,
+    createdAt: new Date().toISOString(),
+    ssoIdentity: key,
+    // No password, deliberately: this account exists because the college's directory
+    // vouches for it, and a second way in would be a second thing to get wrong.
+    createdVia: 'SSO'
+  };
+  dbStore.users.push(user);
+  return { user, created: true };
+}
+
+/** The guardian links a member of staff is responsible for. */
+function guardianLinksFor(user) {
+  if (user.role === 'SUPER_ADMIN') return dbStore.guardianLinks;
+  return dbStore.guardianLinks.filter(link => {
+    const student = dbStore.users.find(u => u.id === link.studentId);
+    if (!student || student.tenantId !== user.tenant_id) return false;
+    if (user.role === 'HOD') return true;
+    return student.departmentId === user.department_id;
+  });
+}
+
+/** A plain page for a guardian, who is not a Campus Code user and has no account. */
+function guardianPage(heading, body) {
+  const esc = s => String(s).replace(/[<>&"]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c]));
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${esc(heading)}</title>
+<style>body{font:17px/1.6 system-ui,sans-serif;margin:0;padding:48px 24px;color:#102c28;background:#f6f8f7}
+main{max-width:30rem;margin:0 auto}h1{font-size:21px;margin:0 0 14px}p{margin:0;color:#3c4f4b}</style>
+</head><body><main><h1>${esc(heading)}</h1><p>${esc(body)}</p></main></body></html>`;
+}
+
+/**
+ * Every JSON response in this server goes through here -- 530 call sites -- which makes it
+ * the one place a guarantee about response bodies can actually be made.
+ *
+ * GET /api/integrations/config used to mask an API key and then spread the object it came
+ * from alongside the mask, sending the real Groq key, the real compiler key and the whole
+ * DATABASE_URL with its password to the browser. Auditing every route by hand would have
+ * found that one and not the next. lib/response-guard.mjs checks each body on the way out,
+ * by field name and against the secrets this process is actually holding.
+ *
+ * In development a leak throws, so it fails a test rather than being logged where nobody
+ * reads it. In production it is stripped and recorded as a CRITICAL audit entry: a stripped
+ * field may break a screen, but serving the credential is worse, and silently serving it is
+ * worse still.
+ *
+ * `allow` names the paths a route is entitled to return -- issuing a one-time temporary
+ * password is the point of a password reset. Exact paths, so allowing `credentials.password`
+ * does not allow `student.password`.
+ */
+function json(res, status, value, { allow } = {}) {
+  const { value: safe, found } = scrubSecrets(value, allow ? { allow } : undefined);
+
+  if (found.length) {
+    const where = found.join(', ');
+    if (IS_PRODUCTION) {
+      console.error(`[response-guard] stripped from a response body: ${where}`);
+      recordAuditLog({
+        actorId: null, actorEmail: null, actorRole: 'SYSTEM',
+        action: 'RESPONSE_SECRET_STRIPPED', entityType: 'HTTP_RESPONSE', entityId: null,
+        details: `Secret fields were about to be served and were removed: ${where}`,
+        status: 'CRITICAL', metadata: { paths: found }
+      });
+    } else {
+      throw new Error(
+        `A response was about to carry a secret: ${where}. ` +
+        `Name the fields the route returns instead of spreading a stored record, ` +
+        `or pass { allow: ['${found[0]}'] } to json() if returning it is deliberate.`
+      );
+    }
+  }
+
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'same-origin'
   });
-  res.end(JSON.stringify(value));
+  res.end(JSON.stringify(safe));
+}
+
+/** A 302 to somewhere we have already decided is safe. */
+function redirect(res, url) {
+  res.writeHead(302, {
+    Location: url,
+    'Cache-Control': 'no-store',
+    'Referrer-Policy': 'no-referrer'
+  });
+  res.end();
+}
+
+/**
+ * A small HTML page. Used only for the LTI handshake, which happens in the browser rather
+ * than in fetch(), and for the error a student sees when a launch fails.
+ *
+ * frame-ancestors is open here on purpose: an LTI tool is supposed to run inside the
+ * college's VLE in an iframe, and that is the whole point of the feature.
+ */
+function htmlPage(res, status, body, { frameable = false } = {}) {
+  res.writeHead(status, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy':
+      "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; " +
+      (frameable ? 'frame-ancestors *' : "frame-ancestors 'none'")
+  });
+  res.end(body);
+}
+
+/** An LTI launch arrives as a form post, not as JSON. */
+async function readForm(req) {
+  const raw = await new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', chunk => {
+      data += chunk;
+      if (data.length > 1e6) req.destroy();       // an id_token is a few KB at most
+    });
+    req.on('end', () => resolve(data));
+    req.on('error', reject);
+  });
+  const params = new URLSearchParams(raw);
+  return Object.fromEntries(params.entries());
 }
 
 async function readBody(req) {
@@ -1733,7 +738,10 @@ async function readBody(req) {
 
 function recordAuditLog({ actorId, actorEmail, actorRole, action, entityType, entityId, details, status = 'SUCCESS', metadata = {} }) {
   const logEntry = {
-    id: String(Date.now()) + '-' + Math.random().toString(36).substr(2, 4),
+    // Math.random gave four base-36 characters here. Two audit entries written in the same
+    // millisecond collided about once in 840,000, and the audit trail is the one record that
+    // has to be able to account for itself.
+    id: String(Date.now()) + '-' + randomBytes(6).toString('hex'),
     timestamp: new Date().toISOString(),
     actorId: actorId || null,
     actor: actorEmail ? `${actorEmail} (${actorRole || 'SYSTEM'})` : 'System',
@@ -1749,6 +757,36 @@ function recordAuditLog({ actorId, actorEmail, actorRole, action, entityType, en
   dbStore.auditLogs.unshift(logEntry);
   if (dbStore.auditLogs.length > 500) dbStore.auditLogs.pop();
   return logEntry;
+}
+
+// Returns the student's open attempt at an assessment, starting one if there is none.
+// The deadline is the sooner of the assessment's duration and its closing time.
+function openAttempt(userId, assessment) {
+  const held = dbStore.attempts.find(a => a.userId === userId && a.assessmentId === assessment.id);
+  if (held) return held;
+  const startedAt = new Date().toISOString();
+  const attempt = {
+    id: 'att-' + Date.now() + '-' + randomBytes(3).toString('hex'),
+    userId,
+    assessmentId: assessment.id,
+    status: 'IN_PROGRESS',
+    startedAt,
+    expiresAt: attemptDeadline(assessment, startedAt),
+    submittedAt: null
+  };
+  dbStore.attempts.unshift(attempt);
+  return attempt;
+}
+
+// Where this server is reachable from outside. A QR code printed on a certificate is
+// scanned by a phone with no page to resolve a relative path against, so the address in it
+// has to be absolute. PUBLIC_BASE_URL wins; otherwise the host the request came in on.
+function publicBase(req) {
+  const configured = process.env.PUBLIC_BASE_URL;
+  if (configured) return configured.replace(/\/+$/, '');
+  const host = req.headers['x-forwarded-host'] || req.headers.host || `localhost:${process.env.PORT || 3101}`;
+  const proto = req.headers['x-forwarded-proto'] || (process.env.NODE_ENV === 'production' ? 'https' : 'http');
+  return `${proto}://${host}`;
 }
 
 async function profile(req) {
@@ -1768,6 +806,8 @@ async function profile(req) {
         role: u.role,
         tenant_id: u.tenantId,
         department_id: u.departmentId,
+        rollNumber: u.rollNumber || null,
+        classId: u.classId || null,
         tenantName: dbStore.tenants.find(t => t.id === u.tenantId)?.name || 'CodeLab Campus System'
       };
     }
@@ -1805,8 +845,21 @@ async function requireSuperAdmin(req, res) {
   return user;
 }
 
-// Local secure code execution runner for Python
-function runLocalPython(code, stdin = '') {
+// Python runner used by the health probes. It goes through the same runner as everything
+// else, so a probe reports the sandbox the students are actually using.
+async function runLocalPython(code, stdin = '') {
+  const result = await executeMultiLanguage('python', code, stdin);
+  const failed = result.statusId !== 3;
+  return {
+    stdout: (result.stdout || '').trim(),
+    stderr: (result.stderr || '').trim(),
+    exception: failed ? (result.compile_output || result.status || 'Execution failed') : '',
+    executionTime: result.executionTime
+  };
+}
+
+// UNSAFE: executes untrusted code directly on the server host with no isolation.
+function runPythonOnHost(code, stdin = '') {
   return new Promise(resolve => {
     const start = Date.now();
     const proc = spawn('python', ['-c', code], { timeout: 8000, maxBuffer: 1024 * 512 });
@@ -1841,74 +894,39 @@ function runLocalPython(code, stdin = '') {
   });
 }
 
-// Multi-Language Compiler Runner (Python, C, C++, Java via Judge0 CE / Local Sandbox)
+// Where student code runs. lib/runner.mjs decides which sandbox: one this institution
+// runs itself first, then one it pays for, then the free shared service, and only with
+// ALLOW_LOCAL_CODE_EXECUTION=true the unsafe path that runs code on this web server.
+//
+// Before this, Python ran as a child process here with no isolation at all, and every other
+// language went to the public ce.judge0.com, a free shared service with no agreement behind
+// it: when it is slow or down, a C or Java exam simply stops. Set PISTON_URL and it runs on
+// a sandbox of your own instead (see sandbox/docker-compose.yml).
+const codeRunner = createRunner({
+  env: {
+    ...process.env,
+    // With no sandbox of its own, the public service is still used, as it was before, so
+    // nothing breaks on an existing install. /api/health says plainly that it is in use.
+    JUDGE0_URL: process.env.JUDGE0_URL || (process.env.PISTON_URL ? '' : 'https://ce.judge0.com')
+  },
+  runOnHost: (code, stdin) => runPythonOnHost(code, stdin)
+});
+
+// The result shape the grading paths already expect, plus which sandbox ran the code.
 async function executeMultiLanguage(language, code, stdin = '') {
-  const langLower = (language || 'python').toLowerCase();
-  const start = Date.now();
-
-  // Fast Native Local Runner for Python
-  if (langLower.includes('python')) {
-    try {
-      const localRes = await runLocalPython(code, stdin);
-      return {
-        stdout: localRes.stdout || '',
-        stderr: localRes.stderr || '',
-        compile_output: localRes.exception || '',
-        status: localRes.exception ? 'Runtime Error' : 'Accepted',
-        statusId: localRes.exception ? 11 : 3,
-        executionTime: localRes.executionTime || (Date.now() - start),
-        memory: 1240
-      };
-    } catch (err) {
-      // Fall through to Judge0
-    }
-  }
-
-  // Judge0 Community Edition Language IDs
-  const langMap = {
-    'c': 50,       // C (GCC 9.2.0)
-    'c++': 54,     // C++ (GCC 9.2.0)
-    'cpp': 54,     // C++ (GCC 9.2.0)
-    'java': 62,    // Java (OpenJDK 13.0.1)
-    'python': 71,  // Python (3.8.1)
-    'javascript': 63,
-    'js': 63
+  const result = await codeRunner.run({ language, code, stdin });
+  return {
+    stdout: result.stdout,
+    stderr: result.stderr,
+    compile_output: result.compileOutput,
+    status: result.status,
+    statusId: result.status === 'Accepted' ? 3 : result.status === 'Timed out' ? 5 : 11,
+    executionTime: result.timeMs,
+    memory: 0,
+    backend: result.backend,
+    sandboxed: result.sandboxed,
+    language: result.language
   };
-
-  const langId = langMap[langLower] || 71;
-
-  try {
-    const res = await fetch('https://ce.judge0.com/submissions?base64_encoded=false&wait=true', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        source_code: code,
-        language_id: langId,
-        stdin: stdin || ''
-      })
-    });
-    const data = await res.json();
-    return {
-      stdout: data.stdout || '',
-      stderr: data.stderr || '',
-      compile_output: data.compile_output || data.message || '',
-      status: data.status ? data.status.description : 'Accepted',
-      statusId: data.status ? data.status.id : 3,
-      executionTime: data.time ? Math.round(parseFloat(data.time) * 1000) : (Date.now() - start),
-      memory: data.memory || 0
-    };
-  } catch (err) {
-    console.error('Judge0 Execution Fallback:', err.message);
-    return {
-      stdout: '',
-      stderr: `Sandbox execution notice: ${err.message}`,
-      compile_output: '',
-      status: 'Execution Notice',
-      statusId: 13,
-      executionTime: Date.now() - start,
-      memory: 0
-    };
-  }
 }
 
 // =========================================================================
@@ -2108,7 +1126,7 @@ function generateStudentQuestionVariant(question, student) {
 
 async function parseStudentDocumentOrRoster({ documentText, base64Data, ocrApiKey, ocrApiEndpoint, className = 'CS Section A', departmentId = 'dept-cs', tenantId = 'ten-1' }) {
   let rawText = documentText || '';
-  const apiKey = ocrApiKey || process.env.OCR_API_KEY || process.env.GROQ_API_KEY || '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';
+  const apiKey = ocrApiKey || process.env.OCR_API_KEY || process.env.GROQ_API_KEY;
 
   // 1. GROQ HIGH-SPEED INTELLIGENT AI OCR & ROSTER EXTRACTION ENGINE
   if (apiKey && apiKey.startsWith('gsk_') && (rawText || base64Data)) {
@@ -2160,8 +1178,9 @@ ${promptText}`
               const roll = s.rollNumber || `CS2026-${String(idx + 101).padStart(3, '0')}`;
               const name = s.fullName || s.name || `Student ${idx + 1}`;
               const sec = s.section ? (s.section.toLowerCase().includes('section') ? s.section : `CS Section ${s.section.toUpperCase()}`) : className;
-              const rollDigits = roll.replace(/\D/g, '').slice(-4) || '2026';
-              const randSuffix = Math.floor(100 + Math.random() * 900);
+              // The password here used to be built from the roll number -- which is the
+              // student's own sign-in identifier -- plus three random digits, leaving 900
+              // possibilities. See lib/temporary-password.mjs.
               return {
                 id: 'ocr-cand-' + Date.now() + '-' + idx,
                 rollNumber: roll,
@@ -2171,7 +1190,7 @@ ${promptText}`
                 section: sec,
                 departmentId,
                 tenantId,
-                generatedPassword: `CC@${rollDigits}#${randSuffix}`,
+                generatedPassword: temporaryPassword_(),
                 confidence: 'HIGH',
                 extractedVia: 'Groq High-Speed AI OCR Engine (gpt-oss-120b)'
               };
@@ -2246,9 +1265,8 @@ ${promptText}`
     if (seenRolls.has(rollNumber)) continue;
     seenRolls.add(rollNumber);
 
-    const rollSuffix = rollNumber.replace(/[^0-9]/g, '').slice(-4) || '2026';
-    const randCode = Math.floor(100 + Math.random() * 900);
-    const generatedPassword = `CC@${rollSuffix}#${randCode}`;
+    // Built from the roll number until now, so all but 900 possibilities were public.
+    const generatedPassword = temporaryPassword_();
 
     candidates.push({
       rollNumber,
@@ -2386,7 +1404,41 @@ const routes = {
       database: 'connected',
       engine: pool ? 'postgresql' : 'in-memory-relational',
       nodeVersion: process.version,
+      // Where student code runs, and whether that place is actually a sandbox. An
+      // institution should not have to find this out during an exam.
+      sandbox: codeRunner.posture,
+      languages: LANGUAGES,
       timestamp: new Date().toISOString()
+    });
+  },
+
+  // What the sandbox can really do: which runners are configured, and which languages the
+  // self-hosted one has installed. Administrators only, because it describes the plumbing.
+  'GET /api/sandbox/status': async (req, res) => {
+    const user = await profile(req);
+    if (!user || !['SUPER_ADMIN', 'HOD'].includes(user.role)) {
+      return json(res, 403, { error: 'Access denied.' });
+    }
+
+    let runtimes = null;
+    let reachable = null;
+    if (process.env.PISTON_URL) {
+      try {
+        const res2 = await fetch(`${String(process.env.PISTON_URL).replace(/\/+$/, '')}/api/v2/runtimes`,
+          { signal: AbortSignal.timeout(5_000) });
+        runtimes = await res2.json();
+        reachable = res2.ok;
+      } catch (err) {
+        reachable = false;
+        runtimes = { error: err.message };
+      }
+    }
+
+    return json(res, 200, {
+      ...codeRunner.posture,
+      backends: codeRunner.backends,
+      languages: LANGUAGES,
+      selfHosted: process.env.PISTON_URL ? { url: process.env.PISTON_URL, reachable, runtimes } : null
     });
   },
 
@@ -2423,8 +1475,11 @@ const routes = {
     const cleanEmail = email.toLowerCase().trim();
     const strPassword = String(password).trim();
 
-    if (strPassword.length < 4) {
-      return json(res, 400, { error: 'Password must be at least 4 characters long.' });
+    if (strPassword.length < 8) {
+      return json(res, 400, { error: 'Password must be at least 8 characters long.' });
+    }
+    if (rateLimited(`register:${req.socket.remoteAddress}`, 5, 60 * 60_000)) {
+      return json(res, 429, { error: 'Too many registrations from this network. Please try again later.' });
     }
 
     const targetTenantId = tenantId || 'ten-1';
@@ -2442,7 +1497,7 @@ const routes = {
 
     // Quota check
     const maxStudents = targetTenant.maxStudents || 1000;
-    const currentStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && u.active).length;
+    const currentStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && isActive(u)).length;
     if (currentStudents >= maxStudents) {
       return json(res, 403, {
         error: `Student registration closed: University license capacity of ${maxStudents} seats has been reached. Please contact your department faculty coordinator.`
@@ -2467,7 +1522,7 @@ const routes = {
       fullName: cleanName,
       email: cleanEmail,
       rollNumber: cleanRoll,
-      password: strPassword,
+      passwordHash: await bcrypt.hash(strPassword, 10),
       role: 'STUDENT',
       tenantId: targetTenantId,
       departmentId: targetDeptId,
@@ -2513,24 +1568,1088 @@ const routes = {
     });
   },
 
+  // -------------------------------------------------------------------------
+  // Guardians
+  // -------------------------------------------------------------------------
+
+  // A student sees who hears about them, and every word that was said. Staff see the links
+  // for their own students.
+  'GET /api/guardians': async (req, res, { query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const studentId = query?.get('studentId') || user.id;
+    const student = dbStore.users.find(u => u.id === studentId);
+    if (!mayActForStudent(user, student)) {
+      return json(res, 403, { error: 'You can only see guardians for your own students.' });
+    }
+
+    const links = dbStore.guardianLinks.filter(l => l.studentId === studentId);
+    const own = user.id === studentId;
+
+    return json(res, 200, {
+      studentId,
+      links: links.map(l => ({
+        id: l.id,
+        guardianName: l.guardianName,
+        relationship: l.relationship,
+        channel: l.channel,
+        language: l.language,
+        state: l.state,
+        // The student sees the whole contact detail, because it is their own family and
+        // they are the one who should notice a wrong number. Everyone else sees enough to
+        // tell which one it is.
+        sendTo: own ? l.sendTo : maskContact(l.sendTo, l.channel),
+        invitedAt: l.invitedAt || null,
+        confirmedAt: l.confirmedAt || null,
+        lastSentAt: l.lastSentAt || null,
+        lastError: l.lastError || null,
+        heldBecause: whyNot(l)
+      })),
+      channels: GUARDIAN_CHANNELS,
+      languages: GUARDIAN_LANGUAGES
+    });
+  },
+
+  // Every message sent about this student, in full. This is the rule the whole feature rests
+  // on: nothing is said about someone behind their back.
+  'GET /api/guardians/messages': async (req, res, { query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const studentId = query?.get('studentId') || user.id;
+    const student = dbStore.users.find(u => u.id === studentId);
+    if (!mayActForStudent(user, student)) {
+      return json(res, 403, { error: 'You can only see messages about your own students.' });
+    }
+
+    const messages = dbStore.guardianMessages
+      .filter(m => m.studentId === studentId)
+      .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
+      .slice(0, 100);
+
+    return json(res, 200, { studentId, messages });
+  },
+
+  // Adding a guardian. Invited, not active: nothing is sent until they confirm.
+  // =========================================================================
+  // The live lab view — who in this room needs me
+  //
+  // lib/lab-view.mjs holds the rules. The useful fact about a two-hour lab is that by the
+  // time a student puts their hand up they have usually been stuck for twenty minutes, and
+  // the ones who never put their hand up need it most. So this answers one question, in one
+  // ordered list: who should I walk over to next.
+  //
+  // It is not a screen-watching tool. A lecturer sees each student's state and how their
+  // tests are going. No code travels — not here, and the room view is tested for it.
+  // Students are told, in their own language, whenever this is available.
+  // =========================================================================
+
+  // The labs a member of staff is responsible for. There was no route for this: a lecturer
+  // could open a lab by id but could not find out which ones were theirs.
+  'GET /api/labs': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const departments = dbStore.departments || [];
+    const tenantOfLab = lab => lab.tenantId
+      ?? departments.find(d => d.id === lab.departmentId)?.tenantId
+      ?? null;
+
+    const labs = (dbStore.labs || []).filter(lab => {
+      if (user.role === 'SUPER_ADMIN') return true;
+      const tenant = tenantOfLab(lab);
+      if (tenant && user.tenant_id && tenant !== user.tenant_id) return false;
+      if (user.role === 'HOD') return lab.departmentId === user.department_id;
+      if (user.role === 'FACULTY') return lab.facultyId === user.id;
+      // A student sees the labs their class is enrolled in, which is what they already get
+      // from /api/student/labs; kept consistent here rather than returning everything.
+      return (lab.enrolledClasses || []).includes(user.classId);
+    });
+
+    // A student's own progress through each lab. The card said "6 experiments in this lab.
+    // Nothing records which you have finished yet", which stopped being true once lab work
+    // was measured through experiments: a submission names the experiment it was made
+    // against, so the system does know. The card has a progress bar for exactly this and
+    // nothing was filling it.
+    const mine = user.role === 'STUDENT'
+      ? (dbStore.submissions || []).filter(sub => sub.userId === user.id && sub.experimentId)
+      : [];
+    const done = new Set();
+    const started = new Set();
+    for (const sub of mine) {
+      started.add(sub.experimentId);
+      if (isSolved(sub)) done.add(sub.experimentId);
+    }
+
+    const withProgress = labs.map(lab => {
+      const experiments = (dbStore.experiments || []).filter(e => e.labId === lab.id);
+
+      // `experimentsCount` is a stored number and nothing keeps it right: four of the five
+      // labs claim six experiments each and have none on record at all. The counted figure
+      // goes out under its own name, for every role, so a screen can show what is really
+      // there and say plainly where a lab has nothing set yet.
+      const base = { ...lab, totalExperiments: experiments.length };
+      if (user.role !== 'STUDENT') return base;
+      return {
+        ...base,
+        completedExperiments: experiments.filter(e => done.has(e.id)).length,
+        attemptedExperiments: experiments.filter(e => started.has(e.id)).length
+      };
+    });
+
+    return json(res, 200, { labs: withProgress });
+  },
+
+  'GET /api/labs/:id/live': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab) return json(res, 404, { error: 'That lab could not be found.' });
+
+    const department = (dbStore.departments || []).find(d => d.id === lab.departmentId);
+    const allowed = mayWatchLab(user, { ...lab, tenantId: lab.tenantId ?? department?.tenantId ?? null });
+    if (!allowed.ok) return json(res, 403, { error: allowed.error });
+
+    const experiments = (dbStore.experiments || []).filter(e => e.labId === lab.id);
+    const classes = lab.enrolledClasses || [];
+    const students = dbStore.users.filter(u =>
+      isActive(u) && u.role === 'STUDENT' && classes.includes(u.classId));
+
+    return json(res, 200, readLabRoom({
+      lab, students, experiments,
+      runs: dbStore.submissions
+    }));
+  },
+
+  // A student's own row, and the notice. Here so that "the student can see what the lecturer
+  // sees about them" is something they can actually open, not a promise in a commit message.
+  'GET /api/labs/:id/live/me': async (req, res, { params, query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab) return json(res, 404, { error: 'That lab could not be found.' });
+
+    const experiments = (dbStore.experiments || []).filter(e => e.labId === lab.id);
+    const language = query?.get('language') || user.preferredLanguage || 'en';
+
+    // The same window the lecturer's view uses, or "you see the same row" is not true.
+    const since = lab.startsAt || null;
+
+    return json(res, 200, {
+      row: readOwnLabRow(user, { runs: dbStore.submissions, experiments, since, language }),
+      // Whether anyone can actually see it right now, so the screen can say "your lecturer
+      // is watching this lab" rather than implying it is always on.
+      beingWatched: !!lab.facultyId
+        && mayWatchLab({ id: lab.facultyId, role: 'FACULTY', tenant_id: lab.tenantId }, lab).ok,
+      notice: labObservationNotice(language)
+    });
+  },
+
+  // =========================================================================
+  // The spoken viva — a short conversation about code the student actually wrote
+  //
+  // lib/viva.mjs holds the rules, and the most important one is what this is not allowed to
+  // do. It asks questions, it records answers, and it reports what it noticed. It never
+  // decides anything. Every result is provisional until a named lecturer confirms it, and
+  // the reason is simple: a nervous student and a student who did not write the code sound
+  // identical in a transcript, and getting that wrong accuses someone of cheating.
+  //
+  // Speech happens in the browser, where the microphone is. The server sees text.
+  // =========================================================================
+
+  // Start a viva on one submission. Faculty start these; a student may also start one on
+  // their own work, because practising it before the real thing is the whole point.
+  'POST /api/viva/start': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const body = await readBody(req);
+    const submission = dbStore.submissions.find(x => x.id === body.submissionId);
+    if (!submission) return json(res, 404, { error: 'That submission could not be found.' });
+
+    const student = dbStore.users.find(u => u.id === submission.userId);
+    if (!mayActForStudent(user, student)) {
+      return json(res, 403, { error: 'You can only hold a viva on your own students\' work.' });
+    }
+
+    // Everything else in this file calls it sourceCode.
+    const sourceCode = submission.sourceCode || submission.code || '';
+    if (sourceCode.trim().length < 20) {
+      return json(res, 422, {
+        error: 'There is not enough code in this submission to hold a viva about it. ' +
+          'A viva has to be about something the student actually wrote.'
+      });
+    }
+
+    const question = dbStore.questions.find(q => q.id === submission.questionId) || null;
+    const language = VIVA_LANGUAGES[body.language] ? body.language : (student.vivaLanguage || 'en');
+    const plan = vivaQuestionsFor(
+      { code: sourceCode, language: submission.language },
+      question,
+      { language, seed: submission.id }
+    );
+
+    const viva = {
+      id: 'viva-' + randomBytes(6).toString('hex'),
+      submissionId: submission.id,
+      studentId: student.id,
+      tenantId: student.tenantId,
+      departmentId: student.departmentId,
+      questionId: submission.questionId,
+      language: plan.language,
+      speechLanguage: plan.speechLanguage,
+      startedBy: user.id,
+      startedAt: new Date().toISOString(),
+      // The questions are fixed at the start, so a student cannot be asked easier ones on a
+      // second attempt and nobody can claim they were asked harder ones.
+      questions: plan.questions,
+      answers: [],
+      about: plan.about,
+      summary: null,
+      confirmed: null
+    };
+
+    dbStore.vivas.push(viva);
+    return json(res, 201, { viva, disclaimer: VIVA_DISCLAIMER });
+  },
+
+  // One answer, as text. The browser does the listening; what arrives here is what it heard,
+  // and it is stored word for word so that a student can dispute a mis-hearing.
+  'POST /api/viva/:id/answer': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const viva = dbStore.vivas.find(v => v.id === params.id);
+    if (!viva) return json(res, 404, { error: 'That viva could not be found.' });
+
+    const student = dbStore.users.find(u => u.id === viva.studentId);
+    if (!mayActForStudent(user, student)) return json(res, 403, { error: 'Not your viva.' });
+
+    if (viva.summary) return json(res, 409, { error: 'This viva has already finished.' });
+
+    const body = await readBody(req);
+    const question = viva.questions.find(q => q.id === body.questionId);
+    if (!question) return json(res, 400, { error: 'That is not one of the questions in this viva.' });
+
+    const submission = dbStore.submissions.find(x => x.id === viva.submissionId);
+    const code = readVivaCode(submission?.sourceCode || submission?.code, submission?.language);
+    const read = readVivaAnswer(
+      { text: body.text, seconds: Number(body.seconds) || 0 },
+      question,
+      { code }
+    );
+
+    viva.answers = viva.answers.filter(a => a.questionId !== question.id);
+    viva.answers.push({ ...read, questionId: question.id, at: new Date().toISOString() });
+    return json(res, 200, { answered: viva.answers.length, of: viva.questions.length });
+  },
+
+  // Finish it. This produces a provisional reading, never a result.
+  'POST /api/viva/:id/finish': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const viva = dbStore.vivas.find(v => v.id === params.id);
+    if (!viva) return json(res, 404, { error: 'That viva could not be found.' });
+
+    const student = dbStore.users.find(u => u.id === viva.studentId);
+    if (!mayActForStudent(user, student)) return json(res, 403, { error: 'Not your viva.' });
+
+    viva.summary = summariseViva(viva.answers);
+    viva.finishedAt = new Date().toISOString();
+
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: 'VIVA_HELD', entityType: 'SUBMISSION', entityId: viva.submissionId,
+      details: `Viva with ${student.fullName} in ${viva.language}: ${viva.summary.outcome}, ` +
+        `awaiting a lecturer. ${viva.answers.filter(a => a.answered).length} of ${viva.questions.length} answered.`
+    });
+
+    return json(res, 200, { summary: viva.summary, disclaimer: VIVA_DISCLAIMER });
+  },
+
+  // A named lecturer confirming or overruling it. The only call here that makes anything final.
+  'POST /api/viva/:id/confirm': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 403, { error: 'Only a lecturer can confirm a viva.' });
+    }
+
+    const viva = dbStore.vivas.find(v => v.id === params.id);
+    if (!viva) return json(res, 404, { error: 'That viva could not be found.' });
+
+    const student = dbStore.users.find(u => u.id === viva.studentId);
+    if (!mayActForStudent(user, student)) return json(res, 403, { error: 'Not your student.' });
+
+    if (!viva.summary) return json(res, 409, { error: 'This viva has not finished yet.' });
+    // A student cannot confirm their own viva, whatever else they are.
+    if (user.id === viva.studentId) return json(res, 403, { error: 'Someone else has to confirm this.' });
+
+    const body = await readBody(req);
+    const result = confirmVivaOutcome(viva, {
+      lecturerId: user.id,
+      outcome: body.outcome,
+      note: body.note,
+      now: Date.now()
+    });
+    if (result.error) return json(res, 400, { error: result.error });
+
+    viva.confirmed = { ...result.confirmed, lecturerName: user.fullName };
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: 'VIVA_CONFIRMED', entityType: 'SUBMISSION', entityId: viva.submissionId,
+      details: `Confirmed ${student.fullName}'s viva as ${viva.confirmed.outcome}` +
+        (viva.confirmed.differsFromProvisional
+          ? ` (the viva suggested ${viva.summary.outcome}): ${viva.confirmed.note}`
+          : '.')
+    });
+
+    return json(res, 200, { confirmed: viva.confirmed });
+  },
+
+  'GET /api/viva/:id': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const viva = dbStore.vivas.find(v => v.id === params.id);
+    if (!viva) return json(res, 404, { error: 'That viva could not be found.' });
+
+    const student = dbStore.users.find(u => u.id === viva.studentId);
+    if (!mayActForStudent(user, student)) return json(res, 403, { error: 'Not your viva.' });
+
+    return json(res, 200, { viva, disclaimer: VIVA_DISCLAIMER });
+  },
+
+  // A student sees their own; a lecturer sees the ones they are responsible for.
+  'GET /api/viva': async (req, res, { query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const studentId = query?.get('studentId');
+    if (studentId) {
+      const student = dbStore.users.find(u => u.id === studentId);
+      if (!mayActForStudent(user, student)) return json(res, 403, { error: 'Not your student.' });
+      return json(res, 200, { vivas: dbStore.vivas.filter(v => v.studentId === studentId) });
+    }
+
+    const mine = dbStore.vivas.filter(v => {
+      const student = dbStore.users.find(u => u.id === v.studentId);
+      return mayActForStudent(user, student);
+    });
+    return json(res, 200, {
+      vivas: mine,
+      // What a lecturer is actually there to do: the ones waiting on them.
+      awaitingYou: mine.filter(v => v.summary && !v.confirmed).length,
+      disclaimer: VIVA_DISCLAIMER
+    });
+  },
+
+  'POST /api/guardians': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const body = await readBody(req);
+    const studentId = body.studentId || user.id;
+    const student = dbStore.users.find(u => u.id === studentId);
+    if (!mayActForStudent(user, student)) {
+      return json(res, 403, { error: 'You can only add a guardian for your own students.' });
+    }
+
+    const link = {
+      id: 'gl-' + randomBytes(6).toString('hex'),
+      studentId,
+      tenantId: student.tenantId,
+      guardianName: (body.guardianName || '').trim(),
+      relationship: (body.relationship || '').trim(),
+      channel: body.channel,
+      sendTo: String(body.sendTo || '').trim(),
+      language: body.language || 'en',
+      // Invited until the guardian themselves says yes. A number typed by a member of staff
+      // is a claim about who that number belongs to, not consent from the person holding it.
+      state: LINK_STATES.INVITED,
+      confirmToken: randomBytes(24).toString('base64url'),
+      invitedBy: user.id,
+      invitedAt: new Date().toISOString(),
+      lastSentAt: null,
+      failureCount: 0
+    };
+
+    const checked = validateGuardianLink(link);
+    if (!checked.ok) return json(res, 400, { error: checked.problems.join(' '), problems: checked.problems });
+
+    const already = dbStore.guardianLinks.find(l =>
+      l.studentId === studentId && l.sendTo === link.sendTo && l.state !== LINK_STATES.DECLINED);
+    if (already) return json(res, 409, { error: 'That guardian is already on this student\'s list.' });
+
+    dbStore.guardianLinks.push(link);
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: 'GUARDIAN_INVITED', entityType: 'STUDENT', entityId: studentId,
+      details: `Invited ${link.guardianName} (${link.relationship}) to receive updates about ${student.fullName}.`
+    });
+
+    const { confirmToken, ...safe } = link;
+    return json(res, 201, {
+      link: safe,
+      // The college sends this to the guardian however it already talks to them. Campus Code
+      // does not assume it can message someone who has not agreed to be messaged.
+      confirmUrl: `${publicBase(req)}/api/guardians/confirm?token=${confirmToken}`
+    });
+  },
+
+  // The guardian confirming, from the link they were sent. Public, because the token is the
+  // only thing that could identify them, and asking them to make an account first would mean
+  // nobody ever confirms.
+  'GET /api/guardians/confirm': async (req, res, { query }) => {
+    const token = query?.get('token');
+    const decline = query?.get('decline') === '1';
+    const link = token && dbStore.guardianLinks.find(l => l.confirmToken === token);
+
+    if (!link) {
+      return htmlPage(res, 404, guardianPage('This link has expired',
+        'Please ask the college to send it again.'));
+    }
+
+    if (decline) {
+      link.state = LINK_STATES.DECLINED;
+      link.confirmToken = null;
+      return htmlPage(res, 200, guardianPage('No updates will be sent',
+        'You will not hear from Campus Code about this student again.'));
+    }
+
+    link.state = LINK_STATES.ACTIVE;
+    link.confirmedAt = new Date().toISOString();
+    link.confirmToken = null;        // one use
+
+    const student = dbStore.users.find(u => u.id === link.studentId);
+    recordAuditLog({
+      action: 'GUARDIAN_CONFIRMED', entityType: 'STUDENT', entityId: link.studentId,
+      details: `${link.guardianName} confirmed updates about ${student?.fullName || 'a student'}.`
+    });
+
+    return htmlPage(res, 200, guardianPage('Thank you',
+      `You will hear how ${student?.fullName?.split(' ')[0] || 'they'} is getting on, about once a fortnight. ` +
+      'Reply STOP to any message to stop.'));
+  },
+
+  // The student withdrawing consent, or a member of staff pausing it.
+  'POST /api/guardians/:id/state': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const link = dbStore.guardianLinks.find(l => l.id === params.id);
+    if (!link) return json(res, 404, { error: 'That guardian is not on the list.' });
+
+    const student = dbStore.users.find(u => u.id === link.studentId);
+    if (!mayActForStudent(user, student)) {
+      return json(res, 403, { error: 'That guardian belongs to another student.' });
+    }
+
+    const body = await readBody(req);
+    const wanted = body.state;
+    const allowed = user.id === link.studentId
+      // A student may stop updates about themselves, and start them again. They may not
+      // mark a guardian as having confirmed: that is the guardian's to give.
+      ? [LINK_STATES.REVOKED, LINK_STATES.PAUSED, LINK_STATES.ACTIVE]
+      : [LINK_STATES.PAUSED, LINK_STATES.ACTIVE];
+
+    if (!allowed.includes(wanted)) {
+      return json(res, 400, { error: `You can set this to: ${allowed.join(', ')}.` });
+    }
+    if (wanted === LINK_STATES.ACTIVE && !link.confirmedAt) {
+      return json(res, 400, { error: 'That guardian has not confirmed yet, so updates cannot be switched on.' });
+    }
+    // A student withdrawing consent is the last word. Without this, a member of staff could
+    // switch it straight back on, and the student's decision would mean nothing — which is
+    // exactly what the first version of this route did.
+    if (link.state === LINK_STATES.REVOKED && user.id !== link.studentId) {
+      return json(res, 403, {
+        error: 'This student withdrew consent. Only they can start these updates again.'
+      });
+    }
+    // The same for a guardian who asked not to be contacted: nobody overrides that.
+    if (link.state === LINK_STATES.DECLINED) {
+      return json(res, 403, { error: 'That guardian asked not to be contacted.' });
+    }
+
+    link.state = wanted;
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: 'GUARDIAN_STATE_CHANGED', entityType: 'STUDENT', entityId: link.studentId,
+      details: `Updates to ${link.guardianName} are now ${wanted}.`
+    });
+    return json(res, 200, { id: link.id, state: link.state });
+  },
+
+  // What a run would send, without sending any of it. Worth looking at before a wrong number
+  // becomes a wrong number somebody received.
+  'GET /api/guardians/run': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 403, { error: 'Only staff can see what would be sent.' });
+    }
+
+    const mine = guardianLinksFor(user);
+    const plan = planRun(dbStore, mine);
+    return json(res, 200, {
+      ...plan,
+      held: plan.held.map(h => ({ guardianName: h.link.guardianName, studentId: h.link.studentId, reason: h.reason })),
+      needingAttention: needingAttention(mine),
+      channelsReady: {
+        whatsapp: !!(process.env.WHATSAPP_TOKEN && process.env.WHATSAPP_PHONE_ID),
+        sms: false,
+        email: false
+      }
+    });
+  },
+
+  // Actually sending. An HOD's decision, not a cron job nobody is watching.
+  'POST /api/guardians/run': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!['HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 403, { error: 'Only a department head can send updates to guardians.' });
+    }
+
+    const plan = planRun(dbStore, guardianLinksFor(user));
+    if (!plan.sendingHours) {
+      return json(res, 409, { error: 'It is outside sending hours (8am to 8pm). Nothing was sent.' });
+    }
+    if (!plan.outbox.length) {
+      return json(res, 200, { sent: 0, failed: 0, nothingToSend: true, held: plan.counts.held });
+    }
+
+    const sent = [];
+    const failed = [];
+    for (const message of plan.outbox) {
+      const link = dbStore.guardianLinks.find(l => l.id === message.linkId);
+      if (!link) continue;
+
+      const result = await sendToGuardian(message);
+      const applied = recordDelivery(link, result);
+      Object.assign(link, applied.link);
+
+      // Kept whether or not it arrived, and kept in full. The student can read exactly what
+      // was said about them, and a failure is a thing a person can see rather than a thing
+      // that quietly did not happen.
+      dbStore.guardianMessages.push({
+        id: 'gm-' + randomBytes(6).toString('hex'),
+        linkId: link.id,
+        studentId: message.studentId,
+        guardianName: message.guardianName,
+        channel: message.channel,
+        language: message.language,
+        body: message.body,
+        summary: message.summary,
+        delivered: !!result.ok,
+        error: result.ok ? null : result.error,
+        at: new Date().toISOString(),
+        sentBy: user.id
+      });
+
+      (result.ok ? sent : failed).push({ guardianName: message.guardianName, error: result.error || null });
+    }
+
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: 'GUARDIAN_RUN', entityType: 'STUDENT',
+      details: `Sent ${sent.length} guardian update(s); ${failed.length} could not be sent.`,
+      status: failed.length ? 'PARTIAL' : 'SUCCESS'
+    });
+
+    return json(res, 200, {
+      sent: sent.length,
+      failed: failed.length,
+      failures: failed,
+      notConfigured: failed.length === plan.outbox.length && failed.every(f => /not set up/i.test(f.error || ''))
+    });
+  },
+
+  // -------------------------------------------------------------------------
+  // Single sign-on
+  // -------------------------------------------------------------------------
+
+  // Which universities offer "Sign in with your college account", for the sign-in screen.
+  // Public, and deliberately thin: a name and a button, nothing about how it is configured.
+  'GET /api/sso/options': async (_req, res) => {
+    const options = dbStore.ssoProviders
+      .filter(p => p.active !== false)
+      .map(p => {
+        const tenant = dbStore.tenants.find(t => t.id === p.tenantId);
+        return {
+          tenantId: p.tenantId,
+          tenantName: tenant?.name || 'University',
+          label: p.buttonLabel || `Sign in with your ${PROVIDER_KINDS[p.kind]?.label || 'college'} account`,
+          domains: p.allowedDomains || []
+        };
+      });
+    return json(res, 200, { options });
+  },
+
+  // Someone pressed the button. Two ways in: a university chosen on the screen, or an email
+  // address typed, which finds the right university by its domain.
+  'GET /api/sso/start': async (req, res, { query }) => {
+    ssoSweep();
+    const tenantId = query?.get('tenantId');
+    const email = query?.get('email');
+
+    const provider = tenantId
+      ? findProvider(dbStore.ssoProviders, tenantId)
+      : providerForEmail(dbStore.ssoProviders, email);
+
+    const started = beginSignIn(provider, {
+      returnTo: query?.get('returnTo'),
+      challengeFor: ssoChallenge
+    });
+    if (started.error) {
+      recordAuditLog({
+        action: 'SSO_START_REFUSED', entityType: 'SECURITY', status: 'BLOCKED',
+        details: auditLine('refused', { email, provider, reason: started.error })
+      });
+      return ssoRefusal(res, started.error);
+    }
+
+    if (ssoPending.size > 5000) ssoSweep(Date.now());
+    ssoPending.set(started.pending.state, started.pending);
+    res.setHeader('Set-Cookie', ssoCookie(started.pending.state));
+    return redirect(res, started.redirectTo);
+  },
+
+  // The provider sends them back here with a code.
+  'GET /api/sso/callback': async (req, res, { query }) => {
+    ssoSweep();
+
+    if (query?.get('error')) {
+      return ssoRefusal(res, 'Your college\'s sign-in did not complete. Please try again.');
+    }
+
+    const state = query?.get('state');
+    const code = query?.get('code');
+    if (!state || !code) return ssoRefusal(res, 'That sign-in came back incomplete. Please try again.');
+
+    // The browser that finishes must be the browser that started. state says the response
+    // matches a sign-in we began; the cookie says it came back to the same place.
+    if (ssoCookieFrom(req) !== state) {
+      recordAuditLog({
+        action: 'SSO_REFUSED', entityType: 'SECURITY', status: 'BLOCKED',
+        details: 'A sign-in came back to a different browser than started it.'
+      });
+      return ssoRefusal(res, 'That sign-in did not start in this browser. Please try again.');
+    }
+
+    const pending = ssoPending.get(state) || null;
+    ssoPending.delete(state);           // one state, one sign-in
+    if (!pending) return ssoRefusal(res, 'That sign-in did not start here, or it has already been used.');
+
+    const provider = dbStore.ssoProviders.find(p => p.id === pending.providerId) || null;
+    if (!provider) return ssoRefusal(res, 'Your university\'s sign-in is no longer set up.');
+
+    // Exchange the code for an identity, at the provider's own token endpoint.
+    let claims;
+    try {
+      const body = new URLSearchParams({
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri: provider.redirectUri,
+        client_id: provider.clientId,
+        code_verifier: pending.verifier
+      });
+      if (provider.clientSecret) body.set('client_secret', provider.clientSecret);
+
+      const exchanged = await fetch(provider.tokenEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+        body,
+        signal: AbortSignal.timeout(10_000)
+      });
+      const payload = await exchanged.json();
+      if (!exchanged.ok || !payload.id_token) {
+        throw new Error(payload.error_description || payload.error || `the provider answered ${exchanged.status}`);
+      }
+
+      const verified = await jwtVerify(payload.id_token, ssoKeysFor(provider), {
+        algorithms: ['RS256', 'RS384', 'RS512', 'ES256', 'ES384', 'ES512'],
+        issuer: provider.issuer,
+        audience: provider.clientId,
+        clockTolerance: 120
+      });
+      claims = verified.payload;
+    } catch (err) {
+      recordAuditLog({
+        action: 'SSO_REFUSED', entityType: 'SECURITY', status: 'BLOCKED',
+        details: auditLine('refused', { provider, reason: `exchange failed: ${err.message}` })
+      });
+      return ssoRefusal(res, 'Campus Code could not complete that sign-in. Please try again.');
+    }
+
+    const checked = validateIdentity(claims, { provider, pending, state });
+    if (!checked.ok) {
+      recordAuditLog({
+        action: 'SSO_REFUSED', entityType: 'SECURITY', status: 'BLOCKED',
+        details: auditLine('refused', { email: claims.email, provider, reason: checked.reason })
+      });
+      return ssoRefusal(res, checked.error);
+    }
+
+    const identity = checked.identity;
+    const found = ssoUserFor(identity, provider);
+    if (found.error) return ssoRefusal(res, found.error);
+    const user = found.user;
+    if (isDeactivated(user)) return ssoRefusal(res, 'This Campus Code account has been deactivated.');
+
+    const token = await new SignJWT({ sub: user.id, role: user.role, via: 'sso' })
+      .setProtectedHeader({ alg: 'HS256' })
+      .setIssuedAt()
+      .setExpirationTime('7d')
+      .sign(JWT_SECRET);
+
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: found.created ? 'SSO_ACCOUNT_CREATED' : 'SSO_LOGIN',
+      entityType: 'AUTH',
+      details: auditLine('ok', { email: user.email, provider }) +
+        (found.created ? ' A Campus Code account was created for them.' : '')
+    });
+
+    res.setHeader('Set-Cookie', ssoCookie('', { clear: true }));
+    return ltiHandOver(res, token, publicBase(req) + safeReturnTo(identity.returnTo));
+  },
+
+  // An administrator connecting their university's identity provider.
+  'GET /api/sso/providers': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!['HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 403, { error: 'Only an administrator can see how sign-in is set up.' });
+    }
+    const mine = dbStore.ssoProviders.filter(p =>
+      user.role === 'SUPER_ADMIN' || p.tenantId === user.tenant_id);
+    // The client secret never leaves the server, not even to the administrator who set it.
+    const safe = mine.map(({ clientSecret, ...rest }) => ({ ...rest, hasClientSecret: !!clientSecret }));
+    return json(res, 200, { providers: safe, kinds: PROVIDER_KINDS });
+  },
+
+  'POST /api/sso/providers': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!['HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 403, { error: 'Only an administrator can connect a sign-in provider.' });
+    }
+
+    const body = await readBody(req);
+    if (user.role === 'SUPER_ADMIN' && !body.tenantId) {
+      return json(res, 400, { error: 'Please say which university this sign-in belongs to.' });
+    }
+
+    const tenantId = user.role === 'SUPER_ADMIN' ? body.tenantId : user.tenant_id;
+    const provider = {
+      id: 'sso-' + randomBytes(6).toString('hex'),
+      tenantId,
+      kind: body.kind || 'custom',
+      buttonLabel: body.buttonLabel || null,
+      clientId: body.clientId,
+      // Kept, never returned. Some providers (a public client with PKCE) have none at all.
+      clientSecret: body.clientSecret || null,
+      issuer: body.issuer,
+      authorizationEndpoint: body.authorizationEndpoint,
+      tokenEndpoint: body.tokenEndpoint,
+      jwksUri: body.jwksUri,
+      scopes: Array.isArray(body.scopes) ? body.scopes : undefined,
+      allowedDomains: (Array.isArray(body.allowedDomains) ? body.allowedDomains : [])
+        .map(d => String(d).trim().toLowerCase()).filter(Boolean),
+      staffDomains: (Array.isArray(body.staffDomains) ? body.staffDomains : [])
+        .map(d => String(d).trim().toLowerCase()).filter(Boolean),
+      staffAddresses: (Array.isArray(body.staffAddresses) ? body.staffAddresses : [])
+        .map(a => String(a).trim().toLowerCase()).filter(Boolean),
+      redirectUri: `${publicBase(req)}/api/sso/callback`,
+      active: true,
+      createdBy: user.id,
+      createdAt: new Date().toISOString()
+    };
+
+    const checked = validateProvider(provider);
+    if (!checked.ok) return json(res, 400, { error: checked.problems.join(' '), problems: checked.problems });
+
+    const clash = dbStore.ssoProviders.find(p => p.tenantId === tenantId);
+    if (clash) return json(res, 409, { error: 'That university already has a sign-in provider.' });
+
+    // Two universities claiming one email domain means nobody can sign in with it, because
+    // Campus Code will not guess which campus someone belongs to.
+    const taken = provider.allowedDomains.filter(d =>
+      dbStore.ssoProviders.some(p => (p.allowedDomains || []).includes(d)));
+    if (taken.length) {
+      return json(res, 409, { error: `${taken.join(', ')} is already used by another university's sign-in.` });
+    }
+
+    dbStore.ssoProviders.push(provider);
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: 'SSO_PROVIDER_CREATED', entityType: 'SECURITY', entityId: provider.id,
+      details: `Connected ${provider.issuer} for ${provider.allowedDomains.join(', ')}.`
+    });
+    const { clientSecret, ...safe } = provider;
+    return json(res, 201, { provider: safe });
+  },
+
+  'DELETE /api/sso/providers/:id': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!['HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 403, { error: 'Only an administrator can disconnect a sign-in provider.' });
+    }
+    const found = dbStore.ssoProviders.find(p => p.id === params.id);
+    if (!found) return json(res, 404, { error: 'That sign-in provider does not exist.' });
+    if (user.role !== 'SUPER_ADMIN' && found.tenantId !== user.tenant_id) {
+      return json(res, 403, { error: 'That belongs to another university.' });
+    }
+
+    // Anyone whose only way in was this provider would be locked out, so say so rather than
+    // finding out on Monday morning.
+    const stranded = dbStore.users.filter(u => u.ssoIdentity && u.tenantId === found.tenantId && !u.passwordHash).length;
+    dbStore.ssoProviders = dbStore.ssoProviders.filter(p => p.id !== params.id);
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: 'SSO_PROVIDER_REMOVED', entityType: 'SECURITY', entityId: params.id,
+      details: `Disconnected ${found.issuer}.` + (stranded ? ` ${stranded} account(s) had no other way to sign in.` : '')
+    });
+    return json(res, 200, { removed: params.id, accountsWithNoOtherWayIn: stranded });
+  },
+
+  // -------------------------------------------------------------------------
+  // LTI 1.3
+  // -------------------------------------------------------------------------
+
+  // What a college administrator pastes into their VLE's tool setup. Public, because every
+  // value in it is already public by design.
+  'GET /api/lti/config': async (req, res) => json(res, 200, toolConfiguration(publicBase(req))),
+
+  // Our public key, so a platform can verify the calls we make back to it.
+  'GET /api/lti/jwks': async (_req, res) => {
+    const { publicJwk } = await ltiKey();
+    return json(res, 200, { keys: [publicJwk] });
+  },
+
+  // Step one of the handshake: the platform tells us someone wants to launch. A GET and a
+  // POST both happen in the wild, so both are handled.
+  'POST /api/lti/login': async (req, res) => ltiLogin(req, res, await readForm(req)),
+  'GET /api/lti/login': async (req, res, { query }) => ltiLogin(req, res, Object.fromEntries(query || [])),
+
+  // Step two: the platform posts the id_token back. Everything about trusting it lives in
+  // lib/lti.mjs; what is here is the signature check, which needs the network, and turning
+  // an accepted launch into a session.
+  'POST /api/lti/launch': async (req, res) => {
+    const form = await readForm(req);
+    ltiSweep();
+
+    if (form.error) {
+      return ltiRefusal(res, `Your college's system refused the launch (${form.error}).`);
+    }
+    if (!form.id_token || !form.state) {
+      return ltiRefusal(res, 'The launch arrived incomplete. Please click the activity again.');
+    }
+
+    const pending = ltiPendingLogins.get(form.state) || null;
+    // One state, one launch: taken out now so a replay of the same post finds nothing.
+    ltiPendingLogins.delete(form.state);
+
+    if (!pending) {
+      return ltiRefusal(res, 'This launch did not start here, or it has already been used. Please click the activity again.');
+    }
+
+    const registration = findRegistration(dbStore.ltiRegistrations, pending.issuer, pending.clientId);
+    if (!registration) return ltiRefusal(res, 'This platform is no longer registered with Campus Code.');
+
+    // The signature, against the keys the platform publishes. Nothing in the token is
+    // believed before this, including which key it claims to be signed with.
+    let payload;
+    try {
+      const verified = await jwtVerify(form.id_token, ltiKeysFor(registration), {
+        algorithms: ['RS256', 'RS384', 'RS512', 'ES256', 'ES384', 'ES512'],
+        issuer: registration.issuer,
+        audience: registration.clientId,
+        clockTolerance: 300
+      });
+      payload = verified.payload;
+    } catch (err) {
+      recordAuditLog({
+        action: 'LTI_LAUNCH_REJECTED', entityType: 'SECURITY', status: 'BLOCKED',
+        details: `A launch from ${pending.issuer} could not be verified: ${err.message}`
+      });
+      return ltiRefusal(res, 'Campus Code could not verify who sent this launch.');
+    }
+
+    const checked = validateLaunch(payload, {
+      registration,
+      pending,
+      state: form.state,
+      seenNonce: ltiUsedNonces.has(payload.nonce)
+    });
+    if (!checked.ok) {
+      recordAuditLog({
+        action: 'LTI_LAUNCH_REJECTED', entityType: 'SECURITY', status: 'BLOCKED',
+        details: `A launch from ${pending.issuer} was refused: ${checked.error}`
+      });
+      return ltiRefusal(res, checked.error);
+    }
+
+    const launch = checked.launch;
+    ltiUsedNonces.set(payload.nonce, Date.now() + (LTI_LOGIN_TTL + 600) * 1000);
+
+    const found = await ltiUserFor(launch, registration);
+    if (found.error) return ltiRefusal(res, found.error);
+    const user = found.user;
+
+    if (isDeactivated(user)) return ltiRefusal(res, 'This Campus Code account has been deactivated.');
+
+    const token = await new SignJWT({ sub: user.id, role: user.role, via: 'lti' })
+      .setProtectedHeader({ alg: 'HS256' })
+      .setIssuedAt()
+      .setExpirationTime('7d')
+      .sign(JWT_SECRET);
+
+    registration.lastLaunchAt = new Date().toISOString();
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: found.created ? 'LTI_ACCOUNT_CREATED' : 'LTI_LAUNCH',
+      entityType: 'AUTH',
+      details: `Launched from ${registration.platformName || registration.issuer}` +
+        (launch.context.title ? ` (${launch.context.title})` : '') +
+        (found.created ? ', and a Campus Code account was created for them.' : '.'),
+      metadata: { deploymentId: launch.deploymentId, ltiRole: launch.role, contextId: launch.context.id }
+    });
+
+    const target = launch.targetLinkUri && launch.targetLinkUri !== registration.redirectUri
+      ? launch.targetLinkUri
+      : publicBase(req) + '/';
+    return ltiHandOver(res, token, target);
+  },
+
+  // An administrator setting their college's VLE up.
+  'GET /api/lti/registrations': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!['HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 403, { error: 'Only an administrator can see how your VLE is connected.' });
+    }
+    const mine = dbStore.ltiRegistrations.filter(r =>
+      user.role === 'SUPER_ADMIN' || r.tenantId === user.tenant_id);
+    return json(res, 200, { registrations: mine, config: toolConfiguration(publicBase(req)) });
+  },
+
+  'POST /api/lti/registrations': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!['HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 403, { error: 'Only an administrator can connect a VLE.' });
+    }
+
+    const body = await readBody(req);
+    const base = publicBase(req);
+
+    // A super admin is not attached to any one university, so they have to say which one a
+    // VLE belongs to. Said here rather than left to the generic validation, because "a
+    // registration must belong to one university" is not actionable when you are looking at
+    // a form that has no such field for you.
+    if (user.role === 'SUPER_ADMIN' && !body.tenantId) {
+      return json(res, 400, { error: 'Please say which university this VLE belongs to.' });
+    }
+
+    const registration = {
+      id: 'lti-' + randomBytes(6).toString('hex'),
+      // An HOD connects their own university and nobody else's, whatever the body says.
+      tenantId: user.role === 'SUPER_ADMIN' ? (body.tenantId || user.tenant_id) : user.tenant_id,
+      platformName: body.platformName || null,
+      issuer: body.issuer,
+      clientId: body.clientId,
+      authorizationEndpoint: body.authorizationEndpoint,
+      jwksUri: body.jwksUri,
+      tokenEndpoint: body.tokenEndpoint || null,
+      deploymentIds: Array.isArray(body.deploymentIds) ? body.deploymentIds : [],
+      defaultDepartmentId: body.defaultDepartmentId || null,
+      // Off unless an administrator deliberately turns it on: a launch that can create
+      // faculty accounts is a privilege handed to someone else's server.
+      allowStaffProvisioning: body.allowStaffProvisioning === true,
+      redirectUri: `${base}/api/lti/launch`,
+      toolBaseUrl: base,
+      active: true,
+      createdBy: user.id,
+      createdAt: new Date().toISOString()
+    };
+
+    const checked = validateRegistration(registration);
+    if (!checked.ok) return json(res, 400, { error: checked.problems.join(' '), problems: checked.problems });
+
+    const clash = dbStore.ltiRegistrations.find(r =>
+      r.issuer === registration.issuer && r.clientId === registration.clientId);
+    if (clash) return json(res, 409, { error: 'That platform and client id are already connected.' });
+
+    dbStore.ltiRegistrations.push(registration);
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: 'LTI_REGISTRATION_CREATED', entityType: 'SECURITY', entityId: registration.id,
+      details: `Connected ${registration.platformName || registration.issuer} to Campus Code.`
+    });
+    return json(res, 201, { registration });
+  },
+
+  'DELETE /api/lti/registrations/:id': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!['HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 403, { error: 'Only an administrator can disconnect a VLE.' });
+    }
+    const found = dbStore.ltiRegistrations.find(r => r.id === params.id);
+    if (!found) return json(res, 404, { error: 'That connection does not exist.' });
+    if (user.role !== 'SUPER_ADMIN' && found.tenantId !== user.tenant_id) {
+      return json(res, 403, { error: 'That connection belongs to another university.' });
+    }
+    dbStore.ltiRegistrations = dbStore.ltiRegistrations.filter(r => r.id !== params.id);
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: 'LTI_REGISTRATION_REMOVED', entityType: 'SECURITY', entityId: params.id,
+      details: `Disconnected ${found.platformName || found.issuer}.`
+    });
+    return json(res, 200, { removed: params.id });
+  },
+
+  // Is the server there? Nothing else: no session, no data, nothing that could leak who is
+  // using it. The page asks this on start-up so it can tell a student "Campus Code cannot be
+  // reached" instead of showing a sign-in form that fails for no stated reason, and it is
+  // the obvious thing for a load balancer or an uptime check to point at.
+  'GET /api/health': async (req, res) => json(res, 200, { ok: true, time: new Date().toISOString() }),
+
   'POST /api/auth/login': async (req, res) => {
     const { email, password } = await readBody(req);
     if (!email || !password) return json(res, 400, { error: 'Email or Roll Number and password are required.' });
     const cleanInput = String(email).toLowerCase().trim();
     const strPassword = String(password);
 
+    if (rateLimited(`login:${req.socket.remoteAddress}`, 10, 60_000) || rateLimited(`login-id:${cleanInput}`, 10, 15 * 60_000)) {
+      return json(res, 429, { error: 'Too many sign-in attempts. Please wait a few minutes and try again.' });
+    }
+
     // 1. Check in-memory users & demo accounts first (by email or rollNumber)
     const u = dbStore.users.find(x => 
-      x.active && (
+      isActive(x) && (
         (x.email && x.email.toLowerCase().trim() === cleanInput) ||
         (x.rollNumber && x.rollNumber.toLowerCase().trim() === cleanInput)
       )
     );
     if (u) {
-      const valid = 
-        strPassword === '1122' ||
-        strPassword === 'CampusCode2026!' ||
-        (u.password && strPassword === u.password) ||
+      // `strPassword === u.password` used to sit in the middle of this. It was not a
+      // fallback for old records -- accounts were being created with a plaintext `password`
+      // field and no hash at all, so for those accounts it was the only check that ran, and
+      // the password sat in the store and in the jsonb column in the database in the clear.
+      // Any read of the users table, any backup, any log that dumped a user record, handed
+      // over working credentials. It is gone, and the accounts that relied on it are migrated
+      // to bcrypt at boot (migratePlaintextPasswords below).
+      const valid =
+        isDemoPassword(strPassword) ||
         (u.passwordHash && await bcrypt.compare(strPassword, u.passwordHash).catch(() => false));
 
       if (valid) {
@@ -2578,7 +2697,8 @@ const routes = {
             role: u.role,
             tenantId: u.tenantId,
             departmentId: u.departmentId,
-            tenantName: tenant ? tenant.name : 'CodeLab Campus System'
+            tenantName: tenant ? tenant.name : 'CodeLab Campus System',
+            mustChangePassword: !!u.mustChangePassword
           }
         });
       }
@@ -2594,9 +2714,7 @@ const routes = {
         const user = result.rows[0];
         if (user) {
           let valid = false;
-          if (strPassword === '1122') {
-            valid = true;
-          } else if (user.password_hash) {
+          if (user.password_hash) {
             valid = await bcrypt.compare(strPassword, user.password_hash);
           }
           if (valid) {
@@ -2634,7 +2752,7 @@ const routes = {
       details: 'Failed sign-in attempt with invalid credentials.',
       status: 'FAILURE'
     });
-    return json(res, 401, { error: 'Invalid email or password. (Demo password: 1122)' });
+    return json(res, 401, { error: 'Invalid email or password.' });
   },
 
   'GET /api/auth/me': async (req, res) => {
@@ -2678,42 +2796,66 @@ const routes = {
     const totalSubmissions = dbStore.submissions.length;
 
     // Daily activity data for 30-day area chart
-    const activityDays = [];
-    const baseDate = new Date('2026-03-01T00:00:00Z');
-    const counts = [1200, 1450, 1800, 2100, 2400, 2900, 2600, 3100, 3400, 3200, 3600, 3842, 3700, 3950, 4100, 4050, 4200, 4350, 4500, 4600, 4800, 4750, 4900, 5100, 5200, 5050, 5300, 5450, 5600, 5750];
-    for (let i = 0; i < 30; i++) {
-      const d = new Date(baseDate.getTime() + i * 86400000);
-      activityDays.push({
-        date: `Mar ${i + 1}`,
-        interviews: counts[i] || 3842,
-        submissions: Math.round((counts[i] || 3800) * 0.72)
-      });
-    }
+    // This was thirty numbers typed into an array, starting at 1,200 and climbing to 5,750,
+    // dated from a fixed 1 March. The client then ignored them and drew a fixed curve with
+    // the words "Mar 20 - 3,842 Events" in it. Nobody had counted anything.
+    //
+    // It is now the real number of submissions per day over the last thirty days, with the
+    // path worked out from those counts, so the shape on the screen is the shape of the data.
+    // When there is nothing in the window the path is null and the screen says so.
+    const activitySeries = dailySeries(dbStore.submissions || [], { days: 30, dateField: 'submittedAt' });
+    const activityPath = seriesPath(activitySeries, { width: 540, height: 160, top: 8 });
 
-    // Outcomes Donut Breakdown
+    // This was the number 16,204 split into four percentages that were chosen, not counted,
+    // and the client drew them as four fixed arcs. There are no interviews in this system at
+    // all, so even the label was wrong.
+    //
+    // It is now what the submissions actually say about themselves, and the arcs are the real
+    // proportions of a real circumference.
+    const outcomeBreakdown = breakdown(dbStore.submissions || [], {
+      field: 'status',
+      labels: {
+        EVALUATED: 'Evaluated',
+        PENDING_REVIEW: 'Awaiting review',
+        REJECTED: 'Rejected',
+        DRAFT: 'Draft'
+      }
+    });
     const outcomes = {
-      total: 16204,
-      selected: 6806, // 42%
-      shortlisted: 4537, // 28%
-      onHold: 2917, // 18%
-      rejected: 1944 // 12%
+      ...outcomeBreakdown,
+      arcs: donutArcs(outcomeBreakdown, { radius: 38 }),
+      title: 'Submission outcomes'
     };
 
-    // Platform performance
+    // All four of these were written here: 99.9% uptime, 245 ms, a 4.8 / 5 platform rating and
+    // 92.3% user engagement. Nothing measured any of them, and two of them -- the rating and
+    // the engagement score -- had no possible source in this system, because nobody is ever
+    // asked to rate anything and there is no engagement event anywhere.
+    //
+    // What is left is what can honestly be reported: how long this process has been up, what
+    // its own recent requests took, and how many students have submitted anything at all.
+    const activeStudentIds = new Set((dbStore.submissions || []).map(sub => sub.userId).filter(Boolean));
     const performance = {
-      uptimePct: 99.9,
-      avgResponseMs: 245,
-      platformRating: '4.8 / 5',
-      userEngagementPct: 92.3
+      uptime: uptimeSince(SERVER_STARTED_AT, Date.now(), { starts: dbStore.serverStarts || [] }),
+      response: responseTimes(RESPONSE_SAMPLES),
+      studentsWhoSubmitted: participation({
+        eligible: totalStudents,
+        tookPart: (dbStore.users || []).filter(u => u.role === 'STUDENT' && activeStudentIds.has(u.id)).length
+      })
     };
 
-    // Service health summary
-    const services = [
-      { name: 'AI Interview Engine', status: 'OPERATIONAL', score: '99.9%' },
-      { name: 'Resume Analyzer', status: 'OPERATIONAL', score: '99.8%' },
-      { name: 'Evaluation Model', status: 'OPERATIONAL', score: '99.9%' },
-      { name: 'Database & Services', status: 'OPERATIONAL', score: '99.9%' }
-    ];
+    // Four services declared OPERATIONAL with scores of 99.9%, 99.8%, 99.9% and 99.9%, none of
+    // which was a check of anything. Two of them -- an AI Interview Engine and a Resume
+    // Analyzer -- do not exist in this codebase.
+    //
+    // There is already a route that genuinely probes the dependencies, so the overview now
+    // points at it rather than keeping its own fiction. The panel shows what is checked and a
+    // link to run the check.
+    const services = {
+      checked: false,
+      probeUrl: '/api/superadmin/services/health',
+      note: 'Service health is checked live. Open Platform Health to run the probe.'
+    };
 
     // Recent activity items
     const recentActivity = dbStore.auditLogs.slice(0, 6).map(log => ({
@@ -2728,18 +2870,33 @@ const routes = {
     const universityParticipation = dbStore.tenants.map(t => {
       const depts = dbStore.departments.filter(d => d.tenantId === t.id);
       const students = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'STUDENT');
-      const faculty = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'FACULTY');
+      // An unassigned record belongs to no department. These filters used to read
+    // `(u.departmentId === deptId || !u.departmentId)`, which counted every unassigned
+    // student and lecturer in the college towards EVERY department's totals at once, so the
+    // same person was in three headcounts and the departments added up to more than the
+    // college had.
+    const faculty = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'FACULTY');
       const courses = dbStore.courses.filter(c => c.tenantId === t.id);
+      // Every one of these counts used to fall back to an invented number when the real one
+      // was zero -- a college with no departments was shown as having 1, with no courses as
+      // having 2 -- and the participation score was Math.floor(75 + Math.random() * 20), so
+      // it changed on every reload and two colleges could be ranked on dice rolls.
+      const theirStudentIds = new Set(students.map(u => u.id));
+      const submitted = new Set(
+        (dbStore.submissions || [])
+          .filter(sub => theirStudentIds.has(sub.userId))
+          .map(sub => sub.userId)
+      );
       return {
         id: t.id,
         name: t.name,
-        code: t.code || t.slug.toUpperCase(),
+        code: t.code || (t.slug || '').toUpperCase(),
         status: t.status || (t.active ? 'ACTIVE' : 'INACTIVE'),
-        departmentsCount: depts.length || t.departmentsCount || 1,
-        studentsCount: students.length || t.studentsCount || 0,
-        facultyCount: faculty.length || t.facultyCount || 0,
-        coursesCount: courses.length || 2,
-        participationPct: Math.floor(75 + Math.random() * 20)
+        departmentsCount: depts.length,
+        studentsCount: students.length,
+        facultyCount: faculty.length,
+        coursesCount: courses.length,
+        participation: participation({ eligible: students.length, tookPart: submitted.size })
       };
     });
 
@@ -2772,13 +2929,26 @@ const routes = {
         totalSubmissions,
         platformStatus: 'All Systems Operational'
       },
-      trends: {
-        universities: '+12%',
-        users: '+18%',
-        interviews: '+27%',
-        subscriptions: '+8%'
-      },
-      activityChart: activityDays,
+      // These four used to be the strings '+12%', '+18%', '+27%' and '+8%', written here and
+      // rendered next to the headline numbers as though they were measurements. They were
+      // not. An administrator reading them to decide on licence quotas, or whether a college
+      // was taking up the platform, was reading something nobody had counted.
+      //
+      // lib/trends.mjs now works them out from createdAt, and returns a percentage only when
+      // there were two real periods to divide. Where there were not, it says what it knows:
+      // "4 new", "No change", "Nothing yet". On the seeded data, which is all dated January,
+      // the honest answer is "No change" — and that is what the panel will now show.
+      trends: trendsFor({
+        universities: dbStore.tenants || [],
+        users: dbStore.users || [],
+        // The fifteen seeded assessments carry no createdAt, so this card could only say
+        // "No dates recorded", and would have gone on saying it for as long as they existed.
+        // A start date is not a creation date, but it is a real date on a real record, and
+        // the trend names which field dated what so the screen can say so.
+        assessments: { items: dbStore.assessments || [], dateField: ['createdAt', 'startsAt'] },
+        submissions: { items: dbStore.submissions || [], dateField: 'submittedAt' }
+      }),
+      activityChart: { series: activitySeries, path: activityPath },
       outcomes,
       performance,
       services,
@@ -2809,8 +2979,8 @@ const routes = {
     }
 
     const enrichedList = list.map(t => {
-      const liveFaculty = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'FACULTY' && u.active).length;
-      const liveStudents = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'STUDENT' && u.active).length;
+      const liveFaculty = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'FACULTY' && isActive(u)).length;
+      const liveStudents = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'STUDENT' && isActive(u)).length;
       const depts = dbStore.departments.filter(d => d.tenantId === t.id);
       return {
         ...t,
@@ -3151,7 +3321,9 @@ const routes = {
     const cleanEmail = email.toLowerCase().trim();
     const cleanName = fullName.trim();
     const deptCode = dept.code || 'DEPT';
-    const finalPassword = password && password.trim() ? password.trim() : `HOD@${deptCode}#${Math.floor(1000 + Math.random() * 9000)}`;
+    // `HOD@${deptCode}#${4 digits}` until now: the department code is public, so a head of
+    // department's temporary password was one of nine thousand guessable strings.
+    const finalPassword = password && password.trim() ? password.trim() : temporaryPassword_();
 
     let hodUser = dbStore.users.find(u => u.email === cleanEmail);
     if (hodUser) {
@@ -3159,7 +3331,9 @@ const routes = {
       hodUser.role = 'HOD';
       hodUser.tenantId = tenant.id;
       hodUser.departmentId = dept.id;
-      hodUser.password = finalPassword;
+      hodUser.passwordHash = await bcrypt.hash(finalPassword, 10);
+      delete hodUser.password;
+      hodUser.mustChangePassword = true;
       hodUser.active = true;
       if (phone) hodUser.phone = phone.trim();
       if (employeeId) hodUser.employeeId = employeeId.trim();
@@ -3171,8 +3345,12 @@ const routes = {
         role: 'HOD',
         tenantId: tenant.id,
         departmentId: dept.id,
-        password: finalPassword,
-        phone: phone ? phone.trim() : '+1 (555) 002-' + Math.floor(1000 + Math.random() * 9000),
+        passwordHash: await bcrypt.hash(finalPassword, 10),
+        mustChangePassword: true,
+        // A random '+1 (555) 002-xxxx' used to be written here when no phone number was
+        // given. It is a made-up contact number stored against a real member of staff, and
+        // anything that later tries to reach them on it fails for a reason nobody can see.
+        phone: phone ? phone.trim() : null,
         employeeId: employeeId ? employeeId.trim() : `EMP-HOD-${deptCode}`,
         active: true,
         createdAt: new Date().toISOString()
@@ -3197,7 +3375,7 @@ const routes = {
 
     return json(res, 201, {
       success: true,
-      hodUser,
+      hodUser: publicUser(hodUser),
       credentials: {
         role: 'Department Head (HoD)',
         university: tenant.name,
@@ -3205,7 +3383,7 @@ const routes = {
         fullName: cleanName,
         email: cleanEmail,
         password: finalPassword,
-        loginUrl: 'http://127.0.0.1:3101'
+        loginUrl: portalUrl()
       },
       department: dept
     });
@@ -3224,8 +3402,8 @@ const routes = {
     let stoppedInstances = 0;
 
     const breakdown = dbStore.tenants.map(t => {
-      const liveFaculty = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'FACULTY' && u.active).length;
-      const liveStudents = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'STUDENT' && u.active).length;
+      const liveFaculty = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'FACULTY' && isActive(u)).length;
+      const liveStudents = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'STUDENT' && isActive(u)).length;
       const maxF = t.maxFaculty || 50;
       const maxS = t.maxStudents || 1000;
       const mRev = t.monthlyRevenue || 9500;
@@ -3290,12 +3468,12 @@ const routes = {
     const tenant = dbStore.tenants.find(t => t.id === tenantId);
     const dept = dbStore.departments.find(d => d.id === deptId) || dbStore.departments.find(d => d.tenantId === tenantId);
 
-    const faculty = dbStore.users.filter(u => u.tenantId === tenantId && (u.departmentId === deptId || !u.departmentId) && u.role === 'FACULTY' && u.active);
-    const allTenantFaculty = dbStore.users.filter(u => u.tenantId === tenantId && u.role === 'FACULTY' && u.active);
-    const students = dbStore.users.filter(u => u.tenantId === tenantId && (u.departmentId === deptId || !u.departmentId) && u.role === 'STUDENT' && u.active);
-    const allTenantStudents = dbStore.users.filter(u => u.tenantId === tenantId && u.role === 'STUDENT' && u.active);
-    const courses = dbStore.courses.filter(c => c.tenantId === tenantId && (c.departmentId === deptId || !c.departmentId));
-    const classes = dbStore.classes.filter(c => c.tenantId === tenantId && (c.departmentId === deptId || !c.departmentId));
+    const faculty = dbStore.users.filter(u => u.tenantId === tenantId && u.departmentId === deptId && u.role === 'FACULTY' && isActive(u));
+    const allTenantFaculty = dbStore.users.filter(u => u.tenantId === tenantId && u.role === 'FACULTY' && isActive(u));
+    const students = dbStore.users.filter(u => u.tenantId === tenantId && u.departmentId === deptId && u.role === 'STUDENT' && isActive(u));
+    const allTenantStudents = dbStore.users.filter(u => u.tenantId === tenantId && u.role === 'STUDENT' && isActive(u));
+    const courses = dbStore.courses.filter(c => c.tenantId === tenantId && c.departmentId === deptId);
+    const classes = dbStore.classes.filter(c => c.tenantId === tenantId && c.departmentId === deptId);
 
     const maxFaculty = tenant ? (tenant.maxFaculty || 50) : 50;
     const maxStudents = tenant ? (tenant.maxStudents || 1000) : 1000;
@@ -3386,8 +3564,15 @@ const routes = {
 
     if (body.editorTheme) studentUser.editorTheme = body.editorTheme;
     if (body.fontSize) studentUser.fontSize = body.fontSize;
-    if (body.password && body.password.trim()) {
-      studentUser.password = body.password.trim();
+    // A password used to be settable here, in the clear, with no check of the current one --
+    // a second way in beside POST /api/auth/change-password, which rate limits, verifies the
+    // existing password and hashes the new one. A preferences endpoint has no business
+    // setting a credential, so it no longer does; the request is refused rather than quietly
+    // ignored, so a client doing this finds out.
+    if (body.password) {
+      return json(res, 400, {
+        error: 'Passwords are not changed here. Use the change password form, which verifies your current password.'
+      });
     }
 
     return json(res, 200, { success: true, message: 'Preferences updated successfully.' });
@@ -3655,24 +3840,60 @@ const routes = {
       );
     }
 
-    // Enrich with tenant, department, section & academic metrics
+    // This route built an academic profile for every student out of nothing. A student with
+    // no record of their own was given ten labs completed out of sixteen, a five day streak
+    // and an average of 70% -- and then `academicSupport` was derived from that 70, so the
+    // administrator's own list told them every such student was "ON_TRACK". It also put any
+    // student with no class into "CS Section A", a real section belonging to other people,
+    // and labelled a user whose tenant was missing as "Independent" and their department as
+    // "General", both of which read as findings rather than as gaps.
+    //
+    // A figure nobody recorded is null, and the screen says so. The lab and score figures
+    // that can be measured are measured, from submissions, the same way every other screen
+    // does it; the rest are left absent.
     const enriched = list.map(u => {
       const tenant = dbStore.tenants.find(t => t.id === u.tenantId);
       const dept = dbStore.departments.find(d => d.id === u.departmentId);
       const cls = dbStore.classes.find(c => c.id === u.classId);
-      const className = u.className || (cls ? cls.name : (u.role === 'STUDENT' ? 'CS Section A' : null));
-      const sec = (className || '').includes('Section C') ? 'Section C' : ((className || '').includes('Section B') ? 'Section B' : 'Section A');
+      const className = u.className || (cls ? cls.name : null);
+      const section = className
+        ? (className.includes('Section C') ? 'Section C' : className.includes('Section B') ? 'Section B' : className.includes('Section A') ? 'Section A' : null)
+        : null;
+
+      const isStudent = u.role === 'STUDENT';
+      const labs = isStudent ? labsAssignedTo(u, dbStore.labs || []) : [];
+      const labIds = new Set(labs.map(l => l.id));
+      const labExperiments = (dbStore.experiments || []).filter(e => e && labIds.has(e.labId));
+      const expIds = new Set(labExperiments.map(e => e.id));
+      const myLabSubs = isStudent
+        ? (dbStore.submissions || []).filter(sub => sub && sub.userId === u.id && expIds.has(sub.experimentId))
+        : [];
+      const labsCompleted = isStudent ? new Set(myLabSubs.filter(isSolved).map(sub => sub.experimentId)).size : null;
+
+      const myScored = isStudent
+        ? (dbStore.submissions || []).filter(sub => sub && sub.userId === u.id).map(submissionPct).filter(pct => pct !== null)
+        : [];
+      const overallAvgScore = myScored.length
+        ? Math.round(myScored.reduce((a, b) => a + b, 0) / myScored.length)
+        : null;
+
       return {
-        ...u,
+        ...publicUser(u),
         className,
-        section: u.role === 'STUDENT' ? sec : null,
-        labsCompleted: u.labsCompleted ?? (u.role === 'STUDENT' ? 10 : null),
-        totalLabs: u.totalLabs ?? (u.role === 'STUDENT' ? 16 : null),
-        streakDays: u.streakDays ?? (u.role === 'STUDENT' ? 5 : null),
-        overallAvgScore: u.overallAvgScore ?? (u.role === 'STUDENT' ? 70 : null),
-        academicSupport: u.academicSupport || (u.role === 'STUDENT' ? (u.overallAvgScore < 50 ? 'CRITICAL_SUPPORT' : (u.overallAvgScore < 65 ? 'NEEDS_SUPPORT' : (u.overallAvgScore < 85 ? 'ON_TRACK' : 'HIGH_PERFORMER'))) : null),
-        tenantName: tenant ? tenant.name : (u.role === 'SUPER_ADMIN' ? 'Platform Core' : 'Independent'),
-        departmentName: dept ? dept.name : (u.role === 'SUPER_ADMIN' ? 'Platform Administration' : 'General')
+        section,
+        labsCompleted,
+        totalLabs: isStudent ? labExperiments.length : null,
+        // A streak is only a streak if something recorded it. There is no activity log here
+        // to reconstruct one from, so an absent streak stays absent rather than becoming five.
+        streakDays: Number.isFinite(u.streakDays) ? u.streakDays : null,
+        overallAvgScore,
+        academicSupport: overallAvgScore === null
+          ? null
+          : overallAvgScore < 50 ? 'CRITICAL_SUPPORT'
+          : overallAvgScore < 65 ? 'NEEDS_SUPPORT'
+          : overallAvgScore < 85 ? 'ON_TRACK' : 'HIGH_PERFORMER',
+        tenantName: tenant ? tenant.name : null,
+        departmentName: dept ? dept.name : null
       };
     });
 
@@ -3711,7 +3932,7 @@ const routes = {
     if (role === 'FACULTY' && targetTenantId) {
       const targetTenant = dbStore.tenants.find(t => t.id === targetTenantId);
       const maxFaculty = targetTenant ? (targetTenant.maxFaculty || 50) : 50;
-      const currentFaculty = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'FACULTY' && u.active).length;
+      const currentFaculty = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'FACULTY' && isActive(u)).length;
       if (currentFaculty >= maxFaculty) {
         return json(res, 403, {
           error: `Faculty seat quota reached: This university has reached its licensed faculty capacity of ${maxFaculty} seats. The HOD cannot provision additional faculty accounts until the Super Administrator increases the university quota.`
@@ -3722,7 +3943,7 @@ const routes = {
     if (role === 'STUDENT' && targetTenantId) {
       const targetTenant = dbStore.tenants.find(t => t.id === targetTenantId);
       const maxStudents = targetTenant ? (targetTenant.maxStudents || 1000) : 1000;
-      const currentStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && u.active).length;
+      const currentStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && isActive(u)).length;
       if (currentStudents >= maxStudents) {
         return json(res, 403, {
           error: `Student seat quota reached: This university has reached its licensed student capacity of ${maxStudents} seats. You cannot onboard additional students until the Super Administrator increases the university quota.`
@@ -3756,6 +3977,97 @@ const routes = {
     });
 
     return json(res, 201, { user: newUser });
+  },
+
+  // A signed-in user sets their own password. This is what clears mustChangePassword
+  // after an administrator has issued a temporary one.
+  'POST /api/auth/change-password': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const { currentPassword, newPassword } = await readBody(req);
+    const target = dbStore.users.find(u => u.id === user.id);
+    if (!target) return json(res, 404, { error: 'User not found.' });
+
+    const next = String(newPassword || '');
+    if (next.length < 8) return json(res, 400, { error: 'New password must be at least 8 characters long.' });
+    if (rateLimited(`change-pw:${target.id}`, 5, 15 * 60_000)) {
+      return json(res, 429, { error: 'Too many attempts. Please wait a few minutes and try again.' });
+    }
+
+    // The current password proves ownership. It is only skipped straight after an admin
+    // issued a temporary one, because signing in with that temporary password is the proof.
+    if (!target.mustChangePassword) {
+      const given = String(currentPassword || '');
+      const ok =
+        (target.passwordHash && await bcrypt.compare(given, target.passwordHash).catch(() => false)) ||
+        false; // was `given === target.password`, a plaintext comparison -- see the login route.
+      if (!ok) return json(res, 401, { error: 'Current password is incorrect.' });
+    }
+
+    target.passwordHash = await bcrypt.hash(next, 10);
+    delete target.password;
+    delete target.mustChangePassword;
+
+    recordAuditLog({
+      actorId: target.id,
+      actorEmail: target.email,
+      actorRole: target.role,
+      action: 'PASSWORD_CHANGED',
+      entityType: 'SECURITY',
+      entityId: target.email,
+      details: `${target.email} set a new password.`
+    });
+
+    return json(res, 200, { success: true, message: 'Password updated.' });
+  },
+
+  // Issues a one-off temporary password for every account that has none of its own, which
+  // is how seeded accounts are made usable once the demo password is switched off.
+  // The passwords are returned once and are not stored in plain text.
+  'POST /api/users/reset-passwords-bulk': async (req, res) => {
+    const user = await requireSuperAdmin(req, res);
+    if (!user) return;
+
+    const body = await readBody(req);
+    const tenantId = body?.tenantId;
+    const everyone = body?.everyone === true;
+
+    let targets = dbStore.users.filter(isActive);
+    if (tenantId && tenantId !== 'ALL') targets = targets.filter(u => u.tenantId === tenantId);
+    if (!everyone) targets = targets.filter(u => !u.passwordHash && !u.password);
+    if (!targets.length) {
+      return json(res, 200, { success: true, count: 0, issued: [], message: 'Every account already has a password of its own.' });
+    }
+
+    // Same as the single reset above: the hash is what is kept, and the plaintext goes back
+    // in this response once. bcrypt is deliberately slow, so this is sequential rather than a
+    // map over promises -- a bulk reset over a whole campus should not open hundreds at once.
+    const issued = [];
+    for (const t of targets) {
+      const temporaryPassword = temporaryPassword_();
+      t.passwordHash = await bcrypt.hash(temporaryPassword, 10);
+      delete t.password;
+      t.mustChangePassword = true;
+      issued.push({ id: t.id, email: t.email, rollNumber: t.rollNumber || null, role: t.role, tenantId: t.tenantId || null, temporaryPassword });
+    }
+
+    recordAuditLog({
+      actorId: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'PASSWORDS_ISSUED_BULK',
+      entityType: 'SECURITY',
+      entityId: tenantId || 'ALL',
+      details: `Temporary passwords issued for ${issued.length} accounts${tenantId ? ' in ' + tenantId : ''}.`
+    });
+
+    return json(res, 200, {
+      success: true,
+      count: issued.length,
+      issued,
+      message: `Temporary passwords issued for ${issued.length} accounts. They are shown once and must be changed at first sign-in.`
+    });
   },
 
   'POST /api/users/update-role': async (req, res) => {
@@ -3805,7 +4117,7 @@ const routes = {
       return json(res, 400, { error: 'Cannot deactivate your own administrator account.' });
     }
 
-    targetUser.active = !targetUser.active;
+    targetUser.active = !isActive(targetUser);
 
     recordAuditLog({
       actorId: user.id,
@@ -3824,51 +4136,44 @@ const routes = {
     const user = await requireSuperAdmin(req, res);
     if (!user) return;
 
-    const { csvData, defaultTenantId, defaultRole = 'STUDENT' } = await readBody(req);
-    if (!csvData || !csvData.trim()) return json(res, 400, { error: 'CSV file contents are required.' });
+    const { csvData, defaultTenantId, defaultRole = 'STUDENT', dryRun = false } = await readBody(req);
 
-    const lines = csvData.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-    if (lines.length < 2) return json(res, 400, { error: 'CSV must contain a header row and at least one user record.' });
+    // The whole file is understood first, with a row number on every problem, so a bad row
+    // half-way down no longer leaves half an intake behind.
+    const planned = planImport(dbStore, { csvData, defaultTenantId, defaultRole });
+    if (planned.error) return json(res, 400, { error: planned.error });
 
-    const headers = lines[0].split(',').map(h => h.trim().toLowerCase().replace(/[^a-z]/g, ''));
-    let imported = 0;
-    const errors = [];
-
-    for (let i = 1; i < lines.length; i++) {
-      const parts = lines[i].split(',').map(p => p.trim());
-      if (parts.length < 2) continue;
-
-      const row = {};
-      headers.forEach((h, idx) => { row[h] = parts[idx] || ''; });
-
-      const email = (row.email || parts[1] || '').toLowerCase().trim();
-      const fullName = row.fullname || row.name || parts[0] || 'Imported User';
-      const role = (row.role || defaultRole).toUpperCase().trim();
-      const rollNumber = row.rollnumber || row.roll || parts[3] || null;
-
-      if (!email || !email.includes('@')) {
-        errors.push(`Row ${i + 1}: Invalid email address "${email}".`);
-        continue;
-      }
-
-      if (dbStore.users.find(u => u.email === email)) {
-        errors.push(`Row ${i + 1}: User with email "${email}" already exists.`);
-        continue;
-      }
-
-      dbStore.users.push({
-        id: 'usr-' + Date.now() + '-' + i,
-        email,
-        fullName,
-        role: ['SUPER_ADMIN', 'HOD', 'FACULTY', 'STUDENT'].includes(role) ? role : 'STUDENT',
-        tenantId: defaultTenantId || 'ten-1',
-        departmentId: 'dept-cs',
-        rollNumber,
-        active: true,
-        createdAt: new Date().toISOString()
+    const { plan, errors, read } = planned;
+    if (dryRun) {
+      return json(res, 200, {
+        dryRun: true, read, wouldImport: plan.length, errors,
+        preview: plan.map(({ row, email, fullName, role, rollNumber, tenantId, departmentId }) =>
+          ({ row, email, fullName, role, rollNumber, tenantId, departmentId }))
       });
-      imported++;
     }
+
+    // Every account gets a one-off password, hashed before it is stored. The importer used
+    // to create accounts with no password at all, so nobody it created could sign in.
+    const credentials = [];
+    for (const row of plan) {
+      const temporaryPassword = randomBytes(9).toString('base64url');
+      dbStore.users.push({
+        id: 'usr-' + Date.now() + '-' + row.row,
+        email: row.email,
+        fullName: row.fullName,
+        role: row.role,
+        tenantId: row.tenantId,
+        departmentId: row.departmentId,
+        rollNumber: row.rollNumber,
+        passwordHash: await bcrypt.hash(temporaryPassword, 10),
+        mustChangePassword: true,
+        active: true,
+        createdAt: new Date().toISOString(),
+        createdBy: user.id
+      });
+      credentials.push({ email: row.email, rollNumber: row.rollNumber, temporaryPassword });
+    }
+    const imported = credentials.length;
 
     recordAuditLog({
       actorId: user.id,
@@ -3877,11 +4182,13 @@ const routes = {
       action: 'USERS_BULK_IMPORT',
       entityType: 'USER',
       entityId: `Imported ${imported} users`,
-      details: `Bulk imported ${imported} accounts from CSV. Failed: ${errors.length}.`,
-      metadata: { importedCount: imported, errorsCount: errors.length }
+      details: `Read ${read} rows from CSV, created ${imported} accounts, rejected ${errors.length}.`,
+      metadata: { importedCount: imported, errorsCount: errors.length, read }
     });
 
-    return json(res, 200, { imported, errors });
+    // The temporary passwords are returned once, to the administrator who ran the import,
+    // and are never stored in the clear.
+    return json(res, 200, { imported, read, errors, credentials });
   },
 
   'POST /api/users/reset-password': async (req, res) => {
@@ -3891,6 +4198,17 @@ const routes = {
     const { userId } = await readBody(req);
     const target = dbStore.users.find(u => u.id === userId);
     if (!target) return json(res, 404, { error: 'User not found.' });
+
+    // One-off random temporary password, shown once to the admin who reset it.
+    //
+    // This used to write the plaintext to `target.password` and delete the hash, so a reset
+    // account could only sign in through the plaintext comparison in the login route. That
+    // comparison is gone, so the reset has to leave behind something the login route can
+    // actually check -- and the password itself has no business being on the record.
+    const temporaryPassword = temporaryPassword_();
+    target.passwordHash = await bcrypt.hash(temporaryPassword, 10);
+    delete target.password;
+    target.mustChangePassword = true;
 
     recordAuditLog({
       actorId: user.id,
@@ -3902,7 +4220,7 @@ const routes = {
       details: `Password reset instructions generated for ${target.email}.`
     });
 
-    return json(res, 200, { success: true, message: `Password reset dispatched for ${target.email}. Default password reset to 1122.` });
+    return json(res, 200, { success: true, temporaryPassword, message: `Password reset for ${target.email}. Temporary password: ${temporaryPassword} (shown once).` });
   },
 
   // =========================================================================
@@ -3930,12 +4248,41 @@ const routes = {
       list = list.filter(c => c.title.toLowerCase().includes(search) || c.code.toLowerCase().includes(search) || c.language.toLowerCase().includes(search));
     }
 
+    // `completionRate` and `enrolledStudents` were stored numbers that nothing kept up to
+    // date, and every screen reading them fell back to 65 or 68 when they were missing. A
+    // course with nobody enrolled and nothing submitted was shown at 88% complete, and the
+    // course filters and sorts on the admin screens ranked courses by it.
+    //
+    // They are now measured: how many of the department's students have submitted anything on
+    // this course, and what the graded work on it averages. Both come back null where there
+    // is nothing to measure, so a screen must say so rather than fall back to a number.
     const enriched = list.map(c => {
       const tenant = dbStore.tenants.find(t => t.id === c.tenantId);
       const dept = dbStore.departments.find(d => d.id === c.departmentId);
       const faculty = dbStore.users.find(u => u.id === c.facultyId);
+
+      const qIds = new Set(dbStore.questions.filter(q => q.courseId === c.id).map(q => q.id));
+      const aIds = new Set(dbStore.assessments.filter(a => a.courseId === c.id).map(a => a.id));
+      const subs = dbStore.submissions.filter(sub => aIds.has(sub.assessmentId) || qIds.has(sub.questionId));
+      const score = scoreSummary(subs);
+
+      // The cohort was every active student in the department, so all ten Computer Science
+      // courses reported the same 26 and completion was a share of the department rather
+      // than of the course. It is now the students actually on this course, and the figure
+      // says which basis it rests on so a screen can qualify it rather than overstate it.
+      const cohort = cohortFor(dbStore, c);
+      const completion = courseCompletion(cohort, subs);
+
       return {
         ...c,
+        enrolledStudents: cohort.count,
+        cohortBasis: cohort.basis,
+        cohortText: cohort.text,
+        studentsWhoSubmitted: completion.studentsWhoSubmitted,
+        completionRate: completion.pct,
+        completionText: completion.text,
+        gradedSubmissions: score.graded,
+        averagePct: score.hasData ? score.averagePct : null,
         tenantName: tenant ? tenant.name : 'All Campuses',
         tenantCode: tenant ? tenant.code : 'UNIV',
         departmentName: dept ? dept.name : 'Engineering',
@@ -4059,6 +4406,140 @@ const routes = {
     return json(res, 200, { course });
   },
 
+  // --- Enrolment -----------------------------------------------------------
+  //
+  // Who is on a course was never recorded, so every screen that needed the figure used the
+  // whole department and course completion was measured against it. These three routes make
+  // it a record somebody can correct rather than an inference nobody can change.
+
+  'GET /api/courses/:id/enrolments': async (req, res, { params } = {}) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const course = dbStore.courses.find(c => c.id === params?.id);
+    if (!course) return json(res, 404, { error: 'Course not found.' });
+    if (!mayManageCourse(user, course)) {
+      return json(res, 403, { error: 'That course is not yours to look at.' });
+    }
+
+    const cohort = cohortFor(dbStore, course);
+    return json(res, 200, {
+      course: { id: course.id, code: course.code, title: course.title },
+      basis: cohort.basis,
+      text: cohort.text,
+      count: cohort.count,
+      students: cohort.students.map(u => ({
+        id: u.id, fullName: u.fullName, rollNumber: u.rollNumber,
+        email: u.email, classId: u.classId || null
+      }))
+    });
+  },
+
+  'POST /api/courses/:id/enrolments': async (req, res, { params } = {}) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const course = dbStore.courses.find(c => c.id === params?.id);
+    if (!course) return json(res, 404, { error: 'Course not found.' });
+    if (!mayManageCourse(user, course)) {
+      return json(res, 403, { error: 'That course is not yours to enrol students on.' });
+    }
+
+    const body = await readBody(req);
+    const asked = Array.isArray(body?.userIds) ? body.userIds : (body?.userId ? [body.userId] : []);
+    if (!asked.length) return json(res, 400, { error: 'Name at least one student to enrol.' });
+
+    const courseDept = course.departmentId ?? course.department_id ?? null;
+    const enrolled = [];
+    const refused = [];
+
+    for (const userId of asked) {
+      const student = dbStore.users.find(u => u.id === userId);
+      if (!student || student.role !== 'STUDENT') {
+        refused.push({ userId, reason: 'Not a student on this system.' });
+        continue;
+      }
+      if (isDeactivated(student)) {
+        refused.push({ userId, reason: 'That account has been deactivated.' });
+        continue;
+      }
+      // A course is taught by a department to its own students. Enrolling somebody from
+      // another department would put work in a report that department never set.
+      if ((student.departmentId ?? student.department_id ?? null) !== courseDept) {
+        refused.push({ userId, reason: 'That student is in another department.' });
+        continue;
+      }
+
+      const existing = dbStore.enrolments.find(e => e.courseId === course.id && e.userId === userId);
+      if (existing) {
+        // Re-enrolling somebody who withdrew reinstates the row rather than adding a second
+        // one: two rows for one student would inflate the cohort and deflate completion.
+        if (isDeactivated(existing)) {
+          existing.active = true;
+          existing.enrolledAt = new Date().toISOString();
+          existing.source = 'MANUAL';
+          enrolled.push(userId);
+        } else {
+          refused.push({ userId, reason: 'Already enrolled.' });
+        }
+        continue;
+      }
+
+      dbStore.enrolments.push({
+        id: `enr-${course.id}-${userId}`,
+        tenantId: course.tenantId ?? student.tenantId ?? null,
+        courseId: course.id,
+        userId,
+        classId: student.classId || null,
+        enrolledAt: new Date().toISOString(),
+        source: 'MANUAL',
+        active: true
+      });
+      enrolled.push(userId);
+    }
+
+    if (enrolled.length) {
+      recordAuditLog({
+        actorId: user.id, actorEmail: user.email, actorRole: user.role,
+        action: 'COURSE_ENROLMENT_ADDED', entityType: 'COURSE', entityId: course.code,
+        details: `Enrolled ${enrolled.length} student(s) on ${course.code}.`
+      });
+    }
+
+    const cohort = cohortFor(dbStore, course);
+    return json(res, 200, { enrolled, refused, count: cohort.count, basis: cohort.basis });
+  },
+
+  'DELETE /api/courses/:id/enrolments/:userId': async (req, res, { params } = {}) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const course = dbStore.courses.find(c => c.id === params?.id);
+    if (!course) return json(res, 404, { error: 'Course not found.' });
+    if (!mayManageCourse(user, course)) {
+      return json(res, 403, { error: 'That course is not yours to withdraw students from.' });
+    }
+
+    const row = dbStore.enrolments.find(e => e.courseId === course.id && e.userId === params?.userId);
+    if (!row || isDeactivated(row)) {
+      return json(res, 404, { error: 'That student is not enrolled on this course.' });
+    }
+
+    // Marked withdrawn rather than deleted, so the record of their having been on the course
+    // survives -- their submissions are still on it and still belong in its marks.
+    row.active = false;
+    row.withdrawnAt = new Date().toISOString();
+
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: 'COURSE_ENROLMENT_WITHDRAWN', entityType: 'COURSE', entityId: course.code,
+      details: `Withdrew ${params.userId} from ${course.code}.`
+    });
+
+    const cohort = cohortFor(dbStore, course);
+    return json(res, 200, { withdrawn: params.userId, count: cohort.count, basis: cohort.basis });
+  },
+
   // =========================================================================
   // MODULE 6: ASSESSMENTS & EXAMINATIONS APIs
   // =========================================================================
@@ -4122,6 +4603,10 @@ const routes = {
       aiPolicy: aiPolicy || { hints: false, mentor: false },
       published: true,
       createdBy: user.id,
+      // Without this the administration overview can only say "no dates recorded" when asked
+      // how many assessments were set recently. startsAt is when it runs, not when it was
+      // made, so it cannot answer that question.
+      createdAt: new Date().toISOString(),
       submissionsCount: 0,
       evaluatedCount: 0,
       averageScore: 0
@@ -4414,7 +4899,6 @@ const routes = {
       status: 'HEALTHY',
       operational: true,
       latencyMs: 1,
-      uptimePct: 99.98,
       details: `Node ${process.version} | RSS: ${(mem.rss / 1024 / 1024).toFixed(1)} MB | Heap: ${(mem.heapUsed / 1024 / 1024).toFixed(1)} / ${(mem.heapTotal / 1024 / 1024).toFixed(1)} MB`
     });
 
@@ -4441,7 +4925,6 @@ const routes = {
       status: dbStatus,
       operational: dbStatus !== 'OFFLINE',
       latencyMs: Date.now() - dbStart + 3,
-      uptimePct: 99.95,
       details: dbDetails
     });
 
@@ -4463,7 +4946,6 @@ const routes = {
       status: authValid ? 'HEALTHY' : 'DEGRADED',
       operational: authValid,
       latencyMs: Date.now() - authStart,
-      uptimePct: 100.0,
       details: 'HS256 Cryptographic Token Signing & Verification verified'
     });
 
@@ -4485,7 +4967,6 @@ const routes = {
       status: groqStatus,
       operational: true,
       latencyMs: groqKey ? 84 : 2,
-      uptimePct: 99.9,
       details: groqDetails
     });
 
@@ -4500,7 +4981,6 @@ const routes = {
       status: execOk ? 'HEALTHY' : 'DEGRADED',
       operational: execOk,
       latencyMs: Date.now() - codeStart,
-      uptimePct: 99.9,
       details: `Python 3.12 sandbox operational (Test return: ${execOk ? 'SUCCESS' : 'WARN'})`
     });
 
@@ -4512,7 +4992,6 @@ const routes = {
       status: 'HEALTHY',
       operational: true,
       latencyMs: 1,
-      uptimePct: 99.99,
       details: 'Task queue: 0 pending, worker state: IDLE_HEALTHY'
     });
 
@@ -4530,7 +5009,6 @@ const routes = {
       status: storeOk ? 'HEALTHY' : 'DEGRADED',
       operational: storeOk,
       latencyMs: Date.now() - storeStart,
-      uptimePct: 99.99,
       details: 'Local file cluster read/write response nominal'
     });
 
@@ -4542,7 +5020,6 @@ const routes = {
       status: 'HEALTHY',
       operational: true,
       latencyMs: Date.now() - startTotal,
-      uptimePct: 99.99,
       details: 'End-to-end router response: 200 OK'
     });
 
@@ -4564,25 +5041,48 @@ const routes = {
     const user = await requireSuperAdmin(req, res);
     if (!user) return;
 
-    const gKey = dbStore.integrations.groq.apiKey;
-    const maskedGroqKey = gKey && gKey.length > 8 ? gKey.substring(0, 4) + '••••••••' + gKey.slice(-4) : '••••••••';
-    const cKey = dbStore.integrations.compiler.apiKey;
-    const maskedCompilerKey = cKey && cKey.length > 8 ? cKey.substring(0, 4) + '••••••••' + cKey.slice(-4) : (cKey ? '••••••••' : '');
+    // This route used to mask each key and then spread the object it came from alongside the
+    // mask, so the real Groq key, the real compiler key and the whole DATABASE_URL -- with
+    // its password -- were all sent to the browser next to their own asterisks. The masking
+    // was decorative. Nothing here spreads a stored object any more: every field is named,
+    // and a secret is never one of them.
+    const { groq, compiler, database, limits } = dbStore.integrations;
 
     return json(res, 200, {
       groq: {
-        ...dbStore.integrations.groq,
-        apiKeyMasked: maskedGroqKey
+        provider: groq.provider,
+        model: groq.model,
+        temperature: groq.temperature,
+        maxTokens: groq.maxTokens,
+        monthlyQuotaTokens: groq.monthlyQuotaTokens,
+        apiKeyMasked: maskSecret(groq.apiKey),
+        configured: Boolean(groq.apiKey),
+        // Counted from the audit log rather than stated. Null where nothing has been
+        // recorded, so the screen says it does not know instead of drawing a gauge at zero.
+        usedTokensThisMonth: tokensUsedThisMonth(dbStore),
+        status: serviceStatus(groq.apiKey)
       },
       compiler: {
-        ...dbStore.integrations.compiler,
-        apiKeyMasked: maskedCompilerKey
+        provider: compiler.provider,
+        defaultTimeoutSec: compiler.defaultTimeoutSec,
+        memoryLimitMb: compiler.memoryLimitMb,
+        supportedLanguages: compiler.supportedLanguages,
+        apiKeyMasked: maskSecret(compiler.apiKey),
+        configured: Boolean(compiler.apiKey),
+        // The local Python runner answers whether or not OneCompiler has a key, so a
+        // missing key is DEGRADED here rather than NOT_CONFIGURED.
+        status: compiler.apiKey ? 'CONFIGURED' : (LOCAL_EXEC_ENABLED ? 'DEGRADED' : 'NOT_CONFIGURED')
       },
       database: {
-        ...dbStore.integrations.database,
-        urlMasked: 'postgresql://postgres.••••:••••@aws-0-ap-south-1.pooler.supabase.com:5432/postgres'
+        provider: database.provider,
+        poolSize: database.poolSize,
+        ssl: database.ssl,
+        // Worked out from the connection string the server is actually using, so this shows
+        // the host you are connected to rather than a Supabase address typed in once.
+        target: describeDatabaseTarget(),
+        status: pool ? 'CONNECTED' : 'STANDALONE_FALLBACK'
       },
-      limits: dbStore.integrations.limits
+      limits
     });
   },
 
@@ -4814,65 +5314,95 @@ const routes = {
     if (!user) return;
 
     // Real university-wise student, faculty, and performance stats
+    // Every one of these numbers used to fall back to an invented one when the real one was
+    // zero or small: a college with no courses was shown as having 2, with no submissions as
+    // having 42. The average score was a sum of raw scores times ten, which is not a
+    // percentage of anything, falling back to 82; and the pass rate was the literal 91 for
+    // every college in the table, so all six ranked identically on it.
     const universityBreakdown = dbStore.tenants.map(t => {
       const students = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'STUDENT');
       const faculty = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'FACULTY');
       const courses = dbStore.courses.filter(c => c.tenantId === t.id);
       const asms = dbStore.assessments.filter(a => a.tenantId === t.id);
-      const subs = dbStore.submissions.filter(s => asms.some(a => a.id === s.assessmentId));
-      const avgScore = subs.length ? Math.round(subs.reduce((acc, s) => acc + (s.score || 0), 0) / subs.length * 10) : 82;
+      const asmIds = new Set(asms.map(a => a.id));
+      const courseIds = new Set(courses.map(c => c.id));
+      const questionIds = new Set(dbStore.questions.filter(q => courseIds.has(q.courseId)).map(q => q.id));
+      const subs = dbStore.submissions.filter(sub => asmIds.has(sub.assessmentId) || questionIds.has(sub.questionId));
+      const score = scoreSummary(subs);
+
       return {
         id: t.id,
         name: t.name,
-        code: t.code || t.slug.toUpperCase(),
-        studentsCount: students.length || t.studentsCount || 0,
-        facultyCount: faculty.length || t.facultyCount || 0,
-        coursesCount: courses.length || 2,
-        assessmentsCount: asms.length || 3,
-        submissionsCount: subs.length || 42,
-        avgScorePct: avgScore,
-        passRatePct: 91
+        code: t.code || (t.slug || '').toUpperCase(),
+        studentsCount: students.length,
+        facultyCount: faculty.length,
+        coursesCount: courses.length,
+        assessmentsCount: asms.length,
+        submissionsCount: subs.length,
+        score
       };
     });
 
     // Department Performance
+    // Every department in this table showed the same three figures -- a pass rate of 89.4%,
+    // an average of 81.2% and 310 submissions -- and fell back to 240 students and 12 staff.
+    // Thirteen departments, identical benchmarks, none of them counted. They are now each
+    // department's own, from the same module the heads of department read.
     const departmentPerformance = dbStore.departments.map(d => {
       const tenant = dbStore.tenants.find(t => t.id === d.tenantId);
+      const report = departmentReport(dbStore, d.id);
       return {
         id: d.id,
         name: d.name,
         code: d.code,
-        university: tenant ? tenant.name : 'Unknown',
-        studentCount: d.studentCount || 240,
-        facultyCount: d.facultyCount || 12,
-        passRate: '89.4%',
-        avgAssessmentScore: '81.2%',
-        totalSubmissions: 310
+        university: tenant ? tenant.name : null,
+        studentCount: report ? report.counts.students : 0,
+        facultyCount: report ? report.counts.faculty : 0,
+        totalSubmissions: report ? report.counts.submissions : 0,
+        score: report ? report.overall : scoreSummary([])
       };
     });
 
     // Course participation
-    const courseStats = dbStore.courses.map(c => ({
-      code: c.code,
-      title: c.title,
-      language: c.language,
-      enrolled: c.enrolledStudents || 110,
-      completionRate: c.completionRate || 68
-    }));
+    // enrolled fell back to 110 and completionRate to 68, so a course nobody had enrolled on
+    // appeared with 110 students and 68% completion.
+    const courseStats = dbStore.courses.map(c => {
+      const questionIds = new Set(dbStore.questions.filter(q => q.courseId === c.id).map(q => q.id));
+      const asmIds = new Set(dbStore.assessments.filter(a => a.courseId === c.id).map(a => a.id));
+      const subs = dbStore.submissions.filter(sub => asmIds.has(sub.assessmentId) || questionIds.has(sub.questionId));
+      return {
+        code: c.code,
+        title: c.title,
+        language: c.language,
+        enrolled: Number.isFinite(c.enrolledStudents) ? c.enrolledStudents : null,
+        studentsWhoSubmitted: new Set(subs.map(sub => sub.userId)).size,
+        score: scoreSummary(subs)
+      };
+    });
 
     // Assessment statistics
+    // 16,204 submissions, a 14 minute evaluation time and an 88.6% pass rate, all written
+    // here; and a language split of 48/24/16/8/4 that was the same whatever anybody wrote in.
+    // Nothing records how long an evaluation takes, so that figure is gone rather than
+    // estimated: a number nobody measured is worse than an absent one.
+    const allSubmissions = dbStore.submissions || [];
+    const languageCounts = new Map();
+    for (const sub of allSubmissions) {
+      const lang = (sub.language || '').trim() || 'Not recorded';
+      languageCounts.set(lang, (languageCounts.get(lang) || 0) + 1);
+    }
+
     const assessmentStats = {
       totalAssessments: dbStore.assessments.length,
-      totalSubmissions: 16204,
-      avgEvaluationTimeMin: 14,
-      passRateOverallPct: 88.6,
-      topLanguages: [
-        { language: 'Python', sharePct: 48 },
-        { language: 'C++', sharePct: 24 },
-        { language: 'C', sharePct: 16 },
-        { language: 'Java', sharePct: 8 },
-        { language: 'SQL', sharePct: 4 }
-      ]
+      totalSubmissions: allSubmissions.length,
+      passMark: PASS_MARK,
+      score: scoreSummary(allSubmissions),
+      topLanguages: [...languageCounts.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .map(([language, count]) => ({
+          language, count,
+          sharePct: allSubmissions.length ? Math.round((count / allSubmissions.length) * 1000) / 10 : null
+        }))
     };
 
     return json(res, 200, {
@@ -4887,13 +5417,32 @@ const routes = {
     const user = await requireSuperAdmin(req, res);
     if (!user) return;
 
-    let csv = 'University Name,University Code,Status,Departments,Faculty Count,Student Count,Courses Count,Pass Rate\n';
+    // Every row of this export ended in "91%", written here, and a college with no
+    // departments was exported as having 1 and with no courses as having 2. An export is
+    // read away from the screen that produced it, often pasted into a report, so a figure
+    // that was never measured travels further than it does anywhere else in the system.
+    const cell = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+    let csv = 'University Name,University Code,Status,Departments,Faculty Count,Student Count,'
+      + 'Courses Count,Graded Submissions,Average Score,Pass Rate,Pass Mark\n';
+
     dbStore.tenants.forEach(t => {
-      const depts = dbStore.departments.filter(d => d.tenantId === t.id).length || t.departmentsCount || 1;
-      const fac = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'FACULTY').length || t.facultyCount || 0;
-      const stu = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'STUDENT').length || t.studentsCount || 0;
-      const crs = dbStore.courses.filter(c => c.tenantId === t.id).length || 2;
-      csv += `"${t.name}","${t.code || t.slug.toUpperCase()}","${t.status || 'ACTIVE'}",${depts},${fac},${stu},${crs},"91%"\n`;
+      const depts = dbStore.departments.filter(d => d.tenantId === t.id).length;
+      const fac = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'FACULTY').length;
+      const stu = dbStore.users.filter(u => u.tenantId === t.id && u.role === 'STUDENT').length;
+      const courses = dbStore.courses.filter(c => c.tenantId === t.id);
+      const courseIds = new Set(courses.map(c => c.id));
+      const asmIds = new Set(dbStore.assessments.filter(a => courseIds.has(a.courseId)).map(a => a.id));
+      const qIds = new Set(dbStore.questions.filter(q => courseIds.has(q.courseId)).map(q => q.id));
+      const subs = dbStore.submissions.filter(sub => asmIds.has(sub.assessmentId) || qIds.has(sub.questionId));
+      const score = scoreSummary(subs);
+
+      csv += [
+        cell(t.name), cell(t.code || (t.slug || '').toUpperCase()), cell(t.status || 'ACTIVE'),
+        depts, fac, stu, courses.length, score.graded,
+        cell(score.hasData ? score.averagePct + '%' : 'not measured'),
+        cell(score.hasData ? score.passRatePct + '%' : 'not measured'),
+        cell(PASS_MARK + '%')
+      ].join(',') + '\n';
     });
 
     res.writeHead(200, {
@@ -4996,14 +5545,83 @@ const routes = {
   },
 
   // 15. Submissions & Evaluations
-  'GET /api/submissions': async (req, res) => {
+  'GET /api/submissions': async (req, res, { query }) => {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });
-    let list = dbStore.submissions;
-    if (user.role === 'STUDENT') {
-      list = list.filter(s => s.userId === user.id);
-    }
+
+    // This used to hand every non-student the whole table. No leak showed up in the seeded
+    // data because every seeded student happens to sit in the one department, but the moment
+    // a second college exists — which is the entire point of the LTI and single sign-on work
+    // — a lecturer at one would have been reading the other's students' code. Visibility is
+    // the same rule used everywhere else: your own, or the students you are responsible for.
+    let list = dbStore.submissions.filter(sub => {
+      if (sub.userId === user.id) return true;
+      return mayActForStudent(user, dbStore.users.find(u => u.id === sub.userId));
+    });
+
+    const studentId = query?.get('studentId');
+    if (studentId) list = list.filter(sub => sub.userId === studentId);
+
     return json(res, 200, { submissions: list });
+  },
+
+  // Finds the attempt a student has open on an assessment, or starts one. The deadline is
+  // worked out here and never taken from the request.
+  'POST /api/assessments/start': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    const { assessmentId } = await readBody(req);
+    const asm = dbStore.assessments.find(x => x.id === assessmentId);
+    const first = (asm && asm.questionIds && asm.questionIds.length)
+      ? dbStore.questions.find(q => q.id === asm.questionIds[0])
+      : dbStore.questions.find(q => q.courseId === (asm || {}).courseId);
+    const allowed = checkAttempt(dbStore, { user, assessment: asm, question: first || { id: '-' } });
+    if (!allowed.ok) return json(res, allowed.status, { error: allowed.error });
+
+    const attempt = openAttempt(user.id, asm);
+    const clock = checkClock(attempt);
+    if (!clock.ok) return json(res, clock.status, { error: clock.error, remainingSeconds: 0 });
+
+    return json(res, 200, {
+      attempt: { id: attempt.id, assessmentId: attempt.assessmentId, startedAt: attempt.startedAt, expiresAt: attempt.expiresAt, status: attempt.status },
+      remainingSeconds: remainingSeconds(attempt)
+    });
+  },
+
+  // How long is left, as the server sees it.
+  'GET /api/assessments/attempt': async (req, res, { query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    const assessmentId = query?.get('assessmentId');
+    const attempt = dbStore.attempts.find(a => a.userId === user.id && a.assessmentId === assessmentId);
+    if (!attempt) return json(res, 404, { error: 'You have not started this assessment.' });
+    return json(res, 200, {
+      attempt: { id: attempt.id, assessmentId: attempt.assessmentId, startedAt: attempt.startedAt, expiresAt: attempt.expiresAt, status: attempt.status },
+      remainingSeconds: remainingSeconds(attempt)
+    });
+  },
+
+  // Hands the assessment in, so the attempt is closed even with time left.
+  'POST /api/assessments/hand-in': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    const { assessmentId } = await readBody(req);
+    const attempt = dbStore.attempts.find(a => a.userId === user.id && a.assessmentId === assessmentId);
+    if (!attempt) return json(res, 404, { error: 'You have not started this assessment.' });
+    if (attempt.status !== 'SUBMITTED') {
+      attempt.status = 'SUBMITTED';
+      attempt.submittedAt = new Date().toISOString();
+      recordAuditLog({
+        actorId: user.id,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: 'ASSESSMENT_HANDED_IN',
+        entityType: 'ATTEMPT',
+        entityId: attempt.id,
+        details: `Handed in with ${remainingSeconds(attempt)} seconds left.`
+      });
+    }
+    return json(res, 200, { attempt, remainingSeconds: 0 });
   },
 
   'POST /api/assessments/submit': async (req, res) => {
@@ -5012,14 +5630,29 @@ const routes = {
     const { assessmentId, questionId, language = 'python', sourceCode = '' } = await readBody(req);
     if (!sourceCode.trim()) return json(res, 400, { error: 'Code cannot be empty.' });
 
-    const q = dbStore.questions.find(x => x.id === questionId) || dbStore.questions[0];
-    const asm = dbStore.assessments.find(a => a.id === assessmentId) || dbStore.assessments[0];
+    // No falling back to the first question or assessment in the list: an unknown id
+    // used to be graded against whatever happened to be first.
+    const q = dbStore.questions.find(x => x.id === questionId);
+    const asm = dbStore.assessments.find(x => x.id === assessmentId);
+    const allowed = checkAttempt(dbStore, { user, assessment: asm, question: q });
+    if (!allowed.ok) return json(res, allowed.status, { error: allowed.error });
+
+    // The clock is the server's. A student who never called start gets an attempt opened
+    // here, so the deadline is set the first time they submit rather than not at all.
+    if (user.role === 'STUDENT') {
+      const attempt = openAttempt(user.id, asm);
+      const clock = checkClock(attempt);
+      if (!clock.ok) return json(res, clock.status, { error: clock.error, remainingSeconds: 0 });
+    }
 
     let passed = 0;
-    const testCases = q.testCases || [{ input: 'test', expected: 'test' }];
+    const testCases = q.testCases || [];
+    if (!testCases.length) return json(res, 409, { error: 'This question has no test cases, so it cannot be graded.' });
     for (const tc of testCases) {
-      const run = await runLocalPython(sourceCode, tc.input);
-      if (run.stdout === tc.expected) passed++;
+      // The language the student wrote in, not always Python, and output compared the way
+      // a human would: trailing spaces and newlines are not mistakes.
+      const run = await executeMultiLanguage(language, sourceCode, tc.input);
+      if (!run.stderr && !run.compile_output && outputMatches(run.stdout, tc.expected)) passed++;
     }
 
     const sub = {
@@ -5028,7 +5661,8 @@ const routes = {
       userId: user.id,
       questionId: q.id,
       studentName: user.full_name,
-      courseTitle: 'Programming Fundamentals',
+      rollNumber: user.rollNumber,
+      courseTitle: (dbStore.courses.find(c => c.id === asm.courseId) || {}).title || null,
       assessmentTitle: asm.title,
       language,
       sourceCode,
@@ -5036,11 +5670,22 @@ const routes = {
       passCount: passed,
       totalCount: testCases.length,
       score: Math.round((passed / testCases.length) * (q.marks || 10)),
+      maxScore: q.marks || 10,
+      scorePct: Math.round((passed / testCases.length) * 100),
       status: 'EVALUATED',
       feedback: passed === testCases.length ? 'All test cases passed cleanly!' : `${passed}/${testCases.length} test cases passed. Review edge cases.`
     };
 
     dbStore.submissions.unshift(sub);
+    recordAuditLog({
+      actorId: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'ASSESSMENT_SUBMITTED',
+      entityType: 'SUBMISSION',
+      entityId: sub.id,
+      details: `${passed} of ${testCases.length} tests passed on ${q.title} (${asm.title}).`
+    });
     return json(res, 201, { submission: sub });
   },
 
@@ -5051,38 +5696,635 @@ const routes = {
     const sub = dbStore.submissions.find(s => s.id === id);
     if (!sub) return json(res, 404, { error: 'Submission not found.' });
 
-    if (score !== undefined) sub.score = Number(score);
+    // A marker only marks their own campus's work.
+    const author = dbStore.users.find(u => u.id === sub.userId);
+    if (user.role !== 'SUPER_ADMIN' && author && author.tenantId !== user.tenant_id) {
+      return json(res, 403, { error: 'That submission belongs to another campus.' });
+    }
+
+    const was = sub.score;
+    if (score !== undefined) {
+      // A mark cannot exceed what the question is worth, and cannot be negative.
+      const question = dbStore.questions.find(q => q.id === sub.questionId);
+      const ceiling = Number.isFinite(sub.maxScore) ? sub.maxScore : (question && question.marks);
+      const marked = clampScore(score, ceiling);
+      if (marked === null) return json(res, 400, { error: 'A score must be a number.' });
+      sub.score = marked;
+      sub.maxScore = Number.isFinite(ceiling) ? ceiling : sub.maxScore;
+      sub.status = 'EVALUATED';
+      sub.evaluatedBy = user.id;
+      sub.evaluatedAt = new Date().toISOString();
+    }
     if (feedback !== undefined) sub.feedback = feedback;
+
+    recordAuditLog({
+      actorId: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'SUBMISSION_EVALUATED',
+      entityType: 'SUBMISSION',
+      entityId: sub.id,
+      details: `Score ${was ?? 'none'} -> ${sub.score} for ${sub.rollNumber || sub.userId}.`
+    });
     return json(res, 200, { submission: sub });
   },
 
+  // 15c. Academic integrity.
+  //
+  // Two different things, kept apart on purpose. Similarity between submissions is a
+  // measurement: it survives renaming and reformatting, because it compares structure.
+  // The signals on a single submission are not a measurement and not evidence; they are
+  // reasons for a human to read the code, and every response says so.
+
+  // Which submissions on one question look like the same work.
+  'GET /api/integrity/similar': async (req, res, { query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (user.role === 'STUDENT') return json(res, 403, { error: 'Access denied.' });
+
+    const threshold = Math.min(Math.max(Number(query?.get('threshold')) || 70, 10), 100);
+    const limit = Math.min(Math.max(Number(query?.get('limit')) || 50, 1), 200);
+    const questionId = query?.get('questionId');
+    const assessmentId = query?.get('assessmentId');
+    if (!questionId && !assessmentId) {
+      return json(res, 400, { error: 'Give a questionId or an assessmentId to compare within.' });
+    }
+
+    // Work is only ever compared with work set on the same question, and only inside the
+    // caller's own campus.
+    const inCampus = new Set(dbStore.users
+      .filter(u => user.role === 'SUPER_ADMIN' || u.tenantId === user.tenant_id)
+      .map(u => u.id));
+    let pool = dbStore.submissions.filter(sub => inCampus.has(sub.userId));
+    if (questionId) pool = pool.filter(sub => sub.questionId === questionId);
+    if (assessmentId) pool = pool.filter(sub => sub.assessmentId === assessmentId);
+
+    // Grouped by question even when an assessment was asked for: comparing answers to
+    // different questions would report every pair as unlike and hide the real ones.
+    const byQuestion = new Map();
+    for (const sub of pool) {
+      const key = sub.questionId || '-';
+      if (!byQuestion.has(key)) byQuestion.set(key, []);
+      byQuestion.get(key).push(sub);
+    }
+
+    const pairs = [];
+    for (const group of byQuestion.values()) pairs.push(...similarPairs(group, { threshold, limit }));
+    pairs.sort((x, y) => y.similarityPct - x.similarityPct);
+
+    return json(res, 200, {
+      threshold,
+      compared: pool.length,
+      questions: byQuestion.size,
+      pairs: pairs.slice(0, limit),
+      note: 'Similarity compares structure, so renaming variables and reformatting do not '
+        + 'reduce it. A high figure means the work is the same shape, not that anyone copied; '
+        + 'a question with one obvious answer will produce high figures honestly.'
+    });
+  },
+
+  // One submission, read closely: what a marker might want to look at, and the submissions
+  // most like it.
+  'GET /api/integrity/submission/:id': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (user.role === 'STUDENT') return json(res, 403, { error: 'Access denied.' });
+
+    const sub = dbStore.submissions.find(x => x.id === params.id);
+    if (!sub) return json(res, 404, { error: 'Submission not found.' });
+    const author = dbStore.users.find(u => u.id === sub.userId);
+    if (user.role !== 'SUPER_ADMIN' && author && author.tenantId !== user.tenant_id) {
+      return json(res, 403, { error: 'That submission belongs to another campus.' });
+    }
+
+    const own = fingerprint(sub.sourceCode || '');
+    const peers = dbStore.submissions
+      .filter(x => x.id !== sub.id && x.questionId === sub.questionId && x.userId !== sub.userId
+        && String(x.sourceCode || '').trim())
+      .map(x => ({
+        submissionId: x.id,
+        userId: x.userId,
+        name: x.studentName || null,
+        rollNumber: x.rollNumber || null,
+        similarityPct: similarity(own, fingerprint(x.sourceCode))
+      }))
+      .filter(x => x.similarityPct >= 40)
+      .sort((x, y) => y.similarityPct - x.similarityPct)
+      .slice(0, 10);
+
+    return json(res, 200, {
+      submissionId: sub.id,
+      student: { userId: sub.userId, name: sub.studentName || null, rollNumber: sub.rollNumber || null },
+      questionId: sub.questionId || null,
+      language: sub.language || null,
+      ...aiSignals(sub.sourceCode || ''),
+      mostSimilar: peers
+    });
+  },
+
+  // 15b. Badges, streaks, leaderboards and at-risk students.
+  //
+  // All of it is worked out from the submissions on every read. Nothing is stored, so a
+  // streak cannot drift and a badge cannot be awarded twice.
+
+  // Which students a caller may see. A student sees their own class, faculty and heads see
+  // their department, a super administrator sees the campus they asked about.
+  'GET /api/engagement/leaderboard': async (req, res, { query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const scope = (query?.get('scope') || (user.role === 'STUDENT' ? 'class' : 'department')).toLowerCase();
+    const limit = Math.min(Math.max(Number(query?.get('limit')) || 20, 1), 100);
+    const sameCampus = u => u.role === 'STUDENT' && isActive(u) &&
+      (user.role === 'SUPER_ADMIN' || u.tenantId === user.tenant_id);
+
+    let students = dbStore.users.filter(sameCampus);
+    if (scope === 'class') {
+      const classId = query?.get('classId') || user.classId;
+      if (!classId) return json(res, 400, { error: 'No class to rank. Ask for the department or campus instead.' });
+      students = students.filter(u => u.classId === classId);
+    } else if (scope === 'department') {
+      const departmentId = query?.get('departmentId') || user.department_id;
+      if (!departmentId) return json(res, 400, { error: 'No department to rank.' });
+      students = students.filter(u => u.departmentId === departmentId);
+    } else if (scope !== 'campus') {
+      return json(res, 400, { error: 'Scope must be class, department or campus.' });
+    }
+
+    const rows = leaderboard(dbStore, { students, limit });
+    const mine = rows.find(r => r.userId === user.id) || null;
+    return json(res, 200, { scope, counted: students.length, leaderboard: rows, me: mine });
+  },
+
+  // A student's own standing: their badges, their streak and where they sit in their class.
+  'GET /api/engagement/me': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const { facts, badges } = badgesOf(dbStore, user.id);
+    const classmates = dbStore.users.filter(u =>
+      u.role === 'STUDENT' && isActive(u) && u.classId && u.classId === user.classId);
+    const board = leaderboard(dbStore, { students: classmates, limit: classmates.length });
+    const mine = board.find(r => r.userId === user.id) || null;
+
+    return json(res, 200, {
+      points: facts.points,
+      solved: facts.fullyPassed,
+      submissions: facts.submissions,
+      languages: facts.languages,
+      streak: streaks(submissionsOf(dbStore, user.id)),
+      badges,
+      earned: badges.filter(b => b.earned).length,
+      classRank: mine ? { rank: mine.rank, of: board.length } : null
+    });
+  },
+
+  // The students a tutor should have a word with, each with the figures behind it. A
+  // student can ask about themselves, so nobody is flagged behind their own back.
+  'GET /api/engagement/at-risk': async (req, res, { query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    if (user.role === 'STUDENT') {
+      const me = dbStore.users.find(u => u.id === user.id);
+      return json(res, 200, { students: [riskOf(dbStore, me)], scope: 'self' });
+    }
+
+    const departmentId = query?.get('departmentId')
+      || (user.role === 'SUPER_ADMIN' ? null : user.department_id);
+    let students = dbStore.users.filter(u => u.role === 'STUDENT' && isActive(u) &&
+      (user.role === 'SUPER_ADMIN' || u.tenantId === user.tenant_id));
+    if (departmentId) students = students.filter(u => u.departmentId === departmentId);
+    const classId = query?.get('classId');
+    if (classId) students = students.filter(u => u.classId === classId);
+
+    const flagged = atRiskStudents(dbStore, { students });
+    return json(res, 200, {
+      scope: classId ? 'class' : departmentId ? 'department' : 'campus',
+      considered: students.length,
+      atRisk: flagged.length,
+      students: flagged
+    });
+  },
+
+  // 15.4 Adaptive practice
+  //
+  // What to practise next, worked out from what this student has actually submitted:
+  // lib/practice.mjs. Nothing is stored, so the answer is about this morning's work rather
+  // than a plan made last term, and every step carries the reason it is there.
+  'GET /api/practice/path': async (req, res, { query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    // Staff may look at one student's path; a student only ever sees their own.
+    const wanted = query?.get('userId');
+    const staff = ['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role);
+    if (wanted && wanted !== user.id && !staff) {
+      return json(res, 403, { error: 'You can only see your own practice.' });
+    }
+
+    const targetId = (staff && wanted) || user.id;
+    const target = dbStore.users.find(u => u.id === targetId);
+    if (!target) return json(res, 404, { error: 'No such student.' });
+
+    const me = dbStore.users.find(u => u.id === user.id);
+    if (staff && user.role !== 'SUPER_ADMIN' && me?.tenantId && target.tenantId !== me.tenantId) {
+      return json(res, 403, { error: 'That student is on another campus.' });
+    }
+
+    const count = Math.min(Math.max(Number(query?.get('count')) || 5, 1), 20);
+    return json(res, 200, {
+      student: { id: target.id, name: target.fullName || target.name, rollNumber: target.rollNumber },
+      ...practicePath(dbStore, targetId, { count })
+    });
+  },
+
+  // 15.45 Placement preparation
+  //
+  // Coverage of a named syllabus, and a mock paper to match. The figure is how much of the
+  // syllabus the student has actually solved; it is never a prediction about being hired,
+  // and every response carries the sentence that says so, so that no screen can show the
+  // number on its own.
+  'GET /api/placement/tracks': async (req, res, { query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const wanted = query?.get('userId');
+    const staff = ['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role);
+    if (wanted && wanted !== user.id && !staff) {
+      return json(res, 403, { error: 'You can only see your own preparation.' });
+    }
+    const targetId = (staff && wanted) || user.id;
+    if (!dbStore.users.some(u => u.id === targetId)) return json(res, 404, { error: 'No such student.' });
+
+    return json(res, 200, { tracks: allTracks(dbStore, targetId), meaning: DISCLAIMER_TEXT });
+  },
+
+  'GET /api/placement/tracks/:id': async (req, res, { params, query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!findTrack(params.id)) {
+      return json(res, 404, { error: 'No such track.', tracks: TRACKS.map(t => t.id) });
+    }
+
+    const wanted = query?.get('userId');
+    const staff = ['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role);
+    if (wanted && wanted !== user.id && !staff) {
+      return json(res, 403, { error: 'You can only see your own preparation.' });
+    }
+    const targetId = (staff && wanted) || user.id;
+    if (!dbStore.users.some(u => u.id === targetId)) return json(res, 404, { error: 'No such student.' });
+
+    return json(res, 200, readiness(dbStore, targetId, params.id));
+  },
+
+  'GET /api/placement/tracks/:id/mock': async (req, res, { params, query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!findTrack(params.id)) return json(res, 404, { error: 'No such track.' });
+
+    const count = Math.min(Math.max(Number(query?.get('count')) || 6, 1), 20);
+    // A seed given by a teacher is how a whole class sits the same paper.
+    const seed = query?.get('seed') || null;
+    const paper = mockPaper(dbStore, user.id, params.id, { count, seed });
+    return json(res, 200, { ...paper, meaning: DISCLAIMER_TEXT });
+  },
+
+  // 15.5 Coding contests
+  //
+  // A contest is a set of questions and a window of time. Who is winning is never stored:
+  // lib/contests.mjs works the standing out from the submissions each time it is asked
+  // for, so there is no separate tally to go wrong, and a submission corrected after the
+  // fact corrects the standing with it. Entrants answer through the ordinary compiler
+  // endpoint; a submission counts for the contest when it is theirs, against one of its
+  // questions, inside its window.
+  'GET /api/contests': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const me = dbStore.users.find(u => u.id === user.id) || user;
+    const visible = visibleContests(dbStore.contests, { role: user.role, tenantId: me.tenantId });
+
+    return json(res, 200, {
+      contests: visible.map(({ contest, state }) => ({
+        id: contest.id,
+        title: contest.title,
+        description: contest.description || '',
+        state,
+        startsAt: contest.startsAt,
+        endsAt: contest.endsAt,
+        freezeMinutes: contest.freezeMinutes,
+        questionCount: (contest.questionIds || []).length,
+        entrantCount: (contest.entrants || []).length,
+        entered: (contest.entrants || []).some(e => (e.userId || e) === user.id),
+        ...clockOf(contest)
+      }))
+    });
+  },
+
+  'POST /api/contests': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 403, { error: 'Only staff can set a contest.' });
+    }
+
+    const body = await readBody(req);
+    const me = dbStore.users.find(u => u.id === user.id) || user;
+    const contest = {
+      id: `ct-${Date.now()}`,
+      title: String(body.title || '').trim(),
+      description: String(body.description || '').trim(),
+      tenantId: body.tenantId || me.tenantId || null,
+      departmentId: body.departmentId || me.departmentId || null,
+      createdBy: user.id,
+      published: body.published !== false,
+      startsAt: body.startsAt,
+      endsAt: body.endsAt,
+      freezeMinutes: body.freezeMinutes,
+      questionIds: Array.isArray(body.questionIds) ? body.questionIds : [],
+      entrants: [],
+      createdAt: new Date().toISOString()
+    };
+
+    const errors = validateContest(contest, { questions: dbStore.questions });
+    if (errors.length) return json(res, 400, { error: errors[0], errors });
+
+    dbStore.contests.unshift(contest);
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: 'CONTEST_CREATED', entityType: 'CONTEST', entityId: contest.id,
+      details: `${contest.title}, ${contest.questionIds.length} questions`
+    });
+
+    return json(res, 201, { contest: { ...contest, state: stateOf(contest) } });
+  },
+
+  'GET /api/contests/:id': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const contest = dbStore.contests.find(c => c.id === params.id);
+    if (!contest) return json(res, 404, { error: 'No such contest.' });
+
+    const state = stateOf(contest);
+    if (state === 'DRAFT' && !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 404, { error: 'No such contest.' });
+    }
+
+    // While a contest runs, its questions are only for the people in it.
+    const entered = (contest.entrants || []).some(e => (e.userId || e) === user.id);
+    const staff = ['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role);
+    const maySeeQuestions = staff || (entered && state !== 'UPCOMING');
+
+    const questions = maySeeQuestions
+      ? (contest.questionIds || []).map(id => {
+          const q = dbStore.questions.find(x => x.id === id);
+          return q ? { id: q.id, title: q.title, difficulty: q.difficulty } : { id, title: 'Missing question' };
+        })
+      : [];
+
+    return json(res, 200, {
+      contest: {
+        id: contest.id,
+        title: contest.title,
+        description: contest.description || '',
+        state,
+        startsAt: contest.startsAt,
+        endsAt: contest.endsAt,
+        freezeMinutes: contest.freezeMinutes,
+        questionCount: (contest.questionIds || []).length,
+        entrantCount: (contest.entrants || []).length,
+        entered,
+        ...clockOf(contest)
+      },
+      questions,
+      me: entered ? myProgress(contest, dbStore.submissions, user.id) : null
+    });
+  },
+
+  'POST /api/contests/:id/enter': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const contest = dbStore.contests.find(c => c.id === params.id);
+    if (!contest) return json(res, 404, { error: 'No such contest.' });
+
+    const state = stateOf(contest);
+    if (state === 'DRAFT') return json(res, 404, { error: 'No such contest.' });
+    if (state === 'ENDED') return json(res, 409, { error: 'That contest is over.' });
+
+    const me = dbStore.users.find(u => u.id === user.id) || user;
+    if (contest.tenantId && me.tenantId && contest.tenantId !== me.tenantId) {
+      return json(res, 403, { error: 'That contest belongs to another campus.' });
+    }
+
+    contest.entrants = contest.entrants || [];
+    if (!contest.entrants.some(e => (e.userId || e) === user.id)) {
+      // Entering late is allowed, and the clock does not restart for them: a contest is
+      // the same hour for everyone, which is the whole point of a standing.
+      contest.entrants.push({ userId: user.id, enteredAt: new Date().toISOString() });
+    }
+
+    return json(res, 200, {
+      entered: true,
+      entrantCount: contest.entrants.length,
+      ...clockOf(contest)
+    });
+  },
+
+  'GET /api/contests/:id/standings': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const contest = dbStore.contests.find(c => c.id === params.id);
+    if (!contest) return json(res, 404, { error: 'No such contest.' });
+    if (stateOf(contest) === 'DRAFT' && !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 404, { error: 'No such contest.' });
+    }
+
+    const asAdmin = ['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role);
+    const board = standings(contest, dbStore.submissions, dbStore.users, { asAdmin });
+
+    return json(res, 200, {
+      ...board,
+      title: contest.title,
+      // A page watching a contest asks for this and redraws only when it changes, rather
+      // than rebuilding the board every few seconds for nothing.
+      version: standingsVersion(contest, dbStore.submissions),
+      ...clockOf(contest),
+      // Your own result is yours, frozen board or not.
+      me: myProgress(contest, dbStore.submissions, user.id)
+    });
+  },
+
+  'POST /api/contests/:id/publish': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 403, { error: 'Only staff can publish a contest.' });
+    }
+
+    const contest = dbStore.contests.find(c => c.id === params.id);
+    if (!contest) return json(res, 404, { error: 'No such contest.' });
+
+    const body = await readBody(req);
+    const published = body.published !== false;
+    const errors = validateContest({ ...contest, published }, { questions: dbStore.questions });
+    if (published && errors.length) return json(res, 400, { error: errors[0], errors });
+
+    contest.published = published;
+    recordAuditLog({
+      actorId: user.id, actorEmail: user.email, actorRole: user.role,
+      action: published ? 'CONTEST_PUBLISHED' : 'CONTEST_WITHDRAWN',
+      entityType: 'CONTEST', entityId: contest.id, details: contest.title
+    });
+
+    return json(res, 200, { contest: { ...contest, state: stateOf(contest) } });
+  },
+
   // 16. Certificates
+  //
+  // Verification is public on purpose: an employer reading a CV has no account here. These
+  // three routes take no session and show only what the certificate itself prints.
+  'GET /verify/:number': async (req, res, { params }) => {
+    const number = normaliseNumber(params.number);
+    const view = publicView(dbStore, findCertificate(dbStore, number));
+    const body = verifyPage(view, { qrPath: `/api/certificates/${encodeURIComponent(number)}/qr.svg`, number });
+    res.writeHead(view.found ? 200 : 404, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Security-Policy': "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'",
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'Cache-Control': 'no-store'
+    });
+    return res.end(body);
+  },
+
+  'GET /api/certificates/verify/:number': async (req, res, { params }) => {
+    const view = publicView(dbStore, findCertificate(dbStore, params.number));
+    return json(res, view.found ? 200 : 404, view);
+  },
+
+  'GET /api/certificates/:number/qr.svg': async (req, res, { params }) => {
+    const number = normaliseNumber(params.number);
+    if (!/^[A-Z0-9-]{6,40}$/.test(number)) return json(res, 400, { error: 'That is not a certificate number.' });
+    const svg = await QRCode.toString(verifyUrl(number, { baseUrl: publicBase(req) }), {
+      type: 'svg', errorCorrectionLevel: 'M', margin: 1, width: 240
+    });
+    res.writeHead(200, {
+      'Content-Type': 'image/svg+xml; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'public, max-age=86400'
+    });
+    return res.end(svg);
+  },
+
+  // Withdrawing a certificate issued by mistake. It is never deleted: a number that was
+  // once printed has to keep answering, so that a verifier learns it was withdrawn rather
+  // than that it never existed.
+  'POST /api/certificates/revoke': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    if (!['SUPER_ADMIN', 'HOD'].includes(user.role)) return json(res, 403, { error: 'Access denied.' });
+
+    const { certificateId, reason } = await readBody(req);
+    const cert = findCertificate(dbStore, certificateId);
+    if (!cert) return json(res, 404, { error: 'No certificate with that number has been issued.' });
+
+    const holder = dbStore.users.find(u => u.id === cert.userId);
+    if (user.role !== 'SUPER_ADMIN' && holder && holder.tenantId !== user.tenant_id) {
+      return json(res, 403, { error: 'That certificate belongs to another campus.' });
+    }
+    if (cert.revokedAt) return json(res, 200, { certificate: cert, message: 'This certificate was already withdrawn.' });
+
+    cert.revokedAt = new Date().toISOString();
+    cert.revokedReason = String(reason || '').trim() || 'Withdrawn by the institution.';
+    recordAuditLog({
+      actorId: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'CERTIFICATE_REVOKED',
+      entityType: 'CERTIFICATE',
+      entityId: cert.certificateId,
+      details: `${cert.courseName || cert.courseId} for ${cert.rollNumber || cert.userId}: ${cert.revokedReason}`
+    });
+    return json(res, 200, { certificate: cert });
+  },
+
   'GET /api/certificates': async (req, res) => {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });
     let list = dbStore.certificates;
     if (user.role === 'STUDENT') list = list.filter(c => c.userId === user.id);
-    return json(res, 200, { certificates: list });
+
+    // Each certificate's grade is restated against the holder's own submissions. Newly
+    // issued ones have been computed from the work for a while; the ones already on record
+    // were not, and every one of them disagrees with it -- two of them record a percentage
+    // for a student with no graded work at all. They are not rewritten: an issued
+    // certificate is a document somebody may be holding, and quietly changing what it says
+    // would be its own kind of dishonesty. It is restated instead, and the screen can lead
+    // with the ones that do not hold up.
+    const review = substantiateAll(dbStore, list);
+    return json(res, 200, {
+      certificates: review.checked.map(({ cert, check }) => ({
+        ...cert,
+        gradeCheck: check,
+        facultyName: courseFacultyName(dbStore, cert.courseId)
+      })),
+      review: { counts: review.counts, allConfirmed: review.allConfirmed, text: review.text }
+    });
   },
 
   'POST /api/certificates/generate': async (req, res) => {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });
-    const { courseId = 'crs-1', courseName = 'Programming Fundamentals (Python)' } = await readBody(req);
+    const { courseId = 'crs-1' } = await readBody(req);
+    const course = dbStore.courses.find(c => c.id === courseId);
+    if (!course) return json(res, 404, { error: 'Course not found.' });
+    if (user.role !== 'SUPER_ADMIN' && course.tenantId && course.tenantId !== user.tenant_id) {
+      return json(res, 403, { error: 'That course belongs to another campus.' });
+    }
 
-    const certId = 'CERT-CC-' + new Date().getFullYear() + '-' + Math.random().toString(36).substring(2, 8).toUpperCase();
+    // One certificate per course, and only for work actually done. The grade used to be
+    // the words 'Distinction (94%)' for everyone, whatever they had scored.
+    const held = dbStore.certificates.find(c => c.userId === user.id && c.courseId === courseId);
+    if (held) return json(res, 200, { certificate: held, message: 'This certificate has already been issued.' });
+
+    const standing = certificateStanding(dbStore, { userId: user.id, courseId });
+    if (!standing.eligible) {
+      return json(res, 403, { error: standing.reason, completionScorePct: standing.pct, eligible: false });
+    }
+
+    const certId = 'CERT-CC-' + new Date().getFullYear() + '-' + randomBytes(4).toString('hex').toUpperCase();
     const cert = {
       id: 'cert-' + Date.now(),
       userId: user.id,
       userName: user.full_name,
+      rollNumber: user.rollNumber,
       courseId,
-      courseName,
+      courseName: course.title,
       certificateId: certId,
       issuedAt: new Date().toISOString(),
-      grade: 'Distinction (94%)',
-      verifierUrl: `http://localhost:3101/verify/${certId}`
+      eligible: true,
+      completionScorePct: standing.pct,
+      grade: `${standing.grade} (${standing.pct}%)`,
+      basedOnSubmissions: standing.attempts,
+      revokedAt: null,
+      revokedReason: null,
+      verifierUrl: verifyUrl(certId, { baseUrl: publicBase(req) }),
+      qrUrl: `${publicBase(req)}/api/certificates/${certId}/qr.svg`
     };
     dbStore.certificates.unshift(cert);
+    recordAuditLog({
+      actorId: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'CERTIFICATE_ISSUED',
+      entityType: 'CERTIFICATE',
+      entityId: certId,
+      details: `${course.title} at ${standing.pct}% across ${standing.attempts} graded submissions.`
+    });
     return json(res, 201, { certificate: cert });
   },
 
@@ -5112,8 +6354,23 @@ const routes = {
     const { questionId, language = 'python', code = '', mode = 'PRACTICE', assessmentId = null, experimentId = null } = await readBody(req);
     if (!code || !code.trim()) return json(res, 400, { error: 'Code cannot be empty.' });
 
-    let q = dbStore.questions.find(item => item.id === questionId) || dbStore.questions[0];
+    let q = dbStore.questions.find(item => item.id === questionId);
     if (!q) return json(res, 404, { error: 'Question not found.' });
+
+    // Graded work goes through the same gate as a submission: the right campus, a
+    // published assessment, inside its window, and within the attempts allowed.
+    const graded = assessmentId !== null || ['ASSIGNMENT', 'EXAMINATION', 'EXAM', 'LAB_EXAM'].includes(mode);
+    if (graded) {
+      const assessment = dbStore.assessments.find(x => x.id === assessmentId);
+      const allowed = checkAttempt(dbStore, { user, assessment, question: q });
+      if (!allowed.ok) return json(res, allowed.status, { error: allowed.error });
+
+      if (assessment && user.role === 'STUDENT') {
+        const attempt = openAttempt(user.id, assessment);
+        const clock = checkClock(attempt);
+        if (!clock.ok) return json(res, clock.status, { error: clock.error, remainingSeconds: 0 });
+      }
+    }
 
     // Anti-Cheating Integrity: If student, evaluate against their specific unique variant
     if (user.role === 'STUDENT' && q.antiCheatEnabled !== false) {
@@ -5129,14 +6386,19 @@ const routes = {
     let maxTime = 0;
     let maxMemory = 0;
     let compileError = '';
+    // Which sandbox computed these marks. A mark a student can appeal has to be traceable
+    // to where it was computed, and the answer is not always the same one: when the
+    // institution's own sandbox is down the runner falls through to the next, and that
+    // belongs on the submission rather than being worked out afterwards from logs.
+    let ranOn = null;
+    let sandboxed = null;
 
     // Execute visible test cases
     for (const tc of visibleTests) {
       const execResult = await executeMultiLanguage(language, code, tc.input);
       if (execResult.compile_output && !compileError) compileError = execResult.compile_output;
-      const actual = (execResult.stdout || '').trim();
-      const expected = (tc.expected || '').trim();
-      const passed = actual === expected && !execResult.stderr && !execResult.compile_output;
+      if (ranOn === null) { ranOn = execResult.backend; sandboxed = execResult.sandboxed; }
+      const passed = outputMatches(execResult.stdout, tc.expected) && !execResult.stderr && !execResult.compile_output;
       if (passed) visiblePassed++;
       if (execResult.executionTime > maxTime) maxTime = execResult.executionTime;
       if (execResult.memory > maxMemory) maxMemory = execResult.memory;
@@ -5156,9 +6418,8 @@ const routes = {
     let hiddenPassed = 0;
     for (const tc of hiddenTests) {
       const execResult = await executeMultiLanguage(language, code, tc.input);
-      const actual = (execResult.stdout || '').trim();
-      const expected = (tc.expected || '').trim();
-      const passed = actual === expected && !execResult.stderr && !execResult.compile_output;
+      if (ranOn === null) { ranOn = execResult.backend; sandboxed = execResult.sandboxed; }
+      const passed = outputMatches(execResult.stdout, tc.expected) && !execResult.stderr && !execResult.compile_output;
       if (passed) hiddenPassed++;
       if (execResult.executionTime > maxTime) maxTime = execResult.executionTime;
       if (execResult.memory > maxMemory) maxMemory = execResult.memory;
@@ -5194,6 +6455,8 @@ const routes = {
       status,
       executionTime: maxTime,
       memory: maxMemory,
+      ranOn,
+      sandboxed,
       submittedAt: new Date().toISOString()
     };
     dbStore.submissions.unshift(sub);
@@ -5212,7 +6475,9 @@ const routes = {
       },
       compileError,
       executionTime: maxTime,
-      memory: maxMemory
+      memory: maxMemory,
+      ranOn,
+      sandboxed
     });
   },
 
@@ -5236,7 +6501,7 @@ const routes = {
     const nonCommentLines = lines.filter(l => !l.trim().startsWith('#') && !l.trim().startsWith('//'));
 
     // Try high-speed Groq AI first
-    const apiKey = process.env.GROQ_API_KEY || process.env.OCR_API_KEY || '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';
+    const apiKey = process.env.GROQ_API_KEY || process.env.OCR_API_KEY;
     if (apiKey && apiKey.startsWith('gsk_')) {
       try {
         const groqResp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
@@ -5706,24 +6971,47 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
   'GET /api/student/labs': async (req, res) => {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });
-    const userClassId = user.classId || 'cls-1';
-    const assignedLabs = (dbStore.labs || []).filter(l => (l.enrolledClasses || []).includes(userClassId));
-    return json(res, 200, { labs: assignedLabs });
+
+    // This used to read `user.classId || 'cls-1'`. A student with no class recorded was
+    // therefore treated as a member of cls-1 -- a real class belonging to other people --
+    // and shown its labs. A missing class is not a default class, so they now see the labs
+    // that name no class at all and nothing that belongs to a cohort they are not in.
+    const assignedLabs = labsAssignedTo(user, dbStore.labs || []);
+
+    // The cards used to print the stored `experimentsCount`, and a progress bar hardcoded to
+    // a third full. Four of the five labs claim six experiments and have none, so the number
+    // was wrong on four cards out of five and the bar was never a measurement of anything.
+    // Both are counted here from the experiments and submissions on record.
+    const labs = assignedLabs.map(lab => {
+      const experiments = (dbStore.experiments || []).filter(e => e && e.labId === lab.id);
+      const expIds = new Set(experiments.map(e => e.id));
+      const mine = (dbStore.submissions || []).filter(sub => sub && sub.userId === user.id && expIds.has(sub.experimentId));
+      const attempted = new Set(mine.map(sub => sub.experimentId));
+      const completed = new Set(mine.filter(isSolved).map(sub => sub.experimentId));
+      return {
+        ...lab,
+        totalExperiments: experiments.length,
+        attemptedExperiments: attempted.size,
+        completedExperiments: completed.size
+      };
+    });
+
+    return json(res, 200, { labs });
   },
 
   'GET /api/student/labs/:id': async (req, res, { params } = {}) => {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });
     const labId = params?.id || req.params?.id;
-    let lab = (dbStore.labs || []).find(l => l.id === labId);
-    if (!lab) {
-      lab = (dbStore.labs || [])[0] || {
-        id: labId || 'lab-1',
-        name: 'Computer Science Practical Laboratory',
-        code: 'CS101L',
-        department: 'Computer Science & Engineering',
-        facultyName: 'Prof. Anjali Singh'
-      };
+    // Asking for a lab that does not exist used to return the first lab in the store, or a
+    // lab invented on the spot with a real lecturer's name on it. Either way the student was
+    // shown one lab's experiments under another lab's id, with nothing saying so.
+    const lab = (dbStore.labs || []).find(l => l.id === labId);
+    if (!lab) return json(res, 404, { error: 'That laboratory does not exist.' });
+
+    // And a lab that exists but is not theirs is not theirs to open.
+    if (!labsAssignedTo(user, [lab]).length && !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) {
+      return json(res, 403, { error: 'That laboratory is not assigned to your class.' });
     }
 
     const experiments = (dbStore.experiments || []).filter(e => e.labId === lab.id || e.labId === labId);
@@ -5840,13 +7128,21 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       }
     }
 
-    const replies = [
-      `💡 **Tutor Hint**: Look closely at how your loops and indices are structured. If you're solving for target sums or reversals, consider using two pointers or an index-based lookup dictionary to save time.`,
-      `🔍 **Code Review**: Your approach is promising! Check your base cases and ensure your function handles empty inputs and single-element inputs without out-of-bounds errors.`,
-      `🚀 **Optimization Tip**: Can you reduce the time complexity from O(N²) to O(N)? A hash map allows you to check complements in O(1) average time!`
-    ];
-    const reply = replies[Math.floor(Math.random() * replies.length)];
-    return json(res, 200, { reply });
+    // When the model is unreachable this used to pick one of three canned paragraphs at
+    // random and return it as the tutor's answer: "Your approach is promising! Check your
+    // base cases...", "Can you reduce the time complexity from O(N^2) to O(N)?". They read
+    // as a review of the student's code and were written before the student existed. A
+    // student who asked for help on working code was told to check base cases it did not
+    // have; one with a genuine complexity problem had a one-in-three chance of a hint about
+    // it, by coincidence.
+    //
+    // A tutor that cannot answer has to say it cannot answer. There is no honest fallback
+    // for an opinion about code nothing read, so it returns 503 and the screen says the
+    // tutor is unavailable rather than putting words in its mouth.
+    return json(res, 503, {
+      error: 'The tutor is unavailable at the moment, so there is no feedback on your code to give you. Your work is saved; please try again shortly.',
+      tutorUnavailable: true
+    });
   },
 
   // 19. Classes & Departments (Legacy Support)
@@ -5878,26 +7174,87 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     return json(res, 201, { class: newClass });
   },
 
-  'GET /api/reports/department': async (req, res) => {
+  // What the student dashboard is allowed to say about a student.
+  //
+  // The dashboard used to tell every student they were roll number 23BCSE104 in section
+  // CSE-A with a cumulative GPA of 9.18, ranked 3rd of 126, having solved 48 of 60 problems
+  // at a 96.8% test case pass rate on a seven day streak. Every one of those was written
+  // into public/app.js. A student could read their rank, believe it, and tell their family.
+  //
+  // lib/student-progress.mjs computes what the records support and returns nothing for what
+  // they do not. There is deliberately no grade average and no class rank in it.
+  'GET /api/student/snapshot': async (req, res, { query } = {}) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+
+    const asked = query?.get('studentId');
+    const student = asked ? dbStore.users.find(u => u.id === asked) : user;
+    if (!student) return json(res, 404, { error: 'That student could not be found.' });
+    if (!mayActForStudent(user, student)) return json(res, 403, { error: 'Not your student.' });
+
+    const submissions = (dbStore.submissions || []).filter(sub => sub.userId === student.id);
+
+    // This route used to work out two of the figures itself, and got both wrong.
+    //
+    // The denominator behind "problems set for you" was every question on every course in
+    // the student's department, which counted work on other sections' assessments and work
+    // on assessments nobody had published. And the labs handed over were every lab in the
+    // department, measured through courses, which could only ever report zero.
+    //
+    // Both rules now live in lib/student-progress.mjs, where they are tested, and this route
+    // hands over the records they read rather than its own interpretation of them.
+    const department = (dbStore.departments || []).find(d => d.id === (student.departmentId ?? student.department_id));
+    const tenant = (dbStore.tenants || []).find(t => t.id === (student.tenantId ?? student.tenant_id));
+
+    return json(res, 200, {
+      snapshot: studentSnapshot({
+        student: {
+          ...student,
+          departmentName: department?.name || null,
+          tenantName: tenant?.name || null
+        },
+        submissions,
+        labs: dbStore.labs || [],
+        experiments: dbStore.experiments || [],
+        assessments: dbStore.assessments || [],
+        courses: dbStore.courses || []
+      })
+    });
+  },
+
+  // This returned a literal. Every head of department, in every department, at every college,
+  // was shown "Computer Science & Engineering", an average of 81.4%, 126 enrolments, a 92.2%
+  // pass rate, two sections called CS Section A and CS Section B, and three topics at 91%,
+  // 82% and 76%. A head of Civil Engineering opening their own report read all of that.
+  //
+  // It is now counted from the records of the department being asked about, by
+  // lib/department-report.mjs, using the same pass mark the certificates are issued against.
+  'GET /api/reports/department': async (req, res, { query } = {}) => {
     const user = await profile(req);
     if (!user || (user.role !== 'SUPER_ADMIN' && user.role !== 'HOD')) return json(res, 403, { error: 'Access denied.' });
-    return json(res, 200, {
-      report: {
-        department: 'Computer Science & Engineering',
-        averageScore: '81.4%',
-        activeEnrollments: 126,
-        passRate: '92.2%',
-        classBreakdown: [
-          { className: 'CS Section A', students: 64, avgScore: '84.2%', submissions: 124 },
-          { className: 'CS Section B', students: 62, avgScore: '78.6%', submissions: 110 }
-        ],
-        topicStrengths: [
-          { topic: 'Control Flow & Functions', mastery: '91%' },
-          { topic: 'Data Structures & Algorithms', mastery: '82%' },
-          { topic: 'Object-Oriented Design', mastery: '76%' }
-        ]
-      }
-    });
+
+    const asked = query?.get('departmentId');
+    const own = user.departmentId ?? user.department_id ?? null;
+
+    // A head of department gets their own department and no other. Only a platform
+    // administrator may ask about one that is not theirs.
+    if (asked && user.role !== 'SUPER_ADMIN' && asked !== own) {
+      return json(res, 403, { error: 'You can only see your own department.' });
+    }
+
+    const departmentId = asked || own;
+    if (!departmentId) {
+      return json(res, 400, {
+        error: user.role === 'SUPER_ADMIN'
+          ? 'Name a department to report on.'
+          : 'Your account is not attached to a department, so there is no report to show. Ask your administrator to set one.'
+      });
+    }
+
+    const report = departmentReport(dbStore, departmentId);
+    if (!report) return json(res, 404, { error: 'That department could not be found.' });
+
+    return json(res, 200, { report });
   },
 
   // =========================================================================
@@ -6452,21 +7809,28 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const targetTenantId = user.tenant_id || 'ten-1';
     const targetTenant = dbStore.tenants.find(t => t.id === targetTenantId);
     const maxStudents = targetTenant ? (targetTenant.maxStudents || 1000) : 1000;
-    const allTenantStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && u.active);
+    const allTenantStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && isActive(u));
 
-    const students = dbStore.users.filter(u => u.role === 'STUDENT').map(s => {
+    const students = dbStore.users.filter(u => u.role === 'STUDENT' && (user.role === 'SUPER_ADMIN' || u.tenantId === targetTenantId)).map(s => {
       const cls = dbStore.classes.find(c => c.id === s.classId);
       return {
         id: s.id,
         fullName: s.fullName || s.name,
         rollNumber: s.rollNumber || 'N/A',
         email: s.email,
-        password: s.password || 'CampusCode2026!',
-        className: cls ? cls.name : (s.className || 'CS Section A'),
-        department: 'Computer Science & Engineering',
+        // This returned the account's password. Every administrator screen that listed
+        // students shipped the whole cohort's working credentials to the browser, where they
+        // sat in the page, in memory and in any copy of the response. An administrator needs
+        // to know whether a temporary password is still outstanding, which is this flag; to
+        // give somebody access they issue a new one.
+        passwordPending: Boolean(s.mustChangePassword),
+        className: cls ? cls.name : (s.className || null),
+        department: (dbStore.departments || []).find(d => d.id === s.departmentId)?.name || null,
         active: Boolean(s.active),
-        createdAt: s.createdAt || '2026-02-01T00:00:00Z',
-        loginUrl: 'http://127.0.0.1:3101'
+        // A fixed February date used to stand in for a missing createdAt, so an account with
+        // no recorded creation date looked like one created on 1 February.
+        createdAt: s.createdAt || null,
+        loginUrl: portalUrl()
       };
     });
 
@@ -6489,7 +7853,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const targetTenantId = user.tenant_id || 'ten-1';
     const targetTenant = dbStore.tenants.find(t => t.id === targetTenantId);
     const maxStudents = targetTenant ? (targetTenant.maxStudents || 1000) : 1000;
-    const currentStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && u.active).length;
+    const currentStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && isActive(u)).length;
     if (currentStudents >= maxStudents) {
       return json(res, 403, {
         error: `Student seat quota reached: Your university has reached its licensed student capacity of ${maxStudents} seats. Faculty cannot register additional students until the Super Administrator increases the limit.`
@@ -6506,15 +7870,17 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       return json(res, 409, { error: `Student with email "${cleanEmail}" or roll number "${cleanRoll}" already exists.` });
     }
 
-    const rollSuffix = cleanRoll.replace(/[^0-9]/g, '').slice(-4) || '2026';
-    const finalPassword = password && password.trim() ? password.trim() : `CC@${rollSuffix}#${Math.floor(100 + Math.random() * 900)}`;
+    const finalPassword = password && password.trim() ? password.trim() : temporaryPassword_();
 
     const newStudent = {
       id: 'usr-stu-' + Date.now(),
       fullName: fullName.trim(),
       email: cleanEmail,
       rollNumber: cleanRoll,
-      password: finalPassword,
+      // Only the hash is kept. The plaintext goes back in this response once, for the
+      // administrator to hand over, and is never written to the store.
+      passwordHash: await bcrypt.hash(finalPassword, 10),
+      mustChangePassword: true,
       role: 'STUDENT',
       tenantId: user.tenant_id || 'ten-1',
       departmentId: user.department_id || 'dept-cs',
@@ -6538,7 +7904,13 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       details: `Faculty registered student ${newStudent.fullName} (${newStudent.rollNumber}). Credentials generated.`
     });
 
-    return json(res, 201, { student: newStudent, credentials: { rollNumber: cleanRoll, email: cleanEmail, password: finalPassword } });
+    // The one-time credential for an account just created, handed to the member of staff who
+    // created it so they can pass it on. Allowed by exact path: `student.password` is not
+    // covered by this, and publicUser() strips it from the record regardless.
+    return json(res, 201, {
+      student: publicUser(newStudent),
+      credentials: { rollNumber: cleanRoll, email: cleanEmail, password: finalPassword }
+    }, { allow: ['credentials.password'] });
   },
 
   'POST /api/faculty/students/import-excel': async (req, res) => {
@@ -6548,7 +7920,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const targetTenantId = user.tenant_id || 'ten-1';
     const targetTenant = dbStore.tenants.find(t => t.id === targetTenantId);
     const maxStudents = targetTenant ? (targetTenant.maxStudents || 1000) : 1000;
-    const currentStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && u.active).length;
+    const currentStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && isActive(u)).length;
     if (currentStudents >= maxStudents) {
       return json(res, 403, {
         error: `Student seat quota reached: Your university has reached its licensed student capacity of ${maxStudents} seats. Bulk import blocked until the Super Administrator increases the quota.`
@@ -6585,15 +7957,17 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         continue;
       }
 
-      const rollSuffix = rollNumber.replace(/[^0-9]/g, '').slice(-4) || '2026';
-      const password = it.password || it.generatedPassword || `CC@${rollSuffix}#${Math.floor(100 + Math.random() * 900)}`;
+      const password = it.password || it.generatedPassword || temporaryPassword_();
 
       const newStudent = {
         id: 'usr-stu-' + Date.now() + '-' + i,
         fullName,
         email,
         rollNumber,
-        password,
+        // The plaintext used to be stored on the record. Only the hash is kept; the password
+        // itself goes back in this response once, for the administrator to hand over.
+        passwordHash: await bcrypt.hash(password, 10),
+        mustChangePassword: true,
         role: 'STUDENT',
         tenantId: user.tenant_id || 'ten-1',
         departmentId: user.department_id || 'dept-cs',
@@ -6611,9 +7985,9 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         fullName: newStudent.fullName,
         rollNumber: newStudent.rollNumber,
         email: newStudent.email,
-        password: newStudent.password,
+        password,
         className: newStudent.className,
-        loginUrl: 'http://127.0.0.1:3101'
+        loginUrl: portalUrl()
       });
     }
 
@@ -6663,7 +8037,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const targetTenantId = user.tenant_id || 'ten-1';
     const targetTenant = dbStore.tenants.find(t => t.id === targetTenantId);
     const maxStudents = targetTenant ? (targetTenant.maxStudents || 1000) : 1000;
-    const currentStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && u.active).length;
+    const currentStudents = dbStore.users.filter(u => u.tenantId === targetTenantId && u.role === 'STUDENT' && isActive(u)).length;
     if (currentStudents >= maxStudents) {
       return json(res, 403, {
         error: `Student seat quota reached: Your university has reached its licensed student capacity of ${maxStudents} seats. Onboarding blocked until the Super Administrator increases the quota.`
@@ -6687,7 +8061,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       const rollNumber = (c.rollNumber || '').trim().toUpperCase();
       const fullName = (c.fullName || '').trim();
       const email = (c.email || `${rollNumber.toLowerCase()}@campuscode.edu`).trim().toLowerCase();
-      const password = c.generatedPassword || c.password || `CC@2026#${Math.floor(100 + Math.random() * 900)}`;
+      const password = c.generatedPassword || c.password || temporaryPassword_();
 
       if (dbStore.users.some(u => u.email === email || (u.rollNumber && u.rollNumber.toUpperCase() === rollNumber))) {
         skipped.push({ rollNumber, fullName, reason: 'Already registered' });
@@ -6699,7 +8073,10 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         fullName,
         email,
         rollNumber,
-        password,
+        // The plaintext used to be stored on the record. Only the hash is kept; the password
+        // itself goes back in this response once, for the administrator to hand over.
+        passwordHash: await bcrypt.hash(password, 10),
+        mustChangePassword: true,
         role: 'STUDENT',
         tenantId: user.tenant_id || 'ten-1',
         departmentId: user.department_id || 'dept-cs',
@@ -6717,9 +8094,9 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         fullName: newStudent.fullName,
         rollNumber: newStudent.rollNumber,
         email: newStudent.email,
-        password: newStudent.password,
+        password,
         className: newStudent.className,
-        loginUrl: 'http://127.0.0.1:3101'
+        loginUrl: portalUrl()
       });
     }
 
@@ -7068,37 +8445,82 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       studentUsers = studentUsers.filter(s => (s.className || '').includes(sectionFilter));
     }
 
-    const students = studentUsers.map((s, idx) => {
+    // The student performance screen. Every figure on it used to be computed from the row's
+    // position in the list whenever the record was missing, and the records are mostly
+    // missing:
+    //
+    //   totalSubmissions  14 + (idx * 6) % 25
+    //   overallAvgScore   75 + (idx * 7) % 20
+    //   practiceCompletion 60 + (idx * 8) % 35
+    //   streakDays        idx % 10 + 1
+    //   rollNumber        CS2026-00{idx + 1}
+    //
+    // So a teacher opening this page saw a full profile for every student in the cohort, and
+    // the numbers moved when the list was filtered or sorted, because they were a function of
+    // where the row happened to sit. The roll numbers are the worst of them: a student with
+    // none was given CS2026-001, CS2026-002 and so on -- the roll numbers of real students in
+    // the same cohort, which are also their sign-in identifiers.
+    //
+    // Two things were invented outright rather than derived. `examAvgScore` was the assignment
+    // average minus four, for everybody, so the two columns could never disagree about
+    // anything. And topicStrengths and topicNeedsImprovement were three fixed strings and one
+    // fixed string, identical for every student: "Arrays & Strings, Two-Pointer Algorithms,
+    // Lookup Hash Tables" and "Graph Traversals (BFS/DFS)". A teacher comparing two students
+    // read the same strengths and the same weakness, and would have had no way to tell those
+    // were not findings about the two of them. There is nothing in the records that supports a
+    // per-topic judgement, so there are no such fields any more.
+    //
+    // There was also a scale defect underneath: where submissions did exist, the average was
+    // taken over the raw `score` and then compared against 50, 65 and 85 as though it were a
+    // percentage. A student with three submissions marked 8 out of 10 averaged 8, and the
+    // screen put them in CRITICAL_SUPPORT. submissionPct converts properly.
+    const students = studentUsers.map(s => {
       const cls = dbStore.classes.find(c => c.id === s.classId);
-      const studentSubs = (dbStore.submissions || []).filter(sub => sub.userId === s.id);
-      const totalSubs = studentSubs.length || (s.totalSubmissions ?? (14 + (idx * 6) % 25));
-      const avgScore = s.overallAvgScore ?? (studentSubs.length
-        ? Math.round((studentSubs.reduce((acc, x) => acc + (x.score || 0), 0) / studentSubs.length) * 10) / 10
-        : (75 + (idx * 7) % 20));
+      const studentSubs = (dbStore.submissions || []).filter(sub => sub && sub.userId === s.id);
+      const scored = studentSubs.map(submissionPct).filter(pct => pct !== null);
+      const avgScore = scored.length
+        ? Math.round((scored.reduce((a, b) => a + b, 0) / scored.length) * 10) / 10
+        : null;
 
-      const sec = (s.className || '').includes('Section C') ? 'Section C' : ((s.className || '').includes('Section B') ? 'Section B' : 'Section A');
+      const labs = labsAssignedTo(s, dbStore.labs || []);
+      const labIds = new Set(labs.map(l => l.id));
+      const labExperiments = (dbStore.experiments || []).filter(e => e && labIds.has(e.labId));
+      const expIds = new Set(labExperiments.map(e => e.id));
+      const myLabSubs = studentSubs.filter(sub => expIds.has(sub.experimentId));
+
+      const className = cls ? cls.name : (s.className || null);
+      const section = className
+        ? (className.includes('Section C') ? 'Section C' : className.includes('Section B') ? 'Section B' : className.includes('Section A') ? 'Section A' : null)
+        : null;
+
+      const assessmentIds = new Set((dbStore.assessments || []).filter(a => a && a.kind === 'EXAM').map(a => a.id));
+      const examScored = studentSubs.filter(sub => assessmentIds.has(sub.assessmentId)).map(submissionPct).filter(pct => pct !== null);
 
       return {
         id: s.id,
-        name: s.fullName || s.name,
-        rollNumber: s.rollNumber || `CS2026-${String(idx + 1).padStart(3, '0')}`,
-        className: cls ? cls.name : (s.className || 'CS Section A'),
-        section: sec,
+        name: s.fullName || s.name || null,
+        rollNumber: s.rollNumber || null,
+        className,
+        section,
         email: s.email,
-        password: s.password || 'CampusCode2026!',
-        practiceCompletionPct: s.progressPct ?? (60 + (idx * 8) % 35),
-        labsCompleted: s.labsCompleted ?? Math.round(((s.progressPct || 65) / 100) * 16),
-        totalLabs: s.totalLabs || 16,
+        passwordPending: Boolean(s.mustChangePassword),
+        labsCompleted: new Set(myLabSubs.filter(isSolved).map(sub => sub.experimentId)).size,
+        totalLabs: labExperiments.length,
         assignmentAvgScore: avgScore,
-        examAvgScore: Math.max(45, avgScore - 4),
+        examAvgScore: examScored.length
+          ? Math.round((examScored.reduce((a, b) => a + b, 0) / examScored.length) * 10) / 10
+          : null,
         overallAvgScore: avgScore,
-        streakDays: s.streakDays ?? (idx % 10 + 1),
-        academicSupport: s.academicSupport || (avgScore < 50 ? 'CRITICAL_SUPPORT' : (avgScore < 65 ? 'NEEDS_SUPPORT' : (avgScore < 85 ? 'ON_TRACK' : 'HIGH_PERFORMER'))),
-        totalSubmissions: totalSubs,
-        topicStrengths: ['Arrays & Strings', 'Two-Pointer Algorithms', 'Lookup Hash Tables'],
-        topicNeedsImprovement: ['Graph Traversals (BFS/DFS)'],
-        remarks: s.remarks || 'Active cohort student enrolled in practical laboratory track.',
-        status: avgScore >= 85 ? 'EXCELLENT' : (avgScore >= 65 ? 'GOOD' : 'NEEDS_ATTENTION')
+        streakDays: Number.isFinite(s.streakDays) ? s.streakDays : null,
+        academicSupport: avgScore === null
+          ? null
+          : avgScore < 50 ? 'CRITICAL_SUPPORT'
+          : avgScore < 65 ? 'NEEDS_SUPPORT'
+          : avgScore < 85 ? 'ON_TRACK' : 'HIGH_PERFORMER',
+        totalSubmissions: studentSubs.length,
+        gradedSubmissions: scored.length,
+        remarks: s.remarks || null,
+        status: avgScore === null ? null : avgScore >= 85 ? 'EXCELLENT' : avgScore >= 65 ? 'GOOD' : 'NEEDS_ATTENTION'
       };
     });
 
@@ -7243,65 +8665,14 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    const baseCerts = [
-      {
-        id: 'cert-py-01',
-        studentName: 'Arjun Sharma',
-        rollNumber: 'CS2026-042',
-        section: 'Section A',
-        courseName: 'Programming Fundamentals (Python)',
-        courseCode: 'CS101',
-        completionScorePct: 94.0,
-        eligible: true,
-        certificateId: 'CERT-CC-2026-PY042',
-        issuedAt: '2026-02-28T00:00:00Z',
-        status: 'ISSUED',
-        verifierUrl: 'https://codelab.campus.edu/verify/CERT-CC-2026-PY042'
-      },
-      {
-        id: 'cert-py-02',
-        studentName: 'Priya Patel',
-        rollNumber: 'CS2026-088',
-        section: 'Section A',
-        courseName: 'Programming Fundamentals (Python)',
-        courseCode: 'CS101',
-        completionScorePct: 88.5,
-        eligible: true,
-        certificateId: 'CERT-CC-2026-PY088',
-        issuedAt: '2026-03-01T00:00:00Z',
-        status: 'ISSUED',
-        verifierUrl: 'https://codelab.campus.edu/verify/CERT-CC-2026-PY088'
-      },
-      {
-        id: 'cert-py-03',
-        studentName: 'Kavya Nair',
-        rollNumber: 'AIT2026-019',
-        section: 'Section A',
-        courseName: 'Programming Fundamentals (Python)',
-        courseCode: 'CS101',
-        completionScorePct: 78.8,
-        eligible: true,
-        certificateId: 'CERT-CC-2026-PY019',
-        issuedAt: '2026-03-02T00:00:00Z',
-        status: 'ISSUED',
-        verifierUrl: 'https://codelab.campus.edu/verify/CERT-CC-2026-PY019'
-      },
-      {
-        id: 'cert-py-04',
-        studentName: 'Rohit Mehta',
-        rollNumber: 'CS2026-104',
-        section: 'Section B',
-        courseName: 'Programming Fundamentals (Python)',
-        courseCode: 'CS101',
-        completionScorePct: 60.5,
-        eligible: false,
-        certificateId: '',
-        issuedAt: null,
-        status: 'INELIGIBLE',
-        verifierUrl: ''
-      },
-      ...(dbStore.certificates || [])
-    ];
+    // Four certificates were written into this route -- Arjun Sharma CS2026-042 at 94%,
+    // CS2026-088 at 88.5%, AIT2026-019 at 96.5% and CS2026-104 at 44% -- and merged into the
+    // real ones before the list was returned. None of those four roll numbers belongs to a
+    // student on this system. They were certificates, with numbers and percentages and
+    // grades, for four people who do not exist, shown to teaching staff as their students
+    // record. Of everything this work has turned up, this is the one I would least want a
+    // registrar to find.
+    const baseCerts = [...(dbStore.certificates || [])];
     // Remove duplicates by rollNumber + courseName
     const seen = new Set();
     const certs = baseCerts.filter(c => {
@@ -7310,7 +8681,15 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       seen.add(key);
       return true;
     });
-    return json(res, 200, { certificates: certs });
+
+    // Each grade restated against the holder's own submissions, the same as the main
+    // certificate list. Without this the faculty screen was the one place a stored grade
+    // was still shown as fact.
+    const review = substantiateAll(dbStore, certs);
+    return json(res, 200, {
+      certificates: review.checked.map(({ cert, check }) => ({ ...cert, gradeCheck: check })),
+      review: { counts: review.counts, allConfirmed: review.allConfirmed, text: review.text }
+    });
   },
 
   // PAGE 15: Academic Calendar & Schedule with Conflict Detection
@@ -7430,8 +8809,24 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (routeHandler) {
+      // Code execution and AI calls are expensive: cap them per session (or per IP when signed out).
+      if (req.method === 'POST' && /^\/api\/(execute|compiler\/|ai\/|submissions\/evaluate|assessments\/submit)/.test(pathname)) {
+        const caller = req.headers.authorization || req.socket.remoteAddress;
+        if (rateLimited(`costly:${caller}`, 30, 60_000)) {
+          return json(res, 429, { error: 'Too many requests. Please wait a minute and try again.' });
+        }
+      }
       req.params = routeParams || {};
-      return await routeHandler(req, res, { params: routeParams || {}, query: parsedUrl.searchParams });
+      const handlerStart = Date.now();
+      try {
+        const result = await routeHandler(req, res, { params: routeParams || {}, query: parsedUrl.searchParams });
+        if (req.method !== 'GET') { recount(dbStore); stateStore.scheduleSave(); scheduleCollectionSync(); }
+        return result;
+      } finally {
+        // In a finally so a thrown request is still timed. A performance figure that only
+        // counts the requests that succeeded is the flattering half of the measurement.
+        recordResponseTime(Date.now() - handlerStart, pathname, req.method);
+      }
     }
 
     // Static Asset Serving
@@ -7452,15 +8847,107 @@ const server = http.createServer(async (req, res) => {
     }
   } catch (err) {
     console.error('Server unhandled error:', err);
-    json(res, 500, { error: 'Internal server error: ' + err.message });
+    json(res, 500, { error: 'Internal server error.' });
   }
 });
 
 const PORT = Number(process.env.PORT) || 3101;
 const HOST = process.env.HOST || '0.0.0.0';
 
+const stateStore = createStateStore(pool, dbStore);
+const persisted = await stateStore.init();
+
+// These collections have tables of their own, and the tables are the source of truth for
+// them. The app_state document still holds everything else; see lib/collections.mjs.
+const collectionStores = COLLECTIONS.map(spec => createCollectionStore(pool, dbStore, spec));
+const collectionStatus = [];
+for (const cs of collectionStores) collectionStatus.push([cs, await cs.init()]);
+
+// A certificate with no number cannot be verified by anybody, so every certificate gets one.
+const numbered = backfillNumbers(dbStore, () => randomBytes(4).toString('hex').toUpperCase());
+
+// Nothing recorded who was on which course, so every screen used the whole department and
+// course completion was measured against it. The first time this runs it writes an explicit
+// enrolment for every student in a class one of their department's courses was set to -- the
+// same cohort the fallback was already reporting, so no figure moves, but from now on it is
+// a record somebody can correct rather than an inference. A course whose assessments name no
+// class derives nobody and stays honestly empty.
+dbStore.serverStarts = [...(dbStore.serverStarts || []), new Date(SERVER_STARTED_AT).toISOString()]
+  .slice(-200);
+
+// Accounts that only ever had a plaintext password are hashed here, once, and the plaintext
+// column is dropped. Until this runs those credentials sit in the clear in the database.
+const rehashed = await migratePlaintextPasswords(dbStore);
+if (rehashed) console.log(`Boot: ${rehashed} plaintext password${rehashed === 1 ? '' : 's'} hashed and removed.`);
+
+// The stored experimentsCount is dropped from the in-memory records, so nothing can read it
+// by accident from here on. Four of the five labs claimed six experiments and had none; the
+// figure is counted from the experiments table wherever it is shown.
+let staleCounts = 0;
+for (const lab of dbStore.labs || []) {
+  if (lab && 'experimentsCount' in lab) { delete lab.experimentsCount; staleCounts += 1; }
+}
+if (staleCounts) console.log(`Boot: dropped ${staleCounts} stored experiment count${staleCounts === 1 ? '' : 's'} that nothing maintained.`);
+
+const derivedEnrolments = deriveEnrolments(dbStore);
+if (derivedEnrolments.length) {
+  dbStore.enrolments.push(...derivedEnrolments);
+  console.log(`Enrolment: derived ${derivedEnrolments.length} enrolments from the classes `
+    + `each course's assessments were set to.`);
+}
+
+// The counts the dashboards show are worked out from the records, not trusted as stored.
+const counted = recount(dbStore);
+
+let collectionSyncTimer = null;
+// The same unbounded debounce the state store had: every write cleared the timer and set a
+// new one, so a steady stream of writes deferred the sync indefinitely. Capped the same way.
+const COLLECTION_SYNC_DEBOUNCE_MS = 1000;
+const COLLECTION_SYNC_MAX_WAIT_MS = 5000;
+let collectionSyncOldestPending = null;
+
+function runCollectionSync() {
+  collectionSyncOldestPending = null;
+  return Promise.all(collectionStores.map(cs => cs.sync()));
+}
+
+function scheduleCollectionSync() {
+  if (!collectionStores.some(cs => cs.ready)) return;
+  if (collectionSyncOldestPending === null) collectionSyncOldestPending = Date.now();
+  clearTimeout(collectionSyncTimer);
+  if (Date.now() - collectionSyncOldestPending >= COLLECTION_SYNC_MAX_WAIT_MS) {
+    collectionSyncTimer = null;
+    return runCollectionSync();
+  }
+  collectionSyncTimer = setTimeout(runCollectionSync, COLLECTION_SYNC_DEBOUNCE_MS);
+}
+
+// Corrections found at boot are saved straight away rather than waiting for a write. This
+// runs unconditionally now, because the restart recorded above is itself a change worth
+// keeping: the whole point of the record is that it survives the process that made it.
+stateStore.scheduleSave();
+scheduleCollectionSync();
+if (counted.changed || numbered || derivedEnrolments.length) {
+  console.log('Boot: corrections and derived records written.');
+}
+
+setInterval(() => { stateStore.scheduleSave(); scheduleCollectionSync(); }, 60_000).unref();
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, async () => {
+    clearTimeout(collectionSyncTimer);
+    await Promise.all([stateStore.flush(), ...collectionStores.map(cs => cs.sync())]);
+    process.exit(0);
+  });
+}
+
 server.listen(PORT, HOST, () => {
   console.log(`🚀 CodeLab Campus Server running on http://${HOST}:${PORT}`);
   console.log(`✨ Environment: ${process.env.NODE_ENV || 'development'}`);
-  console.log(`🔐 Database: ${pool ? 'Connected to PostgreSQL' : 'Standalone In-Memory Relational Engine'}`);
+  console.log(`🔐 Database: ${persisted ? 'PostgreSQL (data is saved)' : 'NOT connected - data is in memory only and is lost on restart'}`);
+  for (const [cs, state] of collectionStatus) {
+    const what = state === 'loaded' ? 'loaded from the table' : state === 'seeded' ? 'written into the new table' : 'in the app_state document only';
+    console.log(`🗄️  ${cs.table}: ${state ? (dbStore[cs.key] || []).length + ' ' + what : what}`);
+  }
+  console.log(`📐 Counts: derived from ${counted.students} students and ${counted.faculty} faculty${counted.changed ? `, correcting ${counted.changed} stored figures` : ''}`);
+  if (numbered) console.log(`🎓 Certificates: gave ${numbered} certificates a verification number.`);
 });

@@ -1,52 +1,139 @@
 # CampusCode University Portal
 
-A multi-tenant university coding learning and assessment foundation using Node.js, PostgreSQL on Neon, Neon Managed Auth, and Neon Realtime. This workspace began empty, so the implementation establishes the initial application and service wiring.
+A multi-tenant coding learning and assessment portal for universities: students practise and sit
+assessments, faculty set and mark them, heads of department see their department, and a platform
+administrator sees the campuses.
 
-## Included
+Node.js 22, a single-file HTTP server (`server.mjs`), a browser bundle built with esbuild, and
+PostgreSQL for persistence.
 
-- Responsive portal shells for students, faculty, department heads and super admins.
-- Neon Managed Auth sign-in, token verification against Neon's JWKS, and portal role lookup.
-- Neon Realtime subscription for the signed-in user's notifications.
-- Backend tenant and role scoped course access.
-- PostgreSQL schema for tenants, users, courses, learning modules, syllabus sources, questions, assessment attempts, submissions, results, notifications and audit events.
-- Student practice screen with four language starter templates and per-language browser autosave.
-- Light/dark theme and responsive layouts.
+> **This README was wrong for a long time.** It described Neon Managed Auth, Neon Realtime and a
+> `NEON_REALTIME_SECRET`, none of which this application uses, and listed as "future milestones"
+> several things that were already built. If something below does not match the code, the code is
+> right and this file is the thing to fix.
 
-The editor is a lightweight editable surface, not Monaco. Secure code execution, AI/voice tutoring, document extraction, assessment creation and grading workflows, downloadable certificates, MFA and production app hosting remain future milestones. Those actions do not claim to run or grade code. Certificate PDFs are not stored.
+## How it is put together
 
-Dashboard figures and course progress are sample presentation values, not live analytics. Replace them with tenant-scoped queries before showing real metrics.
+The authoritative copy of the data is an in-memory store (`dbStore`), written through to
+PostgreSQL on every change. Two persistence paths run side by side:
+
+- `lib/state-store.mjs` saves the whole store as one JSON document in `app_state`.
+- `lib/collection-store.mjs` and `lib/collections.mjs` write each collection to its own table,
+  with real columns for the fields that are queried and the whole record in a `data jsonb`
+  column. Adding a field therefore needs no schema change.
+
+Both batch their writes, coalescing a burst into one save but never deferring a save
+indefinitely — a steady stream of writes used to postpone the save for as long as it continued,
+so the busiest period was the one during which nothing was persisted.
+
+Non-`GET` requests trigger the save from the dispatcher, so a route handler must not call a save
+function itself.
+
+## What is built
+
+- Student, faculty, head of department and platform administrator portals.
+- Email/roll-number sign-in with bcrypt password hashes and JWTs (`jose`), rate limited per
+  address and per identifier.
+- Courses, classes, departments, tenants, explicit per-course enrolment, labs and experiments.
+- Assessments and assignments with server-owned timers, proctored exam mode, submissions and
+  marking.
+- Code execution through an external sandbox (OneCompiler, with Judge0 and Piston supported).
+  Student code is never run in this process unless `ALLOW_LOCAL_CODE_EXECUTION=true` outside
+  production, which exists for local debugging and should stay off.
+- An AI tutor via Groq. When the model is unreachable the route returns 503: it does not
+  substitute a canned reply, because a canned reply reads as a review of code nothing looked at.
+- Certificates, issued per course from the holder's graded work, with a public verification page
+  at `/verify/:id` that takes no session.
+- Contests, practice, placement preparation, guardian links, viva scheduling, LTI and SSO.
+- Department reports and platform metrics, with CSV export.
+- Offline submission queueing and a service worker.
+- An audit log of privileged actions.
+
+### Figures on screen
+
+Every figure a screen shows is either measured from the records or shown as absent. This is worth
+stating because it was not true until recently: dashboards carried stored numbers nothing kept
+up to date, counts derived from a row's position in a list, and percentages with no data behind
+them at all. If you add a figure, measure it, and where it cannot be measured render it as
+unknown rather than as a number. The shared rules live in `lib/grading-scale.mjs`,
+`lib/enrolment.mjs`, `lib/student-progress.mjs` and `lib/people.mjs` — use them rather than
+writing a second pass mark or a second definition of "active".
 
 ## Run locally
 
-Requirements: Node.js 20+ and a Neon project with PostgreSQL, Managed Auth and Realtime enabled.
+Requirements: Node.js 22+ and a PostgreSQL database.
 
-1. Sign in with the Neon CLI (`npx neon@latest login`) and run `npx neon@latest env pull --service postgres --service auth --service realtime` from this project if the Neon variables are not already in `.env.local`.
-2. Install packages with `npm install`.
-3. Build the browser bundle with `npm run build`.
-4. Start with `npm start` and open `http://localhost:3101` for this checkout. Port 3000 is already in use on this machine, so the ignored local `.env.local` sets `PORT=3101`.
+```
+npm install
+npm run build          # builds public/app.bundle.js from public/app.js
+npm start              # http://127.0.0.1:3101
+```
 
-The local `.env.local` file is ignored by Git. It contains the pooled `DATABASE_URL`, `NEON_AUTH_BASE_URL`, `NEON_AUTH_JWKS_URL`, `NEON_REALTIME_URL`, and secret `NEON_REALTIME_SECRET` values. The app uses the pooled URL for normal queries. For initial schema work, `npm run db:migrate` prefers `DATABASE_URL_UNPOOLED`; it aborts if public application tables already exist. Do not point it at a populated database without reviewing the schema first.
+`npm run dev` restarts on change. The bundle is not rebuilt automatically, so run `npm run build`
+after editing `public/app.js`.
 
-The initial schema has already been applied to the specified Neon production branch. It contains no seeded portal users. Each Neon Auth identity must be provisioned with a portal profile in `public.users`, including the Auth user's ID in `auth_user_id`, a role, and the appropriate tenant/department. Keep account provisioning restricted to authorized university administrators. Neon Auth handles passwords and sessions; the portal profile stores only application role and organization information.
+### Configuration
 
-## API
+`.env.local` is gitignored and holds the secrets. Nothing in it belongs in a commit.
 
-- `GET /api/health` — verifies the database connection and reports whether Auth and Realtime environment settings are present.
-- `GET /api/config` — sends the public Auth and Realtime URLs to the browser; never returns Realtime secrets.
-- `GET /api/auth/me` — validates a Neon Auth JWT and returns the matching active portal profile.
-- `GET /api/courses` — returns courses scoped to tenant, department, faculty assignment or student enrollment.
-- `GET /api/realtime/notifications` — returns a short-lived sealed Realtime query scoped to the authenticated portal user.
+| Variable | Purpose |
+| --- | --- |
+| `DATABASE_URL` | PostgreSQL connection string. Without it the app runs in memory and **nothing is saved**. |
+| `JWT_SECRET` | Signing key for session tokens. Generated per process if unset, which invalidates every session on restart. |
+| `PORT`, `HOST` | Defaults are 3101 and 127.0.0.1. |
+| `PUBLIC_BASE_URL` | Used in certificate verification links. |
+| `ONECOMPILER_API_KEY`, `JUDGE0_URL`, `PISTON_URL` | Code execution backends. |
+| `GROQ_API_KEY`, `GROQ_MODEL` | AI tutor. |
+| `OCR_API_KEY`, `SARVAM_API_KEY` | Document extraction and speech. |
+| `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_ID` | Guardian notifications. |
+| `LTI_PRIVATE_KEY` | LTI 1.3 signing key. |
+| `ALLOW_DEMO_LOGIN` | **Development only.** Lets `1122` and `CampusCode2026!` sign in to *any* account. Ignored when `NODE_ENV=production`, but never set it anywhere real. |
+| `ALLOW_LOCAL_CODE_EXECUTION` | **Development only.** Runs student code in this process. Ignored in production. |
 
-## Next milestones
+### Schema
 
-1. Add formal versioned migrations and a secure account provisioning workflow.
-2. Build validated APIs for department, class, enrollment, documents and question approval.
-3. Add approved document storage, extraction and source/version citations.
-4. Add assessment scheduling and server-owned attempt timers.
-5. Add a separate isolated execution worker (ephemeral containers or microVMs, strict resource limits and no network). Never run student programs in this web server.
-6. Add assessment-policy-aware AI and optional speech services.
-7. Add locally generated certificate downloads, live analytics, notifications, automated security/accessibility/performance coverage and application deployment automation.
+`npm run db:migrate` applies the schema and `npm run db:seed` seeds demonstration data. Both
+write to whatever `DATABASE_URL` points at, so neither should be run against a populated or
+shared database without checking first.
+
+## Tests
+
+```
+npm test          # the unit and rule suites
+```
+
+Around 600 tests over the shared rule modules. Individual suites have their own scripts
+(`npm run test:security`, `npm run test:exam`, and so on).
+
+`scripts/test-all.mjs`, `scripts/test-student-flow.mjs` and `scripts/test-faculty-flow.mjs` are
+separate: they drive a running server over HTTP and reach external services, so they are not part
+of `npm test`.
+
+Two habits worth keeping. First, after a suite passes, break each rule it covers and check a test
+fails — a rule nothing objects to is a rule nothing tests. Several tests here looked thorough and
+verified nothing until a mutation run showed it, and the ones that have been through that say so
+in a comment. Second, a test whose fixture differs on two axes at once cannot tell you which
+check is load-bearing.
 
 ## Security boundary
 
-The API verifies Neon Auth tokens and applies tenant/role filters. This is an early development foundation, not a production-certified system. Before real student data, add rate limits, staff MFA (Managed Auth does not provide MFA), upload scanning, database row-level tenant policies, retention controls, comprehensive audit coverage and security testing.
+This is a development system and has not been through a security review.
+
+What is in place: bcrypt password hashing, JWT sessions, per-address and per-identifier rate
+limits on sign-in and password changes, tenant and role scoping on every route, an audit log,
+code execution outside this process, and temporary passwords from the cryptographic generator
+that carry nothing from the account they belong to.
+
+What is not, and is needed before real student data:
+
+- Staff MFA.
+- Row-level tenant policies in the database. Tenant scoping is enforced in the application only,
+  so a bug in a route is a cross-tenant disclosure.
+- Upload scanning.
+- A horizontally scalable design. One process owns the authoritative store, so a second instance
+  would diverge from the first. The rate limiter is per process and resets on restart.
+- Retention and deletion controls.
+- Secret rotation. Treat any key that has appeared in a screenshot, a log or a chat as burned.
+- Test coverage of `public/app.js`. The server and the rule modules are well covered; the
+  rendering code is almost entirely untested, and that is where the last several defects were
+  found — including certificates minted in the browser and a cohort's credentials sent to it.

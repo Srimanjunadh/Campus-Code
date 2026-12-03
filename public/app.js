@@ -1,5 +1,23 @@
 // CodeLab Campus — Multi-Tenant University Learning & Assessment Platform
 // Shared State & Configuration
+import { mountEditor } from './editor.mjs';
+import { initOffline, queueAnswer, noteReachability } from './offline.mjs';
+import {
+  renderStudentContests, renderPracticePath, renderPlacement,
+  renderStudentVivas, renderFacultyVivas,
+  renderStudentGuardians, renderFacultyGuardians,
+  renderFacultyLiveLab, labObservationBanner
+} from './screens.mjs';
+
+// The pure part of the rendering layer, moved out so it can be tested. This file had one
+// test for fourteen thousand lines, and every defect found in the last two rounds was in it.
+// See public/view-helpers.mjs and scripts/test-view-helpers.mjs.
+import {
+  esc, roleLabel, normaliseUser, formatTimeAgo, gradeBand, PASS_MARK, SEGMENT_COLOURS,
+  scoreCell, passCell, trendPill, trendLine, donutMarkup, activityChartMarkup,
+  figure, ratioPct, plural
+} from './view-helpers.mjs';
+
 const state = {
   user: null,
   authToken: localStorage.getItem('auth_token'),
@@ -25,7 +43,8 @@ const state = {
       'Reports & Analytics',
       'Settings'
     ],
-    HOD: ['Overview', 'Faculty', 'Courses', 'Classes', 'Students', 'Assessments', 'Department reports'],
+    HOD: ['Overview', 'Faculty', 'Courses', 'Classes', 'Students', 'Assessments',
+      'Live Lab', 'Vivas', 'Family Updates', 'Department reports'],
     FACULTY: [
       'Dashboard',
       'My Classes',
@@ -44,7 +63,9 @@ const state = {
       'Notifications',
       'Profile & Settings'
     ],
-    STUDENT: ['Overview', 'University Lab', 'Practice Topics', 'Assignments', 'Examinations', 'Results', 'Certificates', 'Profile & Settings']
+    STUDENT: ['Overview', 'University Lab', 'Practice Topics', 'Practice Path', 'Contests',
+      'Placement', 'Assignments', 'Examinations', 'Results', 'My Vivas', 'Certificates',
+      'Family Updates', 'Profile & Settings']
   }
 };
 
@@ -52,8 +73,42 @@ window.state = state;
 
 const $ = s => document.querySelector(s);
 const $$ = s => document.querySelectorAll(s);
-const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const roleLabel = r => ({ SUPER_ADMIN: 'Super Admin', HOD: 'Department Head (HoD)', FACULTY: 'Faculty', STUDENT: 'Student' })[r] || r;
+
+// A trend is only ever drawn as an arrow and a percentage when it was divided out of two
+// real counts. lib/trends.mjs decides that; this just refuses to dress up anything else.
+// Before this, four percentages were written into the source and four headline numbers were
+// replaced with larger invented ones whenever the real figures looked small: 128
+// institutions for 6, 24,860 users for 28, a flat 16,204 "interviews conducted" that was
+// never counted anywhere, and 94 subscriptions for 13.
+// Colours for a donut or a legend, in a fixed order so the same status keeps the same colour
+// between reloads. Deliberately a list rather than a hash of the label: a colour that jumps
+// around makes two readings of the same screen look like different data.
+
+// Draws a series the server measured. Returns a note instead of a chart when there is nothing
+// in the window, because the thing this replaced was a fixed upward curve that looked like a
+// measurement on an empty database.
+// A donut whose arcs the server worked out from the counts. Shows a note when there is
+// nothing to divide, rather than an empty ring that reads as a measurement of zero.
+// A score summary rendered as a table cell. Shows an em dash and a reason where nothing was
+// graded, so a column of figures never contains a number nobody measured.
+// The grade bands, matching lib/grading-scale.mjs. The certificate screen had its own,
+// invented scale -- a distinction at 85, a pass at 70, and "Ineligible (< 70%)" against a
+// pass mark that is actually 50 -- so a student at 72% was shown as a pass on one screen and
+// a Second class on another, and one at 55% was called ineligible for a certificate the
+// server would have issued.
+
+// The sparklines here were fixed SVG paths — the same rising curve on every card whatever
+// the data did. A line nobody measured is worse than no line, so there is a sentence instead.
+// Whatever the server called it, a person has one name in this app. The sign-in response
+// says `name` and /api/auth/me says `fullName`, so a page refresh used to lose it.
+// A temporary password worth the name. No l/1/O/0, because somebody has to read this one out
+// or write it down. Drawn from the browser's own randomness, never from Math.random.
+function generateTempPassword(length = 14) {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+  const bytes = new Uint32Array(length);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, b => alphabet[b % alphabet.length]).join('');
+}
 
 // =========================================================================
 // UNIVERSAL DYNAMIC TABLE SERIAL NUMBER (S.No.) SYSTEM ACROSS ALL FOUR PANELS
@@ -178,10 +233,27 @@ async function request(path, opt = {}) {
     ...(state.authToken ? { Authorization: `Bearer ${state.authToken}` } : {}),
     ...(opt.headers || {})
   };
-  const r = await fetch(path, { ...opt, headers });
+  let r;
+  try {
+    r = await fetch(path, { ...opt, headers });
+  } catch (err) {
+    // fetch only rejects when the request never reached a server. The caller needs to know
+    // that, because an answer written with no network is kept rather than lost, while an
+    // answer the server refused is not worth sending again. The strip needs to know too, so
+    // it can say the app cannot be reached rather than leaving the screen looking broken.
+    noteReachability(false);
+    const offline = Error('No network. ' + (err?.message || 'Could not reach the server.'));
+    offline.offline = true;
+    throw offline;
+  }
+  noteReachability(true);
   let d = {};
   try { d = await r.json(); } catch {}
-  if (!r.ok) throw Error(d.error || 'Request failed');
+  if (!r.ok) {
+    const failed = Error(d.error || 'Request failed');
+    failed.status = r.status;
+    throw failed;
+  }
   return d;
 }
 
@@ -202,6 +274,11 @@ window.closeModal = closeModal;
 
 // Keyboard Escape closes modal
 if (typeof window !== 'undefined' && !window.__escapeKeyBound) {
+  // Thirteen names were exported here that are declared inside another function and so
+  // were never in scope: reading the first one threw, and because these are plain
+  // statements the 110 exports below it never ran at all. Every window.* handler from
+  // renderWizard onwards was simply missing. They are gone; nothing calls them by name
+  // from markup.
   window.__escapeKeyBound = true;
   window.addEventListener('keydown', e => {
     if (e.key === 'Escape') closeModal();
@@ -342,11 +419,11 @@ async function login(error = '', mode = 'signin') {
           <form id="login">
             <div class="field">
               <label for="email">University Email or Roll Number</label>
-              <input id="email" name="email" type="text" autocomplete="username" placeholder="name@university.edu or Roll Number" required value="smn@gmail.com">
+              <input id="email" name="email" type="text" autocomplete="username" placeholder="name@university.edu or Roll Number" required>
             </div>
             <div class="field">
               <label for="password">Password / Passcard Code</label>
-              <input id="password" name="password" type="password" autocomplete="current-password" placeholder="Enter password or passcard code" required value="1122">
+              <input id="password" name="password" type="password" autocomplete="current-password" placeholder="Enter password or passcard code" required>
             </div>
             <button class="btn" type="submit" style="width:100%;padding:12px;margin-top:10px">Sign in securely</button>
           </form>
@@ -356,11 +433,9 @@ async function login(error = '', mode = 'signin') {
           </div>
 
           <div class="demo-note" style="background:#f4f8f8;padding:14px;border-radius:10px;margin-top:20px;border:1px solid #e1ebed;font-size:12px;line-height:1.6">
-            <strong style="color:var(--teal-dark)">Demo Portal Credentials:</strong><br>
-            • <strong>Super Admin:</strong> smn@gmail.com (pwd: 1122)<br>
-            • <strong>HoD:</strong> hod@gmail.com (pwd: 1122)<br>
-            • <strong>Faculty:</strong> faculty@gmail.com (pwd: 1122)<br>
-            • <strong>Student:</strong> student@gmail.com (pwd: 1122)
+            <strong style="color:var(--teal-dark)">Can't sign in?</strong><br>
+            Your college issues your account. Ask your department office or your lecturer —
+            they can look up your email and reset your password.
           </div>
         ` : `
           <h2>Student Registration</h2>
@@ -409,7 +484,7 @@ async function login(error = '', mode = 'signin') {
 
             <div class="field">
               <label for="reg-pwd">Choose Password</label>
-              <input id="reg-pwd" name="password" type="password" placeholder="At least 4 characters" required minlength="4">
+              <input id="reg-pwd" name="password" type="password" placeholder="At least 8 characters" required minlength="8">
             </div>
 
             <button class="btn" type="submit" style="width:100%;padding:12px;margin-top:12px">Register Student Account &amp; Start Coding</button>
@@ -447,7 +522,7 @@ async function login(error = '', mode = 'signin') {
           body: JSON.stringify({ email, password })
         });
         state.authToken = result.token;
-        state.user = result.user;
+        state.user = normaliseUser(result.user);
         localStorage.setItem('auth_token', result.token);
         render();
       } catch (err) {
@@ -480,7 +555,7 @@ async function login(error = '', mode = 'signin') {
           body: JSON.stringify({ fullName, rollNumber, tenantId, departmentId, className, email, password })
         });
         state.authToken = result.token;
-        state.user = result.user;
+        state.user = normaliseUser(result.user);
         localStorage.setItem('auth_token', result.token);
         toast('🎉 Welcome to CodeLab Campus! Registration successful.');
         render();
@@ -584,6 +659,13 @@ function shell() {
     'Profile & Settings': '⚙',
     'University Lab': '🔬',
     'Practice Topics': '📚',
+    'Practice Path': '🧭',
+    'Contests': '🏁',
+    'Placement': '🎯',
+    'My Vivas': '🎙',
+    'Vivas': '🎙',
+    'Family Updates': '👪',
+    'Live Lab': '📡',
     'Practice Compiler': '💻',
     'My learning': '🎯',
     'Practice library': '💡',
@@ -615,6 +697,7 @@ function shell() {
       group: 'ASSESSMENTS',
       items: [
         { name: 'Lab Assignments', icon: '🧪', badge: 'LIVE', badgeClass: 'live' },
+        { name: 'Live Lab', icon: '📡', badge: 'LIVE', badgeClass: 'live' },
         { name: 'Practice Sessions', icon: '💻', badge: 'LIVE', badgeClass: 'live' },
         { name: 'Assignments', icon: '📝' },
         { name: 'Examinations', icon: '🎯' }
@@ -624,8 +707,10 @@ function shell() {
       group: 'EVALUATION & RECORDS',
       items: [
         { name: 'Submissions & Evaluation', icon: '📥', badge: '4 New', badgeClass: 'pending' },
+        { name: 'Vivas', icon: '🎙' },
         { name: 'Student Performance', icon: '📈' },
-        { name: 'Reports & Analytics', icon: '📊' }
+        { name: 'Reports & Analytics', icon: '📊' },
+        { name: 'Family Updates', icon: '👪' }
       ]
     },
     {
@@ -686,10 +771,12 @@ function shell() {
         </div>
 
         <div class="sidebar-bottom">
-          <div class="support">
-            <strong>${u.role === 'FACULTY' ? 'Academic Teaching Suite' : 'Platform Telemetry'}</strong>
-            ${u.role === 'FACULTY' ? 'Semester 2 Active • 2 Classes • 126 Students' : 'All 8 core services operational. Multi-university tenancy active.'}
-          </div>
+          ${u.departmentName || u.tenantName ? `
+            <div class="support">
+              <strong>${esc(u.departmentName || u.tenantName)}</strong>
+              ${esc(u.departmentName && u.tenantName ? u.tenantName : '')}
+            </div>
+          ` : ''}
           <div class="user-mini">
             <div class="avatar">${esc(initials)}</div>
             <div class="user-mini-details" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis">
@@ -874,6 +961,9 @@ function loadCurrentView() {
     if (view === 'Students') return renderHodStudents();
     if (view === 'Assessments') return renderGlobalAssessments();
     if (view === 'Department reports') return renderDepartmentReports();
+    if (view === 'Live Lab') return renderFacultyLiveLab();
+    if (view === 'Vivas') return renderFacultyVivas();
+    if (view === 'Family Updates') return renderFacultyGuardians();
   }
 
   // Faculty Views (16 Complete Professional Modules)
@@ -885,6 +975,9 @@ function loadCurrentView() {
     if (view === 'Student Credentials & Onboarding' || view === 'Student Credentials' || view === 'Student Onboarding') return renderFacultyStudentCredentials();
     if (view === 'AI Question Bank') return renderFacultyAIQuestionBank();
     if (view === 'Lab Assignments') return renderFacultyLabAssignments();
+    if (view === 'Live Lab') return renderFacultyLiveLab();
+    if (view === 'Vivas') return renderFacultyVivas();
+    if (view === 'Family Updates') return renderFacultyGuardians();
     if (view === 'Practice Sessions') return renderFacultyPracticeSessions();
     if (view === 'Assignments') return renderFacultyAssignments();
     if (view === 'Examinations') return renderFacultyExaminations();
@@ -903,6 +996,11 @@ function loadCurrentView() {
     if (view === 'Overview') return renderStudentOverview();
     if (view === 'University Lab' || view === 'My learning') return renderStudentLabs();
     if (view === 'Practice Topics' || view === 'Practice Compiler' || view === 'Code playground' || view === 'Practice library') return renderPracticeTopics();
+    if (view === 'Practice Path') return renderPracticePath();
+    if (view === 'Contests') return renderStudentContests();
+    if (view === 'Placement') return renderPlacement();
+    if (view === 'My Vivas') return renderStudentVivas();
+    if (view === 'Family Updates') return renderStudentGuardians();
     if (view === 'Assignments') return renderStudentAssessments('ASSIGNMENT');
     if (view === 'Examinations') return renderStudentAssessments('EXAMINATION');
     if (view === 'Results') return renderStudentResults();
@@ -957,12 +1055,10 @@ async function renderSuperAdminOverview() {
             <span>Total Institutions</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">${stats.totalUniversities > 10 ? stats.totalUniversities : 128}</div>
-            <span class="trend-pill">↑ ${trends.universities || '+12%'}</span>
+            <div class="stat-number">${stats.totalUniversities ?? 0}</div>
+            ${trendPill(trends.universities)}
           </div>
-          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
-            <path d="M0 24 C 30 18, 60 28, 90 14 C 120 4, 140 18, 160 8" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
-          </svg>
+          ${trendLine(trends.universities)}
         </article>
 
         <article class="stat">
@@ -971,40 +1067,34 @@ async function renderSuperAdminOverview() {
             <span>Total Users</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">${stats.totalStudents > 500 ? stats.totalStudents.toLocaleString() : '24,860'}</div>
-            <span class="trend-pill">↑ ${trends.users || '+18%'}</span>
+            <div class="stat-number">${(stats.totalStudents + stats.totalFaculty).toLocaleString()}</div>
+            ${trendPill(trends.users)}
           </div>
-          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
-            <path d="M0 20 C 35 25, 70 8, 105 18 C 130 26, 145 10, 160 6" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
-          </svg>
+          ${trendLine(trends.users)}
         </article>
 
         <article class="stat">
           <div class="stat-head">
-            <span class="stat-icon blue">🎥</span>
-            <span>Interviews Conducted</span>
+            <span class="stat-icon blue">📝</span>
+            <span>Assessments Set</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">16,204</div>
-            <span class="trend-pill">↑ ${trends.interviews || '+27%'}</span>
+            <div class="stat-number">${(stats.totalAssessments ?? 0).toLocaleString()}</div>
+            ${trendPill(trends.assessments)}
           </div>
-          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
-            <path d="M0 26 C 40 22, 70 5, 110 16 C 135 24, 150 8, 160 5" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
-          </svg>
+          ${trendLine(trends.assessments)}
         </article>
 
         <article class="stat">
           <div class="stat-head">
-            <span class="stat-icon">📚</span>
-            <span>Active Subscriptions</span>
+            <span class="stat-icon">📥</span>
+            <span>Submissions</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">${stats.totalDepartments > 50 ? stats.totalDepartments : 94}</div>
-            <span class="trend-pill">↑ ${trends.subscriptions || '+8%'}</span>
+            <div class="stat-number">${(stats.totalSubmissions ?? 0).toLocaleString()}</div>
+            ${trendPill(trends.submissions)}
           </div>
-          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
-            <path d="M0 22 C 30 14, 60 22, 100 12 C 125 6, 140 18, 160 8" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
-          </svg>
+          ${trendLine(trends.submissions)}
         </article>
       </section>
 
@@ -1013,101 +1103,20 @@ async function renderSuperAdminOverview() {
         <!-- Area Chart: Activity -->
         <article class="panel">
           <div class="panel-head">
-            <h3 class="panel-title">📈 &nbsp;Interview Activity</h3>
-            <select id="activity-range-select" style="border:1px solid var(--line-strong);border-radius:var(--radius-full);padding:5px 12px;font-size:12px;background:#fff">
-              <option>Last 30 Days</option>
-              <option>Last 7 Days</option>
-              <option>This Quarter</option>
-            </select>
+            <h3 class="panel-title">📈 &nbsp;Submissions per day</h3>
+            <span class="pill blue">Last 30 days</span>
           </div>
           <div class="chart-container" style="padding-top:10px">
-            <div style="position:relative;width:100%;height:190px">
-              <svg viewBox="0 0 540 180" style="width:100%;height:100%;overflow:visible">
-                <defs>
-                  <linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stop-color="#148376" stop-opacity="0.32"/>
-                    <stop offset="100%" stop-color="#148376" stop-opacity="0.0"/>
-                  </linearGradient>
-                </defs>
-                <!-- Grid Lines -->
-                <line x1="0" y1="30" x2="540" y2="30" stroke="#f0f4f3" stroke-width="1"/>
-                <line x1="0" y1="75" x2="540" y2="75" stroke="#f0f4f3" stroke-width="1"/>
-                <line x1="0" y1="120" x2="540" y2="120" stroke="#f0f4f3" stroke-width="1"/>
-                <line x1="0" y1="165" x2="540" y2="165" stroke="#f0f4f3" stroke-width="1"/>
-
-                <!-- Area Fill -->
-                <path d="M 0 165 C 50 145, 90 155, 140 120 C 190 90, 240 125, 290 85 C 330 60, 380 95, 430 75 C 480 60, 510 80, 540 70 L 540 165 L 0 165 Z" fill="url(#areaGrad)"/>
-
-                <!-- Main Stroke -->
-                <path d="M 0 165 C 50 145, 90 155, 140 120 C 190 90, 240 125, 290 85 C 330 60, 380 95, 430 75 C 480 60, 510 80, 540 70" fill="none" stroke="#0d6b61" stroke-width="3" stroke-linecap="round"/>
-
-                <!-- Active Point Marker on Mar 20 -->
-                <circle cx="290" cy="85" r="5" fill="#fff" stroke="#dfb76c" stroke-width="3"/>
-
-                <!-- Tooltip Badge on Mar 20 -->
-                <g transform="translate(250, 38)">
-                  <rect width="84" height="34" rx="6" fill="#092d28"/>
-                  <text x="42" y="15" fill="#9dbfb9" font-size="9" text-anchor="middle" font-weight="700">Mar 20</text>
-                  <text x="42" y="27" fill="#fff" font-size="10.5" text-anchor="middle" font-weight="800">3,842 Events</text>
-                </g>
-              </svg>
-            </div>
-            <!-- X Axis labels -->
-            <div style="display:flex;justify-content:space-between;font-size:11px;color:#8ba09d;margin-top:8px">
-              <span>Mar 1</span>
-              <span>Mar 5</span>
-              <span>Mar 10</span>
-              <span>Mar 15</span>
-              <span style="font-weight:700;color:var(--teal-dark)">Mar 20</span>
-              <span>Mar 25</span>
-              <span>Mar 30</span>
-            </div>
+            ${activityChartMarkup(data.activityChart)}
           </div>
         </article>
 
         <!-- Donut Chart: Outcomes -->
         <article class="panel">
           <div class="panel-head">
-            <h3 class="panel-title">🎯 &nbsp;Interview Outcomes</h3>
+            <h3 class="panel-title">🎯 &nbsp;Submission outcomes</h3>
           </div>
-          <div class="donut-wrap">
-            <div style="width:140px;height:140px;position:relative">
-              <svg viewBox="0 0 100 100" style="width:100%;height:100%;transform:rotate(-90deg)">
-                <circle cx="50" cy="50" r="38" fill="none" stroke="#eef4f2" stroke-width="12"/>
-                <!-- Selected 42% -->
-                <circle cx="50" cy="50" r="38" fill="none" stroke="#0f3e37" stroke-width="12" stroke-dasharray="100 138" stroke-dashoffset="0"/>
-                <!-- Shortlisted 28% -->
-                <circle cx="50" cy="50" r="38" fill="none" stroke="#dfb76c" stroke-width="12" stroke-dasharray="67 171" stroke-dashoffset="-100"/>
-                <!-- On Hold 18% -->
-                <circle cx="50" cy="50" r="38" fill="none" stroke="#cad8d4" stroke-width="12" stroke-dasharray="43 195" stroke-dashoffset="-167"/>
-                <!-- Rejected 12% -->
-                <circle cx="50" cy="50" r="38" fill="none" stroke="#6ee7b7" stroke-width="12" stroke-dasharray="29 209" stroke-dashoffset="-210"/>
-              </svg>
-              <div class="donut-center-text">
-                <strong>16,204</strong>
-                <small>Total</small>
-              </div>
-            </div>
-
-            <div class="donut-legend">
-              <div class="legend-item">
-                <span class="legend-label"><i class="legend-dot" style="background:#0f3e37"></i> Selected</span>
-                <span class="legend-val">42%</span>
-              </div>
-              <div class="legend-item">
-                <span class="legend-label"><i class="legend-dot" style="background:#dfb76c"></i> Shortlisted</span>
-                <span class="legend-val">28%</span>
-              </div>
-              <div class="legend-item">
-                <span class="legend-label"><i class="legend-dot" style="background:#cad8d4"></i> On Hold</span>
-                <span class="legend-val">18%</span>
-              </div>
-              <div class="legend-item">
-                <span class="legend-label"><i class="legend-dot" style="background:#6ee7b7"></i> Rejected</span>
-                <span class="legend-val">12%</span>
-              </div>
-            </div>
-          </div>
+          ${donutMarkup(outcomes)}
         </article>
 
         <!-- Quick Actions 2x2 Grid -->
@@ -1122,7 +1131,7 @@ async function renderSuperAdminOverview() {
             </div>
             <div class="quick-action-card" id="qa-create-asm">
               <div class="quick-action-icon">📅</div>
-              <strong>Create Interview</strong>
+              <strong>Create Assessment</strong>
             </div>
             <div class="quick-action-card" id="qa-add-user">
               <div class="quick-action-icon">👤+</div>
@@ -1166,23 +1175,39 @@ async function renderSuperAdminOverview() {
           <div class="perf-grid">
             <div class="perf-tile">
               <div class="perf-icon">↗</div>
-              <div class="perf-val">${performance.uptimePct}%</div>
-              <div class="perf-lbl">Uptime</div>
+              <div class="perf-val" style="font-size:19px">${esc(performance.uptime.for || performance.uptime.text)}</div>
+              <!-- "Up 6 minutes" cannot tell a server just deployed from one crash-looping.
+                   The restarts behind it can, and unlike an uptime percentage it is
+                   something this system genuinely records. -->
+              <div class="perf-lbl">This server has been up${
+                performance.uptime.restarts === null ? ''
+                : performance.uptime.restarts === 0
+                  ? ', with no restarts in ' + performance.uptime.restartsOver + ' days'
+                  : ', after ' + performance.uptime.restarts + ' restart' +
+                    (performance.uptime.restarts === 1 ? '' : 's') +
+                    ' in ' + performance.uptime.restartsOver + ' days'
+              }</div>
             </div>
             <div class="perf-tile">
               <div class="perf-icon">⚡</div>
-              <div class="perf-val">${performance.avgResponseMs} ms</div>
-              <div class="perf-lbl">Avg. Response</div>
+              <div class="perf-val" style="font-size:19px">${performance.response.hasData ? performance.response.medianMs + ' ms' : '—'}</div>
+              <!-- This was a median over every routed request, and health polling dominated
+                   it: a fixed object, no data touched, answered in under a millisecond. The
+                   2 ms it reported was how fast the process answers a question about itself. -->
+              <div class="perf-lbl">${performance.response.hasData
+                ? 'Median response (' + performance.response.p95Ms + ' ms at the 95th)' +
+                  (performance.response.excluded ? ', health checks excluded' : '')
+                : 'Response time not measured yet'}</div>
+              ${(performance.response.slowest || []).length ? `
+                <p style="font-size:11px;color:var(--muted);margin:6px 0 0;text-align:left">
+                  Slowest: ${performance.response.slowest.slice(0, 3).map(r =>
+                    `${esc(r.route)} <strong>${r.medianMs} ms</strong>`).join(' · ')}
+                </p>` : ''}
             </div>
             <div class="perf-tile">
-              <div class="perf-icon">⭐</div>
-              <div class="perf-val">${performance.platformRating}</div>
-              <div class="perf-lbl">Platform Rating</div>
-            </div>
-            <div class="perf-tile">
-              <div class="perf-icon">📈</div>
-              <div class="perf-val">${performance.userEngagementPct}%</div>
-              <div class="perf-lbl">User Engagement</div>
+              <div class="perf-icon">📥</div>
+              <div class="perf-val" style="font-size:19px">${performance.studentsWhoSubmitted.comparable ? performance.studentsWhoSubmitted.pct + '%' : '—'}</div>
+              <div class="perf-lbl">Students who have submitted (${esc(performance.studentsWhoSubmitted.text)})</div>
             </div>
           </div>
         </article>
@@ -1191,18 +1216,17 @@ async function renderSuperAdminOverview() {
         <article class="panel">
           <div class="panel-head">
             <h3 class="panel-title">🛡 &nbsp;System Health</h3>
-            <span class="pill green" style="cursor:pointer" id="system-health-pill">● All Systems Operational</span>
+            <button class="btn btn-sm btn-light" id="system-health-pill">Run the probe →</button>
           </div>
           <div class="health-list">
-            ${services.map(s => `
-              <div class="health-row">
-                <div class="health-service-meta">
-                  <span class="health-check-ico">✓</span>
-                  <span>${esc(s.name)}</span>
-                </div>
-                <span class="health-pct">${esc(s.score)}</span>
-              </div>
-            `).join('')}
+            <p style="font-size:13px;color:var(--muted);margin:0 0 10px">
+              ${esc(services.note || 'Service health is checked live.')}
+            </p>
+            <p style="font-size:12px;color:var(--muted);margin:0">
+              The probe reaches the database, the code runner, static file storage and the API
+              gateway, and reports what each one actually answered. Nothing here is a stored
+              figure, so it stays blank until you run it.
+            </p>
           </div>
         </article>
       </section>
@@ -1220,15 +1244,6 @@ async function renderSuperAdminOverview() {
   } catch (err) {
     $('#page').innerHTML = `<div class="error">${esc(err.message)}</div>`;
   }
-}
-
-function formatTimeAgo(iso) {
-  if (!iso) return 'Just now';
-  const diffSec = Math.max(1, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
-  if (diffSec < 60) return `${diffSec}s ago`;
-  if (diffSec < 3600) return `${Math.round(diffSec / 60)} mins ago`;
-  if (diffSec < 86400) return `${Math.round(diffSec / 3600)} hour${Math.round(diffSec / 3600) > 1 ? 's' : ''} ago`;
-  return `${Math.round(diffSec / 86400)} days ago`;
 }
 
 // =========================================================================
@@ -1270,7 +1285,12 @@ async function renderSuperAdminUniversities() {
         <article class="stat">
           <div class="stat-head">Monthly Revenue (MRR)<span class="stat-icon">💵</span></div>
           <div class="stat-number">$${(summary.mrr || 36000).toLocaleString()} <span style="font-size:12px;color:var(--muted)">/mo</span></div>
-          <div class="stat-foot"><span class="positive">ARR: $${((summary.mrr || 36000) * 12).toLocaleString()}</span></div>
+          <!-- This read summary.mrr with a fallback of 36000, so a platform with no revenue
+               recorded reported an annual run rate of $432,000. A backtick cannot appear
+               in this comment: it would close the template literal. -->
+          <div class="stat-foot">${Number.isFinite(summary.mrr)
+            ? `<span class="positive">ARR: $${(summary.mrr * 12).toLocaleString()}</span>`
+            : '<span style="color:var(--muted)">No revenue recorded</span>'}</div>
         </article>
         <article class="stat">
           <div class="stat-head">University Instances<span class="stat-icon">⚡</span></div>
@@ -1280,13 +1300,20 @@ async function renderSuperAdminUniversities() {
           </div>
           <div class="stat-foot"><span>${summary.totalCampuses || tenants.length} Provisioned Campuses</span></div>
         </article>
+        <!-- This card fell back to "134 / 165 Seats" with the bar at 81% whenever the server
+             sent no seat figures. There are five faculty accounts on this platform. A licence
+             quota is a commercial figure somebody is expected to act on, so inventing one is
+             worse than showing nothing. -->
         <article class="stat">
           <div class="stat-head">Faculty License Quota<span class="stat-icon">👨‍🏫</span></div>
-          <div class="stat-number">${summary.facultySeats?.used || 134} <span style="font-size:14px;color:var(--muted)">/ ${summary.facultySeats?.allocated || 165} Seats</span></div>
+          <div class="stat-number">${Number.isFinite(summary.facultySeats?.used) && Number.isFinite(summary.facultySeats?.allocated)
+            ? `${summary.facultySeats.used} <span style="font-size:14px;color:var(--muted)">/ ${summary.facultySeats.allocated} Seats</span>`
+            : '<span style="font-size:15px;color:var(--muted);font-weight:500">No quota recorded</span>'}</div>
           <div class="stat-foot">
+            ${Number.isFinite(summary.facultySeats?.utilizationPct) ? `
             <div class="quota-bar-track" style="margin-top:6px">
-              <div class="quota-bar-fill normal" style="width:${summary.facultySeats?.utilizationPct || 81}%"></div>
-            </div>
+              <div class="quota-bar-fill normal" style="width:${summary.facultySeats.utilizationPct}%"></div>
+            </div>` : ''}
             <span style="font-size:11px;color:var(--muted)">${summary.facultySeats?.utilizationPct || 81}% Global Utilization</span>
           </div>
         </article>
@@ -1381,7 +1408,9 @@ async function renderSuperAdminUniversities() {
                       </div>
                     </td>
                     <td>
-                      <strong style="color:var(--ink)">$${(t.monthlyRevenue || 9500).toLocaleString()}</strong>
+                      <strong style="color:var(--ink)">${Number.isFinite(t.monthlyRevenue)
+                        ? '$' + t.monthlyRevenue.toLocaleString()
+                        : '<span style="color:var(--muted);font-weight:500">Not recorded</span>'}</strong>
                       <div style="font-size:10.5px;color:var(--muted)">Monthly</div>
                     </td>
                     <td>
@@ -1698,8 +1727,11 @@ function openOnboardUniversityWizard() {
         </div>
         <div class="form-group">
           <label>Temporary Password</label>
-          <input id="wz-admin-pwd" type="password" value="${esc(formData.adminPassword || '1122')}" placeholder="••••••••">
-          <small style="color:var(--muted)">Administrator will be prompted to setup secure MFA on first sign-in.</small>
+          <input id="wz-admin-pwd" type="text" value="${esc(formData.adminPassword || generateTempPassword())}" spellcheck="false" style="font-family:monospace">
+          <small style="color:var(--muted)">
+            Generated for this administrator. Copy it now and give it to them directly &mdash; you
+            will not be able to read it again. They set their own on first sign-in.
+          </small>
         </div>
       `;
     } else if (step === 3) {
@@ -1774,7 +1806,10 @@ function openOnboardUniversityWizard() {
         } else if (step === 2) {
           formData.adminName = $('#wz-admin-name').value.trim() || 'Tenant Administrator';
           formData.adminEmail = $('#wz-admin-email').value.trim();
-          formData.adminPassword = $('#wz-admin-pwd').value.trim() || '1122';
+          formData.adminPassword = $('#wz-admin-pwd').value.trim();
+          if (formData.adminPassword.length < 10) {
+            return toast('That temporary password is too short. Use the generated one.', 'error');
+          }
           if (!formData.adminEmail) return toast('Administrator Email is required.', 'error');
         } else if (step === 3) {
           formData.studentCapacity = Number($('#wz-capacity').value) || 1000;
@@ -2294,7 +2329,7 @@ async function renderSuperAdminUsers() {
                       ${esc(roleLabel(u.role))}
                     </span>
                   </td>
-                  <td>${esc(u.tenantName || 'Platform Core')}</td>
+                  <td>${u.tenantName ? esc(u.tenantName) : (u.role === 'SUPER_ADMIN' ? 'Platform Core' : '<span style="color:var(--muted)">No university on record</span>')}</td>
                   <td>${esc(u.departmentName || '—')}</td>
                   <td>
                     <span class="pill ${u.active ? 'green' : 'red'}">${u.active ? 'Active' : 'Suspended'}</span>
@@ -2372,7 +2407,7 @@ function renderUserRows(users) {
           ${esc(roleLabel(u.role))}
         </span>
       </td>
-      <td>${esc(u.tenantName || 'Platform Core')}</td>
+      <td>${u.tenantName ? esc(u.tenantName) : (u.role === 'SUPER_ADMIN' ? 'Platform Core' : '<span style="color:var(--muted)">No university on record</span>')}</td>
       <td>${esc(u.departmentName || '—')}</td>
       <td><span class="pill ${u.active ? 'green' : 'red'}">${u.active ? 'Active' : 'Suspended'}</span></td>
       <td>${new Date(u.createdAt || Date.now()).toLocaleDateString()}</td>
@@ -2397,7 +2432,7 @@ function bindUserRowActions() {
     btn.onclick = async () => {
       try {
         const res = await request('/api/users/reset-password', { method: 'POST', body: JSON.stringify({ userId: btn.dataset.id }) });
-        toast(res.message);
+        alert(res.message);
       } catch (err) {
         toast(err.message, 'error');
       }
@@ -2602,7 +2637,8 @@ async function renderSuperAdminCourses() {
 
     const courses = (rawCourses || []).map(c => ({
       ...c,
-      completionRate: Number(c.completionRate ?? 68),
+      // A missing completion rate is missing, not 68.
+      completionRate: Number.isFinite(c.completionRate) ? Number(c.completionRate) : null,
       active: Boolean(c.active)
     }));
 
@@ -2719,6 +2755,9 @@ async function renderSuperAdminCourses() {
           if (!mTitle && !mCode && !mLang) return false;
         }
 
+        // A course with nothing measured matches no completion band, rather than silently
+        // landing in the lowest one.
+        if (comp && comp !== 'ALL' && !Number.isFinite(c.completionRate)) return false;
         if (comp === 'HIGH' && c.completionRate < 80) return false;
         if (comp === 'MED' && (c.completionRate < 60 || c.completionRate >= 80)) return false;
         if (comp === 'LOW' && c.completionRate >= 60) return false;
@@ -2732,8 +2771,9 @@ async function renderSuperAdminCourses() {
       });
 
       filtered.sort((a, b) => {
-        if (sortBy === 'COMPLETION_DESC') return b.completionRate - a.completionRate;
-        if (sortBy === 'COMPLETION_ASC') return a.completionRate - b.completionRate;
+        // Unmeasured courses sort to the end either way, instead of being treated as zero.
+        if (sortBy === 'COMPLETION_DESC') return (b.completionRate ?? -1) - (a.completionRate ?? -1);
+        if (sortBy === 'COMPLETION_ASC') return (a.completionRate ?? 101) - (b.completionRate ?? 101);
         if (sortBy === 'TITLE_ASC') return (a.title || '').localeCompare(b.title || '');
         if (sortBy === 'CODE_ASC') return (a.code || '').localeCompare(b.code || '');
         return 0;
@@ -2757,7 +2797,9 @@ async function renderSuperAdminCourses() {
       }
 
       tbody.innerHTML = filtered.map(c => {
-        const rate = c.completionRate || 0;
+        // null means nothing was measured, which is not the same as nobody having started.
+        const measured = Number.isFinite(c.completionRate);
+        const rate = measured ? c.completionRate : 0;
         const barGradient = rate >= 80 
           ? 'linear-gradient(90deg, #059669, #10b981)' 
           : (rate >= 60 ? 'linear-gradient(90deg, #0284c7, #38bdf8)' : 'linear-gradient(90deg, #ea580c, #f97316)');
@@ -2774,14 +2816,23 @@ async function renderSuperAdminCourses() {
               </span>
             </td>
             <td>${esc(c.tenantName || 'CampusCode University')}</td>
-            <td>${esc(c.facultyName || 'Prof. Anjali Singh')}</td>
-            <td>${c.enrolledStudents || 120}</td>
+            <td>${c.facultyName ? esc(c.facultyName) : '<span style="color:var(--muted)">Not assigned</span>'}</td>
+            <!-- This showed 0 where nothing was measured, which reads as a course nobody
+                 has joined rather than one nobody has been put on; and the figure behind it
+                 used to be the whole department, so every course in a department showed the
+                 same number. It is now this course's own cohort, with a note saying whether
+                 anybody enrolled them or it was inferred from the classes it is set to. -->
+            <td>${Number.isFinite(c.enrolledStudents)
+              ? `<span title="${esc(c.cohortText || '')}">${c.enrolledStudents}${
+                  c.cohortBasis === 'class' ? ' <span style="color:var(--muted)" title="Inferred from the classes this course is set to, because nobody has been enrolled on it">*</span>' : ''
+                }</span>`
+              : '<span style="color:var(--muted)" title="Nobody is enrolled on this course yet">\u2014</span>'}</td>
             <td>
               <div style="display:flex;align-items:center;gap:10px;min-width:140px">
                 <div class="progress" style="width:90px;height:8px;background:#e2e8f0;border-radius:9999px;overflow:hidden;box-shadow:inset 0 1px 2px rgba(0,0,0,0.06);position:relative">
                   <i style="display:block;height:100%;width:${rate}%;background:${barGradient};border-radius:9999px;transition:width 0.4s ease"></i>
                 </div>
-                <span style="font-size:11.5px;font-weight:700;color:${textColor}">${rate}%</span>
+                <span style="font-size:11.5px;font-weight:700;color:${measured ? textColor : 'var(--muted)'}">${measured ? rate + '%' : '—'}</span>
               </div>
             </td>
             <td><span class="pill ${c.active ? 'green' : 'red'}" style="font-weight:700">${c.active ? 'Active' : 'Archived'}</span></td>
@@ -3548,10 +3599,9 @@ async function pollLiveHealth() {
               <span style="font-size:12px;color:var(--muted)">Response Latency</span>
               <code style="font-size:14px;font-weight:700;color:var(--teal-dark)">${s.latencyMs} ms</code>
             </div>
-            <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:12px">
-              <span style="font-size:12px;color:var(--muted)">Uptime SLA</span>
-              <span style="font-size:12px;font-weight:700;color:#059669">${s.uptimePct}%</span>
-            </div>
+            <!-- An "Uptime SLA" of 99.9% sat here next to the latency the probe genuinely
+                 measured, and the two looked alike. This server has no record of its own
+                 availability over time, so there was nothing behind that figure. -->
             <div style="background:#f8faf9;border:1px solid var(--line);border-radius:8px;padding:10px;font-size:11.5px;color:#556c68">
               ${esc(s.details)}
             </div>
@@ -3587,7 +3637,9 @@ async function renderSuperAdminIntegrations() {
         <article class="panel">
           <div class="panel-head">
             <h3 class="panel-title">🤖 &nbsp;Groq Cloud LLM Configuration</h3>
-            <span class="pill green">${esc(groq.status)}</span>
+            <!-- The pill was class="pill green" whatever the status said, so a service with
+                 no key at all showed NOT_CONFIGURED in the green of a healthy one. -->
+            <span class="pill ${groq.status === 'CONFIGURED' ? 'green' : 'orange'}">${esc(groq.status)}</span>
           </div>
           <div class="form-group">
             <label>API Key (Encrypted at Rest)</label>
@@ -3662,7 +3714,7 @@ async function renderSuperAdminIntegrations() {
           </div>
           <div class="form-group">
             <label>Connection String</label>
-            <input value="postgresql://postgres.••••:••••@aws-0-ap-south-1.pooler.supabase.com:5432/postgres" disabled style="background:#f4f6f5">
+            <input value="postgresql://postgres.[project-ref]:[password]@aws-0-ap-south-1.pooler.supabase.com:5432/postgres" disabled style="background:#f4f6f5">
           </div>
           <div class="form-row">
             <div class="form-group">
@@ -4035,24 +4087,24 @@ async function renderSuperAdminReports() {
       <!-- Overview Stats -->
       <section class="cards">
         <article class="stat">
-          <div class="stat-head">Total Submissions</div>
-          <div class="stat-number">16,204</div>
-          <div class="stat-foot"><span class="positive">↑ 27% This Month</span></div>
+          <div class="stat-head">Submissions</div>
+          <div class="stat-number">${(assessmentStats.totalSubmissions || 0).toLocaleString()}</div>
+          <div class="stat-foot"><span>${esc(assessmentStats.score.text)}</span></div>
         </article>
         <article class="stat">
-          <div class="stat-head">Average Pass Rate</div>
-          <div class="stat-number">88.6%</div>
-          <div class="stat-foot"><span class="positive">Across all assessments</span></div>
+          <div class="stat-head">Average score</div>
+          <div class="stat-number">${assessmentStats.score.hasData ? assessmentStats.score.averagePct + '%' : '—'}</div>
+          <div class="stat-foot"><span>${assessmentStats.score.hasData ? esc('Across every graded submission on the platform') : 'Nothing graded yet'}</span></div>
         </article>
         <article class="stat">
-          <div class="stat-head">Evaluation Latency</div>
-          <div class="stat-number">14 min</div>
-          <div class="stat-foot"><span>Automated + Manual</span></div>
+          <div class="stat-head">Pass rate</div>
+          <div class="stat-number">${assessmentStats.score.hasData ? assessmentStats.score.passRatePct + '%' : '—'}</div>
+          <div class="stat-foot"><span>${assessmentStats.score.hasData ? esc(assessmentStats.score.passed + ' of ' + assessmentStats.score.graded + ' reached ' + assessmentStats.passMark + '%') : 'Nothing graded yet'}</span></div>
         </article>
         <article class="stat">
-          <div class="stat-head">Active Campuses</div>
+          <div class="stat-head">Institutions</div>
           <div class="stat-number">${universityBreakdown.length}</div>
-          <div class="stat-foot"><span class="positive">100% Operational</span></div>
+          <div class="stat-foot"><span>${universityBreakdown.filter(u => u.submissionsCount > 0).length} with work submitted</span></div>
         </article>
       </section>
 
@@ -4080,12 +4132,12 @@ async function renderSuperAdminReports() {
                 <tr>
                   <td><strong>${esc(u.name)}</strong></td>
                   <td><code>${esc(u.code)}</code></td>
-                  <td>${u.studentsCount.toLocaleString()}</td>
+                  <td>${(u.studentsCount || 0).toLocaleString()}</td>
                   <td>${u.facultyCount}</td>
                   <td>${u.coursesCount}</td>
-                  <td>${u.submissionsCount || 42}</td>
-                  <td><strong>${u.avgScorePct}%</strong></td>
-                  <td><span class="pill green">${u.passRatePct}%</span></td>
+                  <td>${u.submissionsCount}</td>
+                  <td>${scoreCell(u.score)}</td>
+                  <td>${passCell(u.score)}</td>
                 </tr>
               `).join('')}
             </tbody>
@@ -4117,12 +4169,12 @@ async function renderSuperAdminReports() {
                 <tr>
                   <td><strong>${esc(d.name)}</strong></td>
                   <td><code>${esc(d.code)}</code></td>
-                  <td>${esc(d.university)}</td>
+                  <td>${esc(d.university || '\u2014')}</td>
                   <td>${d.studentCount}</td>
                   <td>${d.facultyCount}</td>
                   <td>${d.totalSubmissions}</td>
-                  <td><strong>${d.avgAssessmentScore}</strong></td>
-                  <td><span class="pill green">${d.passRate}</span></td>
+                  <td>${scoreCell(d.score)}</td>
+                  <td>${passCell(d.score)}</td>
                 </tr>
               `).join('')}
             </tbody>
@@ -4295,12 +4347,14 @@ async function renderSuperAdminSettings() {
 // ----------------------------------------------------
 async function renderHodOverview() {
   try {
-    const [coursesRes, usersRes, classesRes, hodRes] = await Promise.all([
+    const [coursesRes, usersRes, classesRes, hodRes, reportRes] = await Promise.all([
       request('/api/courses'),
       request('/api/users'),
       request('/api/classes'),
-      request('/api/hod/overview').catch(() => ({ stats: {} }))
+      request('/api/hod/overview').catch(() => ({ stats: {} })),
+      request('/api/reports/department').catch(() => ({ report: null }))
     ]);
+    const report = reportRes.report;
 
     const students = usersRes.users.filter(u => u.role === 'STUDENT');
     const faculty = usersRes.users.filter(u => u.role === 'FACULTY');
@@ -4313,7 +4367,7 @@ async function renderHodOverview() {
     $('#page').innerHTML = `
       <div class="welcome">
         <div>
-          <div class="eyebrow">DEPARTMENT OF COMPUTER SCIENCE &amp; ENGINEERING</div>
+          <div class="eyebrow">${esc((hodRes?.department?.name || report?.department?.name || 'Your department').toUpperCase())}</div>
           <h1 class="h1">Department Executive Overview</h1>
           <p class="sub">Academic governance, faculty license utilization, student performance, and class sections.</p>
         </div>
@@ -4371,30 +4425,44 @@ async function renderHodOverview() {
         <article class="stat">
           <div class="stat-head">Academic Sections<span class="stat-icon">🏫</span></div>
           <div class="stat-number">${classesRes.classes.length}</div>
-          <div class="stat-foot"><span>CS Section A &amp; Section B active</span></div>
+          <div class="stat-foot"><span>${classesRes.classes.length ? esc(classesRes.classes.slice(0, 3).map(c => c.name).join(', ')) : 'None set up yet'}</span></div>
         </article>
       </div>
 
       <div class="grid-main">
         <div>
           <article class="panel">
+            <!-- This was seven bars of fixed heights -- 78, 85, 92, 70, 88, 94, 82 -- labelled
+                 W1 to W7, with a legend reading "Section A (Average: 81.2%)" and "Section B
+                 (Average: 75.6%)". There are no weekly figures recorded anywhere, and the two
+                 averages were written here, so a head of department comparing their sections
+                 was comparing two numbers somebody typed. It is now the department's courses
+                 and what was actually graded on each. -->
             <div class="panel-head">
-              <div class="panel-title">Class-Wise Academic Performance</div>
-              <span class="pill green">Spring Term 2026</span>
+              <div class="panel-title">Average by course</div>
+              ${report && report.overall.hasData ? `<span class="pill green">${report.overall.averagePct}% overall</span>` : ''}
             </div>
-            <div class="chart">
-              ${[78, 85, 92, 70, 88, 94, 82].map((h, i) => `
-                <div class="bar-group">
-                  <i class="bar" style="height:${h * 0.72}%"></i>
-                  <i class="bar dark" style="height:${h}%"></i>
-                  <span class="bar-label">${['W1', 'W2', 'W3', 'W4', 'W5', 'W6', 'W7'][i]}</span>
+            ${(() => {
+              const withWork = (report?.courses || []).filter(c => c.hasData);
+              if (!withWork.length) {
+                return `<div class="empty" style="margin:0">
+                  Nothing in this department has been graded yet, so there is nothing to compare.
+                </div>`;
+              }
+              return `
+                <div class="chart">
+                  ${withWork.map(c => `
+                    <div class="bar-group" title="${esc(c.code + ' ' + c.title)}: ${c.averagePct}% from ${c.graded} graded submission${c.graded === 1 ? '' : 's'}">
+                      <i class="bar dark" style="height:${Math.round(c.averagePct)}%"></i>
+                      <span class="bar-label">${esc(c.code || '')}</span>
+                    </div>
+                  `).join('')}
                 </div>
-              `).join('')}
-            </div>
-            <div class="chart-legend">
-              <span><i class="legend-dot"></i> Section A (Average: 81.2%)</span>
-              <span><i class="legend-dot" style="background:#bbdeda"></i> Section B (Average: 75.6%)</span>
-            </div>
+                <p style="font-size:12px;color:var(--muted);margin:10px 0 0">
+                  ${withWork.length} of ${report.courses.length} courses have graded work.
+                  Weakest: ${esc(withWork[0].code || withWork[0].title)} at ${withWork[0].averagePct}%.
+                </p>`;
+            })()}
           </article>
 
           <article class="panel">
@@ -4408,9 +4476,9 @@ async function renderHodOverview() {
                 <div class="course-meta">
                   <strong>${esc(c.title)} (${esc(c.code)})</strong>
                   <small>${esc(c.description || 'Core curriculum course')}</small>
-                  <div class="progress"><i style="width:${c.completionRate || 65}%"></i></div>
+                  <div class="progress"><i style="width:${Number.isFinite(c.completionRate) ? c.completionRate : 0}%"></i></div>
                 </div>
-                <span class="percent">${c.completionRate || 65}%</span>
+                <span class="percent">${Number.isFinite(c.completionRate) ? c.completionRate + '%' : '—'}</span>
               </div>
             `).join('')}
           </article>
@@ -4977,18 +5045,24 @@ async function renderHodStudents() {
   try {
     const { users } = await request('/api/users');
     let allStudents = users.filter(u => u.role === 'STUDENT').map(s => {
-      const avg = s.overallAvgScore || (s.progressPct || 68);
-      const sec = (s.className || '').includes('Section C') ? 'Section C' : ((s.className || '').includes('Section B') ? 'Section B' : 'Section A');
-      const labs = s.labsCompleted ?? Math.round(((s.progressPct || 65) / 100) * 16);
+      // A third copy of this normaliser, with its own set of invented defaults -- 68% here
+      // rather than the 70% the other two used, sixteen labs, a five day streak, and Section A
+      // for anybody whose class did not say otherwise. Found by walking the screen after
+      // fixing the other two: the table showed students as "0/16" labs, and sixteen is not a
+      // number anything counts. Three copies of one rule is the reason this survived twice.
+      const avg = Number.isFinite(s.overallAvgScore) ? s.overallAvgScore : null;
       return {
         ...s,
         fullName: s.fullName || s.name,
-        section: sec,
-        labsCompleted: labs,
-        totalLabs: s.totalLabs || 16,
-        streakDays: s.streakDays ?? 5,
+        section: s.section || null,
+        labsCompleted: Number.isFinite(s.labsCompleted) ? s.labsCompleted : null,
+        totalLabs: Number.isFinite(s.totalLabs) ? s.totalLabs : null,
+        streakDays: Number.isFinite(s.streakDays) ? s.streakDays : null,
         overallAvgScore: avg,
-        academicSupport: s.academicSupport || (avg < 50 ? 'CRITICAL' : (avg < 65 ? 'NEEDS_SUPPORT' : (avg < 85 ? 'ON_TRACK' : 'HONORS')))
+        academicSupport: avg === null ? null
+          : avg < 50 ? 'CRITICAL'
+          : avg < 65 ? 'NEEDS_SUPPORT'
+          : avg < 85 ? 'ON_TRACK' : 'HONORS'
       };
     });
 
@@ -5182,7 +5256,7 @@ async function renderHodStudents() {
       }
 
       tbody.innerHTML = filtered.map(s => {
-        const pct = Math.round((s.labsCompleted / s.totalLabs) * 100);
+        const pct = s.totalLabs > 0 ? Math.round((s.labsCompleted / s.totalLabs) * 100) : null;
         let badgeHtml = '';
         if (s.overallAvgScore >= 85) {
           badgeHtml = '<span class="pill green" style="background:#e6f9f0;color:#0e704a;border:1px solid #a3e6be;font-weight:700">🌟 Honors</span>';
@@ -5212,7 +5286,7 @@ async function renderHodStudents() {
             <td>
               <div style="display:flex;align-items:center;gap:8px">
                 <div class="progress" style="width:75px;height:7px"><i style="width:${pct}%"></i></div>
-                <span style="font-size:11.5px;font-weight:600">${s.labsCompleted}/${s.totalLabs} (${pct}%)</span>
+                <span style="font-size:11.5px;font-weight:600">${s.totalLabs > 0 ? `${s.labsCompleted}/${s.totalLabs} (${pct}%)` : 'No lab experiments set'}</span>
               </div>
             </td>
             <td>
@@ -5267,87 +5341,140 @@ async function renderHodStudents() {
 async function renderDepartmentReports() {
   try {
     const { report } = await request('/api/reports/department');
+    const { department, counts, overall, courses, topics, passMark, caveat } = report;
+
+    // A figure that was never measured gets an em dash and a reason, not a plausible number.
+    const pct = value => (typeof value === 'number' ? value + '%' : '\u2014');
+
     $('#page').innerHTML = `
       <div class="welcome">
         <div>
-          <div class="eyebrow">ANALYTICS & ACCREDITATION</div>
-          <h1 class="h1">Department Performance Report</h1>
-          <p class="sub">Comprehensive evaluation metrics across all courses, cohorts, and curricula.</p>
+          <div class="eyebrow">DEPARTMENT REPORT</div>
+          <h1 class="h1">${esc(department.name)}</h1>
+          <p class="sub">
+            ${esc(department.code || '')}${department.tenantName ? ' \u00b7 ' + esc(department.tenantName) : ''}
+            \u00b7 ${esc(caveat)}
+          </p>
         </div>
         <div style="display:flex;gap:10px">
           <button class="btn btn-light" id="export-csv">Export CSV</button>
-          <button class="btn" onclick="window.print()">Print Report (PDF)</button>
+          <button class="btn" onclick="window.print()">Print</button>
         </div>
       </div>
 
+      ${!overall.hasData ? `
+        <div class="empty">
+          No work in this department has been graded yet, so there is nothing to average.
+          ${counts.submissions ? esc(counts.submissions + ' submission(s) are waiting to be marked.') : ''}
+        </div>
+      ` : ''}
+
       <div class="cards">
         <article class="stat">
-          <div class="stat-head">Average Department Score<span class="stat-icon">✦</span></div>
-          <div class="stat-number">${report.averageScore}</div>
-          <div class="stat-foot"><span class="positive">↑ 3.4% this semester</span></div>
+          <div class="stat-head">Average score<span class="stat-icon">\u2726</span></div>
+          <div class="stat-number">${pct(overall.averagePct)}</div>
+          <div class="stat-foot"><span>${esc(overall.text)}</span></div>
         </article>
         <article class="stat">
-          <div class="stat-head">Overall Pass Rate<span class="stat-icon">✓</span></div>
-          <div class="stat-number">${report.passRate}</div>
-          <div class="stat-foot"><span class="positive">Exceeds university benchmark</span></div>
+          <div class="stat-head">Pass rate<span class="stat-icon">\u2713</span></div>
+          <div class="stat-number">${pct(overall.passRatePct)}</div>
+          <div class="stat-foot"><span>${overall.hasData ? esc(overall.passed + ' of ' + overall.graded + ' graded submissions reached ' + passMark + '%') : 'Nothing graded yet'}</span></div>
         </article>
         <article class="stat">
-          <div class="stat-head">Total Enrollments<span class="stat-icon">◎</span></div>
-          <div class="stat-number">${report.activeEnrollments}</div>
-          <div class="stat-foot"><span>Across all CS programs</span></div>
+          <div class="stat-head">Students enrolled<span class="stat-icon">\u25ce</span></div>
+          <div class="stat-number">${counts.students}</div>
+          <div class="stat-foot"><span>${counts.studentsWhoSubmitted} have submitted work on this department\u2019s courses</span></div>
+        </article>
+        <article class="stat">
+          <div class="stat-head">Courses<span class="stat-icon">\u25a4</span></div>
+          <div class="stat-number">${counts.courses}</div>
+          <div class="stat-foot"><span>${counts.assessments} assessment${counts.assessments === 1 ? '' : 's'}, ${counts.questions} question${counts.questions === 1 ? '' : 's'}</span></div>
+        </article>
+        <article class="stat">
+          <div class="stat-head">Teaching staff<span class="stat-icon">⚑</span></div>
+          <div class="stat-number">${counts.lecturers}</div>
+          <div class="stat-foot"><span>${counts.heads ? esc(counts.heads + ' head' + (counts.heads === 1 ? '' : 's') + ' of department as well') : 'No head of department assigned'}</span></div>
         </article>
       </div>
 
       <div class="grid-main">
         <article class="panel">
-          <div class="panel-head"><div class="panel-title">Class Performance Breakdown</div></div>
-          <table class="table">
-            <thead>
-              <tr>
-                <th>Cohort</th>
-                <th>Students</th>
-                <th>Average Score</th>
-                <th>Submissions Evaluated</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${report.classBreakdown.map(c => `
-                <tr>
-                  <td><strong>${esc(c.className)}</strong></td>
-                  <td>${c.students}</td>
-                  <td><span class="pill green">${esc(c.avgScore)}</span></td>
-                  <td>${c.submissions}</td>
-                </tr>
-              `).join('')}
-            </tbody>
-          </table>
+          <div class="panel-head"><div class="panel-title">By course</div></div>
+          ${courses.length ? `
+            <table class="table">
+              <thead>
+                <tr><th>Course</th><th>Enrolled</th><th>Graded</th><th>Average</th><th>Pass rate</th><th>Students who submitted</th></tr>
+              </thead>
+              <tbody>
+                ${courses.map(c => `
+                  <tr>
+                    <td><strong>${esc(c.code || '')}</strong> ${esc(c.title || '')}</td>
+                    <td>${Number.isFinite(c.enrolled)
+                      ? c.enrolled + (c.cohortBasis === 'class' ? '<span style="color:var(--muted)" title="Inferred from the classes this course is set to">*</span>' : '')
+                      : '<span style="color:var(--muted)">\u2014</span>'}</td>
+                    <td>${c.graded}${c.ungraded ? ` <span style="color:var(--muted)">(+${c.ungraded} unmarked)</span>` : ''}</td>
+                    <td>${c.hasData ? `<span class="pill ${c.averagePct >= passMark ? 'green' : 'orange'}">${c.averagePct}%</span>` : '<span style="color:var(--muted)">No graded work</span>'}</td>
+                    <td>${c.hasData ? c.passRatePct + '%' : '\u2014'}</td>
+                    <td>${c.studentsWhoSubmitted}</td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+            ${courses.some(c => c.cohortBasis === 'class')
+              ? `<p style="font-size:12px;color:var(--muted);margin:10px 0 0">
+                   * Nobody has been enrolled on this course, so the figure is the students in
+                   the classes its assessments are set to. Enrol them to make it exact.
+                 </p>`
+              : ''}
+          ` : '<div class="empty">This department has no courses yet.</div>'}
         </article>
 
         <article class="panel">
-          <div class="panel-head"><div class="panel-title">Topic Mastery & Strengths</div></div>
-          ${report.topicStrengths.map(t => `
+          <div class="panel-head"><div class="panel-title">By topic, weakest first</div></div>
+          ${topics.length ? topics.map(t => `
             <div class="course" style="border-top:1px solid var(--line);padding:10px 0">
               <div class="course-meta">
                 <strong>${esc(t.topic)}</strong>
-                <div class="progress"><i style="width:${esc(t.mastery)}"></i></div>
+                <div class="progress"><i style="width:${t.averagePct}%"></i></div>
+                <small style="color:var(--muted)">${t.graded} graded submission${t.graded === 1 ? '' : 's'}</small>
               </div>
-              <span class="percent">${esc(t.mastery)}</span>
+              <span class="percent">${t.averagePct}%</span>
             </div>
-          `).join('')}
+          `).join('') : '<div class="empty">No graded work yet, so no topic can be scored.</div>'}
         </article>
       </div>
     `;
 
     $('#export-csv').onclick = () => {
-      const csv = `Cohort,Students,Average Score,Submissions\n${report.classBreakdown.map(c => `"${c.className}",${c.students},"${c.avgScore}",${c.submissions}`).join('\n')}`;
+      // The old export wrote a hardcoded "Pass Rate,91%" row regardless of the data.
+      const esc2 = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+      const rows = [
+        ['Department', department.name],
+        ['Graded submissions', overall.graded],
+        ['Ungraded submissions', overall.ungraded],
+        ['Average score', overall.hasData ? overall.averagePct + '%' : 'not measured'],
+        ['Pass rate', overall.hasData ? overall.passRatePct + '%' : 'not measured'],
+        ['Pass mark', passMark + '%'],
+        [],
+        ['Course', 'Code', 'Graded', 'Ungraded', 'Average', 'Pass rate', 'Students who submitted', 'Enrolled', 'Cohort basis'],
+        ...courses.map(c => [c.title, c.code, c.graded, c.ungraded,
+          c.hasData ? c.averagePct + '%' : 'not measured',
+          c.hasData ? c.passRatePct + '%' : 'not measured', c.studentsWhoSubmitted,
+          Number.isFinite(c.enrolled) ? c.enrolled : 'nobody enrolled', c.cohortBasis || '']),
+        [],
+        ['Topic', 'Graded', 'Average'],
+        ...topics.map(t => [t.topic, t.graded, t.averagePct + '%'])
+      ];
+      const csv = rows.map(r => r.map(esc2).join(',')).join('\n');
       const blob = new Blob([csv], { type: 'text/csv' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
-      a.download = 'department-report-2026.csv';
+      a.download = `${department.code || 'department'}-report.csv`;
       a.click();
-      toast('Report exported to CSV.');
+      toast('Report exported.');
     };
   } catch (err) {
+    $('#page').innerHTML = `<div class="empty">${esc(err.message)}</div>`;
     toast(err.message, 'error');
   }
 }
@@ -5399,7 +5526,8 @@ async function renderFacultyDashboard() {
         </article>
         <article class="stat">
           <div class="stat-head">Total Students<span class="stat-icon">🎓</span></div>
-          <div class="stat-number">${s.totalStudents || 126}</div>
+          <!-- A fallback of 126 here: a department with no student count reported 126. -->
+          <div class="stat-number">${Number.isFinite(s.totalStudents) ? s.totalStudents : '—'}</div>
           <div class="stat-foot"><span class="positive">Active enrollments</span></div>
         </article>
         <article class="stat">
@@ -5616,16 +5744,19 @@ async function renderFacultyClasses() {
     const { classes } = await request('/api/faculty/classes');
     const studentsRes = await request('/api/faculty/students');
     const allStudents = (studentsRes.students || []).map(s => {
-      const avg = s.overallAvgScore || (s.progressPct || 70);
-      const sec = (s.className || '').includes('Section C') ? 'Section C' : ((s.className || '').includes('Section B') ? 'Section B' : 'Section A');
-      const labs = s.labsCompleted ?? Math.round(((s.practiceCompletionPct || 65) / 100) * 16);
+      // The server now reports null where nothing was recorded, so these fallbacks had to go
+      // too: `s.overallAvgScore || (s.progressPct || 70)` turned an unmeasured student into a
+      // 70% student, and the lab count was derived from a percentage that was itself derived
+      // from the row's index. A student with no graded work is a student with no average.
+      const avg = Number.isFinite(s.overallAvgScore) ? s.overallAvgScore : null;
+      const sec = s.section || null;
       return {
         ...s,
         fullName: s.name || s.fullName,
         section: sec,
-        labsCompleted: labs,
-        totalLabs: s.totalLabs || 16,
-        streakDays: s.streakDays ?? 5,
+        labsCompleted: Number.isFinite(s.labsCompleted) ? s.labsCompleted : null,
+        totalLabs: Number.isFinite(s.totalLabs) ? s.totalLabs : null,
+        streakDays: Number.isFinite(s.streakDays) ? s.streakDays : null,
         overallAvgScore: avg,
         academicSupport: s.academicSupport || (avg < 50 ? 'CRITICAL' : (avg < 65 ? 'NEEDS_SUPPORT' : (avg < 85 ? 'ON_TRACK' : 'HONORS')))
       };
@@ -5835,7 +5966,7 @@ async function renderFacultyClasses() {
         }
 
         tbody.innerHTML = filtered.map(st => {
-          const pct = Math.round((st.labsCompleted / st.totalLabs) * 100);
+          const pct = st.totalLabs > 0 ? Math.round((st.labsCompleted / st.totalLabs) * 100) : null;
           let badgeHtml = '';
           if (st.overallAvgScore >= 85) {
             badgeHtml = '<span class="pill green" style="background:#e6f9f0;color:#0e704a;border:1px solid #a3e6be;font-weight:700">🌟 Honors</span>';
@@ -5855,7 +5986,7 @@ async function renderFacultyClasses() {
               <td>
                 <div style="display:flex;align-items:center;gap:6px">
                   <div class="progress" style="width:65px;height:5px"><i style="width:${pct}%"></i></div>
-                  <span style="font-size:11px;font-weight:600">${st.labsCompleted}/${st.totalLabs}</span>
+                  <span style="font-size:11px;font-weight:600">${st.totalLabs > 0 ? `${st.labsCompleted}/${st.totalLabs}` : '—'}</span>
                 </div>
               </td>
               <td>
@@ -6284,7 +6415,10 @@ function openInspectResourceModal(doc) {
           <strong style="display:block;margin-bottom:8px">Extracted Curriculum Architecture:</strong>
           <ul style="margin:0;padding-left:18px;line-height:1.6">
             <li><strong>Units Identified:</strong> ${doc.unitsIdentified || 5} Units</li>
-            <li><strong>Topics & Concepts:</strong> ${doc.topicsIdentified || 24} granular concepts</li>
+            <!-- A document whose extraction recorded no topics claimed 24 of them. -->
+            <li><strong>Topics &amp; Concepts:</strong> ${Number.isFinite(doc.topicsIdentified)
+              ? `${doc.topicsIdentified} granular concepts`
+              : 'not recorded for this document'}</li>
             <li><strong>Programming Languages:</strong> Python 3.12, C++ 20</li>
             <li><strong>Laboratory Tasks:</strong> Hands-on algorithms with I/O patterns</li>
           </ul>
@@ -7427,7 +7561,11 @@ async function renderFacultyLabAssignments() {
       }
 
       tbody.innerHTML = filtered.map(a => {
-        const pct = Math.round((a.submissionsCount / (a.targetStudentsCount || 64)) * 100);
+        // The denominator fell back to 64 students, so an assessment with no cohort
+        // recorded showed a submission rate out of a number nothing had counted.
+        const pct = a.targetStudentsCount > 0
+          ? Math.round((a.submissionsCount / a.targetStudentsCount) * 100)
+          : null;
         return `
           <tr>
             <td><span class="pill purple" style="font-weight:700">Exp #${a.experimentNumber || 1}</span></td>
@@ -7436,16 +7574,19 @@ async function renderFacultyLabAssignments() {
               <div style="font-size:11px;color:var(--muted)">${esc(a.moduleName || 'Approved Curriculum Module')}</div>
             </td>
             <td><span class="pill blue" style="font-weight:700">${esc(a.courseCode)}</span></td>
-            <td>${esc(a.className || 'CS Section A')}</td>
-            <td>${a.durationMinutes || 90} mins</td>
+            <td>${a.className ? esc(a.className) : '<span style="color:var(--muted)">No class set</span>'}</td>
+            <td>${Number.isFinite(a.durationMinutes) ? a.durationMinutes + ' mins' : '<span style="color:var(--muted)">Not set</span>'}</td>
             <td>${new Date(a.endsAt).toLocaleDateString()}</td>
             <td><span class="pill green" style="font-weight:700">✓ Active (Unique Variables)</span></td>
             <td>
               <div style="display:flex;align-items:center;gap:10px;min-width:140px">
+                ${pct === null ? '' : `
                 <div class="progress" style="width:75px;height:7px;background:#e2e8f0;border-radius:9999px;overflow:hidden">
                   <i style="display:block;height:100%;width:${pct}%;background:linear-gradient(90deg, #0d9488, #10b981);border-radius:9999px"></i>
-                </div>
-                <span style="font-size:11.5px;font-weight:700"><strong>${a.submissionsCount}</strong> / ${a.targetStudentsCount}</span>
+                </div>`}
+                <span style="font-size:11.5px;font-weight:700">${pct === null
+                  ? '<span style="color:var(--muted);font-weight:500">' + (a.submissionsCount || 0) + ' submitted; no cohort recorded</span>'
+                  : `<strong>${a.submissionsCount}</strong> / ${a.targetStudentsCount}`}</span>
               </div>
             </td>
             <td>
@@ -7811,11 +7952,19 @@ async function renderFacultyStudentCredentials() {
                   <td><strong style="color:#0284c7">${esc(s.rollNumber)}</strong></td>
                   <td><strong>${esc(s.fullName)}</strong></td>
                   <td><code style="font-size:11.5px">${esc(s.email)}</code></td>
-                  <td><code style="background:#f1f5f9;padding:2px 6px;border-radius:4px;color:#0f172a;font-weight:700">${esc(s.password)}</code></td>
-                  <td><span class="pill blue">${esc(s.className)}</span></td>
-                  <td><a href="http://127.0.0.1:3101" target="_blank" style="font-size:11px;color:#0284c7">127.0.0.1:3101</a></td>
+                  <!-- This cell printed the student's working password, and the button below
+                       copied it. The server no longer sends it: passwords are stored as bcrypt
+                       hashes, so there is nothing here to print, and a screen listing a whole
+                       cohort's credentials is a screen that leaks a whole cohort. What an
+                       administrator needs is whether access is still outstanding, and a way to
+                       issue a new password for one person when it is. -->
+                  <td>${s.passwordPending
+                    ? '<span class="pill amber" style="font-size:11px">Temporary — not yet changed</span>'
+                    : '<span class="pill green" style="font-size:11px">Set by student</span>'}</td>
+                  <td>${s.className ? `<span class="pill blue">${esc(s.className)}</span>` : '<span style="color:var(--muted)">—</span>'}</td>
+                  <td><a href="${esc(s.loginUrl || location.origin)}" target="_blank" rel="noopener" style="font-size:11px;color:#0284c7">${esc((s.loginUrl || location.origin).replace(/^https?:\/\//, ''))}</a></td>
                   <td>
-                    <button class="btn btn-sm btn-light copy-single-cred" data-roll="${esc(s.rollNumber)}" data-pass="${esc(s.password)}" style="padding:3px 8px;font-size:11px">Copy Login</button>
+                    <button class="btn btn-sm btn-light reset-single-cred" data-id="${esc(s.id)}" data-roll="${esc(s.rollNumber)}" style="padding:3px 8px;font-size:11px">Issue new password</button>
                   </td>
                 </tr>
               `).join('')}
@@ -7878,7 +8027,7 @@ async function renderFacultyStudentCredentials() {
               </div>
               <div style="flex:2">
                 <label style="font-size:11px;font-weight:700">OCR API Key</label>
-                <input type="password" id="ocr-key-input" class="input" style="width:100%" value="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" placeholder="Enter OCR API Key or uses server env">
+                <input type="password" id="ocr-key-input" class="input" style="width:100%" value="" placeholder="Enter OCR API Key or uses server env">
               </div>
             </div>
           </div>
@@ -7957,18 +8106,37 @@ async function renderFacultyStudentCredentials() {
       };
     });
 
-    $$('.copy-single-cred').forEach(btn => {
-      btn.onclick = () => {
-        const text = `CampusCode Portal Login:\nURL: http://127.0.0.1:3101\nLogin ID / Roll: ${btn.dataset.roll}\nPassword: ${btn.dataset.pass}`;
-        navigator.clipboard.writeText(text).then(() => {
-          toast(`Credentials for ${btn.dataset.roll} copied to clipboard!`);
-        });
+    // This used to copy the student's stored password to the clipboard. There is no stored
+    // password to copy any more, so the button issues a new one instead: the server generates
+    // it, keeps only the hash, and returns the password itself this once, for the
+    // administrator to hand over.
+    $$('.reset-single-cred').forEach(btn => {
+      btn.onclick = async () => {
+        if (!confirm(`Issue a new temporary password for ${btn.dataset.roll}? Their current password will stop working.`)) return;
+        btn.disabled = true;
+        try {
+          const res = await request('/api/users/reset-password', {
+            method: 'POST',
+            body: JSON.stringify({ userId: btn.dataset.id })
+          });
+          const text = `CampusCode Portal Login:\nURL: ${location.origin}\nLogin ID / Roll: ${btn.dataset.roll}\nTemporary password: ${res.temporaryPassword}`;
+          await navigator.clipboard.writeText(text).catch(() => {});
+          toast(`New password for ${btn.dataset.roll} copied to the clipboard. It is shown only once.`);
+          loadCurrentView();
+        } catch (err) {
+          toast(err.message, 'error');
+          btn.disabled = false;
+        }
       };
     });
 
+    // This export wrote a Password column: one file, every account in the cohort, each with a
+    // working password, downloaded to whatever machine the administrator happened to be on.
+    // The passwords are hashed now and the server does not send them, so the column is gone;
+    // the export says instead which accounts are still on a temporary password.
     $('#btn-export-creds-csv').onclick = () => {
-      const csvContent = 'Roll Number,Full Name,Email,Password,Class,Portal URL\n' +
-        students.map(s => `"${s.rollNumber}","${s.fullName}","${s.email}","${s.password}","${s.className}","${s.loginUrl}"`).join('\n');
+      const csvContent = 'Roll Number,Full Name,Email,Password status,Class,Portal URL\n' +
+        students.map(s => `"${s.rollNumber || ''}","${s.fullName || ''}","${s.email || ''}","${s.passwordPending ? 'Temporary, not yet changed' : 'Set by student'}","${s.className || ''}","${s.loginUrl || location.origin}"`).join('\n');
       const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
@@ -8172,14 +8340,15 @@ function openPrintStudentCardsModal(students) {
                 <span class="pill blue" style="font-size:9px;padding:1px 6px">LAB ACCESS</span>
               </div>
               <div style="font-size:14px;font-weight:700;color:#0f172a;margin-bottom:2px">${esc(s.fullName)}</div>
-              <div style="font-size:11.5px;color:#64748b;margin-bottom:10px">${esc(s.className)} · CSE Dept</div>
+              <div style="font-size:11.5px;color:#64748b;margin-bottom:10px">${[s.className, s.department].filter(Boolean).map(esc).join(' · ') || 'No class recorded'}</div>
               <div style="background:#fff;border:1px solid #e2e8f0;border-radius:6px;padding:8px;font-size:12px;display:flex;flex-direction:column;gap:4px">
-                <div><span style="color:#64748b;font-size:11px">Login ID (Roll):</span> <strong style="color:#0284c7">${esc(s.rollNumber)}</strong></div>
-                <div><span style="color:#64748b;font-size:11px">Password:</span> <code style="font-weight:700;color:#0f172a">${esc(s.password)}</code></div>
-                <div><span style="color:#64748b;font-size:11px">Portal:</span> <span style="font-size:11px;color:#0284c7">http://127.0.0.1:3101</span></div>
+                <div><span style="color:#64748b;font-size:11px">Login ID (Roll):</span> <strong style="color:#0284c7">${esc(s.rollNumber || '—')}</strong></div>
+                <!-- The password was printed here too. Same reason as the table above. -->
+                <div><span style="color:#64748b;font-size:11px">Password:</span> <span style="font-size:11px;color:${s.passwordPending ? '#b45309' : '#047857'}">${s.passwordPending ? 'Temporary, not yet changed' : 'Set by student'}</span></div>
+                <div><span style="color:#64748b;font-size:11px">Portal:</span> <span style="font-size:11px;color:#0284c7">${esc(s.loginUrl || location.origin)}</span></div>
               </div>
               <div style="font-size:9.5px;color:#94a3b8;margin-top:8px;text-align:center">
-                Keep password confidential · Dynamic question variants bound to Roll ID
+                Issue a new password from the credentials screen if access is needed
               </div>
             </div>
           `).join('')}
@@ -8825,16 +8994,19 @@ async function renderFacultyStudentPerformance() {
   try {
     const { students: rawStudents } = await request('/api/faculty/students');
     const allStudents = (rawStudents || []).map(s => {
-      const avg = s.overallAvgScore || (s.progressPct || 70);
-      const sec = (s.className || '').includes('Section C') ? 'Section C' : ((s.className || '').includes('Section B') ? 'Section B' : 'Section A');
-      const labs = s.labsCompleted ?? Math.round(((s.practiceCompletionPct || 65) / 100) * 16);
+      // The server now reports null where nothing was recorded, so these fallbacks had to go
+      // too: `s.overallAvgScore || (s.progressPct || 70)` turned an unmeasured student into a
+      // 70% student, and the lab count was derived from a percentage that was itself derived
+      // from the row's index. A student with no graded work is a student with no average.
+      const avg = Number.isFinite(s.overallAvgScore) ? s.overallAvgScore : null;
+      const sec = s.section || null;
       return {
         ...s,
         fullName: s.name || s.fullName,
         section: sec,
-        labsCompleted: labs,
-        totalLabs: s.totalLabs || 16,
-        streakDays: s.streakDays ?? 5,
+        labsCompleted: Number.isFinite(s.labsCompleted) ? s.labsCompleted : null,
+        totalLabs: Number.isFinite(s.totalLabs) ? s.totalLabs : null,
+        streakDays: Number.isFinite(s.streakDays) ? s.streakDays : null,
         overallAvgScore: avg,
         academicSupport: s.academicSupport || (avg < 50 ? 'CRITICAL' : (avg < 65 ? 'NEEDS_SUPPORT' : (avg < 85 ? 'ON_TRACK' : 'HONORS')))
       };
@@ -9017,7 +9189,7 @@ async function renderFacultyStudentPerformance() {
       }
 
       tbody.innerHTML = filtered.map(st => {
-        const pct = Math.round((st.labsCompleted / st.totalLabs) * 100);
+        const pct = st.totalLabs > 0 ? Math.round((st.labsCompleted / st.totalLabs) * 100) : null;
         let badgeHtml = '';
         if (st.overallAvgScore >= 85) {
           badgeHtml = '<span class="pill green" style="background:#e6f9f0;color:#0e704a;border:1px solid #a3e6be;font-weight:700">🌟 Honors</span>';
@@ -9044,7 +9216,7 @@ async function renderFacultyStudentPerformance() {
             <td>
               <div style="display:flex;align-items:center;gap:8px">
                 <div class="progress" style="width:70px;height:6px"><i style="width:${pct}%"></i></div>
-                <span style="font-size:11.5px;font-weight:600">${st.labsCompleted}/${st.totalLabs} (${pct}%)</span>
+                <span style="font-size:11.5px;font-weight:600">${st.totalLabs > 0 ? `${st.labsCompleted}/${st.totalLabs} (${pct}%)` : 'No lab experiments set'}</span>
               </div>
             </td>
             <td>
@@ -9105,23 +9277,27 @@ function openStudentDetailModal(st) {
           <div class="avatar" style="width:48px;height:48px;font-size:18px">${esc(st.name.slice(0, 2))}</div>
           <div>
             <strong style="font-size:15px;color:var(--ink)">${esc(st.name)}</strong>
-            <small style="display:block;color:var(--muted)">${esc(st.className)} · ${esc(st.section)} · ${esc(st.email)}</small>
-            <div style="margin-top:4px"><span class="pill green">Overall: ${st.overallAvgScore}%</span> · <span class="pill blue">🔥 ${st.streakDays} Day Streak</span></div>
+            <small style="display:block;color:var(--muted)">${[st.className, st.section, st.email].filter(Boolean).map(esc).join(' · ')}</small>
+            <div style="margin-top:4px">
+              ${Number.isFinite(st.overallAvgScore)
+                ? `<span class="pill green">Overall: ${st.overallAvgScore}%</span>`
+                : '<span class="pill blue">No graded work yet</span>'}
+              ${Number.isFinite(st.streakDays) ? ` · <span class="pill blue">🔥 ${st.streakDays} Day Streak</span>` : ''}
+            </div>
           </div>
         </div>
-        <div class="form-row">
-          <div style="background:var(--white);border:1px solid var(--line);padding:10px;border-radius:8px">
-            <strong style="color:#059669;display:block;margin-bottom:4px">Topic Strengths:</strong>
-            <ul style="margin:0;padding-left:16px;line-height:1.5">
-              ${(st.topicStrengths || ['Algorithmic Logic']).map(t => `<li>${esc(t)}</li>`).join('')}
-            </ul>
-          </div>
-          <div style="background:var(--white);border:1px solid var(--line);padding:10px;border-radius:8px">
-            <strong style="color:#d97706;display:block;margin-bottom:4px">Topics Needing Practice:</strong>
-            <ul style="margin:0;padding-left:16px;line-height:1.5">
-              ${(st.topicNeedsImprovement || ['None']).map(t => `<li>${esc(t)}</li>`).join('')}
-            </ul>
-          </div>
+        <!-- Two panels sat here, "Topic Strengths" and "Topics Needing Practice". The server
+             sent the same three strings and the same one string for every student in the
+             cohort, and where it sent nothing these fallbacks filled in "Algorithmic Logic"
+             and "None" -- the second of which told a teacher the student had no weak topics.
+             Nothing in the records supports a judgement per topic: submissions are not tagged
+             by topic, so there is no data these panels could have been drawn from. They are
+             gone rather than filled with something that reads like a finding. What the screen
+             can honestly show is the work itself, which the submissions table below does. -->
+        <div style="background:var(--paper-soft);border:1px solid var(--line);padding:10px 12px;border-radius:8px;font-size:12px;color:var(--muted)">
+          ${Number.isFinite(st.gradedSubmissions) && st.gradedSubmissions > 0
+            ? `${st.gradedSubmissions} of ${st.totalSubmissions} submission${st.totalSubmissions === 1 ? '' : 's'} graded. Per-topic strengths are not recorded, so they are not shown.`
+            : 'No graded submissions yet, so there is nothing to summarise.'}
         </div>
         <div class="form-group">
           <label>Faculty Academic Remarks (Confidential to Faculty):</label>
@@ -9356,16 +9532,28 @@ function openCreateAnnouncementModal() {
   };
 }
 
-// PAGE 14: Certificates (Backend Verified >= 70% threshold)
+// PAGE 14: Certificates.
+//
+// The heading on this function used to say "Backend Verified >= 70% threshold". There is no
+// 70% threshold anywhere in this system -- the pass mark is 50, in lib/grading-scale.mjs, and
+// it is the only one. A comment stating a rule the code does not have is how the certificates
+// on record came to print "Ineligible (< 70%)".
+//
+// The three fallbacks below were worse than the comment. A certificate with no percentage
+// recorded became 0%, which reads as a student who scored nothing rather than one whose
+// score was never stored; and a certificate missing its section or course was shown as
+// "Section A" and "Programming Fundamentals" -- a real section and a real course, neither of
+// them necessarily this one.
 async function renderFacultyCertificates() {
   try {
     const { certificates } = await request('/api/faculty/certificates');
     const certs = (certificates || []).map(c => ({
       ...c,
-      completionScorePct: Number(c.completionScorePct || 0),
+      completionScorePct: Number.isFinite(Number(c.completionScorePct)) && c.completionScorePct !== null
+        ? Number(c.completionScorePct) : null,
       eligible: Boolean(c.eligible),
-      section: c.section || 'Section A',
-      courseName: c.courseName || 'Programming Fundamentals'
+      section: c.section || null,
+      courseName: c.courseName || null
     }));
 
     const sections = Array.from(new Set(certs.map(c => c.section))).filter(Boolean);
@@ -9430,10 +9618,17 @@ async function renderFacultyCertificates() {
           <div style="display:flex;align-items:center;gap:6px">
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Score Tier:</label>
             <select id="cert-tier-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
-              <option value="ALL">All Tiers</option>
-              <option value="DISTINCTION">Distinction (&ge; 85%)</option>
-              <option value="PASS">Pass (70% – 84%)</option>
-              <option value="FAIL">Below Benchmark (&lt; 70%)</option>
+              <!-- These four read Distinction at 85, Pass at 70-84 and Below Benchmark at
+                   under 70. The system has no such scale: the bands are 90, 75, 60 and a
+                   pass mark of 50. Filtering by a tier that does not exist returned a set
+                   nobody could explain. -->
+              <option value="ALL">All grades</option>
+              <option value="Distinction">Distinction (&ge; 90%)</option>
+              <option value="First class">First class (75&ndash;89%)</option>
+              <option value="Second class">Second class (60&ndash;74%)</option>
+              <option value="Pass">Pass (50&ndash;59%)</option>
+              <option value="BELOW">Below the 50% pass mark</option>
+              <option value="UNRECORDED">No score recorded</option>
             </select>
           </div>
 
@@ -9498,17 +9693,26 @@ async function renderFacultyCertificates() {
         if (elig === 'ELIGIBLE' && !c.eligible) return false;
         if (elig === 'INELIGIBLE' && c.eligible) return false;
 
-        if (tier === 'DISTINCTION' && c.completionScorePct < 85) return false;
-        if (tier === 'PASS' && (c.completionScorePct < 70 || c.completionScorePct >= 85)) return false;
-        if (tier === 'FAIL' && c.completionScorePct >= 70) return false;
+        // A certificate with no percentage recorded is in no band, and must not be swept
+        // into "below the pass mark" as though it had scored nothing.
+        const band = gradeBand(c.completionScorePct);
+        if (tier === 'UNRECORDED' && c.completionScorePct !== null) return false;
+        if (tier !== 'ALL' && tier !== 'UNRECORDED') {
+          if (c.completionScorePct === null) return false;
+          if (tier === 'BELOW' && band !== null) return false;
+          if (tier !== 'BELOW' && band !== tier) return false;
+        }
 
         return true;
       });
 
+      // null sorts last either way: a certificate whose score was never recorded is not the
+      // lowest-scoring student in the cohort.
+      const score = c => (c.completionScorePct === null ? null : c.completionScorePct);
       if (sort === 'SCORE_DESC') {
-        filtered.sort((a, b) => b.completionScorePct - a.completionScorePct);
+        filtered.sort((a, b) => (score(b) ?? -1) - (score(a) ?? -1));
       } else if (sort === 'SCORE_ASC') {
-        filtered.sort((a, b) => a.completionScorePct - b.completionScorePct);
+        filtered.sort((a, b) => (score(a) ?? 101) - (score(b) ?? 101));
       } else if (sort === 'NAME_ASC') {
         filtered.sort((a, b) => (a.studentName || '').localeCompare(b.studentName || ''));
       } else if (sort === 'SECTION_ASC') {
@@ -9527,24 +9731,39 @@ async function renderFacultyCertificates() {
       }
 
       tbody.innerHTML = filtered.map(c => {
-        const barColor = c.completionScorePct >= 70 ? '#0f766e' : '#b91c1c';
-        const badgeColor = c.completionScorePct >= 70 ? 'green' : 'orange';
+        const pct = c.completionScorePct;
+        const band = gradeBand(pct);
+        const barColor = pct === null ? '#94a3b8' : (band ? '#0f766e' : '#b91c1c');
+        const check = c.gradeCheck || {};
         return `
           <tr>
-            <td><strong>${esc(c.studentName)}</strong></td>
-            <td><code>${esc(c.rollNumber)}</code></td>
-            <td><span class="pill blue">${esc(c.section)}</span></td>
-            <td>${esc(c.courseName)}</td>
+            <td><strong>${esc(c.studentName || '\u2014')}</strong></td>
+            <td><code>${esc(c.rollNumber || '\u2014')}</code></td>
+            <td>${c.section ? `<span class="pill blue">${esc(c.section)}</span>` : '<span style="color:var(--muted)">\u2014</span>'}</td>
+            <td>${c.courseName ? esc(c.courseName) : '<span style="color:var(--muted)">\u2014</span>'}</td>
             <td>
+              ${pct === null ? '<span style="color:var(--muted);font-size:12px">No score recorded</span>' : `
               <div style="display:flex;align-items:center;gap:8px">
                 <div style="flex:1;height:8px;background:#e2e8f0;border-radius:4px;overflow:hidden;min-width:70px">
-                  <div style="width:${Math.min(100, c.completionScorePct)}%;height:100%;background:${barColor};border-radius:4px;transition:width 0.3s"></div>
+                  <div style="width:${Math.min(100, pct)}%;height:100%;background:${barColor};border-radius:4px;transition:width 0.3s"></div>
                 </div>
-                <strong style="color:${barColor};font-size:12px;min-width:44px">${c.completionScorePct}%</strong>
-              </div>
+                <strong style="color:${barColor};font-size:12px;min-width:44px">${pct}%</strong>
+              </div>`}
             </td>
             <td>
-              <span class="pill ${c.eligible ? 'green' : 'orange'}">${c.eligible ? 'Eligible' : 'Ineligible (< 70%)'}</span>
+              <!-- This column said "Ineligible (< 70%)" against a pass mark of 50. It now
+                   names the band on the system's own ladder, and says where the grade is not
+                   borne out by the student's submissions. -->
+              ${pct === null
+                ? '<span class="pill blue">Not recorded</span>'
+                : `<span class="pill ${band ? 'green' : 'orange'}">${band ? esc(band) : 'Below the ' + PASS_MARK + '% pass mark'}</span>`}
+              ${check.status && check.status !== 'confirmed'
+                ? `<div style="font-size:11px;color:var(--muted);margin-top:3px">${
+                    check.status === 'unsupported' ? 'No graded work on record'
+                    : check.status === 'differs' && Number.isFinite((check.fromWork || {}).pct)
+                      ? 'Work on record: ' + check.fromWork.pct + '%'
+                      : 'Not checked'}</div>`
+                : ''}
             </td>
             <td><small>${esc(c.certificateId || '—')}</small></td>
             <td>
@@ -10539,14 +10758,19 @@ function openGradeSubmissionModal(subId, subs) {
 // ----------------------------------------------------
 async function renderStudentOverview() {
   try {
-    const [coursesRes, asmsRes, subsRes, labsRes] = await Promise.all([
+    const [coursesRes, asmsRes, subsRes, labsRes, snapRes, certsRes] = await Promise.all([
       request('/api/courses'),
       request('/api/assessments'),
       request('/api/submissions'),
-      request('/api/student/labs').catch(() => ({ labs: [] }))
+      request('/api/student/labs').catch(() => ({ labs: [] })),
+      request('/api/student/snapshot'),
+      request('/api/certificates').catch(() => ({ certificates: [] }))
     ]);
+    const certificates = certsRes.certificates || [];
 
-    const studentName = state.user?.name || 'Arjun Sharma';
+    const snap = snapRes.snapshot;
+    // Falling back to 'Arjun Sharma' put another student's name on this page.
+    const studentName = snap.who.name || state.user?.name || 'there';
     const labs = labsRes.labs || [];
     const assessments = asmsRes.assessments || [];
     const submissions = subsRes.submissions || [];
@@ -10556,14 +10780,14 @@ async function renderStudentOverview() {
       <section class="student-hero-banner">
         <div class="student-hero-left">
           <div class="student-hero-badges">
-            <span class="student-hero-badge">🎓 B.Tech CSE · Year 3 · Sem V</span>
-            <span class="student-hero-badge" style="color:#fde047;border-color:rgba(253,224,71,0.3)">✦ Roll No: 23BCSE104</span>
-            <span class="student-hero-badge" style="color:#6ee7b7">✓ Section CSE-A</span>
-            <span class="student-hero-badge" style="color:#93c5fd">❖ Department of Computer Science</span>
+            ${snap.who.rollNumber ? `<span class="student-hero-badge">\u2726 Roll no. ${esc(snap.who.rollNumber)}</span>` : ''}
+            ${snap.who.section ? `<span class="student-hero-badge" style="color:#6ee7b7">\u2713 ${esc(snap.who.section)}</span>` : ''}
+            ${snap.who.departmentName ? `<span class="student-hero-badge" style="color:#93c5fd">\u2756 ${esc(snap.who.departmentName)}</span>` : ''}
+            ${snap.who.tenantName ? `<span class="student-hero-badge">\u{1F393} ${esc(snap.who.tenantName)}</span>` : ''}
           </div>
           <h1 class="student-hero-title">Welcome back, ${esc(studentName.split(' ')[0])} 👋</h1>
           <p class="student-hero-sub">
-            Your university coding workspace is synchronized. Access active university laboratories, practice with Siri-style AI hints, and execute live proctored coding assessments in one full-page IDE.
+            Your labs, practice problems and assessments in one place, with AI hints while you practise and a full editor when you sit an assessment.
           </p>
           <div class="student-hero-actions">
             <button class="btn btn-accent" id="hero-open-full-compiler">
@@ -10580,72 +10804,71 @@ async function renderStudentOverview() {
 
         <div class="student-hero-right">
           <div class="student-academic-card">
-            <span class="cgpa-label">Cumulative GPA</span>
-            <span class="cgpa-val">9.18</span>
-            <span class="standing-label">Class Rank: Top 4% (3rd / 126)</span>
-            <div style="font-size:10.5px;color:#a7f3d0;margin-top:4px;display:flex;align-items:center;gap:4px">
-              <span>●</span> Academic Term: Active
-            </div>
+            <span class="cgpa-label">Problems solved</span>
+            <span class="cgpa-val">${snap.problems.solved}${snap.problems.available ? '<span style="font-size:14px;opacity:.7"> / ' + snap.problems.available + '</span>' : ''}</span>
+            <span class="standing-label">${esc(snap.problems.text)}</span>
+            <div style="font-size:10.5px;color:#a7f3d0;margin-top:4px">${esc(snap.streak.text)}</div>
           </div>
         </div>
       </section>
 
-      <!-- 4 ENTERPRISE STAT CARDS WITH REAL METRICS & SPARKLINE -->
+      <!-- Four figures, each counted from this student's own submissions. -->
       <section class="cards">
         <article class="stat">
           <div class="stat-head">
-            <span class="stat-icon">🔬</span>
-            <span>Laboratory Completion</span>
+            <span class="stat-icon">\u{1F52C}</span>
+            <span>Lab experiments complete</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">83%</div>
-            <span class="trend-pill">↑ +14% this month</span>
+            <!-- This read "Labs with work submitted", counted through courses, and could only
+                 ever be zero: a lab carries no course id, so the two sets of ids never met.
+                 It is now counted through experiments, which is the link the records actually
+                 hold, and the figure can reach a hundred. -->
+            <div class="stat-number">${snap.labs.totalExperiments
+              ? snap.labs.experimentsPassed + ' <span style="font-size:14px;color:var(--muted)">/ ' + snap.labs.totalExperiments + '</span>'
+              : '\u2014'}</div>
           </div>
-          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
-            <path d="M0 24 C 30 18, 60 26, 90 14 C 120 6, 140 12, 160 4" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
-          </svg>
+          ${snap.labs.totalExperiments ? `
+            <div class="progress" style="margin-top:8px">
+              <i style="width:${Math.max(snap.labs.pct, 1.5)}%"></i>
+            </div>` : ''}
+          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">${esc(snap.labs.text)}</p>
         </article>
 
         <article class="stat">
           <div class="stat-head">
-            <span class="stat-icon gold">💻</span>
-            <span>Problems Solved</span>
+            <span class="stat-icon gold">\u{1F4BB}</span>
+            <span>Problems solved</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">48 <span style="font-size:14px;color:var(--muted)">/ 60</span></div>
-            <span class="trend-pill">Python · C · Java</span>
+            <div class="stat-number">${snap.problems.solved}${snap.problems.available ? ` <span style="font-size:14px;color:var(--muted)">/ ${snap.problems.available}</span>` : ''}</div>
           </div>
-          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
-            <path d="M0 20 C 35 25, 70 12, 105 16 C 130 8, 145 10, 160 5" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/>
-          </svg>
+          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">
+            ${esc(snap.problems.text)}${snap.problems.attempted > snap.problems.solved ? esc(`. ${snap.problems.attempted} attempted in all.`) : ''}
+          </p>
         </article>
 
         <article class="stat">
           <div class="stat-head">
-            <span class="stat-icon">🎯</span>
-            <span>Test Case Pass Rate</span>
+            <span class="stat-icon">\u{1F3AF}</span>
+            <span>Test case pass rate</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">96.8%</div>
-            <span class="trend-pill">↑ 3.2% vs avg</span>
+            <div class="stat-number">${snap.testCases.hasData ? snap.testCases.pct + '%' : '\u2014'}</div>
           </div>
-          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
-            <path d="M0 22 C 30 20, 60 14, 90 8 C 120 12, 140 4, 160 2" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
-          </svg>
+          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">${esc(snap.testCases.text)}</p>
         </article>
 
         <article class="stat">
           <div class="stat-head">
-            <span class="stat-icon gold">🔥</span>
-            <span>Active Coding Streak</span>
+            <span class="stat-icon gold">\u{1F525}</span>
+            <span>Coding streak</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">7 Days</div>
-            <span class="trend-pill" style="color:#f59e0b;background:#fef3c7">Daily Goal Met</span>
+            <div class="stat-number">${snap.streak.days || '\u2014'}</div>
+            ${snap.streak.days >= 3 ? '<span class="trend-pill" style="color:#f59e0b;background:#fef3c7">Keep going</span>' : ''}
           </div>
-          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
-            <path d="M0 26 C 25 15, 65 24, 95 10 C 125 14, 145 6, 160 2" stroke="#f59e0b" stroke-width="2.5" stroke-linecap="round"/>
-          </svg>
+          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">${esc(snap.streak.text)}</p>
         </article>
       </section>
 
@@ -10670,15 +10893,25 @@ async function renderStudentOverview() {
                 <h3 style="font:700 16px 'Manrope',sans-serif;margin:0 0 6px;color:var(--ink)">${esc(l.name)}</h3>
                 <p style="font-size:12.5px;color:var(--muted);margin:0 0 14px;line-height:1.45">${esc(l.description || 'Hands-on practical laboratory programming.')}</p>
                 <div class="lab-incharge" style="margin-bottom:14px">
-                  <span>👨‍🏫</span> Faculty Incharge: <strong>${esc(l.facultyIncharge || 'Prof. Faculty')}</strong>
+                  <span>👨‍🏫</span> ${l.facultyIncharge || l.facultyName ? `Lab in charge: <strong>${esc(l.facultyIncharge || l.facultyName)}</strong>` : '<span style="color:var(--muted)">No lecturer assigned yet</span>'}
                 </div>
               </div>
               <div>
-                <div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:700;margin-bottom:6px">
-                  <span>Lab Experiments Completed</span>
-                  <span style="color:var(--teal-primary)">${l.completedExperiments || 5} / ${l.totalExperiments || 6} Experiments</span>
-                </div>
-                <div class="progress" style="height:6px;margin-bottom:14px"><i style="width:${Math.round(((l.completedExperiments || 5) / (l.totalExperiments || 6)) * 100)}%"></i></div>
+                <!-- The fallback used to print the stored experimentsCount, a number
+                     nothing keeps right: four of the five labs claim six experiments each
+                     and have none on record. It now shows what is actually set. A backtick
+                     cannot appear in this comment: it would close the template literal. -->
+                ${Number.isFinite(l.completedExperiments) && Number.isFinite(l.totalExperiments) && l.totalExperiments > 0 ? `
+                  <div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:700;margin-bottom:6px">
+                    <span>Experiments completed</span>
+                    <span style="color:var(--teal-primary)">${l.completedExperiments} / ${l.totalExperiments}</span>
+                  </div>
+                  <div class="progress" style="height:6px;margin-bottom:14px"><i style="width:${Math.round((l.completedExperiments / l.totalExperiments) * 100)}%"></i></div>
+                ` : `
+                  <div style="font-size:11.5px;color:var(--muted);margin-bottom:14px">
+                    ${l.totalExperiments > 0 ? esc(l.totalExperiments + ' experiment' + (l.totalExperiments === 1 ? '' : 's') + ' in this lab. You have not submitted on any of them yet.') : 'No experiments have been set on this lab yet.'}
+                  </div>
+                `}
                 <div style="display:flex;gap:8px">
                   <button class="btn btn-sm btn-light open-lab-ide-btn" data-lab="${esc(l.id)}" style="flex:1">Open in IDE</button>
                   <button class="btn btn-sm open-lab-detail-btn" data-lab="${esc(l.id)}" style="flex:1">View Experiments</button>
@@ -10734,7 +10967,14 @@ async function renderStudentOverview() {
                     <strong style="color:var(--ink)">${esc(s.assessmentTitle || 'Programming Experiment')}</strong>
                     <span class="pill blue" style="font-size:10.5px">${esc(s.language || 'Python')}</span>
                   </div>
-                  <div class="task-meta">Pass Rate: <strong>${s.passCount || 7}/${s.totalCount || 7} Tests Passed</strong> · Score: <strong>${s.score || 10}/10</strong></div>
+                  <!-- This said "7/7 Tests Passed" and a score of 10 out of 10 for any
+                       submission whose counts were missing: the student was shown a perfect
+                       result on their own work on the strength of two `||` fallbacks. -->
+                  <div class="task-meta">${Number.isFinite(s.passCount) && Number.isFinite(s.totalCount)
+                    ? `Pass Rate: <strong>${s.passCount}/${s.totalCount} Tests Passed</strong>`
+                    : 'Pass rate not recorded'} · ${Number.isFinite(s.score)
+                    ? `Score: <strong>${s.score}/10</strong>`
+                    : 'Not yet marked'}</div>
                 </div>
                 <span class="pill green" style="font-size:11px;font-weight:700">EVALUATED</span>
               </div>
@@ -10743,64 +10983,80 @@ async function renderStudentOverview() {
         </div>
 
         <div>
-          <!-- WEEKLY CODING ACTIVITY CHART -->
+          <!-- Submissions over the last seven days, counted. The chart here was seven pairs of
+               numbers written into the source -- 55/40, 82/60, 95/70 and so on -- and it showed
+               the same busy week to every student, including one who had never submitted
+               anything. There is no record of hours spent in the editor at all, so that series
+               is gone rather than estimated. -->
           <article class="panel">
             <div class="panel-head">
-              <div class="panel-title">Weekly Coding Activity</div>
-              <span class="pill green" style="font-size:11px;font-weight:600">This Week</span>
+              <div class="panel-title">Your last seven days</div>
             </div>
-            <div class="chart">
-              ${[
-                { day: 'Mon', ide: 55, tests: 40 },
-                { day: 'Tue', ide: 82, tests: 60 },
-                { day: 'Wed', ide: 64, tests: 48 },
-                { day: 'Thu', ide: 95, tests: 70 },
-                { day: 'Fri', ide: 78, tests: 58 },
-                { day: 'Sat', ide: 92, tests: 68 },
-                { day: 'Sun', ide: 60, tests: 44 }
-              ].map(d => `
-                <div class="bar-group" title="${d.day}: ${Math.round(d.ide / 10)} hrs IDE, ${d.tests} test runs">
-                  <i class="bar" style="height:${Math.round(d.tests * 0.85)}%;background:#93c5fd"></i>
-                  <i class="bar dark" style="height:${Math.round(d.ide * 0.85)}%;background:#155EEF"></i>
-                  <span class="bar-label">${d.day}</span>
+            ${(() => {
+              const days = [];
+              for (let i = 6; i >= 0; i--) {
+                const d = new Date(Date.now() - i * 86400000);
+                const key = d.toISOString().slice(0, 10);
+                days.push({
+                  key,
+                  label: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getDay()],
+                  count: submissions.filter(sub => (sub.submittedAt || '').slice(0, 10) === key).length
+                });
+              }
+              const max = Math.max(...days.map(d => d.count));
+              if (!max) {
+                return `<div class="empty" style="margin:0">
+                  You have not submitted anything in the last seven days.
+                  ${snap.streak.lastActive ? esc('Your last submission was on ' + snap.streak.lastActive + '.') : ''}
+                </div>`;
+              }
+              return `
+                <div class="chart">
+                  ${days.map(d => `
+                    <div class="bar-group" title="${esc(d.label)}: ${d.count} submission${d.count === 1 ? '' : 's'}">
+                      <i class="bar dark" style="height:${Math.round((d.count / max) * 85)}%;background:#155EEF"></i>
+                      <span class="bar-label">${esc(d.label)}</span>
+                    </div>
+                  `).join('')}
                 </div>
-              `).join('')}
-            </div>
-            <div class="chart-legend">
-              <span><i class="legend-dot" style="background:#155EEF"></i> Active IDE Coding (hrs)</span>
-              <span><i class="legend-dot" style="background:#93c5fd"></i> Automated Test Runs</span>
-            </div>
+                <div class="chart-legend">
+                  <span><i class="legend-dot" style="background:#155EEF"></i> Submissions</span>
+                </div>`;
+            })()}
           </article>
 
-          <!-- ACCREDITED CREDENTIALS CARD -->
+          <!-- The student's own certificates. This panel used to list two fixed entries:
+               "Programming Fundamentals (Python) - Verified - ID: CERT-CC-2026-PY042 - Grade:
+               Distinction (94%)" and "Data Structures & Algorithms - Module Completion: 88% -
+               Projected Grade: A+", shown to every student whether or not they had passed
+               anything. Its Download button then minted a certificate carrying that grade. -->
           <article class="panel">
             <div class="panel-head">
-              <div class="panel-title">Accredited Credentials</div>
-              <button class="view-all-btn" id="goto-student-certs">View All →</button>
+              <div class="panel-title">Your certificates</div>
+              <button class="view-all-btn" id="goto-student-certs">View all \u2192</button>
             </div>
-            <div style="display:flex;flex-direction:column;gap:10px">
-              <div style="padding:12px 14px;background:#f8fafc;border-radius:10px;border:1px solid #e2e8f0;display:flex;justify-content:space-between;align-items:center">
-                <div style="min-width:0;flex:1;margin-right:12px">
-                  <div style="display:flex;align-items:center;gap:6px">
-                    <strong style="font-size:13px;color:var(--ink)">Programming Fundamentals (Python)</strong>
-                    <span class="pill green" style="font-size:10px;padding:2px 6px">Verified</span>
+            ${certificates.length ? `
+              <div style="display:flex;flex-direction:column;gap:10px">
+                ${certificates.slice(0, 3).map(c => `
+                  <div style="padding:12px 14px;background:#f8fafc;border-radius:10px;border:1px solid #e2e8f0">
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                      <strong style="font-size:13px;color:var(--ink)">${esc(c.courseName || c.courseTitle || 'Course')}</strong>
+                      ${(c.gradeCheck || {}).status === 'confirmed'
+                        ? '<span class="pill green" style="font-size:10px;padding:2px 6px">Issued</span>'
+                        : '<span class="pill amber" style="font-size:10px;padding:2px 6px">Issued, grade unconfirmed</span>'}
+                    </div>
+                    <div style="font-size:11.5px;color:var(--muted);margin-top:2px">
+                      ${esc(c.certificateNumber || c.certificateId || '')}${c.grade ? esc(' \u00b7 ' + c.grade) : ''}
+                    </div>
                   </div>
-                  <div style="font-size:11.5px;color:var(--muted);margin-top:2px">ID: CERT-CC-2026-PY042 · Grade: Distinction (94%)</div>
-                </div>
-                <button class="btn btn-sm btn-light" id="quick-download-cert" style="white-space:nowrap;font-size:11.5px;padding:5px 10px">📄 Download</button>
+                `).join('')}
               </div>
-
-              <div style="padding:12px 14px;background:#f8fafc;border-radius:10px;border:1px solid #e2e8f0;display:flex;justify-content:space-between;align-items:center">
-                <div style="min-width:0;flex:1;margin-right:12px">
-                  <div style="display:flex;align-items:center;gap:6px">
-                    <strong style="font-size:13px;color:var(--ink)">Data Structures & Algorithms</strong>
-                    <span class="pill blue" style="font-size:10px;padding:2px 6px">In Progress</span>
-                  </div>
-                  <div style="font-size:11.5px;color:var(--muted);margin-top:2px">Module Completion: 88% · Projected Grade: A+</div>
-                </div>
-                <button class="view-all-btn" id="quick-track-cert" style="white-space:nowrap;font-size:11.5px;padding:5px 10px">Track →</button>
+            ` : `
+              <div class="empty" style="margin:0">
+                You have no certificates yet. One is issued for a course once your graded work on
+                it averages ${state.passMark ?? 50}% or more.
               </div>
-            </div>
+            `}
           </article>
         </div>
       </div>
@@ -10831,18 +11087,11 @@ async function renderStudentOverview() {
       };
     });
 
-    const certBtn = $('#quick-download-cert');
-    if (certBtn) {
-      certBtn.onclick = () => {
-        downloadOfficialCertificate({
-          userName: state.user?.name || 'Arjun Sharma',
-          courseName: 'Programming Fundamentals (Python)',
-          grade: 'Distinction (94%)',
-          certificateId: 'CERT-CC-2026-PY042',
-          issuedAt: '2026-02-28T00:00:00Z'
-        });
-      };
-    }
+    // There was a Download button here that produced a certificate in the signed-in student's
+    // name for "Programming Fundamentals (Python)" at "Distinction (94%)", with a fixed
+    // certificate id and issue date, regardless of whether they had taken the course or
+    // passed it. It is gone; certificates are issued by the certificates screen, from work
+    // that was actually graded.
   } catch (err) {
     toast(err.message, 'error');
   }
@@ -10856,6 +11105,14 @@ async function renderStudentLabs() {
     const data = await request('/api/student/labs');
     const labs = data.labs || [];
 
+    // Filled in after the page is drawn, so a slow check never delays the labs themselves.
+    const tellThem = async () => {
+      for (const lab of labs) {
+        const banner = await labObservationBanner(lab.id);
+        if (banner && $('#lab-observation')) { $('#lab-observation').innerHTML = banner; return; }
+      }
+    };
+
     $('#page').innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:14px;margin-bottom:20px">
         <div>
@@ -10868,6 +11125,8 @@ async function renderStudentLabs() {
         </div>
       </div>
 
+      <div id="lab-observation"></div>
+
       <div class="lab-grid">
         ${labs.map(lab => `
           <div class="lab-card" data-lab-id="${esc(lab.id)}">
@@ -10879,15 +11138,28 @@ async function renderStudentLabs() {
               <h3 class="lab-title">${esc(lab.name)}</h3>
               <div class="lab-incharge" style="margin-top:6px">
                 <span>👨‍🏫 Incharge:</span>
-                <strong>${esc(lab.facultyName)}</strong>
+                ${lab.facultyName ? `<strong>${esc(lab.facultyName)}</strong>` : '<span style="color:var(--muted)">Not assigned</span>'}
               </div>
             </div>
             <div style="background:var(--paper-soft);border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:12px;color:var(--ink-secondary)">
-              <div style="display:flex;justify-content:space-between;margin-bottom:4px">
-                <span>Experiments:</span>
-                <strong>${lab.experimentsCount || 6} Curated Units</strong>
-              </div>
-              <div class="progress" style="height:6px"><i style="width:33%"></i></div>
+              <!-- This block printed the stored experimentsCount, with a fallback of six, over
+                   a progress bar hardcoded to a third full. Four of the five labs claim six
+                   experiments and have none on record, so the figure was wrong on four cards
+                   out of five, and the bar had never measured anything at all: every lab, for
+                   every student, showed exactly 33 per cent. Both are counted now, and a lab
+                   with nothing set in it says so instead of claiming six Curated Units. -->
+              ${lab.totalExperiments > 0 ? `
+                <div style="display:flex;justify-content:space-between;margin-bottom:4px">
+                  <span>Experiments completed:</span>
+                  <strong>${lab.completedExperiments} / ${lab.totalExperiments}</strong>
+                </div>
+                <div class="progress" style="height:6px"><i style="width:${Math.round((lab.completedExperiments / lab.totalExperiments) * 100)}%"></i></div>
+              ` : `
+                <div style="display:flex;justify-content:space-between">
+                  <span>Experiments:</span>
+                  <strong style="color:var(--muted)">None set yet</strong>
+                </div>
+              `}
             </div>
             <div style="display:flex;gap:8px;margin-top:auto">
               <button class="btn btn-sm open-lab-btn" data-id="${esc(lab.id)}" style="flex:1;justify-content:center">Enter Laboratory Workspace →</button>
@@ -10896,6 +11168,8 @@ async function renderStudentLabs() {
         `).join('')}
       </div>
     `;
+
+    tellThem();
 
     $('#open-standalone-practice').onclick = () => { state.view = 'Practice Topics'; shell(); };
 
@@ -12033,6 +12307,16 @@ function renderCompilerWorkspace(opts = {}) {
       textarea.onscroll = () => { lineNumbers.scrollTop = textarea.scrollTop; };
     }
 
+    // A real editor over that textarea: syntax colour, bracket matching, proper
+    // indentation and a usable gutter, with everything below this still talking to the
+    // textarea. If it cannot be fetched the textarea stays exactly as it is, so a lab
+    // with no internet loses nothing. Paste stays blocked either way.
+    if (textarea) {
+      mountEditor(textarea, { language: currentLang }).then(editor => {
+        if (editor) updateLines();
+      });
+    }
+
     // AI REVIEW & HELP VOICE ASSISTANT & CONTINUOUS MONITORING
     const reviewHelpBtn = $('#btn-review-help');
     const continuousToggle = $('#continuous-monitoring-toggle');
@@ -12437,7 +12721,8 @@ function renderCompilerWorkspace(opts = {}) {
       totalKeystrokes++;
       $('#metric-keystrokes').textContent = totalKeystrokes;
 
-      if (e.key === 'Tab') {
+      // The editor indents by itself, and its cursor is not this element's.
+      if (e.key === 'Tab' && !textarea.dataset.monaco) {
         e.preventDefault();
         const start = textarea.selectionStart;
         const end = textarea.selectionEnd;
@@ -12948,9 +13233,11 @@ function renderCompilerWorkspace(opts = {}) {
         insertBtn.onclick = handleInsertInlineHint;
       }
 
-if (checkBtn) {
-        checkBtn.onclick = () => autoCheckStep(true);
-      }
+      // There was a "check my step" button here once. It was taken out of the markup but
+      // this was left behind, and `checkBtn` is declared nowhere: reading it threw a
+      // ReferenceError every time the compiler opened, which stopped everything below it
+      // from being wired up at all. Stepwise checking still happens on Enter, in the keyup
+      // handler above.
       const siriAvatar = $('#siri-avatar');
       if (siriAvatar) siriAvatar.onclick = () => autoCheckStep(true);
       const siriAsk = $('#siri-ask-btn');
@@ -13098,7 +13385,16 @@ if (checkBtn) {
                   Finish & Finalize Assessment 🏁
                 </button>
               `) : ''}
-              ${!isExamMode && evalRes.scorePct >= 70 ? `<button class="btn btn-sm btn-light" id="claim-cert-inline">🏅 Claim Certificate (Score ≥ 70%)</button>` : ''}
+              <!-- A "Claim Certificate (Score >= 70%)" button used to sit here. It was wrong in
+                   every part. 70% is not the pass mark -- it is 50, in lib/grading-scale.mjs.
+                   A certificate is for a course, not for one question, so passing a single
+                   problem is not something a certificate can be issued for. And the handler
+                   built the document in the browser: it minted its own id, which the server
+                   had never heard of and the public verification page could therefore never
+                   confirm, and it labelled every grade "(Distinction)" whatever the score, so
+                   a student on 71% downloaded a distinction. Certificates are issued by the
+                   server, per course, from the holder's graded work, and are downloaded from
+                   the certificates screen. -->
               <button class="btn btn-sm btn-light" onclick="closeModal()">Close & Review Code</button>
             `
           );
@@ -13123,23 +13419,26 @@ if (checkBtn) {
             };
           }
 
-          const certBtn = $('#claim-cert-inline');
-          if (certBtn) {
-            certBtn.onclick = () => {
-              closeModal();
-              downloadOfficialCertificate({
-                userName: state.user?.name || 'Arjun Sharma',
-                courseName: q.title + ' (' + currentLang + ')',
-                grade: `${evalRes.scorePct}% (Distinction)`,
-                certificateId: 'CL-2026-' + Math.random().toString(36).substring(2, 7).toUpperCase(),
-                issuedAt: new Date().toISOString()
-              });
-            };
-          }
         } else {
           toast(`Run complete: ${evalRes.totalPassed}/${evalRes.totalTests} passed.`);
         }
       } catch (err) {
+        // No network: the sandbox is on the server, so there is nothing to run against and
+        // nothing to mark. Keep what they wrote and say exactly that.
+        if (err.offline) {
+          const kept = queueAnswer({
+            questionId: q.id, language: currentLang, code,
+            mode, assessmentId: assessmentId || null
+          });
+          const pill = $('#eval-status-pill');
+          if (pill) {
+            pill.textContent = kept.queued ? 'Saved — not marked yet' : 'Not saved';
+            pill.className = `pill ${kept.queued ? 'orange' : 'red'}`;
+          }
+          $('#raw-console-output').textContent = kept.message;
+          toast(kept.message, kept.queued ? 'info' : 'error');
+          return;
+        }
         toast(err.message, 'error');
         $('#raw-console-output').textContent = `Execution error: ${err.message}`;
       }
@@ -13177,7 +13476,9 @@ if (checkBtn) {
 
     // Assessment Countdown Timer Setup
     if (isExamMode) {
-      let secondsLeft = (durationMinutes || 90) * 60;
+      // `|| 90` drove the exam countdown: an assessment with no duration recorded silently
+      // became a ninety minute exam, and the clock the student was racing was made up.
+      let secondsLeft = (Number.isFinite(durationMinutes) ? durationMinutes : 0) * 60;
       examTimerInterval = setInterval(() => {
         secondsLeft--;
         const h = Math.floor(secondsLeft / 3600);
@@ -13363,26 +13664,54 @@ async function renderStudentCertificates() {
     $('#page').innerHTML = `
       <div class="welcome">
         <div>
-          <div class="eyebrow">ACCREDITED CREDENTIALS</div>
+          <div class="eyebrow">COURSE CREDENTIALS</div>
           <h1 class="h1">Course Completion Certificates</h1>
-          <p class="sub">Official digitally verifiable certificates awarded upon completing course curricula.</p>
+          <p class="sub">Certificates issued for completed courses. Each one can be checked against the holder's recorded work at its verification link.</p>
         </div>
         <button class="btn" id="claim-cert-btn">Claim New Certificate</button>
       </div>
 
       <div class="cards" style="grid-template-columns:repeat(auto-fit,minmax(280px,1fr))">
-        ${certificates.map(c => `
+        <!-- Every card carried a green "VERIFIED CREDENTIAL" pill, on every certificate,
+             whatever stood behind it; and "Verify Authenticity" popped up the words
+             "cryptographically valid on university portal" without calling anything at all.
+             There is no cryptography here and there was no verification: the button asserted
+             what the reader wanted to hear. The pill now reflects the check against the
+             holder's work, and the button opens the real public verification page. -->
+        ${certificates.map(c => {
+          const check = c.gradeCheck || {};
+          const pill = check.status === 'confirmed' ? 'green'
+            : check.status === 'differs' ? 'red'
+            : check.status === 'unsupported' ? 'amber' : 'blue';
+          const label = check.status === 'confirmed' ? 'BORNE OUT BY THE WORK'
+            : check.status === 'differs' ? 'DOES NOT MATCH THE WORK'
+            : check.status === 'unsupported' ? 'NO GRADED WORK ON RECORD'
+            : 'NOT CHECKED';
+          const work = check.fromWork || {};
+          return `
           <article class="panel certificate-frame">
-            <span class="pill green">VERIFIED CREDENTIAL</span>
+            <span class="pill ${pill}">${label}</span>
             <h2 style="font:700 18px Manrope;margin:12px 0 6px">${esc(c.courseName)}</h2>
-            <p style="color:var(--muted);font-size:12px;margin:0 0 12px">Awarded to <strong>${esc(c.userName)}</strong></p>
+            <p style="color:var(--muted);font-size:12px;margin:0 0 12px">Awarded to <strong>${esc(c.userName || c.studentName || '')}</strong></p>
+            <p style="font-size:13px;margin:0 0 4px">
+              ${check.status === 'confirmed' ? 'Result' : 'Result as issued'}:
+              <strong>${esc(c.grade || '\u2014')}</strong>
+            </p>
+            ${check.status === 'confirmed' ? '' : `
+              <p style="font-size:12px;color:var(--muted);margin:0 0 12px;text-align:left">
+                ${Number.isFinite(work.pct)
+                  ? `The ${work.attempts} graded submission${work.attempts === 1 ? '' : 's'} on record
+                     ${work.attempts === 1 ? 'comes' : 'come'} to
+                     <strong>${work.pct}%</strong>${work.grade ? ' (' + esc(work.grade) + ')' : ''}.`
+                  : 'There is no graded work on this course for this student.'}
+              </p>`}
             <div class="cert-id">CERT ID: ${esc(c.certificateId)}</div>
             <div style="margin-top:16px;display:flex;justify-content:center;gap:8px">
               <button class="btn btn-sm btn-light print-cert-btn" data-id="${esc(c.certificateId)}">📄 Download PDF</button>
-              <button class="btn btn-sm" onclick="toast('Certificate is cryptographically valid on university portal.')">Verify Authenticity</button>
+              <a class="btn btn-sm" href="/verify/${encodeURIComponent(c.certificateId || '')}" target="_blank" rel="noopener">Verify publicly</a>
             </div>
-          </article>
-        `).join('')}
+          </article>`;
+        }).join('')}
       </div>
     `;
 
@@ -13417,7 +13746,27 @@ async function renderStudentCertificates() {
   }
 }
 
+// The document a student carries away. It was the least truthful thing in the system.
+//
+// It printed "CRYPTOGRAPHICALLY SIGNED VIA CODELAB ENGINE" -- there is no cryptography here
+// and never was. It called itself "ACCREDITED" three times, accredited by nobody. It asserted
+// that the holder "has demonstrated superior algorithmic rigor" on the face of certificates
+// whose grades the holder's own submissions contradict, two of which have no graded work at
+// all. It stamped an "OFFICIAL SEAL". And it carried two signatures, "Dr. Radhakrishnan V.,
+// Head of Academic Computing" and "Prof. Alistair Vance, Controller of Examinations", set in a
+// script font to read as handwriting. Neither person exists anywhere in this system. They were
+// invented, and signed, on a credential meant to be shown to an employer.
+//
+// None of that is a display bug. A document that forges the signatures of fictitious officials
+// is a forgery whoever generated it, so all of it is gone. What is left is what the system can
+// actually stand behind: who it was issued to, for what course, on what date, what the grade
+// says, whether the grade is borne out by the work, and a URL where any reader can check it
+// themselves against the record.
 function downloadOfficialCertificate(cert) {
+  if (!cert || !cert.certificateId) {
+    toast('That certificate is not on record, so there is nothing to download.', 'error');
+    return;
+  }
   const canvas = document.createElement('canvas');
   canvas.width = 1600;
   canvas.height = 1100;
@@ -13462,21 +13811,23 @@ function downloadOfficialCertificate(cert) {
 
   ctx.fillStyle = '#c59341';
   ctx.font = '600 16px "Manrope", sans-serif';
-  ctx.fillText('ACCREDITED UNIVERSITY CODING ASSESSMENT & LABORATORY SYSTEM', 800, 175);
+  ctx.fillText('UNIVERSITY CODING ASSESSMENT & LABORATORY SYSTEM', 800, 175);
 
-  // Ribbon / Title
+  // "CERTIFICATE OF ACADEMIC EXCELLENCE" over a pass mark of 50% was flattery, not a title.
   ctx.fillStyle = '#0f3d36';
   ctx.font = 'bold 44px "Cinzel", "Times New Roman", serif';
-  ctx.fillText('CERTIFICATE OF ACADEMIC EXCELLENCE', 800, 260);
+  ctx.fillText('CERTIFICATE OF COURSE COMPLETION', 800, 260);
 
   ctx.fillStyle = '#556562';
   ctx.font = 'italic 20px "Georgia", serif';
-  ctx.fillText('This is to officially certify that', 800, 320);
+  ctx.fillText('This certifies that', 800, 320);
 
   // Recipient Name
+  // "Student Scholar" was the fallback here, and "Advanced Programming Laboratory" below --
+  // placeholders that made a certificate naming nobody look like a certificate naming someone.
   ctx.fillStyle = '#051d1a';
   ctx.font = 'bold 48px "Cinzel", "Manrope", serif';
-  ctx.fillText(cert.userName || 'Student Scholar', 800, 390);
+  ctx.fillText(cert.userName || cert.studentName || '—', 800, 390);
 
   // Decorative Underline
   ctx.strokeStyle = '#c59341';
@@ -13486,20 +13837,37 @@ function downloadOfficialCertificate(cert) {
   ctx.lineTo(1100, 415);
   ctx.stroke();
 
-  // Description
+  // "has demonstrated superior algorithmic rigor and practical competency in" was printed on
+  // every certificate, including the ones with no graded work behind them.
   ctx.fillStyle = '#334155';
   ctx.font = '22px "Manrope", sans-serif';
-  ctx.fillText('has demonstrated superior algorithmic rigor and practical competency in', 800, 470);
+  ctx.fillText('completed the course', 800, 470);
 
   ctx.fillStyle = '#051d1a';
   ctx.font = 'bold 32px "Manrope", sans-serif';
-  ctx.fillText(cert.courseName || 'Advanced Programming Laboratory', 800, 525);
+  ctx.fillText(cert.courseName || cert.courseTitle || '—', 800, 525);
 
-  // Performance & Details
+  // The grade as issued, said to be the grade as issued.
   ctx.fillStyle = '#556562';
   ctx.font = '20px "Manrope", sans-serif';
-  const gradeText = cert.grade ? `Awarded with Grade: ${cert.grade}` : 'Meeting all accredited institutional benchmarks & automated test standards';
-  ctx.fillText(gradeText, 800, 575);
+  ctx.fillText(cert.grade ? `Result as issued: ${cert.grade}` : 'No grade recorded', 800, 575);
+
+  // Where the grade is not borne out by the holder's submissions, the document says so. This
+  // is the whole point: the reader of a certificate is the person least able to check it.
+  const check = cert.gradeCheck || {};
+  if (check.status && check.status !== 'confirmed') {
+    const work = check.fromWork || {};
+    ctx.fillStyle = '#92400e';
+    ctx.font = '600 16px "Manrope", sans-serif';
+    ctx.fillText(
+      check.status === 'unsupported'
+        ? 'This result is not borne out by graded work on record for this course.'
+        : Number.isFinite(work.pct)
+          ? `Not confirmed: the graded work on record comes to ${work.pct}%.`
+          : 'This result has not been confirmed against the work on record.',
+      800, 605
+    );
+  }
 
   // Certificate Verification Box
   ctx.fillStyle = '#f8fafc';
@@ -13508,67 +13876,47 @@ function downloadOfficialCertificate(cert) {
   ctx.lineWidth = 1;
   ctx.strokeRect(520, 630, 560, 100);
 
+  // "CRYPTOGRAPHICALLY SIGNED VIA CODELAB ENGINE" was printed on every certificate. Nothing
+  // here is signed, cryptographically or otherwise. What the reader can actually do is look the
+  // id up, so the document tells them where.
   ctx.fillStyle = '#0f3d36';
   ctx.font = 'bold 15px "Courier New", monospace';
-  ctx.fillText(`VERIFIABLE CREDENTIAL ID: ${cert.certificateId || 'CL-2026-CERT'}`, 800, 670);
+  ctx.fillText(`CERTIFICATE ID: ${cert.certificateId}`, 800, 670);
   ctx.fillStyle = '#64748b';
   ctx.font = '13px "Courier New", monospace';
-  const issuedDate = cert.issuedAt ? new Date(cert.issuedAt).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }) : new Date().toLocaleDateString();
-  ctx.fillText(`ISSUED: ${issuedDate}  •  CRYPTOGRAPHICALLY SIGNED VIA CODELAB ENGINE`, 800, 700);
+  const issuedDate = cert.issuedAt
+    ? new Date(cert.issuedAt).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' })
+    : null;
+  ctx.fillText(
+    `${issuedDate ? 'ISSUED: ' + issuedDate + '  •  ' : ''}VERIFY AT ${location.origin}/verify/${cert.certificateId}`,
+    800, 700
+  );
 
-  // Signatures
-  ctx.strokeStyle = '#051d1a';
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.moveTo(250, 920);
-  ctx.lineTo(550, 920);
-  ctx.stroke();
+  // Two signatures used to sit here: "Dr. Radhakrishnan V., Head of Academic Computing" and
+  // "Prof. Alistair Vance, Controller of Examinations", both in a script font over a ruled
+  // line, above a gold "OFFICIAL SEAL" medallion. No such people exist in this system -- not
+  // in the users table, not in any department, nowhere. They were invented to make the
+  // document look authorised, which is the one thing a signature is for.
+  //
+  // A certificate can only be attributed to what actually issued it. Where a real course
+  // owner is on record, name them as the course's faculty, which is a fact the system holds.
+  const issuer = cert.facultyName || cert.issuedByName || null;
+  if (issuer) {
+    ctx.fillStyle = '#051d1a';
+    ctx.font = 'bold 16px "Manrope", sans-serif';
+    ctx.fillText(`Course faculty: ${issuer}`, 800, 905);
+  }
 
-  ctx.fillStyle = '#051d1a';
-  ctx.font = 'italic bold 22px "Brush Script MT", cursive, serif';
-  ctx.fillText('Dr. Radhakrishnan V.', 400, 905);
-  ctx.font = 'bold 16px "Manrope", sans-serif';
-  ctx.fillText('Head of Academic Computing', 400, 950);
   ctx.fillStyle = '#64748b';
   ctx.font = '14px "Manrope", sans-serif';
-  ctx.fillText('Faculty of Computer Science & Engineering', 400, 975);
+  ctx.fillText('Issued automatically from assessed coursework recorded in this system.', 800, issuer ? 935 : 915);
+  ctx.fillText('This document is not signed by hand and carries no external accreditation.', 800, issuer ? 958 : 938);
 
-  ctx.strokeStyle = '#051d1a';
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.moveTo(1050, 920);
-  ctx.lineTo(1350, 920);
-  ctx.stroke();
-
-  ctx.fillStyle = '#051d1a';
-  ctx.font = 'italic bold 22px "Brush Script MT", cursive, serif';
-  ctx.fillText('Prof. Alistair Vance', 1200, 905);
-  ctx.font = 'bold 16px "Manrope", sans-serif';
-  ctx.fillText('Controller of Examinations', 1200, 950);
-  ctx.fillStyle = '#64748b';
-  ctx.font = '14px "Manrope", sans-serif';
-  ctx.fillText('CodeLab Campus Accredited Assessor', 1200, 975);
-
-  // Seal / Gold Medallion in center bottom
-  ctx.beginPath();
-  ctx.arc(800, 910, 48, 0, Math.PI * 2);
-  ctx.fillStyle = '#c59341';
-  ctx.fill();
-  ctx.lineWidth = 3;
-  ctx.strokeStyle = '#ffffff';
-  ctx.stroke();
-
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 12px "Manrope", sans-serif';
-  ctx.fillText('OFFICIAL', 800, 905);
-  ctx.fillText('SEAL', 800, 922);
-
-  // Download
   const link = document.createElement('a');
-  link.download = `Certificate_${cert.certificateId || 'CodeLab'}.png`;
+  link.download = `Certificate_${cert.certificateId}.png`;
   link.href = canvas.toDataURL('image/png');
   link.click();
-  toast('Accredited Certificate downloaded successfully!');
+  toast('Certificate downloaded.');
 }
 
 // ----------------------------------------------------
@@ -13579,7 +13927,7 @@ async function renderCoursesManagement() {
     const { courses: rawCourses } = await request('/api/courses');
     const courses = (rawCourses || []).map(c => ({
       ...c,
-      completionRate: Number(c.completionRate ?? 65),
+      completionRate: Number.isFinite(c.completionRate) ? Number(c.completionRate) : null,
       active: Boolean(c.active)
     }));
     const isHodOrAdmin = ['SUPER_ADMIN', 'HOD'].includes(state.user.role);
@@ -13697,6 +14045,9 @@ async function renderCoursesManagement() {
           if (!mTitle && !mCode && !mLang && !mDesc) return false;
         }
 
+        // A course with nothing measured matches no completion band, rather than silently
+        // landing in the lowest one.
+        if (comp && comp !== 'ALL' && !Number.isFinite(c.completionRate)) return false;
         if (comp === 'HIGH' && c.completionRate < 80) return false;
         if (comp === 'MED' && (c.completionRate < 60 || c.completionRate >= 80)) return false;
         if (comp === 'LOW' && c.completionRate >= 60) return false;
@@ -13710,8 +14061,9 @@ async function renderCoursesManagement() {
       });
 
       filtered.sort((a, b) => {
-        if (sortBy === 'COMPLETION_DESC') return b.completionRate - a.completionRate;
-        if (sortBy === 'COMPLETION_ASC') return a.completionRate - b.completionRate;
+        // Unmeasured courses sort to the end either way, instead of being treated as zero.
+        if (sortBy === 'COMPLETION_DESC') return (b.completionRate ?? -1) - (a.completionRate ?? -1);
+        if (sortBy === 'COMPLETION_ASC') return (a.completionRate ?? 101) - (b.completionRate ?? 101);
         if (sortBy === 'TITLE_ASC') return (a.title || '').localeCompare(b.title || '');
         if (sortBy === 'CODE_ASC') return (a.code || '').localeCompare(b.code || '');
         return 0;
@@ -13742,7 +14094,9 @@ async function renderCoursesManagement() {
       }
 
       tbody.innerHTML = filtered.map(c => {
-        const rate = c.completionRate || 0;
+        // null means nothing was measured, which is not the same as nobody having started.
+        const measured = Number.isFinite(c.completionRate);
+        const rate = measured ? c.completionRate : 0;
         const barGradient = rate >= 80 
           ? 'linear-gradient(90deg, #059669, #10b981)' 
           : (rate >= 60 ? 'linear-gradient(90deg, #0284c7, #38bdf8)' : 'linear-gradient(90deg, #ea580c, #f97316)');
@@ -13759,7 +14113,7 @@ async function renderCoursesManagement() {
                 <div class="progress" style="width:110px;height:9px;background:#e2e8f0;border-radius:9999px;overflow:hidden;box-shadow:inset 0 1px 2px rgba(0,0,0,0.06);position:relative">
                   <i style="display:block;height:100%;width:${rate}%;background:${barGradient};border-radius:9999px;transition:width 0.4s ease;box-shadow:0 1px 3px rgba(0,0,0,0.1)"></i>
                 </div>
-                <span style="font-size:12px;font-weight:700;color:${textColor};min-width:38px">${rate}%</span>
+                <span style="font-size:12px;font-weight:700;color:${measured ? textColor : 'var(--muted)'};min-width:38px">${measured ? rate + '%' : '—'}</span>
               </div>
             </td>
             <td>
@@ -14023,7 +14377,7 @@ async function initialize() {
   if (!state.authToken) return login();
   try {
     const result = await request('/api/auth/me');
-    state.user = result.user;
+    state.user = normaliseUser(result.user);
     render();
   } catch {
     localStorage.removeItem('auth_token');
@@ -14033,6 +14387,28 @@ async function initialize() {
 }
 
 initialize();
+
+// Working offline: the queue, the strip that says what is waiting, and the service worker.
+// The sender lives here because only this file knows about the auth token.
+initOffline({
+  sender: async item => {
+    try {
+      const data = await request('/api/compiler/evaluate', {
+        method: 'POST',
+        body: JSON.stringify({
+          questionId: item.questionId,
+          language: item.language,
+          code: item.code,
+          mode: item.mode,
+          assessmentId: item.assessmentId
+        })
+      });
+      return { ok: true, data };
+    } catch (err) {
+      return { ok: false, status: err.status, error: err.message };
+    }
+  }
+});
 
 
 // === GLOBAL WINDOW EXPORTS FOR INLINE EVENT HANDLERS ===
@@ -14060,7 +14436,6 @@ if (typeof window !== 'undefined') {
   window.openProvisionHodModal = openProvisionHodModal;
   window.showHodCredentialSlipModal = showHodCredentialSlipModal;
   window.openOnboardUniversityWizard = openOnboardUniversityWizard;
-  window.renderWizard = renderWizard;
   window.viewUniversityProfile = viewUniversityProfile;
   window.editUniversityModal = editUniversityModal;
   window.renderSuperAdminDepartments = renderSuperAdminDepartments;
@@ -14105,8 +14480,6 @@ if (typeof window !== 'undefined') {
   window.renderFacultyClasses = renderFacultyClasses;
   window.renderFacultySubjects = renderFacultySubjects;
   window.openSubjectWorkspaceModal = openSubjectWorkspaceModal;
-  window.renderTabContent = renderTabContent;
-  window.renderModalBody = renderModalBody;
   window.renderFacultyAcademicResources = renderFacultyAcademicResources;
   window.openUploadResourceModal = openUploadResourceModal;
   window.openInspectResourceModal = openInspectResourceModal;
@@ -14114,7 +14487,6 @@ if (typeof window !== 'undefined') {
   window.openAiQuestionGenModal = openAiQuestionGenModal;
   window.renderFacultyPracticeSessions = renderFacultyPracticeSessions;
   window.openCreatePracticeWizard = openCreatePracticeWizard;
-  window.renderWizardStep = renderWizardStep;
   window.renderFacultyAssignments = renderFacultyAssignments;
   window.renderFacultyLabAssignments = renderFacultyLabAssignments;
   window.openCreateLabAssignmentModal = openCreateLabAssignmentModal;
@@ -14151,17 +14523,8 @@ if (typeof window !== 'undefined') {
   window.starterCodeFor = starterCodeFor;
   window.stopAllVoice = stopAllVoice;
   window.renderPracticeTopics = renderPracticeTopics;
-  window.filterTopics = filterTopics;
-  window.renderUI = renderUI;
   window.renderStudentPlayground = renderStudentPlayground;
   window.renderCompilerWorkspace = renderCompilerWorkspace;
-  window.cleanupAndExitAssessment = cleanupAndExitAssessment;
-  window.handleTabViolation = handleTabViolation;
-  window.triggerAiAvatarState = triggerAiAvatarState;
-  window.speakAiMessage = speakAiMessage;
-  window.autoCheckStep = autoCheckStep;
-  window.requestAiHint = requestAiHint;
-  window.executeAndEvaluate = executeAndEvaluate;
   window.renderStudentAssessments = renderStudentAssessments;
   window.startAssessmentFlow = startAssessmentFlow;
   window.renderStudentResults = renderStudentResults;

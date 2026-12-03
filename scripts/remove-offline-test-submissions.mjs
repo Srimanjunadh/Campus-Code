@@ -1,0 +1,37 @@
+// One-off cleanup: removes the practice submissions made against a real student's record
+// while proving that an answer written with no network is kept and then marked for real.
+// They would otherwise count towards her points, streak and place on the leaderboard.
+// Run with the server stopped.
+import dotenv from 'dotenv';
+dotenv.config({ path: '.env.local' });
+dotenv.config();
+import pg from 'pg';
+
+// The three submissions the offline-queue proof made, by id, so nothing else can be caught by mistake.
+const IDS = [
+  'sub-1796191049395', 'sub-1796191050368', 'sub-1796191051305'
+];
+
+const cs = process.env.DATABASE_URL;
+if (!cs) { console.error('DATABASE_URL is not set.'); process.exit(1); }
+const pool = new pg.Pool({
+  connectionString: cs.replace('sslmode=require', 'sslmode=verify-full'),
+  ssl: { rejectUnauthorized: false }, max: 2
+});
+
+const { rowCount } = await pool.query(`DELETE FROM submissions WHERE id = ANY($1::text[])`, [IDS]);
+console.log(`Removed ${rowCount} of ${IDS.length} from the submissions table.`);
+
+const { rows: state } = await pool.query(`SELECT id, data FROM app_state`);
+for (const row of state) {
+  const doc = row.data;
+  if (!Array.isArray(doc.submissions)) continue;
+  const before = doc.submissions.length;
+  doc.submissions = doc.submissions.filter(s => !IDS.includes(s.id));
+  if (doc.submissions.length !== before) {
+    await pool.query(`UPDATE app_state SET data = $2, updated_at = now() WHERE id = $1`, [row.id, JSON.stringify(doc)]);
+    console.log(`Removed ${before - doc.submissions.length} from the app_state document (${row.id}).`);
+  }
+}
+
+await pool.end();

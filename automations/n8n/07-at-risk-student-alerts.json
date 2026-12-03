@@ -1,0 +1,120 @@
+{
+  "id": "CampusCodeRisk01",
+  "name": "Campus Code - At-risk student alerts",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 8 * * 1"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0],
+      "id": "risk-trigger",
+      "name": "Mondays at 8 AM"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1,
+      "position": [0, 200],
+      "id": "risk-manual",
+      "name": "Run on demand"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CAMPUS_BASE_URL }}/api/auth/login",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ email: $env.CAMPUS_AUTOMATION_EMAIL, password: $env.CAMPUS_AUTOMATION_PASSWORD }) }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [220, 0],
+      "id": "risk-login",
+      "name": "Sign in to Campus Code"
+    },
+    {
+      "parameters": {
+        "url": "={{ $env.CAMPUS_BASE_URL }}/api/engagement/at-risk",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Sign in to Campus Code').item.json.token }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [440, 0],
+      "id": "risk-fetch",
+      "name": "Get at-risk students"
+    },
+    {
+      "parameters": {
+        "jsCode": "// One message per department, so a head reads only their own students.\nconst body = $input.first().json;\nconst students = body.students || [];\nif (!students.length) return [];\n\nconst byDepartment = {};\nfor (const s of students) {\n  const key = s.departmentId || 'unassigned';\n  (byDepartment[key] = byDepartment[key] || []).push(s);\n}\n\nreturn Object.entries(byDepartment).map(([departmentId, list]) => {\n  const lines = list.slice(0, 40).map(s => {\n    const who = [s.name, s.rollNumber].filter(Boolean).join(' ');\n    return `- ${who}: ${s.reasons.join(' ')}`;\n  });\n  const more = list.length > 40 ? `\\n...and ${list.length - 40} more.` : '';\n  return {\n    json: {\n      departmentId,\n      count: list.length,\n      considered: body.considered,\n      summary: lines.join('\\n') + more\n    }\n  };\n});"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [660, 0],
+      "id": "risk-group",
+      "name": "Group by department"
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $env.ALERT_FROM_EMAIL }}",
+        "toEmail": "={{ $env.ALERT_EMAIL }}",
+        "subject": "=Campus Code: {{ $json.count }} students to check in on ({{ $json.departmentId }})",
+        "emailFormat": "text",
+        "text": "={{ $json.count }} of {{ $json.considered }} students in {{ $json.departmentId }} could use a word this week.\n\n{{ $json.summary }}\n\nThese are counted from submissions, not marked by anyone. Open the department panel for the figures behind each one.",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [880, 0],
+      "id": "risk-email",
+      "name": "Email the department",
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "smtp": {
+          "id": "CampusCodeSmtp01",
+          "name": "Campus Code SMTP"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Mondays at 8 AM": {
+      "main": [[{ "node": "Sign in to Campus Code", "type": "main", "index": 0 }]]
+    },
+    "Run on demand": {
+      "main": [[{ "node": "Sign in to Campus Code", "type": "main", "index": 0 }]]
+    },
+    "Sign in to Campus Code": {
+      "main": [[{ "node": "Get at-risk students", "type": "main", "index": 0 }]]
+    },
+    "Get at-risk students": {
+      "main": [[{ "node": "Group by department", "type": "main", "index": 0 }]]
+    },
+    "Group by department": {
+      "main": [[{ "node": "Email the department", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "timezone": "Asia/Kolkata",
+    "executionOrder": "v1"
+  },
+  "active": false
+}

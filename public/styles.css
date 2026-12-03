@@ -5317,3 +5317,33 @@ button.text-link:active,
   margin-top: 3px !important;
 }
 
+
+/* The strip that says what is waiting when the network is gone. It is deliberately plain
+   and always at the very top: a student who is offline needs to know before they wonder why
+   nothing is happening, and needs never to mistake a saved answer for a marked one. */
+.offline-strip {
+  position: sticky;
+  top: 0;
+  z-index: 9000;
+  padding: 8px 16px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  text-align: center;
+  color: #fff;
+  background: #8a5a00;
+}
+.offline-strip[data-state="syncing"] { background: #0d3832; }
+.offline-strip[hidden] { display: none; }
+.offline-strip-retry {
+  margin-left: 4px;
+  padding: 3px 10px;
+  font: inherit;
+  font-weight: 600;
+  color: #0d3832;
+  background: #fff;
+  border: 0;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.offline-strip-retry[disabled] { opacity: .6; cursor: default; }

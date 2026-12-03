@@ -90,8 +90,18 @@ async function runTests() {
     prompt: 'Give me a 1-sentence tip on writing clean Python functions.',
     context: 'def add(a, b): pass'
   }, studentToken);
-  assert('Groq AI status 200', aiTest.status === 200);
-  assert('Groq AI returns reply content', typeof aiTest.data.reply === 'string' && aiTest.data.reply.length > 10, aiTest.data.error || 'No reply');
+  // These two used to assert a 200 with a reply, and always passed: when Groq was
+  // unreachable the route returned one of three canned paragraphs, so the test could not tell
+  // a working integration from a broken one. The route now returns 503 when it cannot answer,
+  // and the honest contract is that it either answers or says it cannot.
+  assert('Groq AI answers or reports itself unavailable', aiTest.status === 200 || aiTest.status === 503,
+    'unexpected status ' + aiTest.status);
+  if (aiTest.status === 200) {
+    assert('Groq AI returns reply content', typeof aiTest.data.reply === 'string' && aiTest.data.reply.length > 10, aiTest.data.error || 'No reply');
+  } else {
+    assert('Groq AI says it is unavailable rather than inventing a hint', aiTest.data.tutorUnavailable === true, JSON.stringify(aiTest.data));
+    console.log('   (tutor unreachable -- reported, not faked)');
+  }
 
   console.log('\n====================================');
   console.log(`📊 TEST SUMMARY: ${passed} / ${total} tests passed (${Math.round((passed / total) * 100)}%)`);

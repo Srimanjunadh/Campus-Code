@@ -1,5 +1,1312 @@
+// public/editor.mjs
+var VERSION = "0.52.2";
+var BASE = `https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/${VERSION}/min/vs`;
+var LANGUAGE_IDS = {
+  python: "python",
+  py: "python",
+  java: "java",
+  c: "c",
+  "c++": "cpp",
+  cpp: "cpp",
+  javascript: "javascript",
+  js: "javascript",
+  typescript: "typescript",
+  ts: "typescript"
+};
+function monacoLanguage(name) {
+  return LANGUAGE_IDS[String(name || "").trim().toLowerCase()] || "plaintext";
+}
+var loading = null;
+function loadMonaco() {
+  if (window.monaco?.editor) return Promise.resolve(window.monaco);
+  if (loading) return loading;
+  loading = new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = `${BASE}/loader.min.js`;
+    script.onerror = () => reject(new Error("The editor could not be fetched."));
+    script.onload = () => {
+      try {
+        window.require.config({ paths: { vs: BASE } });
+        window.require(["vs/editor/editor.main"], () => resolve(window.monaco), reject);
+      } catch (err) {
+        reject(err);
+      }
+    };
+    document.head.appendChild(script);
+  });
+  loading.catch(() => {
+    loading = null;
+  });
+  return loading;
+}
+var mounted = /* @__PURE__ */ new WeakMap();
+function proxyValue(textarea, editor) {
+  Object.defineProperty(textarea, "value", {
+    configurable: true,
+    get: () => editor.getValue(),
+    set: (next) => {
+      const text = String(next ?? "");
+      if (editor.getValue() !== text) editor.setValue(text);
+    }
+  });
+}
+function forwardKeys(textarea, container, signal) {
+  const inner = container.querySelector("textarea.inputarea");
+  if (!inner) return;
+  for (const type of ["keydown", "keyup"]) {
+    inner.addEventListener(type, (event) => {
+      const replay = new KeyboardEvent(type, {
+        key: event.key,
+        code: event.code,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+        shiftKey: event.shiftKey,
+        altKey: event.altKey,
+        bubbles: false,
+        cancelable: true
+      });
+      const allowed = textarea.dispatchEvent(replay);
+      if (!allowed && event.key !== "Tab") event.preventDefault();
+    }, { capture: true, signal });
+  }
+  blockInsertions(textarea, container, signal);
+}
+function blockInsertions(textarea, container, signal) {
+  for (const type of ["paste", "drop", "dragover"]) {
+    window.addEventListener(type, (event) => {
+      if (!container.contains(event.target)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (type === "paste") {
+        textarea.dispatchEvent(new ClipboardEvent("paste", { bubbles: false, cancelable: true }));
+      }
+    }, { capture: true, signal });
+  }
+}
+async function mountEditor(textarea, { language = "python", readOnly = false } = {}) {
+  if (!textarea) return null;
+  const previous = mounted.get(textarea);
+  if (previous) {
+    previous.listeners.abort();
+    previous.editor.dispose();
+    previous.container.remove();
+    delete textarea.value;
+    mounted.delete(textarea);
+    textarea.style.removeProperty("display");
+  }
+  let monaco;
+  try {
+    monaco = await loadMonaco();
+  } catch {
+    return null;
+  }
+  if (!textarea.isConnected) return null;
+  const container = document.createElement("div");
+  container.className = "monaco-host";
+  container.style.cssText = "position:absolute;inset:0;";
+  const parent = textarea.parentElement;
+  parent.style.position = parent.style.position || "relative";
+  parent.appendChild(container);
+  const editor = monaco.editor.create(container, {
+    value: textarea.value,
+    language: monacoLanguage(language),
+    theme: "vs-dark",
+    automaticLayout: true,
+    fontSize: 13.5,
+    fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+    minimap: { enabled: false },
+    scrollBeyondLastLine: false,
+    renderWhitespace: "selection",
+    tabSize: 4,
+    insertSpaces: true,
+    readOnly,
+    // The things a student actually wants from a real editor.
+    quickSuggestions: { other: true, comments: false, strings: false },
+    suggestOnTriggerCharacters: true,
+    wordBasedSuggestions: "currentDocument",
+    bracketPairColorization: { enabled: true },
+    autoClosingBrackets: "languageDefined",
+    formatOnType: true,
+    // Nothing that would carry code in or out of the page.
+    contextmenu: false,
+    dragAndDrop: false,
+    links: false
+  });
+  for (const chord of [
+    monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyV,
+    monaco.KeyMod.Shift | monaco.KeyCode.Insert
+  ]) {
+    editor.addCommand(chord, () => {
+    });
+  }
+  proxyValue(textarea, editor);
+  textarea.style.display = "none";
+  textarea.dataset.monaco = "on";
+  const gutter = parent.querySelector(".editor-line-numbers");
+  if (gutter) gutter.style.display = "none";
+  editor.onDidChangeModelContent(() => {
+    textarea.dispatchEvent(new Event("input", { bubbles: false }));
+  });
+  const listeners = new AbortController();
+  forwardKeys(textarea, container, listeners.signal);
+  mounted.set(textarea, { editor, container, listeners });
+  editor.focus();
+  return editor;
+}
+
+// lib/offline-queue.mjs
+var MAX_QUEUED = 50;
+var MAX_ATTEMPTS = 5;
+function keyOf(item) {
+  return `${item.questionId}::${item.language || ""}::${item.code || ""}`;
+}
+function enqueue(queue2, answer, { now = Date.now(), max = MAX_QUEUED } = {}) {
+  const item = {
+    id: `q-${now}-${Math.random().toString(36).slice(2, 8)}`,
+    questionId: answer.questionId,
+    language: answer.language || "python",
+    code: answer.code || "",
+    mode: answer.mode || "PRACTICE",
+    assessmentId: answer.assessmentId ?? null,
+    contestId: answer.contestId ?? null,
+    queuedAt: new Date(now).toISOString(),
+    attempts: 0,
+    lastError: null
+  };
+  if (!item.questionId) return { queue: queue2, added: null, error: "That answer has no question." };
+  if (!item.code.trim()) return { queue: queue2, added: null, error: "There is nothing to send." };
+  const key = keyOf(item);
+  const without = queue2.filter((q) => keyOf(q) !== key);
+  const replaced = without.length !== queue2.length;
+  let next = [...without, item];
+  let dropped = [];
+  if (next.length > max) {
+    dropped = next.slice(0, next.length - max);
+    next = next.slice(next.length - max);
+  }
+  return {
+    queue: next,
+    added: item,
+    replaced,
+    dropped,
+    error: dropped.length ? `The offline queue was full, so ${dropped.length} older answer${dropped.length === 1 ? "" : "s"} had to go.` : null
+  };
+}
+function nextBatch(queue2, { limit = 5 } = {}) {
+  return queue2.filter((q) => q.attempts < MAX_ATTEMPTS).sort((a, b) => Date.parse(a.queuedAt) - Date.parse(b.queuedAt)).slice(0, limit);
+}
+function applyResult(queue2, id, result, { now = Date.now() } = {}) {
+  const item = queue2.find((q) => q.id === id);
+  if (!item) return { queue: queue2, done: null, giveUp: null };
+  if (result.ok) {
+    return { queue: queue2.filter((q) => q.id !== id), done: { ...item, result: result.data }, giveUp: null };
+  }
+  const permanent = Number.isFinite(result.status) && result.status >= 400 && result.status < 500;
+  if (permanent) {
+    return {
+      queue: queue2.filter((q) => q.id !== id),
+      done: null,
+      giveUp: { ...item, reason: result.error || "The server would not take it." }
+    };
+  }
+  const attempts = item.attempts + 1;
+  const updated = {
+    ...item,
+    attempts,
+    lastTriedAt: new Date(now).toISOString(),
+    lastError: result.error || "Could not reach the server."
+  };
+  return {
+    queue: queue2.map((q) => q.id === id ? updated : q),
+    done: null,
+    // Still in the queue and still readable, but no longer tried on its own.
+    giveUp: attempts >= MAX_ATTEMPTS ? { ...updated, reason: "Tried several times and could not send it." } : null
+  };
+}
+async function flush(queue2, send2, { now = () => Date.now(), limit = MAX_QUEUED } = {}) {
+  let working = [...queue2];
+  const sent = [];
+  const abandoned = [];
+  for (const item of nextBatch(working, { limit })) {
+    let result;
+    try {
+      result = await send2(item);
+    } catch (err) {
+      result = { ok: false, error: err?.message || "Could not reach the server." };
+    }
+    const applied = applyResult(working, item.id, result, { now: now() });
+    working = applied.queue;
+    if (applied.done) sent.push(applied.done);
+    if (applied.giveUp) abandoned.push(applied.giveUp);
+    if (!result.ok && !(Number.isFinite(result.status) && result.status >= 400 && result.status < 500)) break;
+  }
+  return { queue: working, sent, abandoned };
+}
+function summarise(queue2, { online = true } = {}) {
+  if (!queue2.length) return null;
+  const stuck = queue2.filter((q) => q.attempts >= MAX_ATTEMPTS);
+  const n = queue2.length;
+  const answers = `${n} answer${n === 1 ? "" : "s"}`;
+  if (stuck.length === n) {
+    return `${answers} could not be sent. ${n === 1 ? "It is" : "They are"} still here, and you can try sending ${n === 1 ? "it" : "them"} again.`;
+  }
+  if (!online) {
+    return `${answers} saved. ${n === 1 ? "It will run" : "They will run"} as soon as you are back online \u2014 nothing has been marked yet.`;
+  }
+  return `${answers} waiting to be sent.`;
+}
+
+// public/offline.mjs
+var STORAGE_KEY = "offline_submissions";
+var queue = load();
+var flushing = false;
+var send = null;
+var watchers = /* @__PURE__ */ new Set();
+var reachable = true;
+function offlineNow() {
+  return !navigator.onLine || !reachable;
+}
+function noteReachability(got) {
+  if (got === reachable) return;
+  reachable = got;
+  render();
+  if (got) flushQueue();
+}
+function load() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+    return Array.isArray(raw) ? raw : [];
+  } catch {
+    return [];
+  }
+}
+function save() {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(queue));
+  } catch {
+  }
+}
+function changed() {
+  save();
+  render();
+  for (const watcher of watchers) {
+    try {
+      watcher(snapshot());
+    } catch {
+    }
+  }
+}
+function snapshot() {
+  return {
+    online: !offlineNow(),
+    waiting: queue.length,
+    sendable: nextBatch(queue).length,
+    message: summarise(queue, { online: !offlineNow() }),
+    items: queue.map(({ id, questionId, language, queuedAt, attempts, lastError }) => ({ id, questionId, language, queuedAt, attempts, lastError }))
+  };
+}
+function queueAnswer(answer) {
+  const result = enqueue(queue, answer);
+  queue = result.queue;
+  changed();
+  if (result.error && !result.added) return { queued: false, message: result.error };
+  return {
+    queued: true,
+    replaced: result.replaced,
+    message: result.error ? result.error : result.replaced ? "Saved \u2014 this replaces the answer you had waiting for this question. It will be marked once you are back online." : "No network. Your answer is saved and will run as soon as you are back online. Nothing has been marked yet."
+  };
+}
+async function retryStuck() {
+  queue = queue.map((item) => item.attempts >= MAX_ATTEMPTS ? { ...item, attempts: 0, lastError: null } : item);
+  changed();
+  return flushQueue();
+}
+async function flushQueue() {
+  if (flushing || !send || !queue.length || offlineNow()) return null;
+  flushing = true;
+  try {
+    const out = await flush(queue, send);
+    queue = out.queue;
+    changed();
+    return out;
+  } finally {
+    flushing = false;
+  }
+}
+function strip() {
+  let el = document.getElementById("offline-strip");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "offline-strip";
+    el.className = "offline-strip";
+    el.setAttribute("role", "status");
+    el.setAttribute("aria-live", "polite");
+    document.body.prepend(el);
+  }
+  return el;
+}
+function render() {
+  if (typeof document === "undefined" || !document.body) return;
+  const el = strip();
+  const offline = offlineNow();
+  const waiting = summarise(queue, { online: !offline });
+  if (!offline && !waiting) {
+    el.hidden = true;
+    el.textContent = "";
+    document.body.classList.remove("is-offline");
+    return;
+  }
+  el.hidden = false;
+  document.body.classList.toggle("is-offline", offline);
+  el.dataset.state = offline ? "offline" : "syncing";
+  const lead = offline ? navigator.onLine ? "Campus Code cannot be reached just now. Questions you have already opened can still be read; code cannot run until it is back." : "You are offline. Questions you have already opened can still be read; code cannot run until you are back." : "Back online.";
+  el.textContent = waiting ? `${lead} ${waiting}` : lead;
+  const stuck = queue.some((item) => item.attempts >= MAX_ATTEMPTS);
+  if (stuck && !offline) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "offline-strip-retry";
+    button.textContent = "Send it now";
+    button.onclick = () => {
+      button.disabled = true;
+      button.textContent = "Sending\u2026";
+      retryStuck();
+    };
+    el.append(" ", button);
+  }
+}
+async function probe() {
+  try {
+    const r = await fetch("/api/health", { cache: "no-store" });
+    noteReachability(r.ok);
+  } catch {
+    noteReachability(false);
+  }
+}
+function initOffline({ sender } = {}) {
+  send = sender || null;
+  window.addEventListener("online", () => {
+    reachable = true;
+    render();
+    flushQueue();
+  });
+  window.addEventListener("offline", render);
+  render();
+  flushQueue();
+  probe();
+  if ("serviceWorker" in navigator && location.protocol !== "file:") {
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("/sw.js").catch(() => {
+      });
+    });
+  }
+}
+
+// lib/grading-scale.mjs
+var PASS_MARK = 50;
+var GRADES = [
+  [90, "Distinction"],
+  [75, "First class"],
+  [60, "Second class"],
+  [PASS_MARK, "Pass"]
+];
+function gradeFor(pct, { passMark = PASS_MARK } = {}) {
+  if (!Number.isFinite(pct) || pct < passMark) return null;
+  return (GRADES.find(([floor]) => pct >= floor) || [0, null])[1];
+}
+
+// public/view-helpers.mjs
+var gradeBand = (pct) => gradeFor(pct);
+var SEGMENT_COLOURS = ["#0f3e37", "#dfb76c", "#148376", "#cad8d4", "#6ee7b7", "#9a6b4f", "#8ba09d"];
+var ENTITIES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+var esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ENTITIES[c]);
+var roleLabel = (r) => ({ SUPER_ADMIN: "Super Admin", HOD: "Department Head (HoD)", FACULTY: "Faculty", STUDENT: "Student" })[r] || r;
+function normaliseUser(user) {
+  if (!user) return user;
+  return { ...user, name: user.name || user.fullName || user.full_name || user.email || "Account" };
+}
+function formatTimeAgo(iso, now = Date.now()) {
+  if (!iso) return "Just now";
+  const then = new Date(iso).getTime();
+  if (!Number.isFinite(then)) return "Just now";
+  const diffSec = Math.max(1, Math.round((now - then) / 1e3));
+  if (diffSec < 60) return `${diffSec}s ago`;
+  if (diffSec < 3600) {
+    const mins = Math.round(diffSec / 60);
+    return `${mins} min${mins === 1 ? "" : "s"} ago`;
+  }
+  if (diffSec < 86400) {
+    const hours = Math.round(diffSec / 3600);
+    return `${hours} hour${hours === 1 ? "" : "s"} ago`;
+  }
+  const days = Math.round(diffSec / 86400);
+  return `${days} day${days === 1 ? "" : "s"} ago`;
+}
+function scoreCell(score, { pill = false } = {}) {
+  if (!score || !score.hasData) return '<span style="color:var(--muted)">\u2014</span>';
+  const value = score.averagePct + "%";
+  if (!pill) return `<strong>${value}</strong>`;
+  const passed = score.averagePct >= (score.passMark || PASS_MARK);
+  return `<span class="pill ${passed ? "green" : "orange"}">${value}</span>`;
+}
+function passCell(score) {
+  if (!score || !score.hasData) return '<span style="color:var(--muted)">\u2014</span>';
+  return `<span class="pill ${score.passRatePct >= PASS_MARK ? "green" : "orange"}">${score.passRatePct}%</span>`;
+}
+function trendPill(trend) {
+  if (!trend) return "";
+  if (trend.comparable && typeof trend.pct === "number") {
+    const up = trend.pct > 0, down = trend.pct < 0;
+    return `<span class="trend-pill" title="${esc(trend.explain)}" style="${down ? "background:#fef2f2;color:#b91c1c" : up ? "" : "background:#f1f5f9;color:#475569"}">${up ? "\u2191 " : down ? "\u2193 " : ""}${esc(trend.text)}</span>`;
+  }
+  return `<span class="trend-pill" title="${esc(trend.explain || "")}"
+    style="background:#f1f5f9;color:#475569;font-weight:600">${esc(trend.text)}</span>`;
+}
+function trendLine(trend) {
+  if (!trend || !trend.explain) return "";
+  return `<div style="font-size:11px;color:var(--muted);margin-top:8px;line-height:1.45">${esc(trend.explain)}</div>`;
+}
+function donutMarkup(outcomes) {
+  if (!outcomes || !outcomes.hasData || !outcomes.arcs || !outcomes.arcs.length) {
+    return '<div class="empty" style="margin:0">No submissions yet, so there are no outcomes to break down.</div>';
+  }
+  return `
+    <div class="donut-wrap">
+      <div style="width:140px;height:140px;position:relative;flex:0 0 auto">
+        <svg viewBox="0 0 100 100" style="width:100%;height:100%;transform:rotate(-90deg)">
+          <circle cx="50" cy="50" r="38" fill="none" stroke="#eef4f2" stroke-width="12"/>
+          ${outcomes.arcs.map((a, i) => `<circle cx="50" cy="50" r="38" fill="none" stroke="${SEGMENT_COLOURS[i % SEGMENT_COLOURS.length]}" stroke-width="12" stroke-dasharray="${a.dash}" stroke-dashoffset="${a.offset}"/>`).join("")}
+        </svg>
+        <div class="donut-center-text">
+          <strong>${outcomes.total.toLocaleString()}</strong>
+          <small>Total</small>
+        </div>
+      </div>
+      <div class="donut-legend">
+        ${outcomes.arcs.map((a, i) => `
+          <div class="legend-item">
+            <span class="legend-label"><i class="legend-dot" style="background:${SEGMENT_COLOURS[i % SEGMENT_COLOURS.length]}"></i> ${esc(a.label)}</span>
+            <span class="legend-val">${a.count} &middot; ${a.pct}%</span>
+          </div>
+        `).join("")}
+      </div>
+    </div>`;
+}
+function activityChartMarkup(chart) {
+  const series = chart && chart.series;
+  const path = chart && chart.path;
+  if (!series || !series.hasData || !path) {
+    const undated = series && series.undated ? ` ${series.undated} record${series.undated === 1 ? "" : "s"} carry no date at all.` : "";
+    const outside = series && series.outside ? ` ${series.outside} fall outside this window.` : "";
+    return `<div class="empty" style="margin:0">
+      Nothing was submitted in the last ${series ? series.days : 30} days, so there is no activity to chart.${esc(outside)}${esc(undated)}
+    </div>`;
+  }
+  const labelEvery = Math.max(1, Math.round(path.coords.length / 6));
+  const labels = path.coords.filter((_, i) => i % labelEvery === 0 || i === path.coords.length - 1);
+  return `
+    <div style="position:relative;width:100%;height:190px">
+      <svg viewBox="0 0 ${path.width} ${path.height}" preserveAspectRatio="none" style="width:100%;height:100%">
+        <defs>
+          <linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#148376" stop-opacity="0.32"/>
+            <stop offset="100%" stop-color="#148376" stop-opacity="0.0"/>
+          </linearGradient>
+        </defs>
+        ${[0.25, 0.5, 0.75].map((f) => `<line x1="0" y1="${(path.height * f).toFixed(1)}" x2="${path.width}" y2="${(path.height * f).toFixed(1)}" stroke="#f0f4f3" stroke-width="1"/>`).join("")}
+        <path d="${path.area}" fill="url(#areaGrad)"/>
+        <path d="${path.line}" fill="none" stroke="#0d6b61" stroke-width="2.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+      </svg>
+    </div>
+    <div style="display:flex;justify-content:space-between;font-size:11px;color:#8ba09d;margin-top:8px">
+      ${labels.map((c) => `<span>${esc(c.label)}</span>`).join("")}
+    </div>
+    <p style="font-size:12px;color:var(--muted);margin:10px 0 0">
+      ${series.total} submission${series.total === 1 ? "" : "s"} over ${series.days} days.
+      Busiest day: ${esc(series.peak.label)}, with ${series.peak.count}.
+      ${series.undated ? esc(`${series.undated} submissions carry no date and are not counted here.`) : ""}
+    </p>`;
+}
+
+// public/screens.mjs
+var w = () => typeof window !== "undefined" ? window : {};
+var request = (...a) => w().request(...a);
+var toast = (...a) => w().toast(...a);
+var page = (html) => {
+  w().$("#page").innerHTML = html;
+};
+var state = () => w().state;
+var fail = (title, err) => page(`
+  <div class="welcome"><div><h1 class="h1">${esc(title)}</h1></div></div>
+  <div class="panel"><p style="color:var(--muted);margin:0">
+    ${esc(err?.message || "Something went wrong loading this.")}
+  </p></div>
+`);
+var empty = (text) => `<div class="empty">${esc(text)}</div>`;
+var header = (eyebrow, title, sub, action = "") => `
+  <div class="welcome">
+    <div>
+      <div class="eyebrow">${esc(eyebrow)}</div>
+      <h1 class="h1">${esc(title)}</h1>
+      <p class="sub">${esc(sub)}</p>
+    </div>
+    ${action}
+  </div>
+`;
+var note = (text) => `
+  <div class="panel" style="background:#f4f8f8;border:1px solid #e1ebed">
+    <p style="margin:0;font-size:13px;line-height:1.6;color:var(--ink)">${text}</p>
+  </div>
+`;
+var when = (iso) => {
+  if (!iso) return "\u2014";
+  try {
+    return new Date(iso).toLocaleString();
+  } catch {
+    return "\u2014";
+  }
+};
+var CONTEST_PILL = { LIVE: "green", UPCOMING: "blue", FINISHED: "orange" };
+async function renderStudentContests() {
+  try {
+    const { contests = [] } = await request("/api/contests");
+    page(`
+      ${header(
+      "TIMED COMPETITION",
+      "Coding contests",
+      "Fixed problems, a fixed clock, and a leaderboard that settles when the clock does."
+    )}
+      ${contests.length ? `
+        <div class="cards" style="grid-template-columns:repeat(auto-fit,minmax(300px,1fr))">
+          ${contests.map((c) => `
+            <article class="panel">
+              <span class="pill ${CONTEST_PILL[c.state] || "blue"}">${esc(c.state || "UPCOMING")}</span>
+              <h2 style="font:700 18px Manrope;margin:12px 0 6px">${esc(c.title)}</h2>
+              <p style="color:var(--muted);font-size:12.5px;margin:0 0 12px;line-height:1.6">
+                ${esc(c.questionIds?.length || 0)} problems \xB7
+                starts ${esc(when(c.startsAt))}
+              </p>
+              <button class="btn btn-sm contest-open" data-id="${esc(c.id)}">
+                ${c.state === "LIVE" ? "Enter contest" : c.state === "FINISHED" ? "See the results" : "Details"}
+              </button>
+            </article>
+          `).join("")}
+        </div>
+      ` : empty("No contests have been set up for your department yet.")}
+    `);
+    w().$$(".contest-open").forEach((b) => {
+      b.onclick = () => renderContest(b.dataset.id);
+    });
+  } catch (err) {
+    fail("Coding contests", err);
+  }
+}
+async function renderContest(id) {
+  try {
+    const data = await request(`/api/contests/${encodeURIComponent(id)}`);
+    const contest = data.contest || data;
+    const board = data.leaderboard || [];
+    page(`
+      ${header(
+      "CONTEST",
+      contest.title || "Contest",
+      contest.state === "LIVE" ? "Live now." : contest.state === "FINISHED" ? "Finished." : "Not started yet.",
+      '<button class="btn btn-light" id="contest-back">\u2190 All contests</button>'
+    )}
+
+      ${contest.state === "UPCOMING" ? note(
+      `The problems open at <strong>${esc(when(contest.startsAt))}</strong>. Nothing is visible before then, for everyone equally.`
+    ) : ""}
+
+      <div class="panel">
+        <h2 style="font:700 16px Manrope;margin:0 0 12px">Leaderboard</h2>
+        ${board.length ? `
+          <table style="width:100%;border-collapse:collapse;font-size:13px">
+            <thead><tr style="text-align:left;color:var(--muted);font-size:11.5px;text-transform:uppercase">
+              <th style="padding:8px 6px">#</th><th style="padding:8px 6px">Student</th>
+              <th style="padding:8px 6px">Solved</th><th style="padding:8px 6px">Penalty</th>
+            </tr></thead>
+            <tbody>
+              ${board.map((r, i) => `
+                <tr style="border-top:1px solid #eef2f3${r.userId === state().user?.id ? ";background:#f4f8f8;font-weight:700" : ""}">
+                  <td style="padding:10px 6px">${i + 1}</td>
+                  <td style="padding:10px 6px">${esc(r.name || r.userId)}</td>
+                  <td style="padding:10px 6px">${esc(r.solved ?? 0)}</td>
+                  <td style="padding:10px 6px">${esc(r.penalty ?? 0)}</td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        ` : empty("Nobody has solved anything yet.")}
+      </div>
+    `);
+    w().$("#contest-back").onclick = renderStudentContests;
+  } catch (err) {
+    fail("Contest", err);
+  }
+}
+var TOPIC_PILL = { strong: "green", steady: "blue", shaky: "orange", untouched: "purple", rusty: "orange" };
+async function renderPracticePath() {
+  try {
+    const data = await request("/api/practice/path");
+    const steps = data.steps || [];
+    const topics = data.topics || [];
+    page(`
+      ${header(
+      "WHAT TO DO NEXT",
+      "Your practice path",
+      "Chosen from what you have got right and wrong, not from what is popular."
+    )}
+
+      ${data.summary ? note("<strong>" + esc(data.summary) + "</strong>" + (data.practisedToday ? " You have practised today." : "")) : ""}
+
+      ${steps.length ? `
+        <div class="panel">
+          ${steps.map((s, i) => `
+            <div style="display:flex;gap:14px;align-items:flex-start;padding:14px 0${i ? ";border-top:1px solid #eef2f3" : ""}">
+              <div style="flex:0 0 28px;height:28px;border-radius:50%;display:grid;place-items:center;
+                          font:700 12px Manrope;
+                          background:${i === 0 ? "var(--teal-primary,#0d7a6f)" : "#eef2f3"};
+                          color:${i === 0 ? "#fff" : "var(--ink)"}">${i + 1}</div>
+              <div style="flex:1;min-width:0">
+                <div style="font:700 14px Manrope">${esc(s.title)}</div>
+                <div style="color:var(--muted);font-size:12px;margin-top:2px">
+                  ${esc(s.difficulty || "")} \xB7 ${esc(s.topic || "")}${s.attemptedBefore ? " \xB7 you have tried this one before" : ""}
+                </div>
+                <!-- The reason is the whole point of an ordered path: without it this is just a list. -->
+                <div style="font-size:12.5px;margin-top:6px;line-height:1.5">${esc(s.because || "")}</div>
+              </div>
+              ${i === 0 ? '<button class="btn btn-sm path-start">Start this one</button>' : ""}
+            </div>
+          `).join("")}
+        </div>
+      ` : empty("There is not enough practice on your record yet to work out what would help. Try a few problems first.")}
+
+      ${topics.length ? `
+        <h2 style="font:700 16px Manrope;margin:22px 0 10px">Where you stand, topic by topic</h2>
+        <div class="panel">
+          ${topics.map((t, i) => `
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;
+                        padding:10px 0${i ? ";border-top:1px solid #eef2f3" : ""}">
+              <div style="flex:1;min-width:180px">
+                <div style="font:700 13.5px Manrope">${esc(t.topic)}</div>
+                <div style="color:var(--muted);font-size:12px;margin-top:2px">
+                  ${esc(t.solved)} of ${esc(t.attempted)} solved${t.daysSince != null && t.attempted ? ` \xB7 last tried ${esc(t.daysSince)} days ago` : ""}
+                  ${t.readyFor ? ` \xB7 ready for ${esc(t.readyFor)}` : ""}
+                </div>
+              </div>
+              <span class="pill ${TOPIC_PILL[t.state] || "blue"}">${esc(t.state)}</span>
+            </div>
+          `).join("")}
+        </div>
+      ` : ""}
+    `);
+    w().$$(".path-start").forEach((b) => {
+      b.onclick = () => {
+        state().view = "Practice Topics";
+        w().shell();
+      };
+    });
+  } catch (err) {
+    fail("Your practice path", err);
+  }
+}
+async function renderPlacement() {
+  try {
+    const data = await request("/api/placement/tracks");
+    const tracks = data.tracks || [];
+    page(`
+      ${header(
+      "PLACEMENT PREPARATION",
+      "Placement tracks",
+      "Each track is the kind of round a particular sort of company actually sets."
+    )}
+
+      ${data.meaning ? note(esc(data.meaning)) : ""}
+
+      ${tracks.length ? `
+        <div class="cards" style="grid-template-columns:repeat(auto-fit,minmax(300px,1fr))">
+          ${tracks.map((t) => {
+      const pct = Math.max(0, Math.min(100, Math.round(t.coveragePct ?? 0)));
+      return `
+              <article class="panel">
+                <span class="pill ${pct === 100 ? "green" : "blue"}">${esc(pct)}% covered</span>
+                <h2 style="font:700 17px Manrope;margin:12px 0 6px">${esc(t.name)}</h2>
+                <p style="color:var(--muted);font-size:12.5px;margin:0 0 14px;line-height:1.6">
+                  ${esc(t.blurb || "")}
+                </p>
+                <div style="height:6px;background:#eef2f3;border-radius:999px;overflow:hidden">
+                  <div style="height:100%;width:${pct}%;background:var(--teal-primary,#0d7a6f)"></div>
+                </div>
+                <div style="font-size:12px;color:var(--muted);margin-top:8px">
+                  ${esc(t.coveredAreas ?? 0)} of ${esc(t.totalAreas ?? 0)} areas covered
+                </div>
+                ${t.nextArea ? `
+                  <p style="font-size:12.5px;margin:12px 0 0;line-height:1.5">
+                    Next: <strong>${esc(t.nextArea.name)}</strong>
+                    <span style="color:var(--muted)">(${esc(t.nextArea.level)})</span>
+                  </p>
+                ` : `
+                  <p style="font-size:12.5px;margin:12px 0 0;color:var(--muted)">
+                    Nothing left to cover in this track.
+                  </p>
+                `}
+                <button class="btn btn-sm track-open" data-id="${esc(t.id)}" style="margin-top:12px">Practise this</button>
+              </article>
+            `;
+    }).join("")}
+        </div>
+      ` : empty("No placement tracks have been set up yet.")}
+    `);
+    w().$$(".track-open").forEach((b) => {
+      b.onclick = () => {
+        state().view = "Practice Topics";
+        w().shell();
+      };
+    });
+  } catch (err) {
+    fail("Placement tracks", err);
+  }
+}
+var VIVA_WORDS = {
+  "confident": ["green", "Spoke about their own code"],
+  "partial": ["blue", "Answered some of it"],
+  "unclear": ["orange", "Needs a conversation"],
+  "not-enough": ["purple", "Too short to show anything"]
+};
+async function renderStudentVivas() {
+  try {
+    const data = await request("/api/viva");
+    const vivas = data.vivas || [];
+    page(`
+      ${header(
+      "SPOKEN EXAMINATION",
+      "Your vivas",
+      "A short conversation about code you wrote. Every word of it is here."
+    )}
+
+      ${note(esc(data.disclaimer || "A viva is not a mark. Nothing is recorded against you until a lecturer confirms it."))}
+
+      ${vivas.length ? vivas.map((v) => {
+      const [colour, words] = VIVA_WORDS[v.summary?.outcome] || ["blue", "Not finished"];
+      return `
+          <div class="panel">
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
+              <div>
+                <div style="font:700 15px Manrope">${esc(when(v.startedAt))}</div>
+                <div style="color:var(--muted);font-size:12.5px;margin-top:2px">
+                  ${esc({ en: "English", te: "Telugu", hi: "Hindi" }[v.language] || v.language)} \xB7
+                  ${esc(v.answers?.length || 0)} of ${esc(v.questions?.length || 0)} answered
+                </div>
+              </div>
+              <span class="pill ${colour}">${esc(v.confirmed ? "Confirmed: " + v.confirmed.outcome : words)}</span>
+            </div>
+
+            ${v.confirmed ? `
+              <p style="font-size:13px;margin:12px 0 0;line-height:1.6">
+                Confirmed by <strong>${esc(v.confirmed.lecturerName || "a lecturer")}</strong>.
+                ${v.confirmed.differsFromProvisional ? `
+                  They came to a different conclusion from the viva itself, and gave this reason:
+                  <em>\u201C${esc(v.confirmed.note)}\u201D</em>
+                ` : ""}
+              </p>
+            ` : `
+              <p style="font-size:13px;margin:12px 0 0;line-height:1.6;color:var(--muted)">
+                ${esc(v.summary?.meaning || "This viva has not finished yet.")}
+                ${v.summary ? " A lecturer has not confirmed this." : ""}
+              </p>
+            `}
+
+            <details style="margin-top:12px">
+              <summary style="cursor:pointer;font-size:12.5px;font-weight:700;color:var(--teal-primary,#0d7a6f)">
+                What you were asked, and what was heard
+              </summary>
+              <div style="margin-top:10px">
+                ${(v.questions || []).map((q) => {
+        const a = (v.answers || []).find((x) => x.questionId === q.id);
+        return `
+                    <div style="padding:10px 0;border-top:1px solid #eef2f3">
+                      <div style="font-size:13px;font-weight:700">${q.order || ""}. ${esc(q.text)}</div>
+                      <div style="font-size:12.5px;color:var(--muted);margin-top:4px">
+                        ${a ? esc(a.text || "(nothing was heard)") : "(not answered)"}
+                      </div>
+                    </div>
+                  `;
+      }).join("")}
+                <p style="font-size:12px;color:var(--muted);margin:10px 0 0;line-height:1.5">
+                  If any of this is not what you said, tell your lecturer. The transcript is what
+                  the machine heard, not necessarily what you meant.
+                </p>
+              </div>
+            </details>
+          </div>
+        `;
+    }).join("") : empty("You have not had a viva yet.")}
+    `);
+  } catch (err) {
+    fail("Your vivas", err);
+  }
+}
+async function renderFacultyVivas() {
+  try {
+    const data = await request("/api/viva");
+    const vivas = data.vivas || [];
+    const waiting = vivas.filter((v) => v.summary && !v.confirmed);
+    const rest = vivas.filter((v) => !waiting.includes(v));
+    const card = (v) => {
+      const [colour, words] = VIVA_WORDS[v.summary?.outcome] || ["blue", "Not finished"];
+      return `
+        <div class="panel">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
+            <div>
+              <div style="font:700 15px Manrope">${esc(v.studentName || v.studentId)}</div>
+              <div style="color:var(--muted);font-size:12.5px;margin-top:2px">
+                ${esc(when(v.startedAt))} \xB7
+                ${esc({ en: "English", te: "Telugu", hi: "Hindi" }[v.language] || v.language)} \xB7
+                ${esc(v.answers?.filter((a) => a.answered).length || 0)} of ${esc(v.questions?.length || 0)} answered
+              </div>
+            </div>
+            <span class="pill ${colour}">${esc(v.confirmed ? "Confirmed: " + v.confirmed.outcome : words)}</span>
+          </div>
+
+          <p style="font-size:13px;margin:12px 0 0;line-height:1.6">
+            ${esc(v.summary?.meaning || "Not finished.")}
+          </p>
+
+          ${(v.summary?.signals || []).length ? `
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+              ${v.summary.signals.map((s) => `
+                <span class="pill blue" style="font-weight:600">${esc(s.name.replace(/-/g, " "))}: ${esc(s.value)}</span>
+              `).join("")}
+            </div>
+          ` : ""}
+
+          ${!v.confirmed && v.summary ? `
+            <div style="margin-top:14px;padding-top:14px;border-top:1px solid #eef2f3">
+              <div style="font-size:12.5px;font-weight:700;margin-bottom:8px">Your decision</div>
+              <select class="viva-outcome" data-id="${esc(v.id)}"
+                      style="padding:8px;border:1px solid #d9e3e5;border-radius:8px;font-size:13px;width:100%;max-width:280px">
+                ${Object.keys(VIVA_WORDS).map((o) => `
+                  <option value="${esc(o)}" ${o === v.summary.outcome ? "selected" : ""}>${esc(VIVA_WORDS[o][1])}</option>
+                `).join("")}
+              </select>
+              <textarea class="viva-note" data-id="${esc(v.id)}" rows="2"
+                        placeholder="If you disagree with the viva, say why. This is what the student is shown if they ask."
+                        style="width:100%;margin-top:8px;padding:8px;border:1px solid #d9e3e5;border-radius:8px;font-size:13px"></textarea>
+              <button class="btn btn-sm viva-confirm" data-id="${esc(v.id)}" style="margin-top:8px">Confirm</button>
+            </div>
+          ` : ""}
+        </div>
+      `;
+    };
+    page(`
+      ${header(
+      "SPOKEN EXAMINATION",
+      "Vivas",
+      "Nothing here is recorded against a student until you confirm it."
+    )}
+      ${note(esc(data.disclaimer || "") + " A nervous student and a student who did not write the code sound the same in a transcript, so the machine does not decide which it is.")}
+
+      <h2 style="font:700 16px Manrope;margin:18px 0 10px">
+        Waiting on you${waiting.length ? ` (${waiting.length})` : ""}
+      </h2>
+      ${waiting.length ? waiting.map(card).join("") : empty("Nothing is waiting for you.")}
+
+      ${rest.length ? `
+        <h2 style="font:700 16px Manrope;margin:22px 0 10px">Everything else</h2>
+        ${rest.map(card).join("")}
+      ` : ""}
+    `);
+    w().$$(".viva-confirm").forEach((b) => {
+      b.onclick = async () => {
+        const id = b.dataset.id;
+        const outcome = w().$(`.viva-outcome[data-id="${id}"]`)?.value;
+        const noteText = w().$(`.viva-note[data-id="${id}"]`)?.value || "";
+        b.disabled = true;
+        try {
+          await request(`/api/viva/${encodeURIComponent(id)}/confirm`, {
+            method: "POST",
+            body: JSON.stringify({ outcome, note: noteText })
+          });
+          toast("Confirmed.");
+          renderFacultyVivas();
+        } catch (err) {
+          b.disabled = false;
+          toast(err.message, "error");
+        }
+      };
+    });
+  } catch (err) {
+    fail("Vivas", err);
+  }
+}
+var LINK_PILL = { ACTIVE: "green", INVITED: "blue", PAUSED: "orange", DECLINED: "red", REVOKED: "red" };
+var LINK_WORDS = {
+  ACTIVE: "Receiving updates",
+  INVITED: "Waiting for them to agree",
+  PAUSED: "Paused",
+  DECLINED: "They asked not to be contacted",
+  REVOKED: "You stopped these"
+};
+async function renderStudentGuardians() {
+  try {
+    const [{ links = [] }, messages] = await Promise.all([
+      request("/api/guardians"),
+      request("/api/guardians/messages").catch(() => ({ messages: [] }))
+    ]);
+    page(`
+      ${header(
+      "YOUR FAMILY",
+      "Who hears about you",
+      "Nothing is sent to anyone until they agree to it, and you can stop it at any time."
+    )}
+
+      ${note("No message about you ever contains a rank, a percentile, or a comparison with anyone else in your class. Every word sent is below, in full.")}
+
+      ${links.length ? links.map((l) => `
+        <div class="panel">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
+            <div>
+              <div style="font:700 15px Manrope">${esc(l.guardianName)} <span style="font-weight:400;color:var(--muted)">(${esc(l.relationship)})</span></div>
+              <div style="color:var(--muted);font-size:12.5px;margin-top:2px">
+                ${esc(l.channel)} \xB7 ${esc(l.sendTo)} \xB7
+                ${esc({ en: "English", te: "Telugu", hi: "Hindi" }[l.language] || l.language)}
+              </div>
+            </div>
+            <span class="pill ${LINK_PILL[l.state?.toUpperCase?.()] || "blue"}">
+              ${esc(LINK_WORDS[l.state?.toUpperCase?.()] || l.state)}
+            </span>
+          </div>
+
+          <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
+            ${["active", "paused", "revoked"].filter((s) => s !== String(l.state).toLowerCase()).map((s) => `
+              <button class="btn btn-sm ${s === "revoked" ? "" : "btn-light"} guardian-state"
+                      data-id="${esc(l.id)}" data-state="${s}">
+                ${s === "active" ? "Start these again" : s === "paused" ? "Pause for now" : "Stop these"}
+              </button>
+            `).join("")}
+          </div>
+          ${String(l.state).toLowerCase() === "revoked" ? `
+            <p style="font-size:12px;color:var(--muted);margin:10px 0 0;line-height:1.5">
+              You stopped these. Nobody at the college can start them again \u2014 only you.
+            </p>
+          ` : ""}
+        </div>
+      `).join("") : empty("Nobody is set up to hear about you.")}
+
+      <h2 style="font:700 16px Manrope;margin:22px 0 10px">
+        Everything that has been sent${(messages.messages || []).length ? ` (${messages.messages.length})` : ""}
+      </h2>
+      ${(messages.messages || []).length ? (messages.messages || []).map((m) => `
+        <div class="panel">
+          <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:12.5px;color:var(--muted)">
+            <span>To ${esc(m.guardianName)} \xB7 ${esc(m.channel)} \xB7 ${esc(when(m.at))}</span>
+            <span class="pill ${m.delivered ? "green" : "orange"}">${m.delivered ? "Delivered" : "Not delivered"}</span>
+          </div>
+          <pre style="margin:10px 0 0;white-space:pre-wrap;font:400 13px/1.7 Manrope;color:var(--ink)">${esc(m.body)}</pre>
+          ${m.error ? `<p style="font-size:12px;color:#b45309;margin:8px 0 0">${esc(m.error)}</p>` : ""}
+        </div>
+      `).join("") : empty("Nothing has been sent about you.")}
+    `);
+    w().$$(".guardian-state").forEach((b) => {
+      b.onclick = async () => {
+        b.disabled = true;
+        try {
+          await request(`/api/guardians/${encodeURIComponent(b.dataset.id)}/state`, {
+            method: "POST",
+            body: JSON.stringify({ state: b.dataset.state })
+          });
+          toast("Changed.");
+          renderStudentGuardians();
+        } catch (err) {
+          b.disabled = false;
+          toast(err.message, "error");
+        }
+      };
+    });
+  } catch (err) {
+    fail("Who hears about you", err);
+  }
+}
+async function renderFacultyGuardians() {
+  try {
+    const [{ links = [] }, run] = await Promise.all([
+      request("/api/guardians"),
+      request("/api/guardians/run").catch(() => ({}))
+    ]);
+    page(`
+      ${header(
+      "FAMILY UPDATES",
+      "Parents and guardians",
+      "Nothing is sent to anybody until they themselves agree to it.",
+      '<button class="btn" id="guardian-add">Add a guardian</button>'
+    )}
+
+      ${note("When you add someone, they get a confirmation link to send on. Until they use it, no message goes out \u2014 a number you have been given is a claim about whose number it is, not permission from the person holding it.")}
+
+      ${run.channelsReady && Object.values(run.channelsReady).some((v) => v === false) ? `
+        <div class="panel" style="background:#fff8ec;border:1px solid #f3dfb8">
+          <p style="margin:0;font-size:13px;line-height:1.6">
+            Not every channel is set up on this server:
+            ${Object.entries(run.channelsReady).map(([k, v]) => `<strong>${esc(k)}</strong> ${v ? "ready" : "not configured"}`).join(", ")}.
+            A run will say what it could not send rather than reporting success.
+          </p>
+        </div>
+      ` : ""}
+
+      ${(run.outbox || []).length ? `
+        <h2 style="font:700 16px Manrope;margin:20px 0 10px">Due to go out (${run.outbox.length})</h2>
+        ${run.outbox.map((o) => `
+          <div class="panel">
+            <div style="font-size:12.5px;color:var(--muted)">
+              To ${esc(o.guardianName)} about ${esc(o.studentName || o.studentId)} \xB7 ${esc(o.channel)} \xB7 ${esc(o.language)}
+            </div>
+            <pre style="margin:10px 0 0;white-space:pre-wrap;font:400 13px/1.7 Manrope">${esc(o.body)}</pre>
+          </div>
+        `).join("")}
+        <button class="btn" id="guardian-run" style="margin-bottom:18px">Send these now</button>
+      ` : ""}
+
+      ${(run.held || []).length ? `
+        <h2 style="font:700 16px Manrope;margin:20px 0 10px">Held back (${run.held.length})</h2>
+        <div class="panel">
+          ${run.held.map((h) => `
+            <div style="padding:8px 0;border-top:1px solid #eef2f3;font-size:13px">
+              <strong>${esc(h.studentName || h.studentId)}</strong>
+              <span style="color:var(--muted)"> \u2014 ${esc(h.reason)}</span>
+            </div>
+          `).join("")}
+        </div>
+      ` : ""}
+
+      <h2 style="font:700 16px Manrope;margin:22px 0 10px">Everyone on the list (${links.length})</h2>
+      ${links.length ? `
+        <div class="panel">
+          ${links.map((l) => `
+            <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 0;border-top:1px solid #eef2f3">
+              <div style="font-size:13px">
+                <strong>${esc(l.guardianName)}</strong>
+                <span style="color:var(--muted)"> \u2014 ${esc(l.relationship)} of ${esc(l.studentName || l.studentId)} \xB7 ${esc(l.sendTo)}</span>
+              </div>
+              <span class="pill ${LINK_PILL[l.state?.toUpperCase?.()] || "blue"}">
+                ${esc(LINK_WORDS[l.state?.toUpperCase?.()] || l.state)}
+              </span>
+            </div>
+          `).join("")}
+        </div>
+      ` : empty("Nobody has been added yet.")}
+    `);
+    const add = w().$("#guardian-add");
+    if (add) add.onclick = () => openAddGuardian();
+    const runBtn = w().$("#guardian-run");
+    if (runBtn) runBtn.onclick = async () => {
+      runBtn.disabled = true;
+      try {
+        const out = await request("/api/guardians/run", { method: "POST" });
+        toast(out.sent ? `${out.sent} sent.` : `Nothing was sent. ${out.failures?.[0]?.error || ""}`);
+        renderFacultyGuardians();
+      } catch (err) {
+        runBtn.disabled = false;
+        toast(err.message, "error");
+      }
+    };
+  } catch (err) {
+    fail("Parents and guardians", err);
+  }
+}
+function openAddGuardian() {
+  w().showModal("Add a guardian", `
+    <div class="field"><label>Student roll number or id</label>
+      <input id="g-student" type="text" placeholder="usr-student-02 or CS2026-002"></div>
+    <div class="field"><label>Their name</label>
+      <input id="g-name" type="text" placeholder="Full name"></div>
+    <div class="field"><label>Relationship</label>
+      <input id="g-rel" type="text" placeholder="father, mother, guardian"></div>
+    <div class="field"><label>How to reach them</label>
+      <select id="g-channel">
+        <option value="whatsapp">WhatsApp</option>
+        <option value="sms">SMS</option>
+        <option value="email">Email</option>
+      </select></div>
+    <div class="field"><label>Number or address</label>
+      <input id="g-to" type="text" placeholder="+919000000000"></div>
+    <div class="field"><label>Language</label>
+      <select id="g-lang">
+        <option value="te">Telugu</option>
+        <option value="hi">Hindi</option>
+        <option value="en">English</option>
+      </select></div>
+    <p style="font-size:12px;color:var(--muted);line-height:1.5;margin:0 0 12px">
+      They will not receive anything until they confirm. You will get a link to send them.
+    </p>
+    <button class="btn" id="g-save" style="width:100%">Add, and get the confirmation link</button>
+  `);
+  w().$("#g-save").onclick = async () => {
+    const body = {
+      studentId: w().$("#g-student").value.trim(),
+      guardianName: w().$("#g-name").value.trim(),
+      relationship: w().$("#g-rel").value.trim(),
+      channel: w().$("#g-channel").value,
+      sendTo: w().$("#g-to").value.trim(),
+      language: w().$("#g-lang").value
+    };
+    try {
+      const out = await request("/api/guardians", { method: "POST", body: JSON.stringify(body) });
+      w().closeModal();
+      w().showModal("Send them this link", `
+        <p style="font-size:13px;line-height:1.6">
+          ${esc(body.guardianName)} has been added, but will receive nothing until they open this:
+        </p>
+        <pre style="white-space:pre-wrap;word-break:break-all;background:#f4f8f8;padding:12px;
+                    border-radius:8px;font:400 12px/1.6 monospace">${esc(out.confirmUrl)}</pre>
+        <p style="font-size:12px;color:var(--muted);line-height:1.5">
+          Send it however the college already contacts them. It works once.
+        </p>
+      `);
+      renderFacultyGuardians();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  };
+}
+var LAB_PILL = {
+  "stuck": "red",
+  "idle": "orange",
+  "not-started": "blue",
+  "working": "green",
+  "passing": "green",
+  "done": "purple"
+};
+var LAB_WORDS = {
+  "stuck": "Stuck",
+  "idle": "Gone quiet",
+  "not-started": "Not started",
+  "working": "Working",
+  "passing": "Passing",
+  "done": "Finished"
+};
+var labViewTimer = null;
+async function renderFacultyLiveLab(labId) {
+  if (labViewTimer) {
+    clearInterval(labViewTimer);
+    labViewTimer = null;
+  }
+  try {
+    if (!labId) {
+      const { labs = [] } = await request("/api/labs").catch(() => ({ labs: [] }));
+      const mine = labs.filter((l) => l.facultyId === state().user?.id);
+      const list = mine.length ? mine : labs;
+      if (list.length === 1) return renderFacultyLiveLab(list[0].id);
+      page(`
+        ${header(
+        "LIVE LAB",
+        "Which lab are you taking?",
+        "The live view is only open while a lab is in session."
+      )}
+        ${list.length ? `
+          <div class="cards" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr))">
+            ${list.map((l) => `
+              <article class="panel">
+                <h2 style="font:700 16px Manrope;margin:0 0 6px">${esc(l.name)}</h2>
+                <p style="color:var(--muted);font-size:12.5px;margin:0 0 12px">${esc(l.code || "")}</p>
+                <button class="btn btn-sm lab-open" data-id="${esc(l.id)}">Open the live view</button>
+              </article>
+            `).join("")}
+          </div>
+        ` : empty("No labs are assigned to you.")}
+      `);
+      w().$$(".lab-open").forEach((b) => {
+        b.onclick = () => renderFacultyLiveLab(b.dataset.id);
+      });
+      return;
+    }
+    const draw = async () => {
+      const room = await request(`/api/labs/${encodeURIComponent(labId)}/live`);
+      const c = room.counts || {};
+      page(`
+        ${header(
+        "LIVE LAB",
+        room.labName || "Live lab",
+        room.headline || "",
+        '<button class="btn btn-light" id="lab-back">\u2190 Other labs</button>'
+      )}
+
+        <div class="cards" style="grid-template-columns:repeat(auto-fit,minmax(130px,1fr));margin-bottom:8px">
+          ${["stuck", "idle", "not-started", "working", "passing", "done"].map((s) => `
+            <article class="panel" style="text-align:center;padding:14px">
+              <div style="font:700 26px Manrope;color:var(--ink)">${esc(c[s] ?? 0)}</div>
+              <div style="font-size:11.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em">
+                ${esc(LAB_WORDS[s])}
+              </div>
+            </article>
+          `).join("")}
+        </div>
+
+        <div class="panel">
+          ${(room.students || []).length ? (room.students || []).map((r, i) => `
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;
+                        padding:12px 0${i ? ";border-top:1px solid #eef2f3" : ""}">
+              <div style="flex:1;min-width:200px">
+                <div style="font:700 14px Manrope">${esc(r.name)}
+                  ${r.rollNumber ? `<span style="font-weight:400;color:var(--muted)"> \xB7 ${esc(r.rollNumber)}</span>` : ""}
+                </div>
+                <div style="color:var(--muted);font-size:12.5px;margin-top:2px">${esc(r.because)}</div>
+              </div>
+              ${r.bestTests ? `
+                <div style="font-size:12.5px;color:var(--muted);white-space:nowrap">
+                  ${esc(r.bestTests.passed)} of ${esc(r.bestTests.of)} tests
+                </div>
+              ` : ""}
+              <span class="pill ${LAB_PILL[r.state] || "blue"}">${esc(LAB_WORDS[r.state] || r.state)}</span>
+            </div>
+          `).join("") : empty("Nobody is enrolled in this lab.")}
+        </div>
+
+        ${note("<strong>What your students are told:</strong> " + esc(room.studentsAreToldThis || "") + "<br><br>This view covers work since " + esc(when(room.sessionFrom)) + ". Earlier work is not part of this session.")}
+      `);
+      const back = w().$("#lab-back");
+      if (back) back.onclick = () => {
+        if (labViewTimer) {
+          clearInterval(labViewTimer);
+          labViewTimer = null;
+        }
+        renderFacultyLiveLab();
+      };
+    };
+    await draw();
+    labViewTimer = setInterval(() => {
+      if (!w().$("#lab-back")) {
+        clearInterval(labViewTimer);
+        labViewTimer = null;
+        return;
+      }
+      draw().catch(() => {
+      });
+    }, 2e4);
+  } catch (err) {
+    fail("Live lab", err);
+  }
+}
+async function labObservationBanner(labId) {
+  try {
+    const out = await request(`/api/labs/${encodeURIComponent(labId)}/live/me`);
+    if (!out.beingWatched) return "";
+    return `
+      <div class="panel" style="background:#f4f8f8;border:1px solid #e1ebed;margin-bottom:14px">
+        <p style="margin:0;font-size:12.5px;line-height:1.6">
+          <strong>This lab is being watched.</strong> ${esc(out.notice)}
+          ${out.row ? `<br>Right now you are shown as <strong>${esc(LAB_WORDS[out.row.state] || out.row.state)}</strong>
+            \u2014 ${esc(out.row.because.replace(/^Has not/, "you have not"))}` : ""}
+        </p>
+      </div>
+    `;
+  } catch {
+    return "";
+  }
+}
+
 // public/app.js
-var state = {
+var state2 = {
   user: null,
   authToken: localStorage.getItem("auth_token"),
   view: "Overview",
@@ -24,7 +1331,18 @@ var state = {
       "Reports & Analytics",
       "Settings"
     ],
-    HOD: ["Overview", "Faculty", "Courses", "Classes", "Students", "Assessments", "Department reports"],
+    HOD: [
+      "Overview",
+      "Faculty",
+      "Courses",
+      "Classes",
+      "Students",
+      "Assessments",
+      "Live Lab",
+      "Vivas",
+      "Family Updates",
+      "Department reports"
+    ],
     FACULTY: [
       "Dashboard",
       "My Classes",
@@ -43,14 +1361,32 @@ var state = {
       "Notifications",
       "Profile & Settings"
     ],
-    STUDENT: ["Overview", "University Lab", "Practice Topics", "Assignments", "Examinations", "Results", "Certificates", "Profile & Settings"]
+    STUDENT: [
+      "Overview",
+      "University Lab",
+      "Practice Topics",
+      "Practice Path",
+      "Contests",
+      "Placement",
+      "Assignments",
+      "Examinations",
+      "Results",
+      "My Vivas",
+      "Certificates",
+      "Family Updates",
+      "Profile & Settings"
+    ]
   }
 };
-window.state = state;
+window.state = state2;
 var $ = (s) => document.querySelector(s);
 var $$ = (s) => document.querySelectorAll(s);
-var esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-var roleLabel = (r) => ({ SUPER_ADMIN: "Super Admin", HOD: "Department Head (HoD)", FACULTY: "Faculty", STUDENT: "Student" })[r] || r;
+function generateTempPassword(length = 14) {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+  const bytes = new Uint32Array(length);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join("");
+}
 var isApplyingSNo = false;
 function applyTableSerialNumbers(root = document) {
   if (isApplyingSNo) return;
@@ -83,9 +1419,9 @@ function applyTableSerialNumbers(root = document) {
       }
       const rows = Array.from(tbody.querySelectorAll("tr"));
       let sNo = 1;
-      const page = parseInt(table.dataset.page || "1", 10);
+      const page2 = parseInt(table.dataset.page || "1", 10);
       const pageSize = parseInt(table.dataset.pageSize || "0", 10);
-      const baseOffset = pageSize > 0 ? (page - 1) * pageSize : 0;
+      const baseOffset = pageSize > 0 ? (page2 - 1) * pageSize : 0;
       rows.forEach((tr, i) => {
         const cells = tr.querySelectorAll("td");
         if (!cells.length) return;
@@ -152,22 +1488,35 @@ if (typeof window !== "undefined") {
     initTableObserver();
   }
 }
-async function request(path, opt = {}) {
+async function request2(path, opt = {}) {
   const headers = {
     "Content-Type": "application/json",
-    ...state.authToken ? { Authorization: `Bearer ${state.authToken}` } : {},
+    ...state2.authToken ? { Authorization: `Bearer ${state2.authToken}` } : {},
     ...opt.headers || {}
   };
-  const r = await fetch(path, { ...opt, headers });
+  let r;
+  try {
+    r = await fetch(path, { ...opt, headers });
+  } catch (err) {
+    noteReachability(false);
+    const offline = Error("No network. " + (err?.message || "Could not reach the server."));
+    offline.offline = true;
+    throw offline;
+  }
+  noteReachability(true);
   let d = {};
   try {
     d = await r.json();
   } catch {
   }
-  if (!r.ok) throw Error(d.error || "Request failed");
+  if (!r.ok) {
+    const failed = Error(d.error || "Request failed");
+    failed.status = r.status;
+    throw failed;
+  }
   return d;
 }
-function toast(msg, type = "info") {
+function toast2(msg, type = "info") {
   const el = document.createElement("div");
   el.className = "toast";
   el.innerHTML = `<span>${type === "error" ? "\u26A0\uFE0F" : "\u2713"}</span> <span>${esc(msg)}</span>`;
@@ -233,16 +1582,16 @@ function showModal(title, bodyHtml, footHtml = "", isWide = false) {
 window.showModal = showModal;
 function logout() {
   document.body.classList.remove("role-student");
-  state.user = null;
-  state.authToken = null;
-  state.view = "Overview";
-  if (state.examTimer) clearInterval(state.examTimer);
+  state2.user = null;
+  state2.authToken = null;
+  state2.view = "Overview";
+  if (state2.examTimer) clearInterval(state2.examTimer);
   localStorage.removeItem("auth_token");
-  render();
+  render2();
 }
 function speakText(text) {
   if (!("speechSynthesis" in window)) {
-    toast("Text-to-speech not supported in this browser.");
+    toast2("Text-to-speech not supported in this browser.");
     return;
   }
   window.speechSynthesis.cancel();
@@ -251,14 +1600,14 @@ function speakText(text) {
   utter.rate = 1;
   utter.pitch = 1;
   window.speechSynthesis.speak(utter);
-  toast("\u{1F50A} Playing audio explanation...");
+  toast2("\u{1F50A} Playing audio explanation...");
 }
 async function login(error = "", mode = "signin") {
   document.body.classList.remove("role-student");
   let regOptions = { universities: [], departments: [], classes: [] };
   if (mode === "register") {
     try {
-      regOptions = await request("/api/auth/registration-options");
+      regOptions = await request2("/api/auth/registration-options");
     } catch (_) {
       regOptions = {
         universities: [{ id: "ten-1", name: "CampusCode University", code: "CCU" }],
@@ -300,11 +1649,11 @@ async function login(error = "", mode = "signin") {
           <form id="login">
             <div class="field">
               <label for="email">University Email or Roll Number</label>
-              <input id="email" name="email" type="text" autocomplete="username" placeholder="name@university.edu or Roll Number" required value="smn@gmail.com">
+              <input id="email" name="email" type="text" autocomplete="username" placeholder="name@university.edu or Roll Number" required>
             </div>
             <div class="field">
               <label for="password">Password / Passcard Code</label>
-              <input id="password" name="password" type="password" autocomplete="current-password" placeholder="Enter password or passcard code" required value="1122">
+              <input id="password" name="password" type="password" autocomplete="current-password" placeholder="Enter password or passcard code" required>
             </div>
             <button class="btn" type="submit" style="width:100%;padding:12px;margin-top:10px">Sign in securely</button>
           </form>
@@ -314,11 +1663,9 @@ async function login(error = "", mode = "signin") {
           </div>
 
           <div class="demo-note" style="background:#f4f8f8;padding:14px;border-radius:10px;margin-top:20px;border:1px solid #e1ebed;font-size:12px;line-height:1.6">
-            <strong style="color:var(--teal-dark)">Demo Portal Credentials:</strong><br>
-            \u2022 <strong>Super Admin:</strong> smn@gmail.com (pwd: 1122)<br>
-            \u2022 <strong>HoD:</strong> hod@gmail.com (pwd: 1122)<br>
-            \u2022 <strong>Faculty:</strong> faculty@gmail.com (pwd: 1122)<br>
-            \u2022 <strong>Student:</strong> student@gmail.com (pwd: 1122)
+            <strong style="color:var(--teal-dark)">Can't sign in?</strong><br>
+            Your college issues your account. Ask your department office or your lecturer \u2014
+            they can look up your email and reset your password.
           </div>
         ` : `
           <h2>Student Registration</h2>
@@ -367,7 +1714,7 @@ async function login(error = "", mode = "signin") {
 
             <div class="field">
               <label for="reg-pwd">Choose Password</label>
-              <input id="reg-pwd" name="password" type="password" placeholder="At least 4 characters" required minlength="4">
+              <input id="reg-pwd" name="password" type="password" placeholder="At least 8 characters" required minlength="8">
             </div>
 
             <button class="btn" type="submit" style="width:100%;padding:12px;margin-top:12px">Register Student Account &amp; Start Coding</button>
@@ -400,14 +1747,14 @@ async function login(error = "", mode = "signin") {
       const email = String(f.get("email")).trim().toLowerCase();
       const password = String(f.get("password"));
       try {
-        const result = await request("/api/auth/login", {
+        const result = await request2("/api/auth/login", {
           method: "POST",
           body: JSON.stringify({ email, password })
         });
-        state.authToken = result.token;
-        state.user = result.user;
+        state2.authToken = result.token;
+        state2.user = normaliseUser(result.user);
         localStorage.setItem("auth_token", result.token);
-        render();
+        render2();
       } catch (err) {
         login(err.message, "signin");
       }
@@ -429,15 +1776,15 @@ async function login(error = "", mode = "signin") {
         return login("Please fill in all required registration fields.", "register");
       }
       try {
-        const result = await request("/api/auth/register-student", {
+        const result = await request2("/api/auth/register-student", {
           method: "POST",
           body: JSON.stringify({ fullName, rollNumber, tenantId, departmentId, className, email, password })
         });
-        state.authToken = result.token;
-        state.user = result.user;
+        state2.authToken = result.token;
+        state2.user = normaliseUser(result.user);
         localStorage.setItem("auth_token", result.token);
-        toast("\u{1F389} Welcome to CodeLab Campus! Registration successful.");
-        render();
+        toast2("\u{1F389} Welcome to CodeLab Campus! Registration successful.");
+        render2();
       } catch (err) {
         login(err.message, "register");
       }
@@ -446,7 +1793,7 @@ async function login(error = "", mode = "signin") {
 }
 async function loadNotificationsModal() {
   try {
-    const d = await request("/api/notifications");
+    const d = await request2("/api/notifications");
     const notifs = d.notifications || [];
     const html = notifs.length ? notifs.map((n) => `
       <div style="border-bottom:1px solid var(--line);padding:12px 0;display:flex;gap:12px">
@@ -465,13 +1812,13 @@ async function loadNotificationsModal() {
     const markBtn = $("#mark-read");
     if (markBtn) {
       markBtn.onclick = async () => {
-        await request("/api/notifications/read-all", { method: "POST" });
-        toast("All notifications marked as read.");
+        await request2("/api/notifications/read-all", { method: "POST" });
+        toast2("All notifications marked as read.");
         closeModal();
       };
     }
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function shell() {
@@ -493,10 +1840,10 @@ function shell() {
     }
     compilerBlurHandler = null;
   }
-  const u = state.user;
+  const u = state2.user;
   const isStudent = u && u.role === "STUDENT";
   document.body.classList.toggle("role-student", isStudent);
-  const nav = state.nav[u.role] || [];
+  const nav = state2.nav[u.role] || [];
   const initials = (u.name || "U").split(" ").map((x) => x[0]).slice(0, 2).join("").toUpperCase();
   const moduleIcons = {
     "Overview": "\u229E",
@@ -536,6 +1883,13 @@ function shell() {
     "Profile & Settings": "\u2699",
     "University Lab": "\u{1F52C}",
     "Practice Topics": "\u{1F4DA}",
+    "Practice Path": "\u{1F9ED}",
+    "Contests": "\u{1F3C1}",
+    "Placement": "\u{1F3AF}",
+    "My Vivas": "\u{1F399}",
+    "Vivas": "\u{1F399}",
+    "Family Updates": "\u{1F46A}",
+    "Live Lab": "\u{1F4E1}",
     "Practice Compiler": "\u{1F4BB}",
     "My learning": "\u{1F3AF}",
     "Practice library": "\u{1F4A1}",
@@ -565,6 +1919,7 @@ function shell() {
       group: "ASSESSMENTS",
       items: [
         { name: "Lab Assignments", icon: "\u{1F9EA}", badge: "LIVE", badgeClass: "live" },
+        { name: "Live Lab", icon: "\u{1F4E1}", badge: "LIVE", badgeClass: "live" },
         { name: "Practice Sessions", icon: "\u{1F4BB}", badge: "LIVE", badgeClass: "live" },
         { name: "Assignments", icon: "\u{1F4DD}" },
         { name: "Examinations", icon: "\u{1F3AF}" }
@@ -574,8 +1929,10 @@ function shell() {
       group: "EVALUATION & RECORDS",
       items: [
         { name: "Submissions & Evaluation", icon: "\u{1F4E5}", badge: "4 New", badgeClass: "pending" },
+        { name: "Vivas", icon: "\u{1F399}" },
         { name: "Student Performance", icon: "\u{1F4C8}" },
-        { name: "Reports & Analytics", icon: "\u{1F4CA}" }
+        { name: "Reports & Analytics", icon: "\u{1F4CA}" },
+        { name: "Family Updates", icon: "\u{1F46A}" }
       ]
     },
     {
@@ -591,9 +1948,9 @@ function shell() {
   ];
   $("#app").innerHTML = `
     <div class="layout ${isStudent ? "role-student student-portal" : ""}">
-      <aside class="sidebar ${state.sidebarCollapsed ? "collapsed" : ""}" id="sidebar">
-        <button class="sidebar-toggle-btn" id="sidebar-toggle" title="${state.sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}">
-          ${state.sidebarCollapsed ? "\u25B6" : "\u25C0"}
+      <aside class="sidebar ${state2.sidebarCollapsed ? "collapsed" : ""}" id="sidebar">
+        <button class="sidebar-toggle-btn" id="sidebar-toggle" title="${state2.sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}">
+          ${state2.sidebarCollapsed ? "\u25B6" : "\u25C0"}
         </button>
         <div class="brand">
           <span class="brand-mark">\u2756</span>
@@ -615,7 +1972,7 @@ function shell() {
             <div class="nav-group-header">${esc(sec.group)}</div>
             <div class="nav">
               ${sec.items.map((item) => `
-                <button class="${state.view === item.name ? "active" : ""}" data-view="${esc(item.name)}" title="${esc(item.name)}">
+                <button class="${state2.view === item.name ? "active" : ""}" data-view="${esc(item.name)}" title="${esc(item.name)}">
                   <span class="ico">${item.icon}</span>
                   <span class="nav-label">${esc(item.name)}</span>
                   ${item.badge ? `<span class="nav-badge ${item.badgeClass || ""}">${esc(item.badge)}</span>` : ""}
@@ -625,7 +1982,7 @@ function shell() {
           `).join("") : `
             <div class="nav">
               ${nav.map((n) => `
-                <button class="${state.view === n ? "active" : ""}" data-view="${esc(n)}" title="${esc(n)}">
+                <button class="${state2.view === n ? "active" : ""}" data-view="${esc(n)}" title="${esc(n)}">
                   <span class="ico">${moduleIcons[n] || "\u2022"}</span>
                   <span class="nav-label">${esc(n)}</span>
                 </button>
@@ -635,10 +1992,12 @@ function shell() {
         </div>
 
         <div class="sidebar-bottom">
-          <div class="support">
-            <strong>${u.role === "FACULTY" ? "Academic Teaching Suite" : "Platform Telemetry"}</strong>
-            ${u.role === "FACULTY" ? "Semester 2 Active \u2022 2 Classes \u2022 126 Students" : "All 8 core services operational. Multi-university tenancy active."}
-          </div>
+          ${u.departmentName || u.tenantName ? `
+            <div class="support">
+              <strong>${esc(u.departmentName || u.tenantName)}</strong>
+              ${esc(u.departmentName && u.tenantName ? u.tenantName : "")}
+            </div>
+          ` : ""}
           <div class="user-mini">
             <div class="avatar">${esc(initials)}</div>
             <div class="user-mini-details" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis">
@@ -683,7 +2042,7 @@ function shell() {
         </header>
 
         <section class="page" id="page">
-          <div class="loading">Loading ${esc(state.view)}\u2026</div>
+          <div class="loading">Loading ${esc(state2.view)}\u2026</div>
         </section>
       </main>
     </div>
@@ -693,7 +2052,7 @@ function shell() {
     sNav.onclick = (e) => {
       const b = e.target.closest("[data-view]");
       if (b) {
-        state.view = b.dataset.view;
+        state2.view = b.dataset.view;
         shell();
       }
     };
@@ -702,9 +2061,9 @@ function shell() {
   if (sToggle) {
     sToggle.onclick = (e) => {
       e.stopPropagation();
-      state.sidebarCollapsed = !state.sidebarCollapsed;
+      state2.sidebarCollapsed = !state2.sidebarCollapsed;
       try {
-        localStorage.setItem("sidebar_collapsed", state.sidebarCollapsed ? "true" : "false");
+        localStorage.setItem("sidebar_collapsed", state2.sidebarCollapsed ? "true" : "false");
       } catch (err) {
       }
       shell();
@@ -753,18 +2112,18 @@ function shell() {
     gSearch.onkeydown = (e) => {
       if (e.key === "Enter" && gSearch.value.trim()) {
         const q = gSearch.value.trim().toLowerCase();
-        toast(`Searching for "${q}" across platform...`);
+        toast2(`Searching for "${q}" across platform...`);
         if (q.includes("uni") || q.includes("campus") || q.includes("college")) {
-          state.view = "Universities";
+          state2.view = "Universities";
           shell();
         } else if (q.includes("user") || q.includes("student") || q.includes("faculty")) {
-          state.view = "Users";
+          state2.view = "Users";
           shell();
         } else if (q.includes("course") || q.includes("python") || q.includes("c++")) {
-          state.view = "Courses";
+          state2.view = "Courses";
           shell();
         } else if (q.includes("exam") || q.includes("test") || q.includes("assess")) {
-          state.view = "Assessments";
+          state2.view = "Assessments";
           shell();
         }
       }
@@ -793,8 +2152,8 @@ function loadCurrentView() {
     }
     compilerBlurHandler = null;
   }
-  const role = state.user.role;
-  const view = state.view;
+  const role = state2.user.role;
+  const view = state2.view;
   if (role === "SUPER_ADMIN") {
     if (view === "Overview") return renderSuperAdminOverview();
     if (view === "Universities") return renderSuperAdminUniversities();
@@ -818,6 +2177,9 @@ function loadCurrentView() {
     if (view === "Students") return renderHodStudents();
     if (view === "Assessments") return renderGlobalAssessments();
     if (view === "Department reports") return renderDepartmentReports();
+    if (view === "Live Lab") return renderFacultyLiveLab();
+    if (view === "Vivas") return renderFacultyVivas();
+    if (view === "Family Updates") return renderFacultyGuardians();
   }
   if (role === "FACULTY") {
     if (view === "Dashboard" || view === "Overview") return renderFacultyDashboard();
@@ -827,6 +2189,9 @@ function loadCurrentView() {
     if (view === "Student Credentials & Onboarding" || view === "Student Credentials" || view === "Student Onboarding") return renderFacultyStudentCredentials();
     if (view === "AI Question Bank") return renderFacultyAIQuestionBank();
     if (view === "Lab Assignments") return renderFacultyLabAssignments();
+    if (view === "Live Lab") return renderFacultyLiveLab();
+    if (view === "Vivas") return renderFacultyVivas();
+    if (view === "Family Updates") return renderFacultyGuardians();
     if (view === "Practice Sessions") return renderFacultyPracticeSessions();
     if (view === "Assignments") return renderFacultyAssignments();
     if (view === "Examinations") return renderFacultyExaminations();
@@ -843,6 +2208,11 @@ function loadCurrentView() {
     if (view === "Overview") return renderStudentOverview();
     if (view === "University Lab" || view === "My learning") return renderStudentLabs();
     if (view === "Practice Topics" || view === "Practice Compiler" || view === "Code playground" || view === "Practice library") return renderPracticeTopics();
+    if (view === "Practice Path") return renderPracticePath();
+    if (view === "Contests") return renderStudentContests();
+    if (view === "Placement") return renderPlacement();
+    if (view === "My Vivas") return renderStudentVivas();
+    if (view === "Family Updates") return renderStudentGuardians();
     if (view === "Assignments") return renderStudentAssessments("ASSIGNMENT");
     if (view === "Examinations") return renderStudentAssessments("EXAMINATION");
     if (view === "Results") return renderStudentResults();
@@ -853,13 +2223,13 @@ function loadCurrentView() {
 }
 async function renderSuperAdminOverview() {
   try {
-    const data = await request("/api/superadmin/overview");
+    const data = await request2("/api/superadmin/overview");
     const { stats, trends, outcomes, performance, services, recentActivity } = data;
     $("#page").innerHTML = `
       <!-- HERO COMMAND CENTER CARD -->
       <section class="hero-card">
         <div class="hero-left">
-          <div class="hero-greeting">Welcome back, ${esc(state.user.name)} \u{1F44B}</div>
+          <div class="hero-greeting">Welcome back, ${esc(state2.user.name)} \u{1F44B}</div>
           <h1 class="hero-title">AI Command Center</h1>
           <p class="hero-sub">
             Manage your entire university ecosystem with AI-powered insights, automation, and real-time intelligence.
@@ -891,12 +2261,10 @@ async function renderSuperAdminOverview() {
             <span>Total Institutions</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">${stats.totalUniversities > 10 ? stats.totalUniversities : 128}</div>
-            <span class="trend-pill">\u2191 ${trends.universities || "+12%"}</span>
+            <div class="stat-number">${stats.totalUniversities ?? 0}</div>
+            ${trendPill(trends.universities)}
           </div>
-          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
-            <path d="M0 24 C 30 18, 60 28, 90 14 C 120 4, 140 18, 160 8" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
-          </svg>
+          ${trendLine(trends.universities)}
         </article>
 
         <article class="stat">
@@ -905,40 +2273,34 @@ async function renderSuperAdminOverview() {
             <span>Total Users</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">${stats.totalStudents > 500 ? stats.totalStudents.toLocaleString() : "24,860"}</div>
-            <span class="trend-pill">\u2191 ${trends.users || "+18%"}</span>
+            <div class="stat-number">${(stats.totalStudents + stats.totalFaculty).toLocaleString()}</div>
+            ${trendPill(trends.users)}
           </div>
-          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
-            <path d="M0 20 C 35 25, 70 8, 105 18 C 130 26, 145 10, 160 6" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
-          </svg>
+          ${trendLine(trends.users)}
         </article>
 
         <article class="stat">
           <div class="stat-head">
-            <span class="stat-icon blue">\u{1F3A5}</span>
-            <span>Interviews Conducted</span>
+            <span class="stat-icon blue">\u{1F4DD}</span>
+            <span>Assessments Set</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">16,204</div>
-            <span class="trend-pill">\u2191 ${trends.interviews || "+27%"}</span>
+            <div class="stat-number">${(stats.totalAssessments ?? 0).toLocaleString()}</div>
+            ${trendPill(trends.assessments)}
           </div>
-          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
-            <path d="M0 26 C 40 22, 70 5, 110 16 C 135 24, 150 8, 160 5" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
-          </svg>
+          ${trendLine(trends.assessments)}
         </article>
 
         <article class="stat">
           <div class="stat-head">
-            <span class="stat-icon">\u{1F4DA}</span>
-            <span>Active Subscriptions</span>
+            <span class="stat-icon">\u{1F4E5}</span>
+            <span>Submissions</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">${stats.totalDepartments > 50 ? stats.totalDepartments : 94}</div>
-            <span class="trend-pill">\u2191 ${trends.subscriptions || "+8%"}</span>
+            <div class="stat-number">${(stats.totalSubmissions ?? 0).toLocaleString()}</div>
+            ${trendPill(trends.submissions)}
           </div>
-          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
-            <path d="M0 22 C 30 14, 60 22, 100 12 C 125 6, 140 18, 160 8" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
-          </svg>
+          ${trendLine(trends.submissions)}
         </article>
       </section>
 
@@ -947,101 +2309,20 @@ async function renderSuperAdminOverview() {
         <!-- Area Chart: Activity -->
         <article class="panel">
           <div class="panel-head">
-            <h3 class="panel-title">\u{1F4C8} &nbsp;Interview Activity</h3>
-            <select id="activity-range-select" style="border:1px solid var(--line-strong);border-radius:var(--radius-full);padding:5px 12px;font-size:12px;background:#fff">
-              <option>Last 30 Days</option>
-              <option>Last 7 Days</option>
-              <option>This Quarter</option>
-            </select>
+            <h3 class="panel-title">\u{1F4C8} &nbsp;Submissions per day</h3>
+            <span class="pill blue">Last 30 days</span>
           </div>
           <div class="chart-container" style="padding-top:10px">
-            <div style="position:relative;width:100%;height:190px">
-              <svg viewBox="0 0 540 180" style="width:100%;height:100%;overflow:visible">
-                <defs>
-                  <linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stop-color="#148376" stop-opacity="0.32"/>
-                    <stop offset="100%" stop-color="#148376" stop-opacity="0.0"/>
-                  </linearGradient>
-                </defs>
-                <!-- Grid Lines -->
-                <line x1="0" y1="30" x2="540" y2="30" stroke="#f0f4f3" stroke-width="1"/>
-                <line x1="0" y1="75" x2="540" y2="75" stroke="#f0f4f3" stroke-width="1"/>
-                <line x1="0" y1="120" x2="540" y2="120" stroke="#f0f4f3" stroke-width="1"/>
-                <line x1="0" y1="165" x2="540" y2="165" stroke="#f0f4f3" stroke-width="1"/>
-
-                <!-- Area Fill -->
-                <path d="M 0 165 C 50 145, 90 155, 140 120 C 190 90, 240 125, 290 85 C 330 60, 380 95, 430 75 C 480 60, 510 80, 540 70 L 540 165 L 0 165 Z" fill="url(#areaGrad)"/>
-
-                <!-- Main Stroke -->
-                <path d="M 0 165 C 50 145, 90 155, 140 120 C 190 90, 240 125, 290 85 C 330 60, 380 95, 430 75 C 480 60, 510 80, 540 70" fill="none" stroke="#0d6b61" stroke-width="3" stroke-linecap="round"/>
-
-                <!-- Active Point Marker on Mar 20 -->
-                <circle cx="290" cy="85" r="5" fill="#fff" stroke="#dfb76c" stroke-width="3"/>
-
-                <!-- Tooltip Badge on Mar 20 -->
-                <g transform="translate(250, 38)">
-                  <rect width="84" height="34" rx="6" fill="#092d28"/>
-                  <text x="42" y="15" fill="#9dbfb9" font-size="9" text-anchor="middle" font-weight="700">Mar 20</text>
-                  <text x="42" y="27" fill="#fff" font-size="10.5" text-anchor="middle" font-weight="800">3,842 Events</text>
-                </g>
-              </svg>
-            </div>
-            <!-- X Axis labels -->
-            <div style="display:flex;justify-content:space-between;font-size:11px;color:#8ba09d;margin-top:8px">
-              <span>Mar 1</span>
-              <span>Mar 5</span>
-              <span>Mar 10</span>
-              <span>Mar 15</span>
-              <span style="font-weight:700;color:var(--teal-dark)">Mar 20</span>
-              <span>Mar 25</span>
-              <span>Mar 30</span>
-            </div>
+            ${activityChartMarkup(data.activityChart)}
           </div>
         </article>
 
         <!-- Donut Chart: Outcomes -->
         <article class="panel">
           <div class="panel-head">
-            <h3 class="panel-title">\u{1F3AF} &nbsp;Interview Outcomes</h3>
+            <h3 class="panel-title">\u{1F3AF} &nbsp;Submission outcomes</h3>
           </div>
-          <div class="donut-wrap">
-            <div style="width:140px;height:140px;position:relative">
-              <svg viewBox="0 0 100 100" style="width:100%;height:100%;transform:rotate(-90deg)">
-                <circle cx="50" cy="50" r="38" fill="none" stroke="#eef4f2" stroke-width="12"/>
-                <!-- Selected 42% -->
-                <circle cx="50" cy="50" r="38" fill="none" stroke="#0f3e37" stroke-width="12" stroke-dasharray="100 138" stroke-dashoffset="0"/>
-                <!-- Shortlisted 28% -->
-                <circle cx="50" cy="50" r="38" fill="none" stroke="#dfb76c" stroke-width="12" stroke-dasharray="67 171" stroke-dashoffset="-100"/>
-                <!-- On Hold 18% -->
-                <circle cx="50" cy="50" r="38" fill="none" stroke="#cad8d4" stroke-width="12" stroke-dasharray="43 195" stroke-dashoffset="-167"/>
-                <!-- Rejected 12% -->
-                <circle cx="50" cy="50" r="38" fill="none" stroke="#6ee7b7" stroke-width="12" stroke-dasharray="29 209" stroke-dashoffset="-210"/>
-              </svg>
-              <div class="donut-center-text">
-                <strong>16,204</strong>
-                <small>Total</small>
-              </div>
-            </div>
-
-            <div class="donut-legend">
-              <div class="legend-item">
-                <span class="legend-label"><i class="legend-dot" style="background:#0f3e37"></i> Selected</span>
-                <span class="legend-val">42%</span>
-              </div>
-              <div class="legend-item">
-                <span class="legend-label"><i class="legend-dot" style="background:#dfb76c"></i> Shortlisted</span>
-                <span class="legend-val">28%</span>
-              </div>
-              <div class="legend-item">
-                <span class="legend-label"><i class="legend-dot" style="background:#cad8d4"></i> On Hold</span>
-                <span class="legend-val">18%</span>
-              </div>
-              <div class="legend-item">
-                <span class="legend-label"><i class="legend-dot" style="background:#6ee7b7"></i> Rejected</span>
-                <span class="legend-val">12%</span>
-              </div>
-            </div>
-          </div>
+          ${donutMarkup(outcomes)}
         </article>
 
         <!-- Quick Actions 2x2 Grid -->
@@ -1056,7 +2337,7 @@ async function renderSuperAdminOverview() {
             </div>
             <div class="quick-action-card" id="qa-create-asm">
               <div class="quick-action-icon">\u{1F4C5}</div>
-              <strong>Create Interview</strong>
+              <strong>Create Assessment</strong>
             </div>
             <div class="quick-action-card" id="qa-add-user">
               <div class="quick-action-icon">\u{1F464}+</div>
@@ -1100,23 +2381,28 @@ async function renderSuperAdminOverview() {
           <div class="perf-grid">
             <div class="perf-tile">
               <div class="perf-icon">\u2197</div>
-              <div class="perf-val">${performance.uptimePct}%</div>
-              <div class="perf-lbl">Uptime</div>
+              <div class="perf-val" style="font-size:19px">${esc(performance.uptime.for || performance.uptime.text)}</div>
+              <!-- "Up 6 minutes" cannot tell a server just deployed from one crash-looping.
+                   The restarts behind it can, and unlike an uptime percentage it is
+                   something this system genuinely records. -->
+              <div class="perf-lbl">This server has been up${performance.uptime.restarts === null ? "" : performance.uptime.restarts === 0 ? ", with no restarts in " + performance.uptime.restartsOver + " days" : ", after " + performance.uptime.restarts + " restart" + (performance.uptime.restarts === 1 ? "" : "s") + " in " + performance.uptime.restartsOver + " days"}</div>
             </div>
             <div class="perf-tile">
               <div class="perf-icon">\u26A1</div>
-              <div class="perf-val">${performance.avgResponseMs} ms</div>
-              <div class="perf-lbl">Avg. Response</div>
+              <div class="perf-val" style="font-size:19px">${performance.response.hasData ? performance.response.medianMs + " ms" : "\u2014"}</div>
+              <!-- This was a median over every routed request, and health polling dominated
+                   it: a fixed object, no data touched, answered in under a millisecond. The
+                   2 ms it reported was how fast the process answers a question about itself. -->
+              <div class="perf-lbl">${performance.response.hasData ? "Median response (" + performance.response.p95Ms + " ms at the 95th)" + (performance.response.excluded ? ", health checks excluded" : "") : "Response time not measured yet"}</div>
+              ${(performance.response.slowest || []).length ? `
+                <p style="font-size:11px;color:var(--muted);margin:6px 0 0;text-align:left">
+                  Slowest: ${performance.response.slowest.slice(0, 3).map((r) => `${esc(r.route)} <strong>${r.medianMs} ms</strong>`).join(" \xB7 ")}
+                </p>` : ""}
             </div>
             <div class="perf-tile">
-              <div class="perf-icon">\u2B50</div>
-              <div class="perf-val">${performance.platformRating}</div>
-              <div class="perf-lbl">Platform Rating</div>
-            </div>
-            <div class="perf-tile">
-              <div class="perf-icon">\u{1F4C8}</div>
-              <div class="perf-val">${performance.userEngagementPct}%</div>
-              <div class="perf-lbl">User Engagement</div>
+              <div class="perf-icon">\u{1F4E5}</div>
+              <div class="perf-val" style="font-size:19px">${performance.studentsWhoSubmitted.comparable ? performance.studentsWhoSubmitted.pct + "%" : "\u2014"}</div>
+              <div class="perf-lbl">Students who have submitted (${esc(performance.studentsWhoSubmitted.text)})</div>
             </div>
           </div>
         </article>
@@ -1125,24 +2411,23 @@ async function renderSuperAdminOverview() {
         <article class="panel">
           <div class="panel-head">
             <h3 class="panel-title">\u{1F6E1} &nbsp;System Health</h3>
-            <span class="pill green" style="cursor:pointer" id="system-health-pill">\u25CF All Systems Operational</span>
+            <button class="btn btn-sm btn-light" id="system-health-pill">Run the probe \u2192</button>
           </div>
           <div class="health-list">
-            ${services.map((s) => `
-              <div class="health-row">
-                <div class="health-service-meta">
-                  <span class="health-check-ico">\u2713</span>
-                  <span>${esc(s.name)}</span>
-                </div>
-                <span class="health-pct">${esc(s.score)}</span>
-              </div>
-            `).join("")}
+            <p style="font-size:13px;color:var(--muted);margin:0 0 10px">
+              ${esc(services.note || "Service health is checked live.")}
+            </p>
+            <p style="font-size:12px;color:var(--muted);margin:0">
+              The probe reaches the database, the code runner, static file storage and the API
+              gateway, and reports what each one actually answered. Nothing here is a stored
+              figure, so it stays blank until you run it.
+            </p>
           </div>
         </article>
       </section>
     `;
     $("#hero-insights-btn").onclick = () => {
-      state.view = "Reports & Analytics";
+      state2.view = "Reports & Analytics";
       shell();
     };
     $("#hero-onboard-btn").onclick = () => openOnboardUniversityWizard();
@@ -1151,30 +2436,22 @@ async function renderSuperAdminOverview() {
     $("#qa-add-user").onclick = () => openInviteUserModal();
     $("#qa-upload-q").onclick = () => openAddQuestionModal();
     $("#view-all-audit-btn").onclick = () => {
-      state.view = "Audit Logs";
+      state2.view = "Audit Logs";
       shell();
     };
     $("#system-health-pill").onclick = () => {
-      state.view = "Platform Health";
+      state2.view = "Platform Health";
       shell();
     };
   } catch (err) {
     $("#page").innerHTML = `<div class="error">${esc(err.message)}</div>`;
   }
 }
-function formatTimeAgo(iso) {
-  if (!iso) return "Just now";
-  const diffSec = Math.max(1, Math.round((Date.now() - new Date(iso).getTime()) / 1e3));
-  if (diffSec < 60) return `${diffSec}s ago`;
-  if (diffSec < 3600) return `${Math.round(diffSec / 60)} mins ago`;
-  if (diffSec < 86400) return `${Math.round(diffSec / 3600)} hour${Math.round(diffSec / 3600) > 1 ? "s" : ""} ago`;
-  return `${Math.round(diffSec / 86400)} days ago`;
-}
 async function renderSuperAdminUniversities() {
   try {
     const [{ tenants }, revRes] = await Promise.all([
-      request("/api/tenants"),
-      request("/api/superadmin/revenue").catch(() => ({ summary: null }))
+      request2("/api/tenants"),
+      request2("/api/superadmin/revenue").catch(() => ({ summary: null }))
     ]);
     const summary = revRes?.summary || {
       mrr: 36e3,
@@ -1203,7 +2480,10 @@ async function renderSuperAdminUniversities() {
         <article class="stat">
           <div class="stat-head">Monthly Revenue (MRR)<span class="stat-icon">\u{1F4B5}</span></div>
           <div class="stat-number">$${(summary.mrr || 36e3).toLocaleString()} <span style="font-size:12px;color:var(--muted)">/mo</span></div>
-          <div class="stat-foot"><span class="positive">ARR: $${((summary.mrr || 36e3) * 12).toLocaleString()}</span></div>
+          <!-- This read summary.mrr with a fallback of 36000, so a platform with no revenue
+               recorded reported an annual run rate of $432,000. A backtick cannot appear
+               in this comment: it would close the template literal. -->
+          <div class="stat-foot">${Number.isFinite(summary.mrr) ? `<span class="positive">ARR: $${(summary.mrr * 12).toLocaleString()}</span>` : '<span style="color:var(--muted)">No revenue recorded</span>'}</div>
         </article>
         <article class="stat">
           <div class="stat-head">University Instances<span class="stat-icon">\u26A1</span></div>
@@ -1213,13 +2493,18 @@ async function renderSuperAdminUniversities() {
           </div>
           <div class="stat-foot"><span>${summary.totalCampuses || tenants.length} Provisioned Campuses</span></div>
         </article>
+        <!-- This card fell back to "134 / 165 Seats" with the bar at 81% whenever the server
+             sent no seat figures. There are five faculty accounts on this platform. A licence
+             quota is a commercial figure somebody is expected to act on, so inventing one is
+             worse than showing nothing. -->
         <article class="stat">
           <div class="stat-head">Faculty License Quota<span class="stat-icon">\u{1F468}\u200D\u{1F3EB}</span></div>
-          <div class="stat-number">${summary.facultySeats?.used || 134} <span style="font-size:14px;color:var(--muted)">/ ${summary.facultySeats?.allocated || 165} Seats</span></div>
+          <div class="stat-number">${Number.isFinite(summary.facultySeats?.used) && Number.isFinite(summary.facultySeats?.allocated) ? `${summary.facultySeats.used} <span style="font-size:14px;color:var(--muted)">/ ${summary.facultySeats.allocated} Seats</span>` : '<span style="font-size:15px;color:var(--muted);font-weight:500">No quota recorded</span>'}</div>
           <div class="stat-foot">
+            ${Number.isFinite(summary.facultySeats?.utilizationPct) ? `
             <div class="quota-bar-track" style="margin-top:6px">
-              <div class="quota-bar-fill normal" style="width:${summary.facultySeats?.utilizationPct || 81}%"></div>
-            </div>
+              <div class="quota-bar-fill normal" style="width:${summary.facultySeats.utilizationPct}%"></div>
+            </div>` : ""}
             <span style="font-size:11px;color:var(--muted)">${summary.facultySeats?.utilizationPct || 81}% Global Utilization</span>
           </div>
         </article>
@@ -1312,7 +2597,7 @@ async function renderSuperAdminUniversities() {
                       </div>
                     </td>
                     <td>
-                      <strong style="color:var(--ink)">$${(t.monthlyRevenue || 9500).toLocaleString()}</strong>
+                      <strong style="color:var(--ink)">${Number.isFinite(t.monthlyRevenue) ? "$" + t.monthlyRevenue.toLocaleString() : '<span style="color:var(--muted);font-weight:500">Not recorded</span>'}</strong>
                       <div style="font-size:10.5px;color:var(--muted)">Monthly</div>
                     </td>
                     <td>
@@ -1355,7 +2640,7 @@ async function renderSuperAdminUniversities() {
       });
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function toggleTenantInstanceState(tenantId, action, uniName) {
@@ -1364,14 +2649,14 @@ async function toggleTenantInstanceState(tenantId, action, uniName) {
 While stopped, all faculty, HOD, and student access for this university will be suspended.` : `Activate live instance for "${uniName}" and restore access for its faculty, HOD, and students?`;
   if (!confirm(confirmMsg)) return;
   try {
-    await request(`/api/tenants/${tenantId}/instance-control`, {
+    await request2(`/api/tenants/${tenantId}/instance-control`, {
       method: "POST",
       body: JSON.stringify({ action })
     });
-    toast(`University instance ${action === "STOP" ? "STOPPED" : "ACTIVATED"} successfully.`);
+    toast2(`University instance ${action === "STOP" ? "STOPPED" : "ACTIVATED"} successfully.`);
     renderSuperAdminUniversities();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openAdjustQuotasModal(tenantId, uniName, currentFaculty, currentStudents) {
@@ -1403,26 +2688,26 @@ function openAdjustQuotasModal(tenantId, uniName, currentFaculty, currentStudent
     const maxFaculty = parseInt($("#adj-fac-limit").value, 10);
     const maxStudents = parseInt($("#adj-stu-limit").value, 10);
     if (isNaN(maxFaculty) || maxFaculty < 1 || isNaN(maxStudents) || maxStudents < 1) {
-      return toast("Please enter valid positive numbers for both quotas.", "error");
+      return toast2("Please enter valid positive numbers for both quotas.", "error");
     }
     try {
-      await request(`/api/tenants/${tenantId}/limits`, {
+      await request2(`/api/tenants/${tenantId}/limits`, {
         method: "POST",
         body: JSON.stringify({ maxFaculty, maxStudents })
       });
-      toast(`Quotas updated for ${uniName}: Faculty (${maxFaculty}), Students (${maxStudents}).`);
+      toast2(`Quotas updated for ${uniName}: Faculty (${maxFaculty}), Students (${maxStudents}).`);
       closeModal();
       renderSuperAdminUniversities();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function openProvisionHodModal(tenantId, uniName) {
   try {
-    const { departments } = await request(`/api/departments?tenantId=${tenantId}`);
+    const { departments } = await request2(`/api/departments?tenantId=${tenantId}`);
     if (!departments || !departments.length) {
-      return toast("Please create at least one department in this university before provisioning an HOD.", "error");
+      return toast2("Please create at least one department in this university before provisioning an HOD.", "error");
     }
     showModal(
       `Provision Department Head (HoD): ${uniName}`,
@@ -1473,21 +2758,21 @@ async function openProvisionHodModal(tenantId, uniName) {
       const employeeId = $("#hod-prov-empid").value.trim();
       const phone = $("#hod-prov-phone").value.trim();
       const password = $("#hod-prov-password").value.trim();
-      if (!fullName || !email) return toast("HOD full name and official email are required.", "error");
+      if (!fullName || !email) return toast2("HOD full name and official email are required.", "error");
       try {
-        const res = await request(`/api/tenants/${tenantId}/provision-hod`, {
+        const res = await request2(`/api/tenants/${tenantId}/provision-hod`, {
           method: "POST",
           body: JSON.stringify({ departmentId, fullName, email, employeeId, phone, password })
         });
-        toast(`HOD credentials generated for ${fullName}!`);
+        toast2(`HOD credentials generated for ${fullName}!`);
         showHodCredentialSlipModal(res.credentials);
         renderSuperAdminUniversities();
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function showHodCredentialSlipModal(cred) {
@@ -1550,7 +2835,7 @@ function openOnboardUniversityWizard() {
     initialDepartments: ["Computer Science & Engineering", "Data Science & AI"],
     studentCapacity: 1e3
   };
-  function renderWizard2() {
+  function renderWizard() {
     let body = "";
     if (step === 1) {
       body = `
@@ -1609,8 +2894,11 @@ function openOnboardUniversityWizard() {
         </div>
         <div class="form-group">
           <label>Temporary Password</label>
-          <input id="wz-admin-pwd" type="password" value="${esc(formData.adminPassword || "1122")}" placeholder="\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022">
-          <small style="color:var(--muted)">Administrator will be prompted to setup secure MFA on first sign-in.</small>
+          <input id="wz-admin-pwd" type="text" value="${esc(formData.adminPassword || generateTempPassword())}" spellcheck="false" style="font-family:monospace">
+          <small style="color:var(--muted)">
+            Generated for this administrator. Copy it now and give it to them directly &mdash; you
+            will not be able to read it again. They set their own on first sign-in.
+          </small>
         </div>
       `;
     } else if (step === 3) {
@@ -1668,7 +2956,7 @@ function openOnboardUniversityWizard() {
     if ($("#wz-back")) {
       $("#wz-back").onclick = () => {
         step--;
-        renderWizard2();
+        renderWizard();
       };
     }
     if ($("#wz-next")) {
@@ -1680,40 +2968,43 @@ function openOnboardUniversityWizard() {
           formData.officialEmail = $("#wz-email").value.trim();
           formData.phone = $("#wz-phone").value.trim();
           formData.address = $("#wz-address").value.trim();
-          if (!formData.name || !formData.officialEmail) return toast("Name and Official Email are required.", "error");
+          if (!formData.name || !formData.officialEmail) return toast2("Name and Official Email are required.", "error");
         } else if (step === 2) {
           formData.adminName = $("#wz-admin-name").value.trim() || "Tenant Administrator";
           formData.adminEmail = $("#wz-admin-email").value.trim();
-          formData.adminPassword = $("#wz-admin-pwd").value.trim() || "1122";
-          if (!formData.adminEmail) return toast("Administrator Email is required.", "error");
+          formData.adminPassword = $("#wz-admin-pwd").value.trim();
+          if (formData.adminPassword.length < 10) {
+            return toast2("That temporary password is too short. Use the generated one.", "error");
+          }
+          if (!formData.adminEmail) return toast2("Administrator Email is required.", "error");
         } else if (step === 3) {
           formData.studentCapacity = Number($("#wz-capacity").value) || 1e3;
         }
         step++;
-        renderWizard2();
+        renderWizard();
       };
     }
     if ($("#wz-submit")) {
       $("#wz-submit").onclick = async () => {
         try {
-          await request("/api/tenants", {
+          await request2("/api/tenants", {
             method: "POST",
             body: JSON.stringify(formData)
           });
-          toast(`University "${formData.name}" onboarded successfully!`);
+          toast2(`University "${formData.name}" onboarded successfully!`);
           closeModal();
           renderSuperAdminUniversities();
         } catch (err) {
-          toast(err.message, "error");
+          toast2(err.message, "error");
         }
       };
     }
   }
-  renderWizard2();
+  renderWizard();
 }
 async function viewUniversityProfile(tenantId) {
   try {
-    const { university } = await request(`/api/tenants/${tenantId}`);
+    const { university } = await request2(`/api/tenants/${tenantId}`);
     const html = `
       <div style="display:flex;gap:18px;align-items:flex-start;padding-bottom:16px;border-bottom:1px solid var(--line)">
         <div class="stat-icon" style="width:56px;height:56px;font-size:26px">\u{1F3DB}</div>
@@ -1770,12 +3061,12 @@ async function viewUniversityProfile(tenantId) {
     `;
     showModal(`University Profile: ${university.name}`, html, '<button class="btn btn-sm" onclick="closeModal()">Done</button>', true);
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function editUniversityModal(tenantId) {
   try {
-    const { university } = await request(`/api/tenants/${tenantId}`);
+    const { university } = await request2(`/api/tenants/${tenantId}`);
     showModal(
       `Edit University: ${university.name}`,
       `
@@ -1821,26 +3112,26 @@ async function editUniversityModal(tenantId) {
       const website = $("#edit-uni-web").value.trim();
       const address = $("#edit-uni-addr").value.trim();
       try {
-        await request("/api/tenants/update", {
+        await request2("/api/tenants/update", {
           method: "POST",
           body: JSON.stringify({ id: tenantId, name, code, officialEmail, phone, website, address })
         });
-        toast("University profile updated.");
+        toast2("University profile updated.");
         closeModal();
         renderSuperAdminUniversities();
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderSuperAdminDepartments() {
   try {
     const [{ departments }, { tenants }] = await Promise.all([
-      request("/api/departments"),
-      request("/api/tenants")
+      request2("/api/departments"),
+      request2("/api/tenants")
     ]);
     $("#page").innerHTML = `
       <div class="page-head">
@@ -1920,7 +3211,7 @@ async function renderSuperAdminDepartments() {
       if (val === "ALL") {
         renderSuperAdminDepartments();
       } else {
-        request(`/api/departments?tenantId=${val}`).then((res) => {
+        request2(`/api/departments?tenantId=${val}`).then((res) => {
           renderDepartmentRows(res.departments);
         });
       }
@@ -1932,7 +3223,7 @@ async function renderSuperAdminDepartments() {
       btn.onclick = () => viewDepartmentDetails(btn.dataset.id);
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function renderDepartmentRows(departments) {
@@ -1985,23 +3276,23 @@ function openCreateDepartmentModal(tenants) {
     const tenantId = $("#new-dept-tenant").value;
     const name = $("#new-dept-name").value.trim();
     const code = $("#new-dept-code").value.trim();
-    if (!name || !code) return toast("Name and code are required.", "error");
+    if (!name || !code) return toast2("Name and code are required.", "error");
     try {
-      await request("/api/departments", {
+      await request2("/api/departments", {
         method: "POST",
         body: JSON.stringify({ tenantId, name, code })
       });
-      toast(`Department "${name}" created successfully.`);
+      toast2(`Department "${name}" created successfully.`);
       closeModal();
       renderSuperAdminDepartments();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function openAssignHodModal(deptId) {
   try {
-    const { users } = await request("/api/users");
+    const { users } = await request2("/api/users");
     const faculty = users.filter((u) => ["FACULTY", "HOD"].includes(u.role));
     showModal(
       "Assign Department Head (HoD)",
@@ -2036,27 +3327,27 @@ async function openAssignHodModal(deptId) {
       const newHodName = $("#new-hod-name").value.trim();
       const newHodEmail = $("#new-hod-email").value.trim();
       if (!userId && (!newHodName || !newHodEmail)) {
-        return toast("Please select an existing faculty or provide new HoD details.", "error");
+        return toast2("Please select an existing faculty or provide new HoD details.", "error");
       }
       try {
-        await request("/api/departments/assign-hod", {
+        await request2("/api/departments/assign-hod", {
           method: "POST",
           body: JSON.stringify({ departmentId: deptId, userId: userId || null, newHodName, newHodEmail })
         });
-        toast("Head of Department assigned successfully.");
+        toast2("Head of Department assigned successfully.");
         closeModal();
         renderSuperAdminDepartments();
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function viewDepartmentDetails(deptId) {
   try {
-    const { department } = await request(`/api/departments/${deptId}/details`);
+    const { department } = await request2(`/api/departments/${deptId}/details`);
     const html = `
       <div style="margin-bottom:18px">
         <h3 style="margin:0 0 6px;color:var(--teal-dark)">${esc(department.name)} (${esc(department.code)})</h3>
@@ -2095,15 +3386,15 @@ async function viewDepartmentDetails(deptId) {
     `;
     showModal(`Department Details: ${department.name}`, html, '<button class="btn btn-sm" onclick="closeModal()">Close</button>', true);
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderSuperAdminUsers() {
   try {
     const [{ users }, { tenants }, { departments }] = await Promise.all([
-      request("/api/users"),
-      request("/api/tenants"),
-      request("/api/departments")
+      request2("/api/users"),
+      request2("/api/tenants"),
+      request2("/api/departments")
     ]);
     $("#page").innerHTML = `
       <div class="page-head">
@@ -2168,7 +3459,7 @@ async function renderSuperAdminUsers() {
                       ${esc(roleLabel(u.role))}
                     </span>
                   </td>
-                  <td>${esc(u.tenantName || "Platform Core")}</td>
+                  <td>${u.tenantName ? esc(u.tenantName) : u.role === "SUPER_ADMIN" ? "Platform Core" : '<span style="color:var(--muted)">No university on record</span>'}</td>
                   <td>${esc(u.departmentName || "\u2014")}</td>
                   <td>
                     <span class="pill ${u.active ? "green" : "red"}">${u.active ? "Active" : "Suspended"}</span>
@@ -2201,7 +3492,7 @@ async function renderSuperAdminUsers() {
       if (val === "ALL") {
         renderSuperAdminUsers();
       } else {
-        request(`/api/users?tenantId=${val}`).then((res) => {
+        request2(`/api/users?tenantId=${val}`).then((res) => {
           renderUserRows(res.users);
         });
       }
@@ -2214,7 +3505,7 @@ async function renderSuperAdminUsers() {
         if (role === "ALL") {
           renderSuperAdminUsers();
         } else {
-          request(`/api/users?role=${role}`).then((res) => {
+          request2(`/api/users?role=${role}`).then((res) => {
             renderUserRows(res.users);
           });
         }
@@ -2222,7 +3513,7 @@ async function renderSuperAdminUsers() {
     });
     bindUserRowActions();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function renderUserRows(users) {
@@ -2240,7 +3531,7 @@ function renderUserRows(users) {
           ${esc(roleLabel(u.role))}
         </span>
       </td>
-      <td>${esc(u.tenantName || "Platform Core")}</td>
+      <td>${u.tenantName ? esc(u.tenantName) : u.role === "SUPER_ADMIN" ? "Platform Core" : '<span style="color:var(--muted)">No university on record</span>'}</td>
       <td>${esc(u.departmentName || "\u2014")}</td>
       <td><span class="pill ${u.active ? "green" : "red"}">${u.active ? "Active" : "Suspended"}</span></td>
       <td>${new Date(u.createdAt || Date.now()).toLocaleDateString()}</td>
@@ -2262,21 +3553,21 @@ function bindUserRowActions() {
   $$(".reset-user-pwd-btn").forEach((btn) => {
     btn.onclick = async () => {
       try {
-        const res = await request("/api/users/reset-password", { method: "POST", body: JSON.stringify({ userId: btn.dataset.id }) });
-        toast(res.message);
+        const res = await request2("/api/users/reset-password", { method: "POST", body: JSON.stringify({ userId: btn.dataset.id }) });
+        alert(res.message);
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
   });
   $$(".toggle-user-btn").forEach((btn) => {
     btn.onclick = async () => {
       try {
-        await request("/api/users/toggle", { method: "PATCH", body: JSON.stringify({ id: btn.dataset.id }) });
-        toast("User status toggled.");
+        await request2("/api/users/toggle", { method: "PATCH", body: JSON.stringify({ id: btn.dataset.id }) });
+        toast2("User status toggled.");
         renderSuperAdminUsers();
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
   });
@@ -2310,15 +3601,15 @@ function openRoleAssignmentModal(userId, name, currentRole) {
   $("#confirm-role-change").onclick = async () => {
     const newRole = $("#new-user-role-select").value;
     try {
-      await request("/api/users/update-role", {
+      await request2("/api/users/update-role", {
         method: "POST",
         body: JSON.stringify({ userId, newRole })
       });
-      toast(`Role updated to ${newRole} for ${name}.`);
+      toast2(`Role updated to ${newRole} for ${name}.`);
       closeModal();
       renderSuperAdminUsers();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -2376,17 +3667,17 @@ function openInviteUserModal(tenants, departments) {
     const tenantId = $("#inv-tenant").value;
     const departmentId = $("#inv-dept").value;
     const rollNumber = $("#inv-id").value.trim();
-    if (!fullName || !email) return toast("Name and email are required.", "error");
+    if (!fullName || !email) return toast2("Name and email are required.", "error");
     try {
-      await request("/api/users", {
+      await request2("/api/users", {
         method: "POST",
         body: JSON.stringify({ fullName, email, role, tenantId, departmentId, rollNumber })
       });
-      toast(`Account created for ${fullName} with role ${role}.`);
+      toast2(`Account created for ${fullName} with role ${role}.`);
       closeModal();
       renderSuperAdminUsers();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -2429,17 +3720,17 @@ function openCsvImportModal(tenants) {
   $("#execute-csv-btn").onclick = async () => {
     const csvData = $("#csv-bulk-text").value.trim();
     const defaultTenantId = $("#csv-target-tenant").value;
-    if (!csvData) return toast("Please paste CSV records.", "error");
+    if (!csvData) return toast2("Please paste CSV records.", "error");
     try {
-      const res = await request("/api/users/import-csv", {
+      const res = await request2("/api/users/import-csv", {
         method: "POST",
         body: JSON.stringify({ csvData, defaultTenantId })
       });
-      toast(`Successfully imported ${res.imported} users. Errors: ${res.errors.length}`);
+      toast2(`Successfully imported ${res.imported} users. Errors: ${res.errors.length}`);
       closeModal();
       renderSuperAdminUsers();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -2458,6 +3749,7 @@ async function renderSuperAdminCourses() {
           const mLang = (c.language || "").toLowerCase().includes(q);
           if (!mTitle && !mCode && !mLang) return false;
         }
+        if (comp && comp !== "ALL" && !Number.isFinite(c.completionRate)) return false;
         if (comp === "HIGH" && c.completionRate < 80) return false;
         if (comp === "MED" && (c.completionRate < 60 || c.completionRate >= 80)) return false;
         if (comp === "LOW" && c.completionRate >= 60) return false;
@@ -2467,8 +3759,8 @@ async function renderSuperAdminCourses() {
         return true;
       });
       filtered.sort((a, b) => {
-        if (sortBy === "COMPLETION_DESC") return b.completionRate - a.completionRate;
-        if (sortBy === "COMPLETION_ASC") return a.completionRate - b.completionRate;
+        if (sortBy === "COMPLETION_DESC") return (b.completionRate ?? -1) - (a.completionRate ?? -1);
+        if (sortBy === "COMPLETION_ASC") return (a.completionRate ?? 101) - (b.completionRate ?? 101);
         if (sortBy === "TITLE_ASC") return (a.title || "").localeCompare(b.title || "");
         if (sortBy === "CODE_ASC") return (a.code || "").localeCompare(b.code || "");
         return 0;
@@ -2488,7 +3780,8 @@ async function renderSuperAdminCourses() {
         return;
       }
       tbody.innerHTML = filtered.map((c) => {
-        const rate = c.completionRate || 0;
+        const measured = Number.isFinite(c.completionRate);
+        const rate = measured ? c.completionRate : 0;
         const barGradient = rate >= 80 ? "linear-gradient(90deg, #059669, #10b981)" : rate >= 60 ? "linear-gradient(90deg, #0284c7, #38bdf8)" : "linear-gradient(90deg, #ea580c, #f97316)";
         const textColor = rate >= 80 ? "#059669" : rate >= 60 ? "#0284c7" : "#ea580c";
         return `
@@ -2502,14 +3795,19 @@ async function renderSuperAdminCourses() {
               </span>
             </td>
             <td>${esc(c.tenantName || "CampusCode University")}</td>
-            <td>${esc(c.facultyName || "Prof. Anjali Singh")}</td>
-            <td>${c.enrolledStudents || 120}</td>
+            <td>${c.facultyName ? esc(c.facultyName) : '<span style="color:var(--muted)">Not assigned</span>'}</td>
+            <!-- This showed 0 where nothing was measured, which reads as a course nobody
+                 has joined rather than one nobody has been put on; and the figure behind it
+                 used to be the whole department, so every course in a department showed the
+                 same number. It is now this course's own cohort, with a note saying whether
+                 anybody enrolled them or it was inferred from the classes it is set to. -->
+            <td>${Number.isFinite(c.enrolledStudents) ? `<span title="${esc(c.cohortText || "")}">${c.enrolledStudents}${c.cohortBasis === "class" ? ' <span style="color:var(--muted)" title="Inferred from the classes this course is set to, because nobody has been enrolled on it">*</span>' : ""}</span>` : '<span style="color:var(--muted)" title="Nobody is enrolled on this course yet">\u2014</span>'}</td>
             <td>
               <div style="display:flex;align-items:center;gap:10px;min-width:140px">
                 <div class="progress" style="width:90px;height:8px;background:#e2e8f0;border-radius:9999px;overflow:hidden;box-shadow:inset 0 1px 2px rgba(0,0,0,0.06);position:relative">
                   <i style="display:block;height:100%;width:${rate}%;background:${barGradient};border-radius:9999px;transition:width 0.4s ease"></i>
                 </div>
-                <span style="font-size:11.5px;font-weight:700;color:${textColor}">${rate}%</span>
+                <span style="font-size:11.5px;font-weight:700;color:${measured ? textColor : "var(--muted)"}">${measured ? rate + "%" : "\u2014"}</span>
               </div>
             </td>
             <td><span class="pill ${c.active ? "green" : "red"}" style="font-weight:700">${c.active ? "Active" : "Archived"}</span></td>
@@ -2533,11 +3831,11 @@ async function renderSuperAdminCourses() {
       $$(".archive-course-btn").forEach((btn) => {
         btn.onclick = async () => {
           try {
-            await request("/api/courses/archive", { method: "PATCH", body: JSON.stringify({ id: btn.dataset.id }) });
-            toast("Course status updated.");
+            await request2("/api/courses/archive", { method: "PATCH", body: JSON.stringify({ id: btn.dataset.id }) });
+            toast2("Course status updated.");
             renderSuperAdminCourses();
           } catch (err) {
-            toast(err.message, "error");
+            toast2(err.message, "error");
           }
         };
       });
@@ -2550,13 +3848,14 @@ async function renderSuperAdminCourses() {
       renderSaCoursesTable();
     };
     const [{ courses: rawCourses }, { tenants }, { departments }] = await Promise.all([
-      request("/api/courses"),
-      request("/api/tenants"),
-      request("/api/departments")
+      request2("/api/courses"),
+      request2("/api/tenants"),
+      request2("/api/departments")
     ]);
     const courses = (rawCourses || []).map((c) => ({
       ...c,
-      completionRate: Number(c.completionRate ?? 68),
+      // A missing completion rate is missing, not 68.
+      completionRate: Number.isFinite(c.completionRate) ? Number(c.completionRate) : null,
       active: Boolean(c.active)
     }));
     $("#page").innerHTML = `
@@ -2663,7 +3962,7 @@ async function renderSuperAdminCourses() {
     $("#sa-course-reset-btn")?.addEventListener("click", resetSaCoursesFilters);
     renderSaCoursesTable();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openSuperAdminCreateCourseModal(tenants, departments) {
@@ -2726,17 +4025,17 @@ function openSuperAdminCreateCourseModal(tenants, departments) {
     const category = $("#new-c-cat").value;
     const tenantId = $("#new-c-tenant").value;
     const description = $("#new-c-desc").value.trim();
-    if (!code || !title) return toast("Code and title are required.", "error");
+    if (!code || !title) return toast2("Code and title are required.", "error");
     try {
-      await request("/api/courses", {
+      await request2("/api/courses", {
         method: "POST",
         body: JSON.stringify({ code, language, title, category, tenantId, description })
       });
-      toast(`Course ${code}: ${title} created successfully.`);
+      toast2(`Course ${code}: ${title} created successfully.`);
       closeModal();
       renderSuperAdminCourses();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -2766,24 +4065,24 @@ function openAssignCourseModal(courseId, tenants, departments) {
     const tenantId = $("#assign-c-tenant").value;
     const departmentId = $("#assign-c-dept").value;
     try {
-      await request("/api/courses/assign", {
+      await request2("/api/courses/assign", {
         method: "POST",
         body: JSON.stringify({ courseId, tenantId, departmentId })
       });
-      toast("Course assigned successfully.");
+      toast2("Course assigned successfully.");
       closeModal();
       renderSuperAdminCourses();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function renderSuperAdminAssessments() {
   try {
     const [{ assessments }, { courses }, { tenants }] = await Promise.all([
-      request("/api/assessments"),
-      request("/api/courses"),
-      request("/api/tenants")
+      request2("/api/assessments"),
+      request2("/api/courses"),
+      request2("/api/tenants")
     ]);
     $("#page").innerHTML = `
       <div class="page-head">
@@ -2872,7 +4171,7 @@ async function renderSuperAdminAssessments() {
       btn.onclick = () => openSubmissionsModal(btn.dataset.id);
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openSuperAdminCreateAssessmentModal(courses, tenants) {
@@ -2930,23 +4229,23 @@ function openSuperAdminCreateAssessmentModal(courses, tenants) {
     const tenantId = $("#new-asm-tenant").value;
     const durationMinutes = Number($("#new-asm-duration").value) || 90;
     const aiPolicy = { hints: $("#ai-allow-hints").checked, mentor: false };
-    if (!title) return toast("Title is required.", "error");
+    if (!title) return toast2("Title is required.", "error");
     try {
-      await request("/api/assessments", {
+      await request2("/api/assessments", {
         method: "POST",
         body: JSON.stringify({ title, kind, courseId, tenantId, durationMinutes, aiPolicy })
       });
-      toast(`Assessment "${title}" published successfully.`);
+      toast2(`Assessment "${title}" published successfully.`);
       closeModal();
       renderSuperAdminAssessments();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function openSubmissionsModal(assessmentId) {
   try {
-    const { assessment, submissions } = await request(`/api/assessments/${assessmentId}/submissions`);
+    const { assessment, submissions } = await request2(`/api/assessments/${assessmentId}/submissions`);
     const html = `
       <div style="margin-bottom:14px">
         <h4 style="margin:0 0 4px;color:var(--teal-dark)">${esc(assessment.title)}</h4>
@@ -2992,7 +4291,7 @@ async function openSubmissionsModal(assessmentId) {
       };
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openEvaluateModal(sub) {
@@ -3023,22 +4322,22 @@ function openEvaluateModal(sub) {
     const score = Number($("#eval-score").value);
     const feedback = $("#eval-feedback").value.trim();
     try {
-      await request("/api/submissions/evaluate", {
+      await request2("/api/submissions/evaluate", {
         method: "POST",
         body: JSON.stringify({ id: sub.id, score, feedback })
       });
-      toast("Submission evaluated successfully.");
+      toast2("Submission evaluated successfully.");
       closeModal();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function renderSuperAdminQuestionBank() {
   try {
     const [{ questions }, { courses }] = await Promise.all([
-      request("/api/questions"),
-      request("/api/courses")
+      request2("/api/questions"),
+      request2("/api/courses")
     ]);
     $("#page").innerHTML = `
       <div class="page-head">
@@ -3140,14 +4439,14 @@ async function renderSuperAdminQuestionBank() {
     $$(".approve-q-btn").forEach((btn) => {
       btn.onclick = async () => {
         try {
-          await request("/api/questions/approve", {
+          await request2("/api/questions/approve", {
             method: "PATCH",
             body: JSON.stringify({ id: btn.dataset.id, approvalStatus: "APPROVED" })
           });
-          toast("Question approved for assessment catalogue.");
+          toast2("Question approved for assessment catalogue.");
           renderSuperAdminQuestionBank();
         } catch (err) {
-          toast(err.message, "error");
+          toast2(err.message, "error");
         }
       };
     });
@@ -3158,7 +4457,7 @@ async function renderSuperAdminQuestionBank() {
       };
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openAddQuestionModal(courses) {
@@ -3229,17 +4528,17 @@ function openAddQuestionModal(courses) {
     const statement = $("#new-q-statement").value.trim();
     const sampleInput = $("#new-q-sample-in").value;
     const sampleOutput = $("#new-q-sample-out").value;
-    if (!title || !statement) return toast("Title and statement are required.", "error");
+    if (!title || !statement) return toast2("Title and statement are required.", "error");
     try {
-      await request("/api/questions", {
+      await request2("/api/questions", {
         method: "POST",
         body: JSON.stringify({ title, language, difficulty, topic, marks, statement, sampleInput, sampleOutput })
       });
-      toast(`Question "${title}" added successfully.`);
+      toast2(`Question "${title}" added successfully.`);
       closeModal();
       renderSuperAdminQuestionBank();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -3291,7 +4590,7 @@ async function renderSuperAdminPlatformHealth() {
     $("#run-health-probe-btn").onclick = () => pollLiveHealth();
     await pollLiveHealth();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function pollLiveHealth() {
@@ -3299,7 +4598,7 @@ async function pollLiveHealth() {
   if (!zone) return;
   zone.innerHTML = '<div class="loading">Probing services...</div>';
   try {
-    const data = await request("/api/platform/health-live");
+    const data = await request2("/api/platform/health-live");
     const { overallStatus, services, durationMs } = data;
     zone.innerHTML = `
       <div style="background:var(--white);border:1px solid var(--line);border-radius:16px;padding:20px 24px;margin-bottom:24px;display:flex;justify-content:space-between;align-items:center;box-shadow:var(--shadow-card)">
@@ -3329,10 +4628,9 @@ async function pollLiveHealth() {
               <span style="font-size:12px;color:var(--muted)">Response Latency</span>
               <code style="font-size:14px;font-weight:700;color:var(--teal-dark)">${s.latencyMs} ms</code>
             </div>
-            <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:12px">
-              <span style="font-size:12px;color:var(--muted)">Uptime SLA</span>
-              <span style="font-size:12px;font-weight:700;color:#059669">${s.uptimePct}%</span>
-            </div>
+            <!-- An "Uptime SLA" of 99.9% sat here next to the latency the probe genuinely
+                 measured, and the two looked alike. This server has no record of its own
+                 availability over time, so there was nothing behind that figure. -->
             <div style="background:#f8faf9;border:1px solid var(--line);border-radius:8px;padding:10px;font-size:11.5px;color:#556c68">
               ${esc(s.details)}
             </div>
@@ -3346,7 +4644,7 @@ async function pollLiveHealth() {
 }
 async function renderSuperAdminIntegrations() {
   try {
-    const config = await request("/api/integrations/config");
+    const config = await request2("/api/integrations/config");
     const { groq, compiler, limits } = config;
     $("#page").innerHTML = `
       <div class="page-head">
@@ -3363,7 +4661,9 @@ async function renderSuperAdminIntegrations() {
         <article class="panel">
           <div class="panel-head">
             <h3 class="panel-title">\u{1F916} &nbsp;Groq Cloud LLM Configuration</h3>
-            <span class="pill green">${esc(groq.status)}</span>
+            <!-- The pill was class="pill green" whatever the status said, so a service with
+                 no key at all showed NOT_CONFIGURED in the green of a healthy one. -->
+            <span class="pill ${groq.status === "CONFIGURED" ? "green" : "orange"}">${esc(groq.status)}</span>
           </div>
           <div class="form-group">
             <label>API Key (Encrypted at Rest)</label>
@@ -3438,7 +4738,7 @@ async function renderSuperAdminIntegrations() {
           </div>
           <div class="form-group">
             <label>Connection String</label>
-            <input value="postgresql://postgres.\u2022\u2022\u2022\u2022:\u2022\u2022\u2022\u2022@aws-0-ap-south-1.pooler.supabase.com:5432/postgres" disabled style="background:#f4f6f5">
+            <input value="postgresql://postgres.[project-ref]:[password]@aws-0-ap-south-1.pooler.supabase.com:5432/postgres" disabled style="background:#f4f6f5">
           </div>
           <div class="form-row">
             <div class="form-group">
@@ -3480,7 +4780,7 @@ async function renderSuperAdminIntegrations() {
       const resEl = $("#groq-test-res");
       resEl.innerHTML = '<span style="color:var(--muted)">Pinging Groq AI...</span>';
       try {
-        const d = await request("/api/integrations/test-groq", { method: "POST" });
+        const d = await request2("/api/integrations/test-groq", { method: "POST" });
         resEl.innerHTML = `<span class="pill green">\u2713 ${esc(d.response)} (${d.latencyMs} ms)</span>`;
       } catch (e) {
         resEl.innerHTML = `<span class="pill red">\u2717 ${esc(e.message)}</span>`;
@@ -3490,7 +4790,7 @@ async function renderSuperAdminIntegrations() {
       const resEl = $("#comp-test-res");
       resEl.innerHTML = '<span style="color:var(--muted)">Executing Python test program...</span>';
       try {
-        const d = await request("/api/integrations/test-compiler", { method: "POST" });
+        const d = await request2("/api/integrations/test-compiler", { method: "POST" });
         resEl.innerHTML = `<span class="pill green">\u2713 Output: ${esc(d.stdout)} (${d.latencyMs} ms)</span>`;
       } catch (e) {
         resEl.innerHTML = `<span class="pill red">\u2717 ${esc(e.message)}</span>`;
@@ -3500,7 +4800,7 @@ async function renderSuperAdminIntegrations() {
       const resEl = $("#db-test-res");
       resEl.innerHTML = '<span style="color:var(--muted)">Testing DB query roundtrip...</span>';
       try {
-        const d = await request("/api/integrations/test-database", { method: "POST" });
+        const d = await request2("/api/integrations/test-database", { method: "POST" });
         resEl.innerHTML = `<span class="pill green">\u2713 ${esc(d.message)} (${d.latencyMs} ms)</span>`;
       } catch (e) {
         resEl.innerHTML = `<span class="pill red">\u2717 ${esc(e.message)}</span>`;
@@ -3508,7 +4808,7 @@ async function renderSuperAdminIntegrations() {
     };
     $("#save-integrations-btn").onclick = async () => {
       try {
-        await request("/api/integrations/save", {
+        await request2("/api/integrations/save", {
           method: "POST",
           body: JSON.stringify({
             groq: {
@@ -3529,20 +4829,20 @@ async function renderSuperAdminIntegrations() {
             }
           })
         });
-        toast("Integration parameters saved successfully.");
+        toast2("Integration parameters saved successfully.");
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderSuperAdminNotifications() {
   try {
     const [{ broadcasts }, { tenants }] = await Promise.all([
-      request("/api/admin/notifications"),
-      request("/api/tenants")
+      request2("/api/admin/notifications"),
+      request2("/api/tenants")
     ]);
     $("#page").innerHTML = `
       <div class="page-head">
@@ -3601,16 +4901,16 @@ async function renderSuperAdminNotifications() {
     $$(".del-broadcast-btn").forEach((btn) => {
       btn.onclick = async () => {
         try {
-          await request(`/api/admin/notifications/${btn.dataset.id}`, { method: "DELETE" });
-          toast("Announcement deleted.");
+          await request2(`/api/admin/notifications/${btn.dataset.id}`, { method: "DELETE" });
+          toast2("Announcement deleted.");
           renderSuperAdminNotifications();
         } catch (err) {
-          toast(err.message, "error");
+          toast2(err.message, "error");
         }
       };
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openBroadcastComposer(tenants) {
@@ -3664,23 +4964,23 @@ function openBroadcastComposer(tenants) {
     const targetTenantId = $("#bc-tenant").value || null;
     const targetRole = $("#bc-role").value;
     const type = $("#bc-type").value;
-    if (!title || !body) return toast("Title and content are required.", "error");
+    if (!title || !body) return toast2("Title and content are required.", "error");
     try {
-      await request("/api/admin/notifications/broadcast", {
+      await request2("/api/admin/notifications/broadcast", {
         method: "POST",
         body: JSON.stringify({ title, body, targetTenantId, targetRole, type })
       });
-      toast("Broadcast announcement dispatched to users.");
+      toast2("Broadcast announcement dispatched to users.");
       closeModal();
       renderSuperAdminNotifications();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function renderSuperAdminAuditLogs() {
   try {
-    const { logs } = await request("/api/audit-logs");
+    const { logs } = await request2("/api/audit-logs");
     $("#page").innerHTML = `
       <div class="page-head">
         <div>
@@ -3761,12 +5061,12 @@ async function renderSuperAdminAuditLogs() {
       });
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderSuperAdminReports() {
   try {
-    const data = await request("/api/reports/platform");
+    const data = await request2("/api/reports/platform");
     const { universityBreakdown, departmentPerformance, assessmentStats } = data;
     $("#page").innerHTML = `
       <div class="page-head">
@@ -3784,24 +5084,24 @@ async function renderSuperAdminReports() {
       <!-- Overview Stats -->
       <section class="cards">
         <article class="stat">
-          <div class="stat-head">Total Submissions</div>
-          <div class="stat-number">16,204</div>
-          <div class="stat-foot"><span class="positive">\u2191 27% This Month</span></div>
+          <div class="stat-head">Submissions</div>
+          <div class="stat-number">${(assessmentStats.totalSubmissions || 0).toLocaleString()}</div>
+          <div class="stat-foot"><span>${esc(assessmentStats.score.text)}</span></div>
         </article>
         <article class="stat">
-          <div class="stat-head">Average Pass Rate</div>
-          <div class="stat-number">88.6%</div>
-          <div class="stat-foot"><span class="positive">Across all assessments</span></div>
+          <div class="stat-head">Average score</div>
+          <div class="stat-number">${assessmentStats.score.hasData ? assessmentStats.score.averagePct + "%" : "\u2014"}</div>
+          <div class="stat-foot"><span>${assessmentStats.score.hasData ? esc("Across every graded submission on the platform") : "Nothing graded yet"}</span></div>
         </article>
         <article class="stat">
-          <div class="stat-head">Evaluation Latency</div>
-          <div class="stat-number">14 min</div>
-          <div class="stat-foot"><span>Automated + Manual</span></div>
+          <div class="stat-head">Pass rate</div>
+          <div class="stat-number">${assessmentStats.score.hasData ? assessmentStats.score.passRatePct + "%" : "\u2014"}</div>
+          <div class="stat-foot"><span>${assessmentStats.score.hasData ? esc(assessmentStats.score.passed + " of " + assessmentStats.score.graded + " reached " + assessmentStats.passMark + "%") : "Nothing graded yet"}</span></div>
         </article>
         <article class="stat">
-          <div class="stat-head">Active Campuses</div>
+          <div class="stat-head">Institutions</div>
           <div class="stat-number">${universityBreakdown.length}</div>
-          <div class="stat-foot"><span class="positive">100% Operational</span></div>
+          <div class="stat-foot"><span>${universityBreakdown.filter((u) => u.submissionsCount > 0).length} with work submitted</span></div>
         </article>
       </section>
 
@@ -3829,12 +5129,12 @@ async function renderSuperAdminReports() {
                 <tr>
                   <td><strong>${esc(u.name)}</strong></td>
                   <td><code>${esc(u.code)}</code></td>
-                  <td>${u.studentsCount.toLocaleString()}</td>
+                  <td>${(u.studentsCount || 0).toLocaleString()}</td>
                   <td>${u.facultyCount}</td>
                   <td>${u.coursesCount}</td>
-                  <td>${u.submissionsCount || 42}</td>
-                  <td><strong>${u.avgScorePct}%</strong></td>
-                  <td><span class="pill green">${u.passRatePct}%</span></td>
+                  <td>${u.submissionsCount}</td>
+                  <td>${scoreCell(u.score)}</td>
+                  <td>${passCell(u.score)}</td>
                 </tr>
               `).join("")}
             </tbody>
@@ -3866,12 +5166,12 @@ async function renderSuperAdminReports() {
                 <tr>
                   <td><strong>${esc(d.name)}</strong></td>
                   <td><code>${esc(d.code)}</code></td>
-                  <td>${esc(d.university)}</td>
+                  <td>${esc(d.university || "\u2014")}</td>
                   <td>${d.studentCount}</td>
                   <td>${d.facultyCount}</td>
                   <td>${d.totalSubmissions}</td>
-                  <td><strong>${d.avgAssessmentScore}</strong></td>
-                  <td><span class="pill green">${d.passRate}</span></td>
+                  <td>${scoreCell(d.score)}</td>
+                  <td>${passCell(d.score)}</td>
                 </tr>
               `).join("")}
             </tbody>
@@ -3881,12 +5181,12 @@ async function renderSuperAdminReports() {
     `;
     $("#print-pdf-report-btn").onclick = () => window.print();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderSuperAdminSettings() {
   try {
-    const { settings } = await request("/api/settings/platform");
+    const { settings } = await request2("/api/settings/platform");
     const { platform, academicDefaults, security, branding } = settings;
     $("#page").innerHTML = `
       <div class="page-head">
@@ -3995,7 +5295,7 @@ async function renderSuperAdminSettings() {
     `;
     $("#save-platform-settings-btn").onclick = async () => {
       try {
-        await request("/api/settings/platform", {
+        await request2("/api/settings/platform", {
           method: "POST",
           body: JSON.stringify({
             platform: {
@@ -4022,23 +5322,25 @@ async function renderSuperAdminSettings() {
             }
           })
         });
-        toast("Platform governance settings updated and saved.");
+        toast2("Platform governance settings updated and saved.");
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderHodOverview() {
   try {
-    const [coursesRes, usersRes, classesRes, hodRes] = await Promise.all([
-      request("/api/courses"),
-      request("/api/users"),
-      request("/api/classes"),
-      request("/api/hod/overview").catch(() => ({ stats: {} }))
+    const [coursesRes, usersRes, classesRes, hodRes, reportRes] = await Promise.all([
+      request2("/api/courses"),
+      request2("/api/users"),
+      request2("/api/classes"),
+      request2("/api/hod/overview").catch(() => ({ stats: {} })),
+      request2("/api/reports/department").catch(() => ({ report: null }))
     ]);
+    const report = reportRes.report;
     const students = usersRes.users.filter((u) => u.role === "STUDENT");
     const faculty = usersRes.users.filter((u) => u.role === "FACULTY");
     const stats = hodRes?.stats || {};
@@ -4049,7 +5351,7 @@ async function renderHodOverview() {
     $("#page").innerHTML = `
       <div class="welcome">
         <div>
-          <div class="eyebrow">DEPARTMENT OF COMPUTER SCIENCE &amp; ENGINEERING</div>
+          <div class="eyebrow">${esc((hodRes?.department?.name || report?.department?.name || "Your department").toUpperCase())}</div>
           <h1 class="h1">Department Executive Overview</h1>
           <p class="sub">Academic governance, faculty license utilization, student performance, and class sections.</p>
         </div>
@@ -4107,30 +5409,44 @@ async function renderHodOverview() {
         <article class="stat">
           <div class="stat-head">Academic Sections<span class="stat-icon">\u{1F3EB}</span></div>
           <div class="stat-number">${classesRes.classes.length}</div>
-          <div class="stat-foot"><span>CS Section A &amp; Section B active</span></div>
+          <div class="stat-foot"><span>${classesRes.classes.length ? esc(classesRes.classes.slice(0, 3).map((c) => c.name).join(", ")) : "None set up yet"}</span></div>
         </article>
       </div>
 
       <div class="grid-main">
         <div>
           <article class="panel">
+            <!-- This was seven bars of fixed heights -- 78, 85, 92, 70, 88, 94, 82 -- labelled
+                 W1 to W7, with a legend reading "Section A (Average: 81.2%)" and "Section B
+                 (Average: 75.6%)". There are no weekly figures recorded anywhere, and the two
+                 averages were written here, so a head of department comparing their sections
+                 was comparing two numbers somebody typed. It is now the department's courses
+                 and what was actually graded on each. -->
             <div class="panel-head">
-              <div class="panel-title">Class-Wise Academic Performance</div>
-              <span class="pill green">Spring Term 2026</span>
+              <div class="panel-title">Average by course</div>
+              ${report && report.overall.hasData ? `<span class="pill green">${report.overall.averagePct}% overall</span>` : ""}
             </div>
-            <div class="chart">
-              ${[78, 85, 92, 70, 88, 94, 82].map((h, i) => `
-                <div class="bar-group">
-                  <i class="bar" style="height:${h * 0.72}%"></i>
-                  <i class="bar dark" style="height:${h}%"></i>
-                  <span class="bar-label">${["W1", "W2", "W3", "W4", "W5", "W6", "W7"][i]}</span>
+            ${(() => {
+      const withWork = (report?.courses || []).filter((c) => c.hasData);
+      if (!withWork.length) {
+        return `<div class="empty" style="margin:0">
+                  Nothing in this department has been graded yet, so there is nothing to compare.
+                </div>`;
+      }
+      return `
+                <div class="chart">
+                  ${withWork.map((c) => `
+                    <div class="bar-group" title="${esc(c.code + " " + c.title)}: ${c.averagePct}% from ${c.graded} graded submission${c.graded === 1 ? "" : "s"}">
+                      <i class="bar dark" style="height:${Math.round(c.averagePct)}%"></i>
+                      <span class="bar-label">${esc(c.code || "")}</span>
+                    </div>
+                  `).join("")}
                 </div>
-              `).join("")}
-            </div>
-            <div class="chart-legend">
-              <span><i class="legend-dot"></i> Section A (Average: 81.2%)</span>
-              <span><i class="legend-dot" style="background:#bbdeda"></i> Section B (Average: 75.6%)</span>
-            </div>
+                <p style="font-size:12px;color:var(--muted);margin:10px 0 0">
+                  ${withWork.length} of ${report.courses.length} courses have graded work.
+                  Weakest: ${esc(withWork[0].code || withWork[0].title)} at ${withWork[0].averagePct}%.
+                </p>`;
+    })()}
           </article>
 
           <article class="panel">
@@ -4144,9 +5460,9 @@ async function renderHodOverview() {
                 <div class="course-meta">
                   <strong>${esc(c.title)} (${esc(c.code)})</strong>
                   <small>${esc(c.description || "Core curriculum course")}</small>
-                  <div class="progress"><i style="width:${c.completionRate || 65}%"></i></div>
+                  <div class="progress"><i style="width:${Number.isFinite(c.completionRate) ? c.completionRate : 0}%"></i></div>
                 </div>
-                <span class="percent">${c.completionRate || 65}%</span>
+                <span class="percent">${Number.isFinite(c.completionRate) ? c.completionRate + "%" : "\u2014"}</span>
               </div>
             `).join("")}
           </article>
@@ -4179,21 +5495,21 @@ async function renderHodOverview() {
     `;
     $("#hod-refresh-btn").onclick = () => renderHodOverview();
     $("#hod-report-btn").onclick = () => {
-      state.view = "Department reports";
+      state2.view = "Department reports";
       shell();
     };
     $("#hod-view-courses").onclick = () => {
-      state.view = "Courses";
+      state2.view = "Courses";
       shell();
     };
     $("#hod-invite-faculty").onclick = () => openHodProvisionFacultyModal(stats);
     $("#hod-add-class").onclick = () => openCreateClassModal();
     $("#hod-view-scoreboard").onclick = () => {
-      state.view = "Students";
+      state2.view = "Students";
       shell();
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderHodFaculty() {
@@ -4252,8 +5568,8 @@ async function renderHodFaculty() {
       });
     };
     const [{ users }, hodRes] = await Promise.all([
-      request("/api/users"),
-      request("/api/hod/overview").catch(() => ({ stats: {} }))
+      request2("/api/users"),
+      request2("/api/hod/overview").catch(() => ({ stats: {} }))
     ]);
     const faculty = users.filter((u) => u.role === "FACULTY").map((f) => ({
       ...f,
@@ -4334,12 +5650,12 @@ async function renderHodFaculty() {
     });
     renderFacultyDirectory();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openHodProvisionFacultyModal(stats) {
   if (stats && stats.isFacultyQuotaFull) {
-    return toast(`University faculty quota reached (${stats.maxFaculty} seats). Contact Super Admin to increase limit.`, "error");
+    return toast2(`University faculty quota reached (${stats.maxFaculty} seats). Contact Super Admin to increase limit.`, "error");
   }
   showModal(
     "Provision Faculty Instructor Account",
@@ -4386,9 +5702,9 @@ function openHodProvisionFacultyModal(stats) {
     const email = $("#hod-fac-email").value.trim();
     const employeeId = $("#hod-fac-empid").value.trim();
     const password = $("#hod-fac-pwd").value.trim();
-    if (!fullName || !email) return toast("Name and email are required.", "error");
+    if (!fullName || !email) return toast2("Name and email are required.", "error");
     try {
-      const res = await request("/api/users", {
+      const res = await request2("/api/users", {
         method: "POST",
         body: JSON.stringify({
           fullName,
@@ -4398,7 +5714,7 @@ function openHodProvisionFacultyModal(stats) {
           password: password || "CampusCode2026!"
         })
       });
-      toast(`Faculty account created for ${fullName}!`);
+      toast2(`Faculty account created for ${fullName}!`);
       showFacultyPasscardModal({
         fullName,
         email,
@@ -4409,7 +5725,7 @@ function openHodProvisionFacultyModal(stats) {
       });
       renderHodFaculty();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -4525,7 +5841,7 @@ async function renderHodClasses() {
       if ($("#hod-cls-sort")) $("#hod-cls-sort").value = "STUDENTS_DESC";
       renderClassesTable();
     };
-    const { classes: rawClasses } = await request("/api/classes");
+    const { classes: rawClasses } = await request2("/api/classes");
     const classes = (rawClasses || []).map((c) => ({
       ...c,
       studentCount: Number(c.studentCount || 0),
@@ -4630,7 +5946,7 @@ async function renderHodClasses() {
     $("#hod-cls-reset-btn")?.addEventListener("click", resetHodClsFilters);
     renderClassesTable();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openCreateClassModal() {
@@ -4661,17 +5977,17 @@ function openCreateClassModal() {
     const name = $("#cls-name").value.trim();
     const academicYear = $("#cls-year").value.trim();
     const semester = $("#cls-sem").value.trim();
-    if (!name) return toast("Class name is required.", "error");
+    if (!name) return toast2("Class name is required.", "error");
     try {
-      await request("/api/classes", {
+      await request2("/api/classes", {
         method: "POST",
         body: JSON.stringify({ name, academicYear, semester })
       });
-      toast(`Section "${name}" created.`);
+      toast2(`Section "${name}" created.`);
       closeModal();
-      if (state.view === "Classes") renderHodClasses();
+      if (state2.view === "Classes") renderHodClasses();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -4737,7 +6053,7 @@ async function renderHodStudents() {
         return;
       }
       tbody.innerHTML = filtered.map((s) => {
-        const pct = Math.round(s.labsCompleted / s.totalLabs * 100);
+        const pct = s.totalLabs > 0 ? Math.round(s.labsCompleted / s.totalLabs * 100) : null;
         let badgeHtml = "";
         if (s.overallAvgScore >= 85) {
           badgeHtml = '<span class="pill green" style="background:#e6f9f0;color:#0e704a;border:1px solid #a3e6be;font-weight:700">\u{1F31F} Honors</span>';
@@ -4766,7 +6082,7 @@ async function renderHodStudents() {
             <td>
               <div style="display:flex;align-items:center;gap:8px">
                 <div class="progress" style="width:75px;height:7px"><i style="width:${pct}%"></i></div>
-                <span style="font-size:11.5px;font-weight:600">${s.labsCompleted}/${s.totalLabs} (${pct}%)</span>
+                <span style="font-size:11.5px;font-weight:600">${s.totalLabs > 0 ? `${s.labsCompleted}/${s.totalLabs} (${pct}%)` : "No lab experiments set"}</span>
               </div>
             </td>
             <td>
@@ -4797,20 +6113,18 @@ async function renderHodStudents() {
       if ($("#hod-stu-sort")) $("#hod-stu-sort").value = "STREAK_DESC";
       renderFilteredTable();
     };
-    const { users } = await request("/api/users");
+    const { users } = await request2("/api/users");
     let allStudents = users.filter((u) => u.role === "STUDENT").map((s) => {
-      const avg = s.overallAvgScore || (s.progressPct || 68);
-      const sec = (s.className || "").includes("Section C") ? "Section C" : (s.className || "").includes("Section B") ? "Section B" : "Section A";
-      const labs = s.labsCompleted ?? Math.round((s.progressPct || 65) / 100 * 16);
+      const avg = Number.isFinite(s.overallAvgScore) ? s.overallAvgScore : null;
       return {
         ...s,
         fullName: s.fullName || s.name,
-        section: sec,
-        labsCompleted: labs,
-        totalLabs: s.totalLabs || 16,
-        streakDays: s.streakDays ?? 5,
+        section: s.section || null,
+        labsCompleted: Number.isFinite(s.labsCompleted) ? s.labsCompleted : null,
+        totalLabs: Number.isFinite(s.totalLabs) ? s.totalLabs : null,
+        streakDays: Number.isFinite(s.streakDays) ? s.streakDays : null,
         overallAvgScore: avg,
-        academicSupport: s.academicSupport || (avg < 50 ? "CRITICAL" : avg < 65 ? "NEEDS_SUPPORT" : avg < 85 ? "ON_TRACK" : "HONORS")
+        academicSupport: avg === null ? null : avg < 50 ? "CRITICAL" : avg < 65 ? "NEEDS_SUPPORT" : avg < 85 ? "ON_TRACK" : "HONORS"
       };
     });
     $("#page").innerHTML = `
@@ -4931,94 +6245,145 @@ async function renderHodStudents() {
     $("#hod-stu-reset-btn")?.addEventListener("click", resetHodFilters);
     renderFilteredTable();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderDepartmentReports() {
   try {
-    const { report } = await request("/api/reports/department");
+    const { report } = await request2("/api/reports/department");
+    const { department, counts, overall, courses, topics, passMark, caveat } = report;
+    const pct = (value) => typeof value === "number" ? value + "%" : "\u2014";
     $("#page").innerHTML = `
       <div class="welcome">
         <div>
-          <div class="eyebrow">ANALYTICS & ACCREDITATION</div>
-          <h1 class="h1">Department Performance Report</h1>
-          <p class="sub">Comprehensive evaluation metrics across all courses, cohorts, and curricula.</p>
+          <div class="eyebrow">DEPARTMENT REPORT</div>
+          <h1 class="h1">${esc(department.name)}</h1>
+          <p class="sub">
+            ${esc(department.code || "")}${department.tenantName ? " \xB7 " + esc(department.tenantName) : ""}
+            \xB7 ${esc(caveat)}
+          </p>
         </div>
         <div style="display:flex;gap:10px">
           <button class="btn btn-light" id="export-csv">Export CSV</button>
-          <button class="btn" onclick="window.print()">Print Report (PDF)</button>
+          <button class="btn" onclick="window.print()">Print</button>
         </div>
       </div>
 
+      ${!overall.hasData ? `
+        <div class="empty">
+          No work in this department has been graded yet, so there is nothing to average.
+          ${counts.submissions ? esc(counts.submissions + " submission(s) are waiting to be marked.") : ""}
+        </div>
+      ` : ""}
+
       <div class="cards">
         <article class="stat">
-          <div class="stat-head">Average Department Score<span class="stat-icon">\u2726</span></div>
-          <div class="stat-number">${report.averageScore}</div>
-          <div class="stat-foot"><span class="positive">\u2191 3.4% this semester</span></div>
+          <div class="stat-head">Average score<span class="stat-icon">\u2726</span></div>
+          <div class="stat-number">${pct(overall.averagePct)}</div>
+          <div class="stat-foot"><span>${esc(overall.text)}</span></div>
         </article>
         <article class="stat">
-          <div class="stat-head">Overall Pass Rate<span class="stat-icon">\u2713</span></div>
-          <div class="stat-number">${report.passRate}</div>
-          <div class="stat-foot"><span class="positive">Exceeds university benchmark</span></div>
+          <div class="stat-head">Pass rate<span class="stat-icon">\u2713</span></div>
+          <div class="stat-number">${pct(overall.passRatePct)}</div>
+          <div class="stat-foot"><span>${overall.hasData ? esc(overall.passed + " of " + overall.graded + " graded submissions reached " + passMark + "%") : "Nothing graded yet"}</span></div>
         </article>
         <article class="stat">
-          <div class="stat-head">Total Enrollments<span class="stat-icon">\u25CE</span></div>
-          <div class="stat-number">${report.activeEnrollments}</div>
-          <div class="stat-foot"><span>Across all CS programs</span></div>
+          <div class="stat-head">Students enrolled<span class="stat-icon">\u25CE</span></div>
+          <div class="stat-number">${counts.students}</div>
+          <div class="stat-foot"><span>${counts.studentsWhoSubmitted} have submitted work on this department\u2019s courses</span></div>
+        </article>
+        <article class="stat">
+          <div class="stat-head">Courses<span class="stat-icon">\u25A4</span></div>
+          <div class="stat-number">${counts.courses}</div>
+          <div class="stat-foot"><span>${counts.assessments} assessment${counts.assessments === 1 ? "" : "s"}, ${counts.questions} question${counts.questions === 1 ? "" : "s"}</span></div>
+        </article>
+        <article class="stat">
+          <div class="stat-head">Teaching staff<span class="stat-icon">\u2691</span></div>
+          <div class="stat-number">${counts.lecturers}</div>
+          <div class="stat-foot"><span>${counts.heads ? esc(counts.heads + " head" + (counts.heads === 1 ? "" : "s") + " of department as well") : "No head of department assigned"}</span></div>
         </article>
       </div>
 
       <div class="grid-main">
         <article class="panel">
-          <div class="panel-head"><div class="panel-title">Class Performance Breakdown</div></div>
-          <table class="table">
-            <thead>
-              <tr>
-                <th>Cohort</th>
-                <th>Students</th>
-                <th>Average Score</th>
-                <th>Submissions Evaluated</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${report.classBreakdown.map((c) => `
-                <tr>
-                  <td><strong>${esc(c.className)}</strong></td>
-                  <td>${c.students}</td>
-                  <td><span class="pill green">${esc(c.avgScore)}</span></td>
-                  <td>${c.submissions}</td>
-                </tr>
-              `).join("")}
-            </tbody>
-          </table>
+          <div class="panel-head"><div class="panel-title">By course</div></div>
+          ${courses.length ? `
+            <table class="table">
+              <thead>
+                <tr><th>Course</th><th>Enrolled</th><th>Graded</th><th>Average</th><th>Pass rate</th><th>Students who submitted</th></tr>
+              </thead>
+              <tbody>
+                ${courses.map((c) => `
+                  <tr>
+                    <td><strong>${esc(c.code || "")}</strong> ${esc(c.title || "")}</td>
+                    <td>${Number.isFinite(c.enrolled) ? c.enrolled + (c.cohortBasis === "class" ? '<span style="color:var(--muted)" title="Inferred from the classes this course is set to">*</span>' : "") : '<span style="color:var(--muted)">\u2014</span>'}</td>
+                    <td>${c.graded}${c.ungraded ? ` <span style="color:var(--muted)">(+${c.ungraded} unmarked)</span>` : ""}</td>
+                    <td>${c.hasData ? `<span class="pill ${c.averagePct >= passMark ? "green" : "orange"}">${c.averagePct}%</span>` : '<span style="color:var(--muted)">No graded work</span>'}</td>
+                    <td>${c.hasData ? c.passRatePct + "%" : "\u2014"}</td>
+                    <td>${c.studentsWhoSubmitted}</td>
+                  </tr>
+                `).join("")}
+              </tbody>
+            </table>
+            ${courses.some((c) => c.cohortBasis === "class") ? `<p style="font-size:12px;color:var(--muted);margin:10px 0 0">
+                   * Nobody has been enrolled on this course, so the figure is the students in
+                   the classes its assessments are set to. Enrol them to make it exact.
+                 </p>` : ""}
+          ` : '<div class="empty">This department has no courses yet.</div>'}
         </article>
 
         <article class="panel">
-          <div class="panel-head"><div class="panel-title">Topic Mastery & Strengths</div></div>
-          ${report.topicStrengths.map((t) => `
+          <div class="panel-head"><div class="panel-title">By topic, weakest first</div></div>
+          ${topics.length ? topics.map((t) => `
             <div class="course" style="border-top:1px solid var(--line);padding:10px 0">
               <div class="course-meta">
                 <strong>${esc(t.topic)}</strong>
-                <div class="progress"><i style="width:${esc(t.mastery)}"></i></div>
+                <div class="progress"><i style="width:${t.averagePct}%"></i></div>
+                <small style="color:var(--muted)">${t.graded} graded submission${t.graded === 1 ? "" : "s"}</small>
               </div>
-              <span class="percent">${esc(t.mastery)}</span>
+              <span class="percent">${t.averagePct}%</span>
             </div>
-          `).join("")}
+          `).join("") : '<div class="empty">No graded work yet, so no topic can be scored.</div>'}
         </article>
       </div>
     `;
     $("#export-csv").onclick = () => {
-      const csv = `Cohort,Students,Average Score,Submissions
-${report.classBreakdown.map((c) => `"${c.className}",${c.students},"${c.avgScore}",${c.submissions}`).join("\n")}`;
+      const esc2 = (v) => '"' + String(v ?? "").replace(/"/g, '""') + '"';
+      const rows = [
+        ["Department", department.name],
+        ["Graded submissions", overall.graded],
+        ["Ungraded submissions", overall.ungraded],
+        ["Average score", overall.hasData ? overall.averagePct + "%" : "not measured"],
+        ["Pass rate", overall.hasData ? overall.passRatePct + "%" : "not measured"],
+        ["Pass mark", passMark + "%"],
+        [],
+        ["Course", "Code", "Graded", "Ungraded", "Average", "Pass rate", "Students who submitted", "Enrolled", "Cohort basis"],
+        ...courses.map((c) => [
+          c.title,
+          c.code,
+          c.graded,
+          c.ungraded,
+          c.hasData ? c.averagePct + "%" : "not measured",
+          c.hasData ? c.passRatePct + "%" : "not measured",
+          c.studentsWhoSubmitted,
+          Number.isFinite(c.enrolled) ? c.enrolled : "nobody enrolled",
+          c.cohortBasis || ""
+        ]),
+        [],
+        ["Topic", "Graded", "Average"],
+        ...topics.map((t) => [t.topic, t.graded, t.averagePct + "%"])
+      ];
+      const csv = rows.map((r) => r.map(esc2).join(",")).join("\n");
       const blob = new Blob([csv], { type: "text/csv" });
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
-      a.download = "department-report-2026.csv";
+      a.download = `${department.code || "department"}-report.csv`;
       a.click();
-      toast("Report exported to CSV.");
+      toast2("Report exported.");
     };
   } catch (err) {
-    toast(err.message, "error");
+    $("#page").innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+    toast2(err.message, "error");
   }
 }
 async function renderFacultyOverview() {
@@ -5026,7 +6391,7 @@ async function renderFacultyOverview() {
 }
 async function renderFacultyDashboard() {
   try {
-    const data = await request("/api/faculty/dashboard");
+    const data = await request2("/api/faculty/dashboard");
     const s = data.summary || {};
     const schedule = data.todaysSchedule || [];
     const activities = data.upcomingActivities || [];
@@ -5037,7 +6402,7 @@ async function renderFacultyDashboard() {
         <div>
           <div class="eyebrow" style="color:var(--teal-accent);font-weight:700">ACADEMIC TEACHING SUITE</div>
           <h1 class="h1" style="margin:2px 0 6px">Faculty Dashboard</h1>
-          <p class="sub" style="margin:0;color:var(--muted)">Welcome back, ${esc(state.user.name)}. Academic Year 2025\u20132026 \u2022 Semester 2</p>
+          <p class="sub" style="margin:0;color:var(--muted)">Welcome back, ${esc(state2.user.name)}. Academic Year 2025\u20132026 \u2022 Semester 2</p>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button class="btn btn-sm btn-light" id="dash-upload-syl">\u{1F4C4} Upload Syllabus</button>
@@ -5061,7 +6426,8 @@ async function renderFacultyDashboard() {
         </article>
         <article class="stat">
           <div class="stat-head">Total Students<span class="stat-icon">\u{1F393}</span></div>
-          <div class="stat-number">${s.totalStudents || 126}</div>
+          <!-- A fallback of 126 here: a department with no student count reported 126. -->
+          <div class="stat-number">${Number.isFinite(s.totalStudents) ? s.totalStudents : "\u2014"}</div>
           <div class="stat-foot"><span class="positive">Active enrollments</span></div>
         </article>
         <article class="stat">
@@ -5253,76 +6619,75 @@ async function renderFacultyDashboard() {
       </div>
     `;
     $("#dash-upload-syl").onclick = () => {
-      state.view = "Academic Resources";
+      state2.view = "Academic Resources";
       shell();
     };
     $("#dash-gen-q").onclick = () => {
-      state.view = "AI Question Bank";
+      state2.view = "AI Question Bank";
       shell();
     };
     $("#dash-create-prac").onclick = () => {
-      state.view = "Practice Sessions";
+      state2.view = "Practice Sessions";
       shell();
     };
     $("#dash-create-asm").onclick = () => {
-      state.view = "Assignments";
+      state2.view = "Assignments";
       shell();
     };
     $("#qa-upload-syl").onclick = () => {
-      state.view = "Academic Resources";
+      state2.view = "Academic Resources";
       shell();
     };
     $("#qa-gen-q").onclick = () => {
-      state.view = "AI Question Bank";
+      state2.view = "AI Question Bank";
       shell();
     };
     $("#qa-create-practice").onclick = () => {
-      state.view = "Practice Sessions";
+      state2.view = "Practice Sessions";
       shell();
     };
     $("#qa-create-assignment").onclick = () => {
-      state.view = "Assignments";
+      state2.view = "Assignments";
       shell();
     };
     $("#qa-schedule-exam").onclick = () => {
-      state.view = "Examinations";
+      state2.view = "Examinations";
       shell();
     };
     $("#qa-view-reports").onclick = () => {
-      state.view = "Reports & Analytics";
+      state2.view = "Reports & Analytics";
       shell();
     };
     $("#goto-all-asms").onclick = () => {
-      state.view = "Practice Sessions";
+      state2.view = "Practice Sessions";
       shell();
     };
     $("#goto-all-subs").onclick = () => {
-      state.view = "Submissions & Evaluation";
+      state2.view = "Submissions & Evaluation";
       shell();
     };
     $("#goto-analytics").onclick = () => {
-      state.view = "Reports & Analytics";
+      state2.view = "Reports & Analytics";
       shell();
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderFacultyClasses() {
   try {
-    const { classes } = await request("/api/faculty/classes");
-    const studentsRes = await request("/api/faculty/students");
+    const { classes } = await request2("/api/faculty/classes");
+    const studentsRes = await request2("/api/faculty/students");
     const allStudents = (studentsRes.students || []).map((s) => {
-      const avg = s.overallAvgScore || (s.progressPct || 70);
-      const sec = (s.className || "").includes("Section C") ? "Section C" : (s.className || "").includes("Section B") ? "Section B" : "Section A";
-      const labs = s.labsCompleted ?? Math.round((s.practiceCompletionPct || 65) / 100 * 16);
+      const avg = Number.isFinite(s.overallAvgScore) ? s.overallAvgScore : null;
+      const sec = s.section || null;
       return {
         ...s,
         fullName: s.name || s.fullName,
         section: sec,
-        labsCompleted: labs,
-        totalLabs: s.totalLabs || 16,
-        streakDays: s.streakDays ?? 5,
+        labsCompleted: Number.isFinite(s.labsCompleted) ? s.labsCompleted : null,
+        totalLabs: Number.isFinite(s.totalLabs) ? s.totalLabs : null,
+        streakDays: Number.isFinite(s.streakDays) ? s.streakDays : null,
         overallAvgScore: avg,
         academicSupport: s.academicSupport || (avg < 50 ? "CRITICAL" : avg < 65 ? "NEEDS_SUPPORT" : avg < 85 ? "ON_TRACK" : "HONORS")
       };
@@ -5518,7 +6883,7 @@ async function renderFacultyClasses() {
           return;
         }
         tbody.innerHTML = filtered.map((st) => {
-          const pct = Math.round(st.labsCompleted / st.totalLabs * 100);
+          const pct = st.totalLabs > 0 ? Math.round(st.labsCompleted / st.totalLabs * 100) : null;
           let badgeHtml = "";
           if (st.overallAvgScore >= 85) {
             badgeHtml = '<span class="pill green" style="background:#e6f9f0;color:#0e704a;border:1px solid #a3e6be;font-weight:700">\u{1F31F} Honors</span>';
@@ -5537,7 +6902,7 @@ async function renderFacultyClasses() {
               <td>
                 <div style="display:flex;align-items:center;gap:6px">
                   <div class="progress" style="width:65px;height:5px"><i style="width:${pct}%"></i></div>
-                  <span style="font-size:11px;font-weight:600">${st.labsCompleted}/${st.totalLabs}</span>
+                  <span style="font-size:11px;font-weight:600">${st.totalLabs > 0 ? `${st.labsCompleted}/${st.totalLabs}` : "\u2014"}</span>
                 </div>
               </td>
               <td>
@@ -5578,12 +6943,12 @@ async function renderFacultyClasses() {
       filterCohortTable();
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderFacultySubjects() {
   try {
-    const { subjects } = await request("/api/faculty/subjects");
+    const { subjects } = await request2("/api/faculty/subjects");
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -5643,12 +7008,12 @@ async function renderFacultySubjects() {
       b.onclick = () => openSubjectWorkspaceModal(b.dataset.id, "Syllabus");
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
   try {
-    let renderTabContent2 = function() {
+    let renderTabContent = function() {
       if (activeTab === "Overview") {
         return `
           <div style="display:grid;grid-template-columns:2fr 1fr;gap:18px">
@@ -5745,7 +7110,7 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
           <button class="btn btn-sm btn-light" onclick="closeModal();state.view='${activeTab === "Assignments" ? "Assignments" : activeTab === "Examinations" ? "Examinations" : "Reports & Analytics"}';shell();">Open Dedicated Page</button>
         </div>
       `;
-    }, renderModalBody2 = function() {
+    }, renderModalBody = function() {
       return `
         <div style="display:flex;gap:6px;border-bottom:1px solid var(--line);margin-bottom:16px;overflow-x:auto">
           ${tabs.map((t) => `
@@ -5755,22 +7120,22 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
           `).join("")}
         </div>
         <div id="sub-workspace-tab-content">
-          ${renderTabContent2()}
+          ${renderTabContent()}
         </div>
       `;
     };
-    const data = await request(`/api/faculty/subjects/${subjectId}/workspace`);
+    const data = await request2(`/api/faculty/subjects/${subjectId}/workspace`);
     const sub = data.subject || {};
     const units = data.units || [];
     const questions = data.questions || [];
     const asms = data.assessments || [];
     const tabs = ["Overview", "Syllabus", "Lab Manuals", "Units & Topics", "Question Bank", "Practice Sessions", "Assignments", "Examinations", "Student Performance", "Resources"];
     let activeTab = initialTab;
-    showModal(`Subject Workspace: ${sub.name} (${sub.code})`, renderModalBody2(), `<button class="btn" onclick="closeModal()">Close Workspace</button>`);
+    showModal(`Subject Workspace: ${sub.name} (${sub.code})`, renderModalBody(), `<button class="btn" onclick="closeModal()">Close Workspace</button>`);
     $$(".tab-btn").forEach((btn) => {
       btn.onclick = () => {
         activeTab = btn.dataset.tab;
-        $("#sub-workspace-tab-content").innerHTML = renderTabContent2();
+        $("#sub-workspace-tab-content").innerHTML = renderTabContent();
         $$(".tab-btn").forEach((b) => {
           b.style.fontWeight = b.dataset.tab === activeTab ? "700" : "500";
           b.style.color = b.dataset.tab === activeTab ? "var(--teal-primary)" : "var(--muted)";
@@ -5779,12 +7144,12 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
       };
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderFacultyAcademicResources() {
   try {
-    const { documents } = await request("/api/faculty/resources");
+    const { documents } = await request2("/api/faculty/resources");
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -5847,13 +7212,13 @@ async function renderFacultyAcademicResources() {
     });
     $$(".approve-doc-btn").forEach((b) => {
       b.onclick = async () => {
-        await request(`/api/faculty/resources/${b.dataset.id}/approve`, { method: "POST" });
-        toast("Extracted curriculum approved and synchronized with syllabus.");
+        await request2(`/api/faculty/resources/${b.dataset.id}/approve`, { method: "POST" });
+        toast2("Extracted curriculum approved and synchronized with syllabus.");
         renderFacultyAcademicResources();
       };
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openUploadResourceModal() {
@@ -5918,17 +7283,17 @@ function openUploadResourceModal() {
     const academicYear = $("#up-year").value.trim();
     const semester = $("#up-sem").value.trim();
     const description = $("#up-desc").value.trim();
-    if (!title) return toast("Document title is required.", "error");
+    if (!title) return toast2("Document title is required.", "error");
     try {
-      await request("/api/faculty/resources/upload", {
+      await request2("/api/faculty/resources/upload", {
         method: "POST",
         body: JSON.stringify({ title, type, subjectId, academicYear, semester, description, fileName: title, fileSize: "2.6 MB" })
       });
-      toast("Document uploaded! AI topic extraction completed.");
+      toast2("Document uploaded! AI topic extraction completed.");
       closeModal();
       renderFacultyAcademicResources();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -5943,7 +7308,8 @@ function openInspectResourceModal(doc) {
           <strong style="display:block;margin-bottom:8px">Extracted Curriculum Architecture:</strong>
           <ul style="margin:0;padding-left:18px;line-height:1.6">
             <li><strong>Units Identified:</strong> ${doc.unitsIdentified || 5} Units</li>
-            <li><strong>Topics & Concepts:</strong> ${doc.topicsIdentified || 24} granular concepts</li>
+            <!-- A document whose extraction recorded no topics claimed 24 of them. -->
+            <li><strong>Topics &amp; Concepts:</strong> ${Number.isFinite(doc.topicsIdentified) ? `${doc.topicsIdentified} granular concepts` : "not recorded for this document"}</li>
             <li><strong>Programming Languages:</strong> Python 3.12, C++ 20</li>
             <li><strong>Laboratory Tasks:</strong> Hands-on algorithms with I/O patterns</li>
           </ul>
@@ -6029,12 +7395,12 @@ async function renderFacultyAIQuestionBank() {
       });
       $$(".variant-q-btn").forEach((b) => {
         b.onclick = () => {
-          toast("Anti-cheating dynamic variant matrix generated.");
+          toast2("Anti-cheating dynamic variant matrix generated.");
         };
       });
       $$(".approve-q-btn").forEach((b) => {
         b.onclick = () => {
-          toast("Question curriculum approval verified.");
+          toast2("Question curriculum approval verified.");
         };
       });
     }, resetQFilters = function() {
@@ -6045,7 +7411,7 @@ async function renderFacultyAIQuestionBank() {
       if ($("#q-sort")) $("#q-sort").value = "TITLE_ASC";
       renderQuestionsTable();
     };
-    const { questions: rawQuestions } = await request("/api/questions");
+    const { questions: rawQuestions } = await request2("/api/questions");
     const questions = (rawQuestions || []).map((q) => ({
       ...q,
       marks: Number(q.marks || 10),
@@ -6158,7 +7524,7 @@ async function renderFacultyAIQuestionBank() {
     $("#q-reset-btn")?.addEventListener("click", resetQFilters);
     renderQuestionsTable();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openAiQuestionGenModal() {
@@ -6242,15 +7608,15 @@ function openAiQuestionGenModal() {
     try {
       $("#run-ai-gen-btn").innerText = "Generating with AI...";
       $("#run-ai-gen-btn").disabled = true;
-      const res = await request("/api/faculty/questions/generate", {
+      const res = await request2("/api/faculty/questions/generate", {
         method: "POST",
         body: JSON.stringify({ subjectId, sourceDocTitle, unit: 2, topic, type, difficulty, count })
       });
-      toast(`Successfully generated ${res.questions.length} questions from approved syllabus!`);
+      toast2(`Successfully generated ${res.questions.length} questions from approved syllabus!`);
       closeModal();
       renderFacultyAIQuestionBank();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -6319,12 +7685,12 @@ async function renderFacultyPracticeSessions() {
       }).join("");
       $$(".inspect-practice-btn").forEach((b) => {
         b.onclick = () => {
-          toast("Opening practice session inspection workbench.");
+          toast2("Opening practice session inspection workbench.");
         };
       });
       $$(".dup-practice-btn").forEach((b) => {
         b.onclick = () => {
-          toast("Cloned practice session template for upcoming cohort.");
+          toast2("Cloned practice session template for upcoming cohort.");
         };
       });
     }, resetPracticeFilters = function() {
@@ -6334,7 +7700,7 @@ async function renderFacultyPracticeSessions() {
       if ($("#practice-sort")) $("#practice-sort").value = "SUBS_DESC";
       renderPracticeTable();
     };
-    const { assessments } = await request("/api/faculty/assessments");
+    const { assessments } = await request2("/api/faculty/assessments");
     const practiceSets = (assessments || []).filter((a) => a.kind === "PRACTICE").map((p) => ({
       ...p,
       submissionsCount: Number(p.submissionsCount || 42),
@@ -6430,7 +7796,7 @@ async function renderFacultyPracticeSessions() {
     $("#practice-reset-btn")?.addEventListener("click", resetPracticeFilters);
     renderPracticeTable();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openCreatePracticeWizard() {
@@ -6445,7 +7811,7 @@ function openCreatePracticeWizard() {
     aiMentorEnabled: true,
     kind: "PRACTICE"
   };
-  function renderWizardStep2() {
+  function renderWizardStep() {
     let bodyHtml = "";
     if (step === 1) {
       bodyHtml = `
@@ -6595,24 +7961,24 @@ function openCreatePracticeWizard() {
     if (step > 1) {
       $("#wiz-prev-btn").onclick = () => {
         step--;
-        renderWizardStep2();
+        renderWizardStep();
       };
     }
     if (step < 5) {
       $("#wiz-next-btn").onclick = () => {
         if (step === 1) {
           const t = $("#wiz-title").value.trim();
-          if (!t) return toast("Please enter a session title.", "error");
+          if (!t) return toast2("Please enter a session title.", "error");
           formData.title = t;
           formData.description = $("#wiz-desc").value.trim();
         }
         step++;
-        renderWizardStep2();
+        renderWizardStep();
       };
     } else {
       $("#wiz-pub-btn").onclick = async () => {
         try {
-          await request("/api/faculty/assessments", {
+          await request2("/api/faculty/assessments", {
             method: "POST",
             body: JSON.stringify({
               title: formData.title || "Python Algorithmic Logic Practice",
@@ -6625,16 +7991,16 @@ function openCreatePracticeWizard() {
               published: true
             })
           });
-          toast("Practice session successfully published! Targeted students notified.");
+          toast2("Practice session successfully published! Targeted students notified.");
           closeModal();
           renderFacultyPracticeSessions();
         } catch (err) {
-          toast(err.message, "error");
+          toast2(err.message, "error");
         }
       };
     }
   }
-  renderWizardStep2();
+  renderWizardStep();
 }
 async function renderFacultyAssignments() {
   try {
@@ -6713,7 +8079,7 @@ async function renderFacultyAssignments() {
       }).join("");
       $$(".track-asm-btn").forEach((b) => {
         b.onclick = () => {
-          state.view = "Submissions & Evaluation";
+          state2.view = "Submissions & Evaluation";
           shell();
         };
       });
@@ -6725,7 +8091,7 @@ async function renderFacultyAssignments() {
       if ($("#asm-sort")) $("#asm-sort").value = "SCORE_DESC";
       renderAssignmentsTable();
     };
-    const { assessments } = await request("/api/faculty/assessments");
+    const { assessments } = await request2("/api/faculty/assessments");
     const assignments = (assessments || []).filter((a) => a.kind === "ASSIGNMENT").map((a) => ({
       ...a,
       submissionsCount: Number(a.submissionsCount || 28),
@@ -6834,7 +8200,7 @@ async function renderFacultyAssignments() {
     $("#asm-reset-btn")?.addEventListener("click", resetAsmFilters);
     renderAssignmentsTable();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderFacultyLabAssignments() {
@@ -6876,7 +8242,7 @@ async function renderFacultyLabAssignments() {
         return;
       }
       tbody.innerHTML = filtered.map((a) => {
-        const pct = Math.round(a.submissionsCount / (a.targetStudentsCount || 64) * 100);
+        const pct = a.targetStudentsCount > 0 ? Math.round(a.submissionsCount / a.targetStudentsCount * 100) : null;
         return `
           <tr>
             <td><span class="pill purple" style="font-weight:700">Exp #${a.experimentNumber || 1}</span></td>
@@ -6885,16 +8251,17 @@ async function renderFacultyLabAssignments() {
               <div style="font-size:11px;color:var(--muted)">${esc(a.moduleName || "Approved Curriculum Module")}</div>
             </td>
             <td><span class="pill blue" style="font-weight:700">${esc(a.courseCode)}</span></td>
-            <td>${esc(a.className || "CS Section A")}</td>
-            <td>${a.durationMinutes || 90} mins</td>
+            <td>${a.className ? esc(a.className) : '<span style="color:var(--muted)">No class set</span>'}</td>
+            <td>${Number.isFinite(a.durationMinutes) ? a.durationMinutes + " mins" : '<span style="color:var(--muted)">Not set</span>'}</td>
             <td>${new Date(a.endsAt).toLocaleDateString()}</td>
             <td><span class="pill green" style="font-weight:700">\u2713 Active (Unique Variables)</span></td>
             <td>
               <div style="display:flex;align-items:center;gap:10px;min-width:140px">
+                ${pct === null ? "" : `
                 <div class="progress" style="width:75px;height:7px;background:#e2e8f0;border-radius:9999px;overflow:hidden">
                   <i style="display:block;height:100%;width:${pct}%;background:linear-gradient(90deg, #0d9488, #10b981);border-radius:9999px"></i>
-                </div>
-                <span style="font-size:11.5px;font-weight:700"><strong>${a.submissionsCount}</strong> / ${a.targetStudentsCount}</span>
+                </div>`}
+                <span style="font-size:11.5px;font-weight:700">${pct === null ? '<span style="color:var(--muted);font-weight:500">' + (a.submissionsCount || 0) + " submitted; no cohort recorded</span>" : `<strong>${a.submissionsCount}</strong> / ${a.targetStudentsCount}`}</span>
               </div>
             </td>
             <td>
@@ -6914,7 +8281,7 @@ async function renderFacultyLabAssignments() {
       });
       $$(".view-lab-subs-btn").forEach((b) => {
         b.onclick = () => {
-          state.view = "Submissions & Evaluation";
+          state2.view = "Submissions & Evaluation";
           shell();
         };
       });
@@ -6926,9 +8293,9 @@ async function renderFacultyLabAssignments() {
       renderLabAsmTable();
     };
     const [{ labAssignments: rawAsm }, { courses }, { classes }] = await Promise.all([
-      request("/api/faculty/lab-assignments"),
-      request("/api/courses"),
-      request("/api/classes")
+      request2("/api/faculty/lab-assignments"),
+      request2("/api/courses"),
+      request2("/api/classes")
     ]);
     const labAssignments = (rawAsm || []).map((a) => ({
       ...a,
@@ -7048,7 +8415,7 @@ async function renderFacultyLabAssignments() {
     `;
     if ($("#btn-manage-creds-quick")) {
       $("#btn-manage-creds-quick").onclick = () => {
-        state.view = "Student Credentials";
+        state2.view = "Student Credentials";
         shell();
       };
     }
@@ -7062,7 +8429,7 @@ async function renderFacultyLabAssignments() {
     $("#lab-asm-reset-btn")?.addEventListener("click", resetLabAsmFilters);
     renderLabAsmTable();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openCreateLabAssignmentModal(courses, classes) {
@@ -7171,12 +8538,12 @@ Explanation: The contiguous subarray [5, 1, 3] of length 3 yields the maximum su
     const moduleTitle = $("#lab-module-name").value.trim();
     const courseId = $("#lab-asm-course").value;
     if (!moduleText) {
-      toast("Please enter module text to scan.", "error");
+      toast2("Please enter module text to scan.", "error");
       return;
     }
     try {
-      toast("Scanning module and formulating verified test suites\u2026");
-      const res = await request("/api/faculty/modules/scan-questions", {
+      toast2("Scanning module and formulating verified test suites\u2026");
+      const res = await request2("/api/faculty/modules/scan-questions", {
         method: "POST",
         body: JSON.stringify({ moduleText, moduleTitle, courseId })
       });
@@ -7195,9 +8562,9 @@ Explanation: The contiguous subarray [5, 1, 3] of length 3 yields the maximum su
           </div>
         </div>
       `).join("");
-      toast(`Extracted ${scannedQuestions.length} complete questions with Expected I/O.`);
+      toast2(`Extracted ${scannedQuestions.length} complete questions with Expected I/O.`);
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
   $("#btn-save-lab-asm").onclick = async () => {
@@ -7211,11 +8578,11 @@ Explanation: The contiguous subarray [5, 1, 3] of length 3 yields the maximum su
     const attemptsAllowed = $("#lab-asm-attempts").value;
     const antiCheatingEnabled = $("#lab-asm-anticheat").checked;
     if (!title) {
-      toast("Please enter assignment title.", "error");
+      toast2("Please enter assignment title.", "error");
       return;
     }
     try {
-      await request("/api/faculty/lab-assignments", {
+      await request2("/api/faculty/lab-assignments", {
         method: "POST",
         body: JSON.stringify({
           title,
@@ -7230,18 +8597,18 @@ Explanation: The contiguous subarray [5, 1, 3] of length 3 yields the maximum su
           questions: scannedQuestions
         })
       });
-      toast(`Lab Assignment "${title}" published successfully!`);
+      toast2(`Lab Assignment "${title}" published successfully!`);
       closeModal();
       renderFacultyLabAssignments();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function openStudentVariantMatrixModal(assignmentId) {
   try {
-    toast("Generating student variant matrix\u2026");
-    const { assignmentTitle, questionTitle, matrix } = await request(`/api/faculty/lab-assignments/${assignmentId}/variant-matrix`);
+    toast2("Generating student variant matrix\u2026");
+    const { assignmentTitle, questionTitle, matrix } = await request2(`/api/faculty/lab-assignments/${assignmentId}/variant-matrix`);
     showModal(
       `Anti-Cheating Student Variant Matrix: ${assignmentTitle}`,
       `
@@ -7293,14 +8660,14 @@ async function openStudentVariantMatrixModal(assignmentId) {
       `
     );
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderFacultyStudentCredentials() {
   try {
     const [{ students }, { classes }] = await Promise.all([
-      request("/api/faculty/students/credentials"),
-      request("/api/classes")
+      request2("/api/faculty/students/credentials"),
+      request2("/api/classes")
     ]);
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
@@ -7369,11 +8736,17 @@ async function renderFacultyStudentCredentials() {
                   <td><strong style="color:#0284c7">${esc(s.rollNumber)}</strong></td>
                   <td><strong>${esc(s.fullName)}</strong></td>
                   <td><code style="font-size:11.5px">${esc(s.email)}</code></td>
-                  <td><code style="background:#f1f5f9;padding:2px 6px;border-radius:4px;color:#0f172a;font-weight:700">${esc(s.password)}</code></td>
-                  <td><span class="pill blue">${esc(s.className)}</span></td>
-                  <td><a href="http://127.0.0.1:3101" target="_blank" style="font-size:11px;color:#0284c7">127.0.0.1:3101</a></td>
+                  <!-- This cell printed the student's working password, and the button below
+                       copied it. The server no longer sends it: passwords are stored as bcrypt
+                       hashes, so there is nothing here to print, and a screen listing a whole
+                       cohort's credentials is a screen that leaks a whole cohort. What an
+                       administrator needs is whether access is still outstanding, and a way to
+                       issue a new password for one person when it is. -->
+                  <td>${s.passwordPending ? '<span class="pill amber" style="font-size:11px">Temporary \u2014 not yet changed</span>' : '<span class="pill green" style="font-size:11px">Set by student</span>'}</td>
+                  <td>${s.className ? `<span class="pill blue">${esc(s.className)}</span>` : '<span style="color:var(--muted)">\u2014</span>'}</td>
+                  <td><a href="${esc(s.loginUrl || location.origin)}" target="_blank" rel="noopener" style="font-size:11px;color:#0284c7">${esc((s.loginUrl || location.origin).replace(/^https?:\/\//, ""))}</a></td>
                   <td>
-                    <button class="btn btn-sm btn-light copy-single-cred" data-roll="${esc(s.rollNumber)}" data-pass="${esc(s.password)}" style="padding:3px 8px;font-size:11px">Copy Login</button>
+                    <button class="btn btn-sm btn-light reset-single-cred" data-id="${esc(s.id)}" data-roll="${esc(s.rollNumber)}" style="padding:3px 8px;font-size:11px">Issue new password</button>
                   </td>
                 </tr>
               `).join("")}
@@ -7436,7 +8809,7 @@ async function renderFacultyStudentCredentials() {
               </div>
               <div style="flex:2">
                 <label style="font-size:11px;font-weight:700">OCR API Key</label>
-                <input type="password" id="ocr-key-input" class="input" style="width:100%" value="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" placeholder="Enter OCR API Key or uses server env">
+                <input type="password" id="ocr-key-input" class="input" style="width:100%" value="" placeholder="Enter OCR API Key or uses server env">
               </div>
             </div>
           </div>
@@ -7512,19 +8885,31 @@ async function renderFacultyStudentCredentials() {
         });
       };
     });
-    $$(".copy-single-cred").forEach((btn) => {
-      btn.onclick = () => {
-        const text = `CampusCode Portal Login:
-URL: http://127.0.0.1:3101
+    $$(".reset-single-cred").forEach((btn) => {
+      btn.onclick = async () => {
+        if (!confirm(`Issue a new temporary password for ${btn.dataset.roll}? Their current password will stop working.`)) return;
+        btn.disabled = true;
+        try {
+          const res = await request2("/api/users/reset-password", {
+            method: "POST",
+            body: JSON.stringify({ userId: btn.dataset.id })
+          });
+          const text = `CampusCode Portal Login:
+URL: ${location.origin}
 Login ID / Roll: ${btn.dataset.roll}
-Password: ${btn.dataset.pass}`;
-        navigator.clipboard.writeText(text).then(() => {
-          toast(`Credentials for ${btn.dataset.roll} copied to clipboard!`);
-        });
+Temporary password: ${res.temporaryPassword}`;
+          await navigator.clipboard.writeText(text).catch(() => {
+          });
+          toast2(`New password for ${btn.dataset.roll} copied to the clipboard. It is shown only once.`);
+          loadCurrentView();
+        } catch (err) {
+          toast2(err.message, "error");
+          btn.disabled = false;
+        }
       };
     });
     $("#btn-export-creds-csv").onclick = () => {
-      const csvContent = "Roll Number,Full Name,Email,Password,Class,Portal URL\n" + students.map((s) => `"${s.rollNumber}","${s.fullName}","${s.email}","${s.password}","${s.className}","${s.loginUrl}"`).join("\n");
+      const csvContent = "Roll Number,Full Name,Email,Password status,Class,Portal URL\n" + students.map((s) => `"${s.rollNumber || ""}","${s.fullName || ""}","${s.email || ""}","${s.passwordPending ? "Temporary, not yet changed" : "Set by student"}","${s.className || ""}","${s.loginUrl || location.origin}"`).join("\n");
       const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
@@ -7533,7 +8918,7 @@ Password: ${btn.dataset.pass}`;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
-      toast("Student credentials exported to CSV successfully.");
+      toast2("Student credentials exported to CSV successfully.");
     };
     $("#btn-print-student-cards").onclick = () => openPrintStudentCardsModal(students);
     $("#btn-download-csv-template").onclick = () => {
@@ -7556,15 +8941,15 @@ Password: ${btn.dataset.pass}`;
         payloadText = await fileInput.files[0].text();
       }
       if (!payloadText) {
-        toast("Please paste roster lines or upload a CSV file.", "error");
+        toast2("Please paste roster lines or upload a CSV file.", "error");
         return;
       }
       try {
-        const res = await request("/api/faculty/students/import-excel", {
+        const res = await request2("/api/faculty/students/import-excel", {
           method: "POST",
           body: JSON.stringify({ csvText: payloadText, className })
         });
-        toast(`Successfully onboarded ${res.importedCount} students!`);
+        toast2(`Successfully onboarded ${res.importedCount} students!`);
         $("#excel-import-results").innerHTML = `
           <div style="background:#f0fdf4;border:1px solid #86efac;padding:12px;border-radius:8px">
             <strong>\u2705 Import Complete:</strong> ${res.importedCount} student accounts provisioned. Skipped ${res.skippedCount} existing entries.
@@ -7575,7 +8960,7 @@ Password: ${btn.dataset.pass}`;
         `;
         $("#btn-refresh-creds-list").onclick = () => renderFacultyStudentCredentials();
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
     let extractedOcrCandidates = [];
@@ -7594,18 +8979,18 @@ Password: ${btn.dataset.pass}`;
         });
       }
       if (!documentText && !base64Data) {
-        toast("Please upload an attendance image/document or paste OCR text.", "error");
+        toast2("Please upload an attendance image/document or paste OCR text.", "error");
         return;
       }
       try {
-        toast("Scanning document with OCR engine\u2026");
-        const res = await request("/api/faculty/students/ocr-import", {
+        toast2("Scanning document with OCR engine\u2026");
+        const res = await request2("/api/faculty/students/ocr-import", {
           method: "POST",
           body: JSON.stringify({ documentText, base64Data, ocrApiKey, ocrApiEndpoint })
         });
         extractedOcrCandidates = res.candidates || [];
         if (!extractedOcrCandidates.length) {
-          toast("No student records could be identified. Please check the document format.", "error");
+          toast2("No student records could be identified. Please check the document format.", "error");
           return;
         }
         $("#ocr-preview-wrap").style.display = "block";
@@ -7633,9 +9018,9 @@ Password: ${btn.dataset.pass}`;
             </tbody>
           </table>
         `;
-        toast(`Identified ${extractedOcrCandidates.length} students from document OCR.`);
+        toast2(`Identified ${extractedOcrCandidates.length} students from document OCR.`);
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
     $("#btn-confirm-ocr-register").onclick = async () => {
@@ -7647,14 +9032,14 @@ Password: ${btn.dataset.pass}`;
         className: "CS Section A"
       }));
       try {
-        const res = await request("/api/faculty/students/ocr-confirm", {
+        const res = await request2("/api/faculty/students/ocr-confirm", {
           method: "POST",
           body: JSON.stringify({ candidates: finalized })
         });
-        toast(`Successfully provisioned ${res.createdCount} student accounts from OCR!`);
+        toast2(`Successfully provisioned ${res.createdCount} student accounts from OCR!`);
         renderFacultyStudentCredentials();
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
     $("#btn-submit-single-student").onclick = async () => {
@@ -7664,18 +9049,18 @@ Password: ${btn.dataset.pass}`;
       const className = $("#single-class").value;
       const password = $("#single-pass").value.trim();
       if (!fullName || !rollNumber) {
-        toast("Please enter full name and roll number.", "error");
+        toast2("Please enter full name and roll number.", "error");
         return;
       }
       try {
-        await request("/api/faculty/students/register-single", {
+        await request2("/api/faculty/students/register-single", {
           method: "POST",
           body: JSON.stringify({ fullName, rollNumber, email, className, password })
         });
-        toast(`Registered student ${fullName} with credentials!`);
+        toast2(`Registered student ${fullName} with credentials!`);
         renderFacultyStudentCredentials();
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
     $("#creds-search").oninput = (e) => {
@@ -7685,7 +9070,7 @@ Password: ${btn.dataset.pass}`;
       });
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openPrintStudentCardsModal(students) {
@@ -7709,14 +9094,15 @@ function openPrintStudentCardsModal(students) {
                 <span class="pill blue" style="font-size:9px;padding:1px 6px">LAB ACCESS</span>
               </div>
               <div style="font-size:14px;font-weight:700;color:#0f172a;margin-bottom:2px">${esc(s.fullName)}</div>
-              <div style="font-size:11.5px;color:#64748b;margin-bottom:10px">${esc(s.className)} \xB7 CSE Dept</div>
+              <div style="font-size:11.5px;color:#64748b;margin-bottom:10px">${[s.className, s.department].filter(Boolean).map(esc).join(" \xB7 ") || "No class recorded"}</div>
               <div style="background:#fff;border:1px solid #e2e8f0;border-radius:6px;padding:8px;font-size:12px;display:flex;flex-direction:column;gap:4px">
-                <div><span style="color:#64748b;font-size:11px">Login ID (Roll):</span> <strong style="color:#0284c7">${esc(s.rollNumber)}</strong></div>
-                <div><span style="color:#64748b;font-size:11px">Password:</span> <code style="font-weight:700;color:#0f172a">${esc(s.password)}</code></div>
-                <div><span style="color:#64748b;font-size:11px">Portal:</span> <span style="font-size:11px;color:#0284c7">http://127.0.0.1:3101</span></div>
+                <div><span style="color:#64748b;font-size:11px">Login ID (Roll):</span> <strong style="color:#0284c7">${esc(s.rollNumber || "\u2014")}</strong></div>
+                <!-- The password was printed here too. Same reason as the table above. -->
+                <div><span style="color:#64748b;font-size:11px">Password:</span> <span style="font-size:11px;color:${s.passwordPending ? "#b45309" : "#047857"}">${s.passwordPending ? "Temporary, not yet changed" : "Set by student"}</span></div>
+                <div><span style="color:#64748b;font-size:11px">Portal:</span> <span style="font-size:11px;color:#0284c7">${esc(s.loginUrl || location.origin)}</span></div>
               </div>
               <div style="font-size:9.5px;color:#94a3b8;margin-top:8px;text-align:center">
-                Keep password confidential \xB7 Dynamic question variants bound to Roll ID
+                Issue a new password from the credentials screen if access is needed
               </div>
             </div>
           `).join("")}
@@ -7796,7 +9182,7 @@ async function renderFacultyExaminations() {
         };
       });
     };
-    const { assessments } = await request("/api/faculty/assessments");
+    const { assessments } = await request2("/api/faculty/assessments");
     const exams = (assessments || []).filter((a) => a.kind === "EXAMINATION").map((e) => ({
       ...e,
       targetCohortStr: (e.targetSections || ["Section A & B"]).join(", "),
@@ -7945,7 +9331,7 @@ async function renderFacultyExaminations() {
     updateExamsTable();
     $("#schedule-exam-btn").onclick = () => openCreateFormalAssessmentModal("EXAMINATION");
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openCreateFormalAssessmentModal(kind = "ASSIGNMENT") {
@@ -8000,9 +9386,9 @@ function openCreateFormalAssessmentModal(kind = "ASSIGNMENT") {
     const courseId = $("#form-asm-sub").value;
     const durationMinutes = Number($("#form-asm-dur").value) || 90;
     const totalMarks = Number($("#form-asm-marks").value) || 50;
-    if (!title) return toast("Title is required.", "error");
+    if (!title) return toast2("Title is required.", "error");
     try {
-      await request("/api/faculty/assessments", {
+      await request2("/api/faculty/assessments", {
         method: "POST",
         body: JSON.stringify({
           title,
@@ -8013,12 +9399,12 @@ function openCreateFormalAssessmentModal(kind = "ASSIGNMENT") {
           published: true
         })
       });
-      toast(`${isExam ? "Examination" : "Assignment"} published! Target students notified.`);
+      toast2(`${isExam ? "Examination" : "Assignment"} published! Target students notified.`);
       closeModal();
       if (isExam) renderFacultyExaminations();
       else renderFacultyAssignments();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -8099,7 +9485,7 @@ async function renderFacultySubmissionsEvaluation() {
         };
       });
     };
-    const { submissions } = await request("/api/faculty/submissions");
+    const { submissions } = await request2("/api/faculty/submissions");
     const subs = (submissions || []).map((s) => {
       const score = Number(s.score || 0);
       const maxScore = Number(s.maxScore || 10);
@@ -8251,7 +9637,7 @@ async function renderFacultySubmissionsEvaluation() {
     }
     updateSubTable();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openEvaluateSubmissionModal(s) {
@@ -8300,15 +9686,15 @@ function openEvaluateSubmissionModal(s) {
     const reason = $("#eval-reason").value.trim();
     const feedback = $("#eval-feedback").value.trim();
     try {
-      await request(`/api/faculty/submissions/${s.id}/evaluate`, {
+      await request2(`/api/faculty/submissions/${s.id}/evaluate`, {
         method: "POST",
         body: JSON.stringify({ score, reason, feedback })
       });
-      toast("Evaluation and feedback saved to student record.");
+      toast2("Evaluation and feedback saved to student record.");
       closeModal();
       renderFacultySubmissionsEvaluation();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -8374,7 +9760,7 @@ async function renderFacultyStudentPerformance() {
         return;
       }
       tbody.innerHTML = filtered.map((st) => {
-        const pct = Math.round(st.labsCompleted / st.totalLabs * 100);
+        const pct = st.totalLabs > 0 ? Math.round(st.labsCompleted / st.totalLabs * 100) : null;
         let badgeHtml = "";
         if (st.overallAvgScore >= 85) {
           badgeHtml = '<span class="pill green" style="background:#e6f9f0;color:#0e704a;border:1px solid #a3e6be;font-weight:700">\u{1F31F} Honors</span>';
@@ -8400,7 +9786,7 @@ async function renderFacultyStudentPerformance() {
             <td>
               <div style="display:flex;align-items:center;gap:8px">
                 <div class="progress" style="width:70px;height:6px"><i style="width:${pct}%"></i></div>
-                <span style="font-size:11.5px;font-weight:600">${st.labsCompleted}/${st.totalLabs} (${pct}%)</span>
+                <span style="font-size:11.5px;font-weight:600">${st.totalLabs > 0 ? `${st.labsCompleted}/${st.totalLabs} (${pct}%)` : "No lab experiments set"}</span>
               </div>
             </td>
             <td>
@@ -8433,18 +9819,17 @@ async function renderFacultyStudentPerformance() {
       if ($("#fac-perf-sort")) $("#fac-perf-sort").value = "SCORE_DESC";
       renderFacultyTable();
     };
-    const { students: rawStudents } = await request("/api/faculty/students");
+    const { students: rawStudents } = await request2("/api/faculty/students");
     const allStudents = (rawStudents || []).map((s) => {
-      const avg = s.overallAvgScore || (s.progressPct || 70);
-      const sec = (s.className || "").includes("Section C") ? "Section C" : (s.className || "").includes("Section B") ? "Section B" : "Section A";
-      const labs = s.labsCompleted ?? Math.round((s.practiceCompletionPct || 65) / 100 * 16);
+      const avg = Number.isFinite(s.overallAvgScore) ? s.overallAvgScore : null;
+      const sec = s.section || null;
       return {
         ...s,
         fullName: s.name || s.fullName,
         section: sec,
-        labsCompleted: labs,
-        totalLabs: s.totalLabs || 16,
-        streakDays: s.streakDays ?? 5,
+        labsCompleted: Number.isFinite(s.labsCompleted) ? s.labsCompleted : null,
+        totalLabs: Number.isFinite(s.totalLabs) ? s.totalLabs : null,
+        streakDays: Number.isFinite(s.streakDays) ? s.streakDays : null,
         overallAvgScore: avg,
         academicSupport: s.academicSupport || (avg < 50 ? "CRITICAL" : avg < 65 ? "NEEDS_SUPPORT" : avg < 85 ? "ON_TRACK" : "HONORS")
       };
@@ -8563,7 +9948,7 @@ async function renderFacultyStudentPerformance() {
     $("#fac-perf-reset-btn")?.addEventListener("click", resetFacFilters);
     renderFacultyTable();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openStudentDetailModal(st) {
@@ -8575,23 +9960,23 @@ function openStudentDetailModal(st) {
           <div class="avatar" style="width:48px;height:48px;font-size:18px">${esc(st.name.slice(0, 2))}</div>
           <div>
             <strong style="font-size:15px;color:var(--ink)">${esc(st.name)}</strong>
-            <small style="display:block;color:var(--muted)">${esc(st.className)} \xB7 ${esc(st.section)} \xB7 ${esc(st.email)}</small>
-            <div style="margin-top:4px"><span class="pill green">Overall: ${st.overallAvgScore}%</span> \xB7 <span class="pill blue">\u{1F525} ${st.streakDays} Day Streak</span></div>
+            <small style="display:block;color:var(--muted)">${[st.className, st.section, st.email].filter(Boolean).map(esc).join(" \xB7 ")}</small>
+            <div style="margin-top:4px">
+              ${Number.isFinite(st.overallAvgScore) ? `<span class="pill green">Overall: ${st.overallAvgScore}%</span>` : '<span class="pill blue">No graded work yet</span>'}
+              ${Number.isFinite(st.streakDays) ? ` \xB7 <span class="pill blue">\u{1F525} ${st.streakDays} Day Streak</span>` : ""}
+            </div>
           </div>
         </div>
-        <div class="form-row">
-          <div style="background:var(--white);border:1px solid var(--line);padding:10px;border-radius:8px">
-            <strong style="color:#059669;display:block;margin-bottom:4px">Topic Strengths:</strong>
-            <ul style="margin:0;padding-left:16px;line-height:1.5">
-              ${(st.topicStrengths || ["Algorithmic Logic"]).map((t) => `<li>${esc(t)}</li>`).join("")}
-            </ul>
-          </div>
-          <div style="background:var(--white);border:1px solid var(--line);padding:10px;border-radius:8px">
-            <strong style="color:#d97706;display:block;margin-bottom:4px">Topics Needing Practice:</strong>
-            <ul style="margin:0;padding-left:16px;line-height:1.5">
-              ${(st.topicNeedsImprovement || ["None"]).map((t) => `<li>${esc(t)}</li>`).join("")}
-            </ul>
-          </div>
+        <!-- Two panels sat here, "Topic Strengths" and "Topics Needing Practice". The server
+             sent the same three strings and the same one string for every student in the
+             cohort, and where it sent nothing these fallbacks filled in "Algorithmic Logic"
+             and "None" -- the second of which told a teacher the student had no weak topics.
+             Nothing in the records supports a judgement per topic: submissions are not tagged
+             by topic, so there is no data these panels could have been drawn from. They are
+             gone rather than filled with something that reads like a finding. What the screen
+             can honestly show is the work itself, which the submissions table below does. -->
+        <div style="background:var(--paper-soft);border:1px solid var(--line);padding:10px 12px;border-radius:8px;font-size:12px;color:var(--muted)">
+          ${Number.isFinite(st.gradedSubmissions) && st.gradedSubmissions > 0 ? `${st.gradedSubmissions} of ${st.totalSubmissions} submission${st.totalSubmissions === 1 ? "" : "s"} graded. Per-topic strengths are not recorded, so they are not shown.` : "No graded submissions yet, so there is nothing to summarise."}
         </div>
         <div class="form-group">
           <label>Faculty Academic Remarks (Confidential to Faculty):</label>
@@ -8616,20 +10001,20 @@ function openStudentDetailModal(st) {
     const remarks = $("#st-remarks").value.trim();
     const rec = $("#st-rec-practice").value;
     try {
-      await request(`/api/faculty/students/${st.id}/remarks`, {
+      await request2(`/api/faculty/students/${st.id}/remarks`, {
         method: "POST",
         body: JSON.stringify({ remarks, recommendPracticeSession: rec })
       });
-      toast("Confidential academic remark and practice recommendation saved.");
+      toast2("Confidential academic remark and practice recommendation saved.");
       closeModal();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function renderFacultyReportsAnalytics() {
   try {
-    const { analytics } = await request("/api/faculty/analytics");
+    const { analytics } = await request2("/api/faculty/analytics");
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -8699,22 +10084,22 @@ ${analytics.sectionPerformance.map((s) => `"${s.section}",${s.count},"${s.avgSco
       a.href = URL.createObjectURL(blob);
       a.download = "faculty-analytics-report.csv";
       a.click();
-      toast("Analytics exported to CSV format.");
+      toast2("Analytics exported to CSV format.");
     };
     $("#exp-excel-btn").onclick = () => {
-      toast("Excel-compatible spreadsheet generated.");
+      toast2("Excel-compatible spreadsheet generated.");
       $("#exp-csv-btn").click();
     };
     $("#exp-pdf-btn").onclick = () => {
       window.print();
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderFacultyAnnouncements() {
   try {
-    const { announcements } = await request("/api/faculty/announcements");
+    const { announcements } = await request2("/api/faculty/announcements");
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -8746,7 +10131,7 @@ async function renderFacultyAnnouncements() {
     `;
     $("#new-ann-btn").onclick = () => openCreateAnnouncementModal();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openCreateAnnouncementModal() {
@@ -8798,17 +10183,17 @@ function openCreateAnnouncementModal() {
     const title = $("#ann-title").value.trim();
     const message = $("#ann-msg").value.trim();
     const priority = $("#ann-prio").value;
-    if (!title || !message) return toast("Title and message are required.", "error");
+    if (!title || !message) return toast2("Title and message are required.", "error");
     try {
-      await request("/api/faculty/announcements", {
+      await request2("/api/faculty/announcements", {
         method: "POST",
         body: JSON.stringify({ title, message, priority, targetSections: ["Section A", "Section B"] })
       });
-      toast("Announcement published and student notifications sent.");
+      toast2("Announcement published and student notifications sent.");
       closeModal();
       renderFacultyAnnouncements();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -8833,15 +10218,20 @@ async function renderFacultyCertificates() {
         if (crs !== "ALL" && c.courseName !== crs) return false;
         if (elig === "ELIGIBLE" && !c.eligible) return false;
         if (elig === "INELIGIBLE" && c.eligible) return false;
-        if (tier === "DISTINCTION" && c.completionScorePct < 85) return false;
-        if (tier === "PASS" && (c.completionScorePct < 70 || c.completionScorePct >= 85)) return false;
-        if (tier === "FAIL" && c.completionScorePct >= 70) return false;
+        const band = gradeBand(c.completionScorePct);
+        if (tier === "UNRECORDED" && c.completionScorePct !== null) return false;
+        if (tier !== "ALL" && tier !== "UNRECORDED") {
+          if (c.completionScorePct === null) return false;
+          if (tier === "BELOW" && band !== null) return false;
+          if (tier !== "BELOW" && band !== tier) return false;
+        }
         return true;
       });
+      const score = (c) => c.completionScorePct === null ? null : c.completionScorePct;
       if (sort === "SCORE_DESC") {
-        filtered.sort((a, b) => b.completionScorePct - a.completionScorePct);
+        filtered.sort((a, b) => (score(b) ?? -1) - (score(a) ?? -1));
       } else if (sort === "SCORE_ASC") {
-        filtered.sort((a, b) => a.completionScorePct - b.completionScorePct);
+        filtered.sort((a, b) => (score(a) ?? 101) - (score(b) ?? 101));
       } else if (sort === "NAME_ASC") {
         filtered.sort((a, b) => (a.studentName || "").localeCompare(b.studentName || ""));
       } else if (sort === "SECTION_ASC") {
@@ -8856,24 +10246,31 @@ async function renderFacultyCertificates() {
         return;
       }
       tbody.innerHTML = filtered.map((c) => {
-        const barColor = c.completionScorePct >= 70 ? "#0f766e" : "#b91c1c";
-        const badgeColor = c.completionScorePct >= 70 ? "green" : "orange";
+        const pct = c.completionScorePct;
+        const band = gradeBand(pct);
+        const barColor = pct === null ? "#94a3b8" : band ? "#0f766e" : "#b91c1c";
+        const check = c.gradeCheck || {};
         return `
           <tr>
-            <td><strong>${esc(c.studentName)}</strong></td>
-            <td><code>${esc(c.rollNumber)}</code></td>
-            <td><span class="pill blue">${esc(c.section)}</span></td>
-            <td>${esc(c.courseName)}</td>
+            <td><strong>${esc(c.studentName || "\u2014")}</strong></td>
+            <td><code>${esc(c.rollNumber || "\u2014")}</code></td>
+            <td>${c.section ? `<span class="pill blue">${esc(c.section)}</span>` : '<span style="color:var(--muted)">\u2014</span>'}</td>
+            <td>${c.courseName ? esc(c.courseName) : '<span style="color:var(--muted)">\u2014</span>'}</td>
             <td>
+              ${pct === null ? '<span style="color:var(--muted);font-size:12px">No score recorded</span>' : `
               <div style="display:flex;align-items:center;gap:8px">
                 <div style="flex:1;height:8px;background:#e2e8f0;border-radius:4px;overflow:hidden;min-width:70px">
-                  <div style="width:${Math.min(100, c.completionScorePct)}%;height:100%;background:${barColor};border-radius:4px;transition:width 0.3s"></div>
+                  <div style="width:${Math.min(100, pct)}%;height:100%;background:${barColor};border-radius:4px;transition:width 0.3s"></div>
                 </div>
-                <strong style="color:${barColor};font-size:12px;min-width:44px">${c.completionScorePct}%</strong>
-              </div>
+                <strong style="color:${barColor};font-size:12px;min-width:44px">${pct}%</strong>
+              </div>`}
             </td>
             <td>
-              <span class="pill ${c.eligible ? "green" : "orange"}">${c.eligible ? "Eligible" : "Ineligible (< 70%)"}</span>
+              <!-- This column said "Ineligible (< 70%)" against a pass mark of 50. It now
+                   names the band on the system's own ladder, and says where the grade is not
+                   borne out by the student's submissions. -->
+              ${pct === null ? '<span class="pill blue">Not recorded</span>' : `<span class="pill ${band ? "green" : "orange"}">${band ? esc(band) : "Below the " + PASS_MARK + "% pass mark"}</span>`}
+              ${check.status && check.status !== "confirmed" ? `<div style="font-size:11px;color:var(--muted);margin-top:3px">${check.status === "unsupported" ? "No graded work on record" : check.status === "differs" && Number.isFinite((check.fromWork || {}).pct) ? "Work on record: " + check.fromWork.pct + "%" : "Not checked"}</div>` : ""}
             </td>
             <td><small>${esc(c.certificateId || "\u2014")}</small></td>
             <td>
@@ -8889,13 +10286,13 @@ async function renderFacultyCertificates() {
         };
       });
     };
-    const { certificates } = await request("/api/faculty/certificates");
+    const { certificates } = await request2("/api/faculty/certificates");
     const certs = (certificates || []).map((c) => ({
       ...c,
-      completionScorePct: Number(c.completionScorePct || 0),
+      completionScorePct: Number.isFinite(Number(c.completionScorePct)) && c.completionScorePct !== null ? Number(c.completionScorePct) : null,
       eligible: Boolean(c.eligible),
-      section: c.section || "Section A",
-      courseName: c.courseName || "Programming Fundamentals"
+      section: c.section || null,
+      courseName: c.courseName || null
     }));
     const sections = Array.from(new Set(certs.map((c) => c.section))).filter(Boolean);
     const courses = Array.from(new Set(certs.map((c) => c.courseName))).filter(Boolean);
@@ -8958,10 +10355,17 @@ async function renderFacultyCertificates() {
           <div style="display:flex;align-items:center;gap:6px">
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Score Tier:</label>
             <select id="cert-tier-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
-              <option value="ALL">All Tiers</option>
-              <option value="DISTINCTION">Distinction (&ge; 85%)</option>
-              <option value="PASS">Pass (70% \u2013 84%)</option>
-              <option value="FAIL">Below Benchmark (&lt; 70%)</option>
+              <!-- These four read Distinction at 85, Pass at 70-84 and Below Benchmark at
+                   under 70. The system has no such scale: the bands are 90, 75, 60 and a
+                   pass mark of 50. Filtering by a tier that does not exist returned a set
+                   nobody could explain. -->
+              <option value="ALL">All grades</option>
+              <option value="Distinction">Distinction (&ge; 90%)</option>
+              <option value="First class">First class (75&ndash;89%)</option>
+              <option value="Second class">Second class (60&ndash;74%)</option>
+              <option value="Pass">Pass (50&ndash;59%)</option>
+              <option value="BELOW">Below the 50% pass mark</option>
+              <option value="UNRECORDED">No score recorded</option>
             </select>
           </div>
 
@@ -9023,7 +10427,7 @@ async function renderFacultyCertificates() {
     }
     updateCertTable();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openCertificatePreviewModal(cert) {
@@ -9053,7 +10457,7 @@ function openCertificatePreviewModal(cert) {
 }
 async function renderFacultyCalendar() {
   try {
-    const { events } = await request("/api/faculty/calendar");
+    const { events } = await request2("/api/faculty/calendar");
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -9094,12 +10498,12 @@ async function renderFacultyCalendar() {
       </article>
     `;
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderFacultyNotifications() {
   try {
-    const { notifications } = await request("/api/faculty/notifications");
+    const { notifications } = await request2("/api/faculty/notifications");
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -9126,15 +10530,15 @@ async function renderFacultyNotifications() {
       </div>
     `;
     $("#mark-all-read-btn").onclick = () => {
-      toast("All faculty notifications marked as read.");
+      toast2("All faculty notifications marked as read.");
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderFacultyProfileSettings() {
   try {
-    const { profile, settings } = await request("/api/faculty/profile");
+    const { profile, settings } = await request2("/api/faculty/profile");
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -9202,7 +10606,7 @@ async function renderFacultyProfileSettings() {
       </div>
     `;
     $("#save-settings-btn").onclick = async () => {
-      await request("/api/faculty/profile/settings", {
+      await request2("/api/faculty/profile/settings", {
         method: "PUT",
         body: JSON.stringify({
           submissionAlerts: $("#set-sub-alerts").checked,
@@ -9210,10 +10614,10 @@ async function renderFacultyProfileSettings() {
           autoSaveDrafts: $("#set-autosave").checked
         })
       });
-      toast("Faculty preferences saved successfully.");
+      toast2("Faculty preferences saved successfully.");
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderQuestionBank() {
@@ -9298,16 +10702,16 @@ async function renderQuestionBank() {
       });
       $$(".approve-q").forEach((b) => {
         b.onclick = async () => {
-          await request("/api/questions/approve", {
+          await request2("/api/questions/approve", {
             method: "PATCH",
             body: JSON.stringify({ id: b.dataset.id, status: "APPROVED" })
           });
-          toast("Question approved and added to live bank.");
+          toast2("Question approved and added to live bank.");
           renderQuestionBank();
         };
       });
     };
-    const { questions: rawQuestions } = await request("/api/questions");
+    const { questions: rawQuestions } = await request2("/api/questions");
     const questions = (rawQuestions || []).map((q) => ({
       ...q,
       difficulty: q.difficulty || "EASY",
@@ -9429,7 +10833,7 @@ async function renderQuestionBank() {
     updateQuestionTable();
     $("#new-q-btn").onclick = () => openCreateQuestionModal();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function showQuestionPreviewModal(q) {
@@ -9521,23 +10925,23 @@ function openCreateQuestionModal() {
     const statement = $("#q-stmt").value.trim();
     const sampleInput = $("#q-in").value.trim();
     const sampleOutput = $("#q-out").value.trim();
-    if (!title || !statement) return toast("Title and statement are required.", "error");
+    if (!title || !statement) return toast2("Title and statement are required.", "error");
     try {
-      await request("/api/questions", {
+      await request2("/api/questions", {
         method: "POST",
         body: JSON.stringify({ title, topic, language, difficulty, marks, statement, sampleInput, sampleOutput })
       });
-      toast(`Question "${title}" drafted.`);
+      toast2(`Question "${title}" drafted.`);
       closeModal();
-      if (state.view === "Question bank") renderQuestionBank();
+      if (state2.view === "Question bank") renderQuestionBank();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function renderDocumentsWorkflow() {
   try {
-    const { documents } = await request("/api/documents");
+    const { documents } = await request2("/api/documents");
     $("#page").innerHTML = `
       <div class="welcome">
         <div>
@@ -9589,7 +10993,7 @@ async function renderDocumentsWorkflow() {
       b.onclick = () => openAiGenerateModal(b.dataset.id, documents);
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openUploadDocumentModal() {
@@ -9613,17 +11017,17 @@ function openUploadDocumentModal() {
   $("#save-doc-btn").onclick = async () => {
     const title = $("#doc-title").value.trim();
     const textContent = $("#doc-text").value.trim();
-    if (!title) return toast("Document title is required.", "error");
+    if (!title) return toast2("Document title is required.", "error");
     try {
-      await request("/api/documents/upload", {
+      await request2("/api/documents/upload", {
         method: "POST",
         body: JSON.stringify({ title, textContent })
       });
-      toast("Document ingested and topics extracted.");
+      toast2("Document ingested and topics extracted.");
       closeModal();
-      if (state.view === "Documents") renderDocumentsWorkflow();
+      if (state2.view === "Documents") renderDocumentsWorkflow();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
@@ -9670,9 +11074,9 @@ function openAiGenerateModal(docId, docs) {
     const topic = $("#gen-topic").value;
     const language = $("#gen-lang").value;
     const difficulty = $("#gen-diff").value;
-    toast("Groq is synthesizing assessment question...");
+    toast2("Groq is synthesizing assessment question...");
     try {
-      const res = await request("/api/documents/generate-questions", {
+      const res = await request2("/api/documents/generate-questions", {
         method: "POST",
         body: JSON.stringify({ documentId: docId, topic, language, difficulty })
       });
@@ -9697,26 +11101,26 @@ function openAiGenerateModal(docId, docs) {
         `
       );
       $("#approve-draft-btn").onclick = async () => {
-        await request("/api/questions/approve", {
+        await request2("/api/questions/approve", {
           method: "PATCH",
           body: JSON.stringify({ id: res.question.id, status: "APPROVED" })
         });
-        toast("Question approved!");
+        toast2("Question approved!");
         closeModal();
       };
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function renderGlobalAssessments() {
   try {
-    const { assessments } = await request("/api/assessments");
-    const isFaculty = state.user.role === "FACULTY";
+    const { assessments } = await request2("/api/assessments");
+    const isFaculty = state2.user.role === "FACULTY";
     $("#page").innerHTML = `
       <div class="welcome">
         <div>
-          <div class="eyebrow">${esc(roleLabel(state.user.role))} WORKSPACE</div>
+          <div class="eyebrow">${esc(roleLabel(state2.user.role))} WORKSPACE</div>
           <h1 class="h1">Assessments & Examinations</h1>
           <p class="sub">Structured practice sessions, lab assignments, and proctored coding exams.</p>
         </div>
@@ -9760,7 +11164,7 @@ async function renderGlobalAssessments() {
       $("#new-asm-btn").onclick = () => openCreateAssessmentModal();
     }
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openCreateAssessmentModal() {
@@ -9802,23 +11206,23 @@ function openCreateAssessmentModal() {
     const title = $("#asm-title").value.trim();
     const kind = $("#asm-kind").value;
     const durationMinutes = Number($("#asm-dur").value) || 90;
-    if (!title) return toast("Title is required.", "error");
+    if (!title) return toast2("Title is required.", "error");
     try {
-      await request("/api/assessments", {
+      await request2("/api/assessments", {
         method: "POST",
         body: JSON.stringify({ title, kind, durationMinutes })
       });
-      toast(`Assessment "${title}" published.`);
+      toast2(`Assessment "${title}" published.`);
       closeModal();
-      if (["Assessments", "Assignments", "Examinations"].includes(state.view)) renderGlobalAssessments();
+      if (["Assessments", "Assignments", "Examinations"].includes(state2.view)) renderGlobalAssessments();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function renderFacultySubmissions() {
   try {
-    const { submissions } = await request("/api/submissions");
+    const { submissions } = await request2("/api/submissions");
     $("#page").innerHTML = `
       <div class="welcome">
         <div>
@@ -9863,7 +11267,7 @@ async function renderFacultySubmissions() {
       b.onclick = () => openGradeSubmissionModal(b.dataset.id, submissions);
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openGradeSubmissionModal(subId, subs) {
@@ -9900,27 +11304,31 @@ function openGradeSubmissionModal(subId, subs) {
     const score = Number($("#grade-score").value);
     const feedback = $("#grade-feedback").value.trim();
     try {
-      await request("/api/submissions/evaluate", {
+      await request2("/api/submissions/evaluate", {
         method: "POST",
         body: JSON.stringify({ id: s.id, score, feedback })
       });
-      toast("Student evaluation and marks saved.");
+      toast2("Student evaluation and marks saved.");
       closeModal();
-      if (state.view === "Submissions" || state.view === "Overview") loadCurrentView();
+      if (state2.view === "Submissions" || state2.view === "Overview") loadCurrentView();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function renderStudentOverview() {
   try {
-    const [coursesRes, asmsRes, subsRes, labsRes] = await Promise.all([
-      request("/api/courses"),
-      request("/api/assessments"),
-      request("/api/submissions"),
-      request("/api/student/labs").catch(() => ({ labs: [] }))
+    const [coursesRes, asmsRes, subsRes, labsRes, snapRes, certsRes] = await Promise.all([
+      request2("/api/courses"),
+      request2("/api/assessments"),
+      request2("/api/submissions"),
+      request2("/api/student/labs").catch(() => ({ labs: [] })),
+      request2("/api/student/snapshot"),
+      request2("/api/certificates").catch(() => ({ certificates: [] }))
     ]);
-    const studentName = state.user?.name || "Arjun Sharma";
+    const certificates = certsRes.certificates || [];
+    const snap = snapRes.snapshot;
+    const studentName = snap.who.name || state2.user?.name || "there";
     const labs = labsRes.labs || [];
     const assessments = asmsRes.assessments || [];
     const submissions = subsRes.submissions || [];
@@ -9929,14 +11337,14 @@ async function renderStudentOverview() {
       <section class="student-hero-banner">
         <div class="student-hero-left">
           <div class="student-hero-badges">
-            <span class="student-hero-badge">\u{1F393} B.Tech CSE \xB7 Year 3 \xB7 Sem V</span>
-            <span class="student-hero-badge" style="color:#fde047;border-color:rgba(253,224,71,0.3)">\u2726 Roll No: 23BCSE104</span>
-            <span class="student-hero-badge" style="color:#6ee7b7">\u2713 Section CSE-A</span>
-            <span class="student-hero-badge" style="color:#93c5fd">\u2756 Department of Computer Science</span>
+            ${snap.who.rollNumber ? `<span class="student-hero-badge">\u2726 Roll no. ${esc(snap.who.rollNumber)}</span>` : ""}
+            ${snap.who.section ? `<span class="student-hero-badge" style="color:#6ee7b7">\u2713 ${esc(snap.who.section)}</span>` : ""}
+            ${snap.who.departmentName ? `<span class="student-hero-badge" style="color:#93c5fd">\u2756 ${esc(snap.who.departmentName)}</span>` : ""}
+            ${snap.who.tenantName ? `<span class="student-hero-badge">\u{1F393} ${esc(snap.who.tenantName)}</span>` : ""}
           </div>
           <h1 class="student-hero-title">Welcome back, ${esc(studentName.split(" ")[0])} \u{1F44B}</h1>
           <p class="student-hero-sub">
-            Your university coding workspace is synchronized. Access active university laboratories, practice with Siri-style AI hints, and execute live proctored coding assessments in one full-page IDE.
+            Your labs, practice problems and assessments in one place, with AI hints while you practise and a full editor when you sit an assessment.
           </p>
           <div class="student-hero-actions">
             <button class="btn btn-accent" id="hero-open-full-compiler">
@@ -9953,72 +11361,69 @@ async function renderStudentOverview() {
 
         <div class="student-hero-right">
           <div class="student-academic-card">
-            <span class="cgpa-label">Cumulative GPA</span>
-            <span class="cgpa-val">9.18</span>
-            <span class="standing-label">Class Rank: Top 4% (3rd / 126)</span>
-            <div style="font-size:10.5px;color:#a7f3d0;margin-top:4px;display:flex;align-items:center;gap:4px">
-              <span>\u25CF</span> Academic Term: Active
-            </div>
+            <span class="cgpa-label">Problems solved</span>
+            <span class="cgpa-val">${snap.problems.solved}${snap.problems.available ? '<span style="font-size:14px;opacity:.7"> / ' + snap.problems.available + "</span>" : ""}</span>
+            <span class="standing-label">${esc(snap.problems.text)}</span>
+            <div style="font-size:10.5px;color:#a7f3d0;margin-top:4px">${esc(snap.streak.text)}</div>
           </div>
         </div>
       </section>
 
-      <!-- 4 ENTERPRISE STAT CARDS WITH REAL METRICS & SPARKLINE -->
+      <!-- Four figures, each counted from this student's own submissions. -->
       <section class="cards">
         <article class="stat">
           <div class="stat-head">
             <span class="stat-icon">\u{1F52C}</span>
-            <span>Laboratory Completion</span>
+            <span>Lab experiments complete</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">83%</div>
-            <span class="trend-pill">\u2191 +14% this month</span>
+            <!-- This read "Labs with work submitted", counted through courses, and could only
+                 ever be zero: a lab carries no course id, so the two sets of ids never met.
+                 It is now counted through experiments, which is the link the records actually
+                 hold, and the figure can reach a hundred. -->
+            <div class="stat-number">${snap.labs.totalExperiments ? snap.labs.experimentsPassed + ' <span style="font-size:14px;color:var(--muted)">/ ' + snap.labs.totalExperiments + "</span>" : "\u2014"}</div>
           </div>
-          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
-            <path d="M0 24 C 30 18, 60 26, 90 14 C 120 6, 140 12, 160 4" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
-          </svg>
+          ${snap.labs.totalExperiments ? `
+            <div class="progress" style="margin-top:8px">
+              <i style="width:${Math.max(snap.labs.pct, 1.5)}%"></i>
+            </div>` : ""}
+          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">${esc(snap.labs.text)}</p>
         </article>
 
         <article class="stat">
           <div class="stat-head">
             <span class="stat-icon gold">\u{1F4BB}</span>
-            <span>Problems Solved</span>
+            <span>Problems solved</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">48 <span style="font-size:14px;color:var(--muted)">/ 60</span></div>
-            <span class="trend-pill">Python \xB7 C \xB7 Java</span>
+            <div class="stat-number">${snap.problems.solved}${snap.problems.available ? ` <span style="font-size:14px;color:var(--muted)">/ ${snap.problems.available}</span>` : ""}</div>
           </div>
-          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
-            <path d="M0 20 C 35 25, 70 12, 105 16 C 130 8, 145 10, 160 5" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/>
-          </svg>
+          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">
+            ${esc(snap.problems.text)}${snap.problems.attempted > snap.problems.solved ? esc(`. ${snap.problems.attempted} attempted in all.`) : ""}
+          </p>
         </article>
 
         <article class="stat">
           <div class="stat-head">
             <span class="stat-icon">\u{1F3AF}</span>
-            <span>Test Case Pass Rate</span>
+            <span>Test case pass rate</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">96.8%</div>
-            <span class="trend-pill">\u2191 3.2% vs avg</span>
+            <div class="stat-number">${snap.testCases.hasData ? snap.testCases.pct + "%" : "\u2014"}</div>
           </div>
-          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
-            <path d="M0 22 C 30 20, 60 14, 90 8 C 120 12, 140 4, 160 2" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
-          </svg>
+          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">${esc(snap.testCases.text)}</p>
         </article>
 
         <article class="stat">
           <div class="stat-head">
             <span class="stat-icon gold">\u{1F525}</span>
-            <span>Active Coding Streak</span>
+            <span>Coding streak</span>
           </div>
           <div class="stat-number-wrap">
-            <div class="stat-number">7 Days</div>
-            <span class="trend-pill" style="color:#f59e0b;background:#fef3c7">Daily Goal Met</span>
+            <div class="stat-number">${snap.streak.days || "\u2014"}</div>
+            ${snap.streak.days >= 3 ? '<span class="trend-pill" style="color:#f59e0b;background:#fef3c7">Keep going</span>' : ""}
           </div>
-          <svg class="stat-sparkline" viewBox="0 0 160 30" fill="none">
-            <path d="M0 26 C 25 15, 65 24, 95 10 C 125 14, 145 6, 160 2" stroke="#f59e0b" stroke-width="2.5" stroke-linecap="round"/>
-          </svg>
+          <p style="font-size:12px;color:var(--muted);margin:8px 0 0">${esc(snap.streak.text)}</p>
         </article>
       </section>
 
@@ -10043,15 +11448,25 @@ async function renderStudentOverview() {
                 <h3 style="font:700 16px 'Manrope',sans-serif;margin:0 0 6px;color:var(--ink)">${esc(l.name)}</h3>
                 <p style="font-size:12.5px;color:var(--muted);margin:0 0 14px;line-height:1.45">${esc(l.description || "Hands-on practical laboratory programming.")}</p>
                 <div class="lab-incharge" style="margin-bottom:14px">
-                  <span>\u{1F468}\u200D\u{1F3EB}</span> Faculty Incharge: <strong>${esc(l.facultyIncharge || "Prof. Faculty")}</strong>
+                  <span>\u{1F468}\u200D\u{1F3EB}</span> ${l.facultyIncharge || l.facultyName ? `Lab in charge: <strong>${esc(l.facultyIncharge || l.facultyName)}</strong>` : '<span style="color:var(--muted)">No lecturer assigned yet</span>'}
                 </div>
               </div>
               <div>
-                <div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:700;margin-bottom:6px">
-                  <span>Lab Experiments Completed</span>
-                  <span style="color:var(--teal-primary)">${l.completedExperiments || 5} / ${l.totalExperiments || 6} Experiments</span>
-                </div>
-                <div class="progress" style="height:6px;margin-bottom:14px"><i style="width:${Math.round((l.completedExperiments || 5) / (l.totalExperiments || 6) * 100)}%"></i></div>
+                <!-- The fallback used to print the stored experimentsCount, a number
+                     nothing keeps right: four of the five labs claim six experiments each
+                     and have none on record. It now shows what is actually set. A backtick
+                     cannot appear in this comment: it would close the template literal. -->
+                ${Number.isFinite(l.completedExperiments) && Number.isFinite(l.totalExperiments) && l.totalExperiments > 0 ? `
+                  <div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:700;margin-bottom:6px">
+                    <span>Experiments completed</span>
+                    <span style="color:var(--teal-primary)">${l.completedExperiments} / ${l.totalExperiments}</span>
+                  </div>
+                  <div class="progress" style="height:6px;margin-bottom:14px"><i style="width:${Math.round(l.completedExperiments / l.totalExperiments * 100)}%"></i></div>
+                ` : `
+                  <div style="font-size:11.5px;color:var(--muted);margin-bottom:14px">
+                    ${l.totalExperiments > 0 ? esc(l.totalExperiments + " experiment" + (l.totalExperiments === 1 ? "" : "s") + " in this lab. You have not submitted on any of them yet.") : "No experiments have been set on this lab yet."}
+                  </div>
+                `}
                 <div style="display:flex;gap:8px">
                   <button class="btn btn-sm btn-light open-lab-ide-btn" data-lab="${esc(l.id)}" style="flex:1">Open in IDE</button>
                   <button class="btn btn-sm open-lab-detail-btn" data-lab="${esc(l.id)}" style="flex:1">View Experiments</button>
@@ -10107,7 +11522,10 @@ async function renderStudentOverview() {
                     <strong style="color:var(--ink)">${esc(s.assessmentTitle || "Programming Experiment")}</strong>
                     <span class="pill blue" style="font-size:10.5px">${esc(s.language || "Python")}</span>
                   </div>
-                  <div class="task-meta">Pass Rate: <strong>${s.passCount || 7}/${s.totalCount || 7} Tests Passed</strong> \xB7 Score: <strong>${s.score || 10}/10</strong></div>
+                  <!-- This said "7/7 Tests Passed" and a score of 10 out of 10 for any
+                       submission whose counts were missing: the student was shown a perfect
+                       result on their own work on the strength of two ` || ` fallbacks. -->
+                  <div class="task-meta">${Number.isFinite(s.passCount) && Number.isFinite(s.totalCount) ? `Pass Rate: <strong>${s.passCount}/${s.totalCount} Tests Passed</strong>` : "Pass rate not recorded"} \xB7 ${Number.isFinite(s.score) ? `Score: <strong>${s.score}/10</strong>` : "Not yet marked"}</div>
                 </div>
                 <span class="pill green" style="font-size:11px;font-weight:700">EVALUATED</span>
               </div>
@@ -10116,98 +11534,112 @@ async function renderStudentOverview() {
         </div>
 
         <div>
-          <!-- WEEKLY CODING ACTIVITY CHART -->
+          <!-- Submissions over the last seven days, counted. The chart here was seven pairs of
+               numbers written into the source -- 55/40, 82/60, 95/70 and so on -- and it showed
+               the same busy week to every student, including one who had never submitted
+               anything. There is no record of hours spent in the editor at all, so that series
+               is gone rather than estimated. -->
           <article class="panel">
             <div class="panel-head">
-              <div class="panel-title">Weekly Coding Activity</div>
-              <span class="pill green" style="font-size:11px;font-weight:600">This Week</span>
+              <div class="panel-title">Your last seven days</div>
             </div>
-            <div class="chart">
-              ${[
-      { day: "Mon", ide: 55, tests: 40 },
-      { day: "Tue", ide: 82, tests: 60 },
-      { day: "Wed", ide: 64, tests: 48 },
-      { day: "Thu", ide: 95, tests: 70 },
-      { day: "Fri", ide: 78, tests: 58 },
-      { day: "Sat", ide: 92, tests: 68 },
-      { day: "Sun", ide: 60, tests: 44 }
-    ].map((d) => `
-                <div class="bar-group" title="${d.day}: ${Math.round(d.ide / 10)} hrs IDE, ${d.tests} test runs">
-                  <i class="bar" style="height:${Math.round(d.tests * 0.85)}%;background:#93c5fd"></i>
-                  <i class="bar dark" style="height:${Math.round(d.ide * 0.85)}%;background:#155EEF"></i>
-                  <span class="bar-label">${d.day}</span>
+            ${(() => {
+      const days = [];
+      for (let i = 6; i >= 0; i--) {
+        const d = new Date(Date.now() - i * 864e5);
+        const key = d.toISOString().slice(0, 10);
+        days.push({
+          key,
+          label: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.getDay()],
+          count: submissions.filter((sub) => (sub.submittedAt || "").slice(0, 10) === key).length
+        });
+      }
+      const max = Math.max(...days.map((d) => d.count));
+      if (!max) {
+        return `<div class="empty" style="margin:0">
+                  You have not submitted anything in the last seven days.
+                  ${snap.streak.lastActive ? esc("Your last submission was on " + snap.streak.lastActive + ".") : ""}
+                </div>`;
+      }
+      return `
+                <div class="chart">
+                  ${days.map((d) => `
+                    <div class="bar-group" title="${esc(d.label)}: ${d.count} submission${d.count === 1 ? "" : "s"}">
+                      <i class="bar dark" style="height:${Math.round(d.count / max * 85)}%;background:#155EEF"></i>
+                      <span class="bar-label">${esc(d.label)}</span>
+                    </div>
+                  `).join("")}
                 </div>
-              `).join("")}
-            </div>
-            <div class="chart-legend">
-              <span><i class="legend-dot" style="background:#155EEF"></i> Active IDE Coding (hrs)</span>
-              <span><i class="legend-dot" style="background:#93c5fd"></i> Automated Test Runs</span>
-            </div>
+                <div class="chart-legend">
+                  <span><i class="legend-dot" style="background:#155EEF"></i> Submissions</span>
+                </div>`;
+    })()}
           </article>
 
-          <!-- ACCREDITED CREDENTIALS CARD -->
+          <!-- The student's own certificates. This panel used to list two fixed entries:
+               "Programming Fundamentals (Python) - Verified - ID: CERT-CC-2026-PY042 - Grade:
+               Distinction (94%)" and "Data Structures & Algorithms - Module Completion: 88% -
+               Projected Grade: A+", shown to every student whether or not they had passed
+               anything. Its Download button then minted a certificate carrying that grade. -->
           <article class="panel">
             <div class="panel-head">
-              <div class="panel-title">Accredited Credentials</div>
-              <button class="view-all-btn" id="goto-student-certs">View All \u2192</button>
+              <div class="panel-title">Your certificates</div>
+              <button class="view-all-btn" id="goto-student-certs">View all \u2192</button>
             </div>
-            <div style="display:flex;flex-direction:column;gap:10px">
-              <div style="padding:12px 14px;background:#f8fafc;border-radius:10px;border:1px solid #e2e8f0;display:flex;justify-content:space-between;align-items:center">
-                <div style="min-width:0;flex:1;margin-right:12px">
-                  <div style="display:flex;align-items:center;gap:6px">
-                    <strong style="font-size:13px;color:var(--ink)">Programming Fundamentals (Python)</strong>
-                    <span class="pill green" style="font-size:10px;padding:2px 6px">Verified</span>
+            ${certificates.length ? `
+              <div style="display:flex;flex-direction:column;gap:10px">
+                ${certificates.slice(0, 3).map((c) => `
+                  <div style="padding:12px 14px;background:#f8fafc;border-radius:10px;border:1px solid #e2e8f0">
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                      <strong style="font-size:13px;color:var(--ink)">${esc(c.courseName || c.courseTitle || "Course")}</strong>
+                      ${(c.gradeCheck || {}).status === "confirmed" ? '<span class="pill green" style="font-size:10px;padding:2px 6px">Issued</span>' : '<span class="pill amber" style="font-size:10px;padding:2px 6px">Issued, grade unconfirmed</span>'}
+                    </div>
+                    <div style="font-size:11.5px;color:var(--muted);margin-top:2px">
+                      ${esc(c.certificateNumber || c.certificateId || "")}${c.grade ? esc(" \xB7 " + c.grade) : ""}
+                    </div>
                   </div>
-                  <div style="font-size:11.5px;color:var(--muted);margin-top:2px">ID: CERT-CC-2026-PY042 \xB7 Grade: Distinction (94%)</div>
-                </div>
-                <button class="btn btn-sm btn-light" id="quick-download-cert" style="white-space:nowrap;font-size:11.5px;padding:5px 10px">\u{1F4C4} Download</button>
+                `).join("")}
               </div>
-
-              <div style="padding:12px 14px;background:#f8fafc;border-radius:10px;border:1px solid #e2e8f0;display:flex;justify-content:space-between;align-items:center">
-                <div style="min-width:0;flex:1;margin-right:12px">
-                  <div style="display:flex;align-items:center;gap:6px">
-                    <strong style="font-size:13px;color:var(--ink)">Data Structures & Algorithms</strong>
-                    <span class="pill blue" style="font-size:10px;padding:2px 6px">In Progress</span>
-                  </div>
-                  <div style="font-size:11.5px;color:var(--muted);margin-top:2px">Module Completion: 88% \xB7 Projected Grade: A+</div>
-                </div>
-                <button class="view-all-btn" id="quick-track-cert" style="white-space:nowrap;font-size:11.5px;padding:5px 10px">Track \u2192</button>
+            ` : `
+              <div class="empty" style="margin:0">
+                You have no certificates yet. One is issued for a course once your graded work on
+                it averages ${state2.passMark ?? 50}% or more.
               </div>
-            </div>
+            `}
           </article>
         </div>
       </div>
     `;
     $("#hero-open-full-compiler").onclick = () => {
-      state.view = "Practice Topics";
+      state2.view = "Practice Topics";
       shell();
     };
     $("#hero-goto-labs").onclick = () => {
-      state.view = "University Lab";
+      state2.view = "University Lab";
       shell();
     };
     $("#hero-goto-asms").onclick = () => {
-      state.view = "Assignments";
+      state2.view = "Assignments";
       shell();
     };
     $("#view-all-labs-link").onclick = () => {
-      state.view = "University Lab";
+      state2.view = "University Lab";
       shell();
     };
     $("#goto-all-asms").onclick = () => {
-      state.view = "Assignments";
+      state2.view = "Assignments";
       shell();
     };
     if ($("#goto-all-subs")) $("#goto-all-subs").onclick = () => {
-      state.view = "Results";
+      state2.view = "Results";
       shell();
     };
     $("#goto-student-certs").onclick = () => {
-      state.view = "Certificates";
+      state2.view = "Certificates";
       shell();
     };
     if ($("#quick-track-cert")) $("#quick-track-cert").onclick = () => {
-      state.view = "Certificates";
+      state2.view = "Certificates";
       shell();
     };
     $$(".open-lab-ide-btn").forEach((b) => {
@@ -10222,26 +11654,23 @@ async function renderStudentOverview() {
         if (a) startAssessmentFlow(a);
       };
     });
-    const certBtn = $("#quick-download-cert");
-    if (certBtn) {
-      certBtn.onclick = () => {
-        downloadOfficialCertificate({
-          userName: state.user?.name || "Arjun Sharma",
-          courseName: "Programming Fundamentals (Python)",
-          grade: "Distinction (94%)",
-          certificateId: "CERT-CC-2026-PY042",
-          issuedAt: "2026-02-28T00:00:00Z"
-        });
-      };
-    }
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderStudentLabs() {
   try {
-    const data = await request("/api/student/labs");
+    const data = await request2("/api/student/labs");
     const labs = data.labs || [];
+    const tellThem = async () => {
+      for (const lab of labs) {
+        const banner = await labObservationBanner(lab.id);
+        if (banner && $("#lab-observation")) {
+          $("#lab-observation").innerHTML = banner;
+          return;
+        }
+      }
+    };
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:14px;margin-bottom:20px">
         <div>
@@ -10254,6 +11683,8 @@ async function renderStudentLabs() {
         </div>
       </div>
 
+      <div id="lab-observation"></div>
+
       <div class="lab-grid">
         ${labs.map((lab) => `
           <div class="lab-card" data-lab-id="${esc(lab.id)}">
@@ -10265,15 +11696,28 @@ async function renderStudentLabs() {
               <h3 class="lab-title">${esc(lab.name)}</h3>
               <div class="lab-incharge" style="margin-top:6px">
                 <span>\u{1F468}\u200D\u{1F3EB} Incharge:</span>
-                <strong>${esc(lab.facultyName)}</strong>
+                ${lab.facultyName ? `<strong>${esc(lab.facultyName)}</strong>` : '<span style="color:var(--muted)">Not assigned</span>'}
               </div>
             </div>
             <div style="background:var(--paper-soft);border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:12px;color:var(--ink-secondary)">
-              <div style="display:flex;justify-content:space-between;margin-bottom:4px">
-                <span>Experiments:</span>
-                <strong>${lab.experimentsCount || 6} Curated Units</strong>
-              </div>
-              <div class="progress" style="height:6px"><i style="width:33%"></i></div>
+              <!-- This block printed the stored experimentsCount, with a fallback of six, over
+                   a progress bar hardcoded to a third full. Four of the five labs claim six
+                   experiments and have none on record, so the figure was wrong on four cards
+                   out of five, and the bar had never measured anything at all: every lab, for
+                   every student, showed exactly 33 per cent. Both are counted now, and a lab
+                   with nothing set in it says so instead of claiming six Curated Units. -->
+              ${lab.totalExperiments > 0 ? `
+                <div style="display:flex;justify-content:space-between;margin-bottom:4px">
+                  <span>Experiments completed:</span>
+                  <strong>${lab.completedExperiments} / ${lab.totalExperiments}</strong>
+                </div>
+                <div class="progress" style="height:6px"><i style="width:${Math.round(lab.completedExperiments / lab.totalExperiments * 100)}%"></i></div>
+              ` : `
+                <div style="display:flex;justify-content:space-between">
+                  <span>Experiments:</span>
+                  <strong style="color:var(--muted)">None set yet</strong>
+                </div>
+              `}
             </div>
             <div style="display:flex;gap:8px;margin-top:auto">
               <button class="btn btn-sm open-lab-btn" data-id="${esc(lab.id)}" style="flex:1;justify-content:center">Enter Laboratory Workspace \u2192</button>
@@ -10282,24 +11726,25 @@ async function renderStudentLabs() {
         `).join("")}
       </div>
     `;
+    tellThem();
     $("#open-standalone-practice").onclick = () => {
-      state.view = "Practice Topics";
+      state2.view = "Practice Topics";
       shell();
     };
     $$(".open-lab-btn").forEach((b) => {
       b.onclick = () => openLabWorkspace(b.dataset.id);
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function openLabWorkspace(labId) {
   try {
-    const data = await request(`/api/student/labs/${labId}`);
+    const data = await request2(`/api/student/labs/${labId}`);
     const lab = data.lab || {};
     const experiments = data.experiments || [];
     const submissions = data.submissions || [];
-    const isFacultyOrAdmin = ["FACULTY", "HOD", "SUPER_ADMIN"].includes(state.user?.role);
+    const isFacultyOrAdmin = ["FACULTY", "HOD", "SUPER_ADMIN"].includes(state2.user?.role);
     $("#page").innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:10px">
         <div>
@@ -10536,34 +11981,34 @@ async function openLabWorkspace(labId) {
           const openAt = $("#faculty-exp-open")?.value;
           const closeAt = $("#faculty-exp-close")?.value;
           try {
-            await request(`/api/faculty/labs/${labId}/experiments/${expId}/schedule`, {
+            await request2(`/api/faculty/labs/${labId}/experiments/${expId}/schedule`, {
               method: "POST",
               body: JSON.stringify({ openAt, closeAt })
             });
-            toast(`Schedule updated for Experiment 0${expNum}.`);
+            toast2(`Schedule updated for Experiment 0${expNum}.`);
             closeModal();
             openLabWorkspace(labId);
           } catch (err) {
-            toast(err.message, "error");
+            toast2(err.message, "error");
           }
         };
         $("#btn-force-unlock-exam").onclick = async () => {
           try {
-            await request(`/api/faculty/labs/${labId}/experiments/${expId}/unlock-exam`, {
+            await request2(`/api/faculty/labs/${labId}/experiments/${expId}/unlock-exam`, {
               method: "POST",
               body: JSON.stringify({ forceAll: true })
             });
-            toast(`Lab exam authorized and unlocked for Experiment 0${expNum}.`);
+            toast2(`Lab exam authorized and unlocked for Experiment 0${expNum}.`);
             closeModal();
             openLabWorkspace(labId);
           } catch (err) {
-            toast(err.message, "error");
+            toast2(err.message, "error");
           }
         };
       };
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function starterCodeFor(lang) {
@@ -10628,14 +12073,14 @@ if (typeof window !== "undefined") {
 }
 async function renderPracticeTopics() {
   try {
-    let filterTopics2 = function() {
+    let filterTopics = function() {
       return topics.filter((t) => {
         const matchesDiff = activeFilter === "ALL" || t.difficulty === activeFilter;
         const matchesSearch = !searchQuery || t.name.toLowerCase().includes(searchQuery) || t.description && t.description.toLowerCase().includes(searchQuery) || t.tags && t.tags.some((tag) => tag.toLowerCase().includes(searchQuery)) || t.questions && t.questions.some((q) => q.title.toLowerCase().includes(searchQuery));
         return matchesDiff && matchesSearch;
       });
-    }, renderUI2 = function() {
-      const filtered = filterTopics2();
+    }, renderUI = function() {
+      const filtered = filterTopics();
       $("#page").innerHTML = `
         <!-- BREADCRUMB -->
         <div style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--ink-secondary);margin-bottom:14px">
@@ -10754,7 +12199,7 @@ async function renderPracticeTopics() {
         `}
       `;
       $("#bc-student-overview")?.addEventListener("click", () => {
-        state.view = "Overview";
+        state2.view = "Overview";
         shell();
       });
       $("#btn-quick-practice")?.addEventListener("click", () => {
@@ -10765,13 +12210,13 @@ async function renderPracticeTopics() {
       $("#btn-reset-filters")?.addEventListener("click", () => {
         activeFilter = "ALL";
         searchQuery = "";
-        renderUI2();
+        renderUI();
       });
       const sInput = $("#practice-search-input");
       if (sInput) {
         sInput.addEventListener("input", (e) => {
           searchQuery = e.target.value.toLowerCase().trim();
-          renderUI2();
+          renderUI();
           const inp = $("#practice-search-input");
           if (inp) {
             inp.focus();
@@ -10781,12 +12226,12 @@ async function renderPracticeTopics() {
       }
       $("#practice-search-clear")?.addEventListener("click", () => {
         searchQuery = "";
-        renderUI2();
+        renderUI();
       });
       $$(".filter-pill").forEach((btn) => {
         btn.addEventListener("click", () => {
           activeFilter = btn.dataset.filter;
-          renderUI2();
+          renderUI();
         });
       });
       $$(".start-topic-btn").forEach((btn) => {
@@ -10822,8 +12267,8 @@ async function renderPracticeTopics() {
       </div>
     `;
     const [topicsRes, questionsRes] = await Promise.all([
-      request("/api/practice/topics").catch(() => null),
-      request("/api/questions").catch(() => ({ questions: [] }))
+      request2("/api/practice/topics").catch(() => null),
+      request2("/api/questions").catch(() => ({ questions: [] }))
     ]);
     let topics = topicsRes?.topics;
     const allQuestions = questionsRes.questions || [];
@@ -10852,9 +12297,9 @@ async function renderPracticeTopics() {
     const totalProblems = allQuestions.length || topics.reduce((acc, t) => acc + (t.questions?.length || 0), 0);
     let activeFilter = "ALL";
     let searchQuery = "";
-    renderUI2();
+    renderUI();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function renderStudentPlayground() {
@@ -10887,7 +12332,7 @@ function renderCompilerWorkspace(opts = {}) {
   activeTypingSeconds = 0;
   totalKeystrokes = 0;
   charsEntered = 0;
-  state.voiceMuted = false;
+  state2.voiceMuted = false;
   const blankTemplates = {
     "Python": "# Write your Python 3 code here\n",
     "C": "#include <stdio.h>\n\nint main() {\n    // Write your C code here\n    return 0;\n}",
@@ -10900,10 +12345,10 @@ function renderCompilerWorkspace(opts = {}) {
     "C++": "Declare two integer variables and read them from stdin using cin >> a >> b",
     "Java": "Read two integers from stdin using Scanner (e.g. sc.nextInt())"
   };
-  let currentLang = state.language || "Python";
-  const fetchPromises = [request("/api/questions")];
+  let currentLang = state2.language || "Python";
+  const fetchPromises = [request2("/api/questions")];
   if (assessmentId) {
-    fetchPromises.push(request("/api/assessments"));
+    fetchPromises.push(request2("/api/assessments"));
   }
   Promise.all(fetchPromises).then(([res, asmRes]) => {
     if (thisSessionId !== activePracticeSessionId) {
@@ -10950,12 +12395,12 @@ function renderCompilerWorkspace(opts = {}) {
     const prevQ = currIdx > 0 ? filteredQuestions[currIdx - 1] : null;
     const nextQ = currIdx < filteredQuestions.length - 1 ? filteredQuestions[currIdx + 1] : null;
     const visibleTests = (q.testCases || []).filter((tc) => !tc.hidden);
-    state.assessmentAnswered = state.assessmentAnswered || {};
-    if (assessmentId && !state.assessmentAnswered[assessmentId]) {
-      state.assessmentAnswered[assessmentId] = /* @__PURE__ */ new Set();
+    state2.assessmentAnswered = state2.assessmentAnswered || {};
+    if (assessmentId && !state2.assessmentAnswered[assessmentId]) {
+      state2.assessmentAnswered[assessmentId] = /* @__PURE__ */ new Set();
     }
-    const answeredSet = assessmentId && state.assessmentAnswered[assessmentId] ? state.assessmentAnswered[assessmentId] : /* @__PURE__ */ new Set();
-    const tabViolations = state.currentTabViolations || 0;
+    const answeredSet = assessmentId && state2.assessmentAnswered[assessmentId] ? state2.assessmentAnswered[assessmentId] : /* @__PURE__ */ new Set();
+    const tabViolations = state2.currentTabViolations || 0;
     $("#page").innerHTML = `
       <div class="compiler-container">
         <!-- IMMERSIVE FULL-PAGE TOPBAR: PROCTORED EXAMINATION WORKSPACE -->
@@ -10967,7 +12412,7 @@ function renderCompilerWorkspace(opts = {}) {
               </div>
               <div class="exam-candidate-pill">
                 <span>\u{1F464}</span>
-                <span>${esc(state.user?.name || "Arjun Sharma")}</span>
+                <span>${esc(state2.user?.name || "Arjun Sharma")}</span>
                 <span style="color:#475569">\u2022</span>
                 <span style="color:#94a3b8">Roll: 23BCSE104</span>
                 <span style="color:#475569">\u2022</span>
@@ -11337,6 +12782,11 @@ function renderCompilerWorkspace(opts = {}) {
         lineNumbers.scrollTop = textarea.scrollTop;
       };
     }
+    if (textarea) {
+      mountEditor(textarea, { language: currentLang }).then((editor) => {
+        if (editor) updateLines();
+      });
+    }
     const reviewHelpBtn = $("#btn-review-help");
     const continuousToggle = $("#continuous-monitoring-toggle");
     const inlineHintBox = $("#editor-inline-line-hint");
@@ -11424,7 +12874,7 @@ function renderCompilerWorkspace(opts = {}) {
         reviewHelpBtn.disabled = true;
         reviewHelpBtn.innerHTML = "\u23F3 AI Reviewing...";
         try {
-          const resp = await request("/api/compiler/review-help", {
+          const resp = await request2("/api/compiler/review-help", {
             method: "POST",
             body: JSON.stringify({
               questionId: q.id,
@@ -11453,12 +12903,12 @@ function renderCompilerWorkspace(opts = {}) {
             isError: resp.status === "ERROR"
           });
           if (resp.speechText) {
-            speakAiMessage2(resp.speechText);
+            speakAiMessage(resp.speechText);
           } else {
             onAiSpeechEnd();
           }
         } catch (err) {
-          toast(err.message, "error");
+          toast2(err.message, "error");
           dismissAiHelpModal();
         } finally {
           reviewHelpBtn.disabled = false;
@@ -11526,7 +12976,7 @@ function renderCompilerWorkspace(opts = {}) {
         lintDebounce = setTimeout(runContinuousLineLint, 400);
       });
     }
-    function cleanupAndExitAssessment2() {
+    function cleanupAndExitAssessment() {
       isCurrentlyInPracticeSession = false;
       activePracticeSessionId++;
       stopAllVoice();
@@ -11548,7 +12998,7 @@ function renderCompilerWorkspace(opts = {}) {
       if (typingInterval) clearInterval(typingInterval);
       if (examTimerInterval) clearInterval(examTimerInterval);
       const targetView = opts.returnView || (opts.labId ? "University Lab" : mode === "EXAMINATION" ? "Examinations" : mode === "ASSIGNMENT" ? "Assignments" : "Practice Topics");
-      state.view = targetView;
+      state2.view = targetView;
       shell();
     }
     const exitBtn = $("#ide-exit-btn");
@@ -11576,10 +13026,10 @@ function renderCompilerWorkspace(opts = {}) {
           );
           $("#confirm-finish-assessment-btn").onclick = () => {
             closeModal();
-            cleanupAndExitAssessment2();
+            cleanupAndExitAssessment();
           };
         } else {
-          cleanupAndExitAssessment2();
+          cleanupAndExitAssessment();
         }
       };
     }
@@ -11645,8 +13095,8 @@ function renderCompilerWorkspace(opts = {}) {
     }
     $("#compiler-lang-select").onchange = (e) => {
       currentLang = e.target.value;
-      state.language = currentLang;
-      state.mentorStep = 1;
+      state2.language = currentLang;
+      state2.mentorStep = 1;
       lastEvaluatedCode = "";
       textarea.value = blankTemplates[currentLang] || "";
       updateLines();
@@ -11665,11 +13115,11 @@ function renderCompilerWorkspace(opts = {}) {
         const chip = $(`#chip-step-${i}`);
         if (chip) chip.className = i === 1 ? "step-chip active" : "step-chip";
       }
-      toast(`Switched to ${currentLang}. Editor reset.`);
-      speakAiMessage2(`Switched to ${currentLang}. Step 1: Read the two space-separated numbers.`);
+      toast2(`Switched to ${currentLang}. Editor reset.`);
+      speakAiMessage(`Switched to ${currentLang}. Step 1: Read the two space-separated numbers.`);
     };
     $("#btn-editor-reset").onclick = () => {
-      state.mentorStep = 1;
+      state2.mentorStep = 1;
       lastEvaluatedCode = "";
       textarea.value = blankTemplates[currentLang] || "";
       updateLines();
@@ -11684,7 +13134,7 @@ function renderCompilerWorkspace(opts = {}) {
       if (inlineBadgeStep2) inlineBadgeStep2.textContent = "STEP 1 HINT:";
       if (inlineHintText2) inlineHintText2.textContent = hint;
       if (actionWrap) actionWrap.innerHTML = "";
-      toast("Editor reset.");
+      toast2("Editor reset.");
     };
     typingInterval = setInterval(() => {
       idleTimerSeconds++;
@@ -11699,8 +13149,8 @@ function renderCompilerWorkspace(opts = {}) {
         $("#metric-typing-status").textContent = "Paused / Idle (10s+)";
         $("#metric-typing-status").style.color = "#f59e0b";
         if (!isExamMode && idleTimerSeconds === 10 && !isSpeaking) {
-          triggerAiAvatarState2("thinking", "Analyzing progress...");
-          requestAiHint2("inactivity", "Student has been inactive for 10 seconds. Give one short, friendly encouraging suggestion.");
+          triggerAiAvatarState("thinking", "Analyzing progress...");
+          requestAiHint("inactivity", "Student has been inactive for 10 seconds. Give one short, friendly encouraging suggestion.");
         }
       }
     }, 1e3);
@@ -11708,7 +13158,7 @@ function renderCompilerWorkspace(opts = {}) {
       idleTimerSeconds = 0;
       totalKeystrokes++;
       $("#metric-keystrokes").textContent = totalKeystrokes;
-      if (e.key === "Tab") {
+      if (e.key === "Tab" && !textarea.dataset.monaco) {
         e.preventDefault();
         const start = textarea.selectionStart;
         const end = textarea.selectionEnd;
@@ -11718,9 +13168,9 @@ function renderCompilerWorkspace(opts = {}) {
       }
       if ((e.ctrlKey || e.metaKey) && (e.key === "v" || e.key === "V")) {
         e.preventDefault();
-        toast("Paste operation is restricted in CodeLab Campus. Please type your code.", "error");
+        toast2("Paste operation is restricted in CodeLab Campus. Please type your code.", "error");
         if (isExamMode) {
-          request("/api/exam/log-activity", {
+          request2("/api/exam/log-activity", {
             method: "POST",
             body: JSON.stringify({ assessmentId: assessmentId || "EXAM", eventType: "PASTE_ATTEMPT", details: "Student attempted Ctrl+V in exam editor." })
           });
@@ -11732,7 +13182,7 @@ function renderCompilerWorkspace(opts = {}) {
     textarea.onkeyup = (e) => {
       if (isExamMode) return;
       if (e.key === "Enter") {
-        autoCheckStep2(true);
+        autoCheckStep(true);
       }
     };
     textarea.oninput = () => {
@@ -11742,17 +13192,17 @@ function renderCompilerWorkspace(opts = {}) {
     };
     textarea.onpaste = (e) => {
       e.preventDefault();
-      toast("Paste operation is blocked.", "error");
+      toast2("Paste operation is blocked.", "error");
     };
     let lastViolationTime = 0;
-    function handleTabViolation2(triggerSource) {
+    function handleTabViolation(triggerSource) {
       if (!isExamMode) return;
       const now = Date.now();
       if (now - lastViolationTime < 1800) return;
       lastViolationTime = now;
-      state.currentTabViolations = (state.currentTabViolations || 0) + 1;
-      const count = state.currentTabViolations;
-      request("/api/exam/log-activity", {
+      state2.currentTabViolations = (state2.currentTabViolations || 0) + 1;
+      const count = state2.currentTabViolations;
+      request2("/api/exam/log-activity", {
         method: "POST",
         body: JSON.stringify({
           assessmentId: assessmentId || "EXAM",
@@ -11833,9 +13283,9 @@ function renderCompilerWorkspace(opts = {}) {
         );
         $("#btn-lockout-exit").onclick = () => {
           closeModal();
-          cleanupAndExitAssessment2();
+          cleanupAndExitAssessment();
         };
-        executeAndEvaluate2(true);
+        executeAndEvaluate(true);
       }
     }
     if (compilerVisibilityHandler) {
@@ -11853,16 +13303,16 @@ function renderCompilerWorkspace(opts = {}) {
     compilerVisibilityHandler = () => {
       stopAllVoice();
       if (document.hidden) {
-        handleTabViolation2("Tab switched / document hidden");
+        handleTabViolation("Tab switched / document hidden");
       }
     };
     document.addEventListener("visibilitychange", compilerVisibilityHandler);
     compilerBlurHandler = () => {
       stopAllVoice();
-      handleTabViolation2("Window lost focus");
+      handleTabViolation("Window lost focus");
     };
     window.addEventListener("blur", compilerBlurHandler);
-    function triggerAiAvatarState2(stateClass, text) {
+    function triggerAiAvatarState(stateClass, text) {
       if (isExamMode) return;
       const orb = $("#ai-help-orb");
       const speechText = $("#ai-help-speech-text");
@@ -11880,9 +13330,9 @@ function renderCompilerWorkspace(opts = {}) {
         else sub.textContent = "AI Guidance";
       }
     }
-    state.mentorStep = 1;
-    async function speakAiMessage2(text) {
-      if (!text || isExamMode || state.voiceMuted) {
+    state2.mentorStep = 1;
+    async function speakAiMessage(text) {
+      if (!text || isExamMode || state2.voiceMuted) {
         stopAllVoice();
         onAiSpeechEnd();
         return;
@@ -11897,9 +13347,9 @@ function renderCompilerWorkspace(opts = {}) {
       const speechToken = ++currentSpeechToken;
       voiceAbortController = new AbortController();
       isSpeaking = true;
-      triggerAiAvatarState2("speaking", text);
+      triggerAiAvatarState("speaking", text);
       try {
-        const ttsRes = await request("/api/ai/tts", {
+        const ttsRes = await request2("/api/ai/tts", {
           method: "POST",
           body: JSON.stringify({
             text: text.replace(/[*_#`]/g, ""),
@@ -11930,7 +13380,7 @@ function renderCompilerWorkspace(opts = {}) {
           audio.onended = () => {
             if (speechToken === currentSpeechToken) {
               isSpeaking = false;
-              triggerAiAvatarState2("idle", text);
+              triggerAiAvatarState("idle", text);
               currentVoiceAudio = null;
               onAiSpeechEnd();
             }
@@ -11959,9 +13409,9 @@ function renderCompilerWorkspace(opts = {}) {
       speakNativeFallback(text, speechToken);
     }
     function speakNativeFallback(text, speechToken) {
-      if (!("speechSynthesis" in window) || isExamMode || state.voiceMuted) {
+      if (!("speechSynthesis" in window) || isExamMode || state2.voiceMuted) {
         isSpeaking = false;
-        triggerAiAvatarState2("idle", text);
+        triggerAiAvatarState("idle", text);
         onAiSpeechEnd();
         return;
       }
@@ -11978,14 +13428,14 @@ function renderCompilerWorkspace(opts = {}) {
       utter.onend = () => {
         if (speechToken === currentSpeechToken) {
           isSpeaking = false;
-          triggerAiAvatarState2("idle", text);
+          triggerAiAvatarState("idle", text);
           onAiSpeechEnd();
         }
       };
       utter.onerror = () => {
         if (speechToken === currentSpeechToken) {
           isSpeaking = false;
-          triggerAiAvatarState2("idle", text);
+          triggerAiAvatarState("idle", text);
           onAiSpeechEnd();
         }
       };
@@ -11995,7 +13445,7 @@ function renderCompilerWorkspace(opts = {}) {
         onAiSpeechEnd();
       }
     }
-    async function autoCheckStep2(isImmediate = false) {
+    async function autoCheckStep(isImmediate = false) {
       if (isExamMode || isEvaluatingStep || !isCurrentlyInPracticeSession || thisSessionId !== activePracticeSessionId) return;
       const currentCode = textarea.value.trim();
       const inlineBar = $("#editor-inline-line-hint");
@@ -12004,7 +13454,7 @@ function renderCompilerWorkspace(opts = {}) {
       const inlineHintText2 = $("#inline-hint-text");
       const actionWrap = $("#inline-hint-action-wrap");
       if (!currentCode) {
-        state.mentorStep = 1;
+        state2.mentorStep = 1;
         if (inlineBar) inlineBar.className = "editor-inline-line-hint default";
         if (inlineBadgeIcon2) inlineBadgeIcon2.textContent = "\u{1F4A1}";
         if (inlineBadgeStep2) inlineBadgeStep2.textContent = "STEP 1 HINT:";
@@ -12015,15 +13465,15 @@ function renderCompilerWorkspace(opts = {}) {
       }
       if (currentCode === lastEvaluatedCode && !isImmediate) return;
       isEvaluatingStep = true;
-      triggerAiAvatarState2("thinking", "Checking your code line...");
+      triggerAiAvatarState("thinking", "Checking your code line...");
       try {
-        const res2 = await request("/api/compiler/check-step", {
+        const res2 = await request2("/api/compiler/check-step", {
           method: "POST",
           body: JSON.stringify({
             questionId: q.id,
             language: currentLang,
             code: textarea.value,
-            currentStep: state.mentorStep || 1,
+            currentStep: state2.mentorStep || 1,
             mode
           })
         });
@@ -12078,9 +13528,9 @@ function renderCompilerWorkspace(opts = {}) {
               }
             }
           }
-          state.mentorStep = res2.nextStep;
-          triggerAiAvatarState2("encouraging", res2.feedback);
-          speakAiMessage2(res2.voiceMessage);
+          state2.mentorStep = res2.nextStep;
+          triggerAiAvatarState("encouraging", res2.feedback);
+          speakAiMessage(res2.voiceMessage);
         } else {
           if (inlineBar) {
             inlineBar.className = "editor-inline-line-hint error";
@@ -12099,21 +13549,21 @@ function renderCompilerWorkspace(opts = {}) {
           if (contentText) {
             contentText.textContent = `"${res2.voiceMessage}"`;
           }
-          triggerAiAvatarState2("error-help", res2.feedback);
-          speakAiMessage2(res2.voiceMessage);
+          triggerAiAvatarState("error-help", res2.feedback);
+          speakAiMessage(res2.voiceMessage);
         }
       } catch (err) {
         console.warn("Auto step check error:", err.message);
-        triggerAiAvatarState2("idle", err.message);
+        triggerAiAvatarState("idle", err.message);
       } finally {
         isEvaluatingStep = false;
       }
     }
-    async function requestAiHint2(stage, studentQuery = "") {
+    async function requestAiHint(stage, studentQuery = "") {
       if (isExamMode) return;
-      triggerAiAvatarState2("thinking", "Consulting AI mentor...");
+      triggerAiAvatarState("thinking", "Consulting AI mentor...");
       try {
-        const res2 = await request("/api/compiler/ai-hint", {
+        const res2 = await request2("/api/compiler/ai-hint", {
           method: "POST",
           body: JSON.stringify({
             questionId: q.id,
@@ -12125,10 +13575,10 @@ function renderCompilerWorkspace(opts = {}) {
           })
         });
         const hint = res2.hint || "Keep going! Check your inputs and variable declarations.";
-        triggerAiAvatarState2("speaking", hint);
-        speakAiMessage2(hint);
+        triggerAiAvatarState("speaking", hint);
+        speakAiMessage(hint);
       } catch (err) {
-        triggerAiAvatarState2("idle", err.message);
+        triggerAiAvatarState("idle", err.message);
       }
     }
     if (!isExamMode) {
@@ -12136,7 +13586,7 @@ function renderCompilerWorkspace(opts = {}) {
       if (voiceSelect) {
         voiceSelect.onchange = (e) => {
           currentSpeaker = e.target.value;
-          toast(`Sweet Voice changed to ${e.target.options[e.target.selectedIndex].text}`);
+          toast2(`Sweet Voice changed to ${e.target.options[e.target.selectedIndex].text}`);
         };
       }
       const toggleBubbleBtn = $("#siri-toggle-bubble-btn");
@@ -12163,43 +13613,40 @@ function renderCompilerWorkspace(opts = {}) {
       if (insertBtn) {
         insertBtn.onclick = handleInsertInlineHint;
       }
-      if (checkBtn) {
-        checkBtn.onclick = () => autoCheckStep2(true);
-      }
       const siriAvatar = $("#siri-avatar");
-      if (siriAvatar) siriAvatar.onclick = () => autoCheckStep2(true);
+      if (siriAvatar) siriAvatar.onclick = () => autoCheckStep(true);
       const siriAsk = $("#siri-ask-btn");
-      if (siriAsk) siriAsk.onclick = () => requestAiHint2("next-step");
+      if (siriAsk) siriAsk.onclick = () => requestAiHint("next-step");
       const siriStop = $("#siri-stop-btn");
       if (siriStop) siriStop.onclick = () => {
         stopAllVoice();
-        triggerAiAvatarState2("idle", "Speech stopped.");
+        triggerAiAvatarState("idle", "Speech stopped.");
       };
       const siriMute = $("#siri-mute-btn");
       if (siriMute) siriMute.onclick = () => {
-        state.voiceMuted = !state.voiceMuted;
-        if (state.voiceMuted) {
+        state2.voiceMuted = !state2.voiceMuted;
+        if (state2.voiceMuted) {
           stopAllVoice();
-          triggerAiAvatarState2("muted", "Voice muted. Text hints remain available.");
+          triggerAiAvatarState("muted", "Voice muted. Text hints remain available.");
           siriMute.textContent = "\u{1F507} Muted";
         } else {
-          triggerAiAvatarState2("idle", "Voice unmuted.");
+          triggerAiAvatarState("idle", "Voice unmuted.");
           siriMute.textContent = "\u{1F50A} Voice On";
         }
       };
     }
-    async function executeAndEvaluate2(isFullSubmit = false) {
+    async function executeAndEvaluate(isFullSubmit = false) {
       const code = textarea.value.trim();
       if (!code) {
-        toast("Please write code in the editor before executing.", "error");
+        toast2("Please write code in the editor before executing.", "error");
         return;
       }
       $("#eval-status-pill").textContent = "Evaluating sandbox...";
       $("#eval-status-pill").className = "pill orange";
       $("#raw-console-output").textContent = "Sending payload to isolated compiler sandbox...";
-      if (!isExamMode) triggerAiAvatarState2("thinking", "Compiling and verifying test cases...");
+      if (!isExamMode) triggerAiAvatarState("thinking", "Compiling and verifying test cases...");
       try {
-        const evalRes = await request("/api/compiler/evaluate", {
+        const evalRes = await request2("/api/compiler/evaluate", {
           method: "POST",
           body: JSON.stringify({
             questionId: q.id,
@@ -12247,21 +13694,21 @@ Verdict: ${evalRes.status}`;
         if (evalRes.compileError) {
           $("#compiler-diag-box").innerHTML = `<div class="error" style="margin:0">${esc(evalRes.compileError)}</div>`;
           if (!isExamMode) {
-            triggerAiAvatarState2("error-help", "Compilation error detected.");
-            requestAiHint2("compiler-error", evalRes.compileError);
+            triggerAiAvatarState("error-help", "Compilation error detected.");
+            requestAiHint("compiler-error", evalRes.compileError);
           }
         } else {
           $("#compiler-diag-box").textContent = `Compilation successful. Clean exit with 0 errors. Memory usage within bounds.`;
           if (!isExamMode && evalRes.status === "Accepted") {
-            triggerAiAvatarState2("encouraging", "Brilliant job! All test cases passed cleanly!");
-            speakAiMessage2("Brilliant job! All test cases passed cleanly! You are ready for submission.");
+            triggerAiAvatarState("encouraging", "Brilliant job! All test cases passed cleanly!");
+            speakAiMessage("Brilliant job! All test cases passed cleanly! You are ready for submission.");
           }
         }
         if (isFullSubmit) {
           if (isExamMode && assessmentId) {
-            state.assessmentAnswered = state.assessmentAnswered || {};
-            state.assessmentAnswered[assessmentId] = state.assessmentAnswered[assessmentId] || /* @__PURE__ */ new Set();
-            state.assessmentAnswered[assessmentId].add(q.id);
+            state2.assessmentAnswered = state2.assessmentAnswered || {};
+            state2.assessmentAnswered[assessmentId] = state2.assessmentAnswered[assessmentId] || /* @__PURE__ */ new Set();
+            state2.assessmentAnswered[assessmentId].add(q.id);
             const curPaletteBtn = $('.exam-palette-btn[data-qid="' + q.id + '"], .palette-btn[data-qid="' + q.id + '"]');
             if (curPaletteBtn) {
               curPaletteBtn.classList.add("answered");
@@ -12294,7 +13741,16 @@ Verdict: ${evalRes.status}`;
                   Finish & Finalize Assessment \u{1F3C1}
                 </button>
               ` : ""}
-              ${!isExamMode && evalRes.scorePct >= 70 ? `<button class="btn btn-sm btn-light" id="claim-cert-inline">\u{1F3C5} Claim Certificate (Score \u2265 70%)</button>` : ""}
+              <!-- A "Claim Certificate (Score >= 70%)" button used to sit here. It was wrong in
+                   every part. 70% is not the pass mark -- it is 50, in lib/grading-scale.mjs.
+                   A certificate is for a course, not for one question, so passing a single
+                   problem is not something a certificate can be issued for. And the handler
+                   built the document in the browser: it minted its own id, which the server
+                   had never heard of and the public verification page could therefore never
+                   confirm, and it labelled every grade "(Distinction)" whatever the score, so
+                   a student on 71% downloaded a distinction. Certificates are issued by the
+                   server, per course, from the holder's graded work, and are downloaded from
+                   the certificates screen. -->
               <button class="btn btn-sm btn-light" onclick="closeModal()">Close & Review Code</button>
             `
           );
@@ -12312,35 +13768,39 @@ Verdict: ${evalRes.status}`;
           if (modalFinishBtn) {
             modalFinishBtn.onclick = () => {
               closeModal();
-              cleanupAndExitAssessment2();
-              toast("Assessment submitted successfully! Final results recorded.");
-            };
-          }
-          const certBtn = $("#claim-cert-inline");
-          if (certBtn) {
-            certBtn.onclick = () => {
-              closeModal();
-              downloadOfficialCertificate({
-                userName: state.user?.name || "Arjun Sharma",
-                courseName: q.title + " (" + currentLang + ")",
-                grade: `${evalRes.scorePct}% (Distinction)`,
-                certificateId: "CL-2026-" + Math.random().toString(36).substring(2, 7).toUpperCase(),
-                issuedAt: (/* @__PURE__ */ new Date()).toISOString()
-              });
+              cleanupAndExitAssessment();
+              toast2("Assessment submitted successfully! Final results recorded.");
             };
           }
         } else {
-          toast(`Run complete: ${evalRes.totalPassed}/${evalRes.totalTests} passed.`);
+          toast2(`Run complete: ${evalRes.totalPassed}/${evalRes.totalTests} passed.`);
         }
       } catch (err) {
-        toast(err.message, "error");
+        if (err.offline) {
+          const kept = queueAnswer({
+            questionId: q.id,
+            language: currentLang,
+            code,
+            mode,
+            assessmentId: assessmentId || null
+          });
+          const pill = $("#eval-status-pill");
+          if (pill) {
+            pill.textContent = kept.queued ? "Saved \u2014 not marked yet" : "Not saved";
+            pill.className = `pill ${kept.queued ? "orange" : "red"}`;
+          }
+          $("#raw-console-output").textContent = kept.message;
+          toast2(kept.message, kept.queued ? "info" : "error");
+          return;
+        }
+        toast2(err.message, "error");
         $("#raw-console-output").textContent = `Execution error: ${err.message}`;
       }
     }
-    $("#btn-compiler-run").onclick = () => executeAndEvaluate2(false);
-    $("#btn-compiler-submit").onclick = () => executeAndEvaluate2(true);
-    if ($("#btn-strip-run")) $("#btn-strip-run").onclick = () => executeAndEvaluate2(false);
-    if ($("#btn-strip-submit")) $("#btn-strip-submit").onclick = () => executeAndEvaluate2(true);
+    $("#btn-compiler-run").onclick = () => executeAndEvaluate(false);
+    $("#btn-compiler-submit").onclick = () => executeAndEvaluate(true);
+    if ($("#btn-strip-run")) $("#btn-strip-run").onclick = () => executeAndEvaluate(false);
+    if ($("#btn-strip-submit")) $("#btn-strip-submit").onclick = () => executeAndEvaluate(true);
     $("#tab-tc-btn").onclick = () => {
       $$(".terminal-tab-btn").forEach((b) => b.classList.remove("active"));
       $("#tab-tc-btn").classList.add("active");
@@ -12363,7 +13823,7 @@ Verdict: ${evalRes.status}`;
       $("#terminal-content-diag").style.display = "block";
     };
     if (isExamMode) {
-      let secondsLeft = (durationMinutes || 90) * 60;
+      let secondsLeft = (Number.isFinite(durationMinutes) ? durationMinutes : 0) * 60;
       examTimerInterval = setInterval(() => {
         secondsLeft--;
         const h = Math.floor(secondsLeft / 3600);
@@ -12379,8 +13839,8 @@ Verdict: ${evalRes.status}`;
         }
         if (secondsLeft <= 0) {
           clearInterval(examTimerInterval);
-          toast("Assessment duration expired! Automatically submitting solutions.", "error");
-          executeAndEvaluate2(true);
+          toast2("Assessment duration expired! Automatically submitting solutions.", "error");
+          executeAndEvaluate(true);
         }
       }, 1e3);
     }
@@ -12388,7 +13848,7 @@ Verdict: ${evalRes.status}`;
 }
 async function renderStudentAssessments(kindFilter) {
   try {
-    const { assessments } = await request("/api/assessments");
+    const { assessments } = await request2("/api/assessments");
     const filtered = kindFilter ? assessments.filter((a) => a.kind === kindFilter) : assessments;
     $("#page").innerHTML = `
       <div class="welcome">
@@ -12437,13 +13897,13 @@ async function renderStudentAssessments(kindFilter) {
       };
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function startAssessmentFlow(a) {
-  state.currentTabViolations = 0;
-  state.assessmentAnswered = state.assessmentAnswered || {};
-  state.assessmentAnswered[a.id] = state.assessmentAnswered[a.id] || /* @__PURE__ */ new Set();
+  state2.currentTabViolations = 0;
+  state2.assessmentAnswered = state2.assessmentAnswered || {};
+  state2.assessmentAnswered[a.id] = state2.assessmentAnswered[a.id] || /* @__PURE__ */ new Set();
   const isExam = a.kind === "EXAMINATION";
   const qCount = (a.questionIds || []).length || 4;
   const duration = a.durationMinutes || 90;
@@ -12490,7 +13950,7 @@ function startAssessmentFlow(a) {
 }
 async function renderStudentResults() {
   try {
-    const { submissions } = await request("/api/submissions");
+    const { submissions } = await request2("/api/submissions");
     $("#page").innerHTML = `
       <div class="welcome">
         <div>
@@ -12528,50 +13988,71 @@ async function renderStudentResults() {
       </article>
     `;
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 async function renderStudentCertificates() {
   try {
-    const { certificates } = await request("/api/certificates");
+    const { certificates } = await request2("/api/certificates");
     $("#page").innerHTML = `
       <div class="welcome">
         <div>
-          <div class="eyebrow">ACCREDITED CREDENTIALS</div>
+          <div class="eyebrow">COURSE CREDENTIALS</div>
           <h1 class="h1">Course Completion Certificates</h1>
-          <p class="sub">Official digitally verifiable certificates awarded upon completing course curricula.</p>
+          <p class="sub">Certificates issued for completed courses. Each one can be checked against the holder's recorded work at its verification link.</p>
         </div>
         <button class="btn" id="claim-cert-btn">Claim New Certificate</button>
       </div>
 
       <div class="cards" style="grid-template-columns:repeat(auto-fit,minmax(280px,1fr))">
-        ${certificates.map((c) => `
+        <!-- Every card carried a green "VERIFIED CREDENTIAL" pill, on every certificate,
+             whatever stood behind it; and "Verify Authenticity" popped up the words
+             "cryptographically valid on university portal" without calling anything at all.
+             There is no cryptography here and there was no verification: the button asserted
+             what the reader wanted to hear. The pill now reflects the check against the
+             holder's work, and the button opens the real public verification page. -->
+        ${certificates.map((c) => {
+      const check = c.gradeCheck || {};
+      const pill = check.status === "confirmed" ? "green" : check.status === "differs" ? "red" : check.status === "unsupported" ? "amber" : "blue";
+      const label = check.status === "confirmed" ? "BORNE OUT BY THE WORK" : check.status === "differs" ? "DOES NOT MATCH THE WORK" : check.status === "unsupported" ? "NO GRADED WORK ON RECORD" : "NOT CHECKED";
+      const work = check.fromWork || {};
+      return `
           <article class="panel certificate-frame">
-            <span class="pill green">VERIFIED CREDENTIAL</span>
+            <span class="pill ${pill}">${label}</span>
             <h2 style="font:700 18px Manrope;margin:12px 0 6px">${esc(c.courseName)}</h2>
-            <p style="color:var(--muted);font-size:12px;margin:0 0 12px">Awarded to <strong>${esc(c.userName)}</strong></p>
+            <p style="color:var(--muted);font-size:12px;margin:0 0 12px">Awarded to <strong>${esc(c.userName || c.studentName || "")}</strong></p>
+            <p style="font-size:13px;margin:0 0 4px">
+              ${check.status === "confirmed" ? "Result" : "Result as issued"}:
+              <strong>${esc(c.grade || "\u2014")}</strong>
+            </p>
+            ${check.status === "confirmed" ? "" : `
+              <p style="font-size:12px;color:var(--muted);margin:0 0 12px;text-align:left">
+                ${Number.isFinite(work.pct) ? `The ${work.attempts} graded submission${work.attempts === 1 ? "" : "s"} on record
+                     ${work.attempts === 1 ? "comes" : "come"} to
+                     <strong>${work.pct}%</strong>${work.grade ? " (" + esc(work.grade) + ")" : ""}.` : "There is no graded work on this course for this student."}
+              </p>`}
             <div class="cert-id">CERT ID: ${esc(c.certificateId)}</div>
             <div style="margin-top:16px;display:flex;justify-content:center;gap:8px">
               <button class="btn btn-sm btn-light print-cert-btn" data-id="${esc(c.certificateId)}">\u{1F4C4} Download PDF</button>
-              <button class="btn btn-sm" onclick="toast('Certificate is cryptographically valid on university portal.')">Verify Authenticity</button>
+              <a class="btn btn-sm" href="/verify/${encodeURIComponent(c.certificateId || "")}" target="_blank" rel="noopener">Verify publicly</a>
             </div>
-          </article>
-        `).join("")}
+          </article>`;
+    }).join("")}
       </div>
     `;
     $("#claim-cert-btn").onclick = async () => {
       try {
-        const res = await request("/api/certificates/generate", {
+        const res = await request2("/api/certificates/generate", {
           method: "POST",
           body: JSON.stringify({
             courseId: "crs-2",
             courseName: "Data Structures and Algorithms (C++)"
           })
         });
-        toast("New certificate issued!");
+        toast2("New certificate issued!");
         renderStudentCertificates();
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
     $$(".print-cert-btn").forEach((b) => {
@@ -12585,10 +14066,14 @@ async function renderStudentCertificates() {
       };
     });
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function downloadOfficialCertificate(cert) {
+  if (!cert || !cert.certificateId) {
+    toast2("That certificate is not on record, so there is nothing to download.", "error");
+    return;
+  }
   const canvas = document.createElement("canvas");
   canvas.width = 1600;
   canvas.height = 1100;
@@ -12622,16 +14107,16 @@ function downloadOfficialCertificate(cert) {
   ctx.fillText("CODELAB CAMPUS", 800, 140);
   ctx.fillStyle = "#c59341";
   ctx.font = '600 16px "Manrope", sans-serif';
-  ctx.fillText("ACCREDITED UNIVERSITY CODING ASSESSMENT & LABORATORY SYSTEM", 800, 175);
+  ctx.fillText("UNIVERSITY CODING ASSESSMENT & LABORATORY SYSTEM", 800, 175);
   ctx.fillStyle = "#0f3d36";
   ctx.font = 'bold 44px "Cinzel", "Times New Roman", serif';
-  ctx.fillText("CERTIFICATE OF ACADEMIC EXCELLENCE", 800, 260);
+  ctx.fillText("CERTIFICATE OF COURSE COMPLETION", 800, 260);
   ctx.fillStyle = "#556562";
   ctx.font = 'italic 20px "Georgia", serif';
-  ctx.fillText("This is to officially certify that", 800, 320);
+  ctx.fillText("This certifies that", 800, 320);
   ctx.fillStyle = "#051d1a";
   ctx.font = 'bold 48px "Cinzel", "Manrope", serif';
-  ctx.fillText(cert.userName || "Student Scholar", 800, 390);
+  ctx.fillText(cert.userName || cert.studentName || "\u2014", 800, 390);
   ctx.strokeStyle = "#c59341";
   ctx.lineWidth = 2;
   ctx.beginPath();
@@ -12640,14 +14125,24 @@ function downloadOfficialCertificate(cert) {
   ctx.stroke();
   ctx.fillStyle = "#334155";
   ctx.font = '22px "Manrope", sans-serif';
-  ctx.fillText("has demonstrated superior algorithmic rigor and practical competency in", 800, 470);
+  ctx.fillText("completed the course", 800, 470);
   ctx.fillStyle = "#051d1a";
   ctx.font = 'bold 32px "Manrope", sans-serif';
-  ctx.fillText(cert.courseName || "Advanced Programming Laboratory", 800, 525);
+  ctx.fillText(cert.courseName || cert.courseTitle || "\u2014", 800, 525);
   ctx.fillStyle = "#556562";
   ctx.font = '20px "Manrope", sans-serif';
-  const gradeText = cert.grade ? `Awarded with Grade: ${cert.grade}` : "Meeting all accredited institutional benchmarks & automated test standards";
-  ctx.fillText(gradeText, 800, 575);
+  ctx.fillText(cert.grade ? `Result as issued: ${cert.grade}` : "No grade recorded", 800, 575);
+  const check = cert.gradeCheck || {};
+  if (check.status && check.status !== "confirmed") {
+    const work = check.fromWork || {};
+    ctx.fillStyle = "#92400e";
+    ctx.font = '600 16px "Manrope", sans-serif';
+    ctx.fillText(
+      check.status === "unsupported" ? "This result is not borne out by graded work on record for this course." : Number.isFinite(work.pct) ? `Not confirmed: the graded work on record comes to ${work.pct}%.` : "This result has not been confirmed against the work on record.",
+      800,
+      605
+    );
+  }
   ctx.fillStyle = "#f8fafc";
   ctx.fillRect(520, 630, 560, 100);
   ctx.strokeStyle = "#e2e8f0";
@@ -12655,55 +14150,30 @@ function downloadOfficialCertificate(cert) {
   ctx.strokeRect(520, 630, 560, 100);
   ctx.fillStyle = "#0f3d36";
   ctx.font = 'bold 15px "Courier New", monospace';
-  ctx.fillText(`VERIFIABLE CREDENTIAL ID: ${cert.certificateId || "CL-2026-CERT"}`, 800, 670);
+  ctx.fillText(`CERTIFICATE ID: ${cert.certificateId}`, 800, 670);
   ctx.fillStyle = "#64748b";
   ctx.font = '13px "Courier New", monospace';
-  const issuedDate = cert.issuedAt ? new Date(cert.issuedAt).toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" }) : (/* @__PURE__ */ new Date()).toLocaleDateString();
-  ctx.fillText(`ISSUED: ${issuedDate}  \u2022  CRYPTOGRAPHICALLY SIGNED VIA CODELAB ENGINE`, 800, 700);
-  ctx.strokeStyle = "#051d1a";
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.moveTo(250, 920);
-  ctx.lineTo(550, 920);
-  ctx.stroke();
-  ctx.fillStyle = "#051d1a";
-  ctx.font = 'italic bold 22px "Brush Script MT", cursive, serif';
-  ctx.fillText("Dr. Radhakrishnan V.", 400, 905);
-  ctx.font = 'bold 16px "Manrope", sans-serif';
-  ctx.fillText("Head of Academic Computing", 400, 950);
+  const issuedDate = cert.issuedAt ? new Date(cert.issuedAt).toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" }) : null;
+  ctx.fillText(
+    `${issuedDate ? "ISSUED: " + issuedDate + "  \u2022  " : ""}VERIFY AT ${location.origin}/verify/${cert.certificateId}`,
+    800,
+    700
+  );
+  const issuer = cert.facultyName || cert.issuedByName || null;
+  if (issuer) {
+    ctx.fillStyle = "#051d1a";
+    ctx.font = 'bold 16px "Manrope", sans-serif';
+    ctx.fillText(`Course faculty: ${issuer}`, 800, 905);
+  }
   ctx.fillStyle = "#64748b";
   ctx.font = '14px "Manrope", sans-serif';
-  ctx.fillText("Faculty of Computer Science & Engineering", 400, 975);
-  ctx.strokeStyle = "#051d1a";
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.moveTo(1050, 920);
-  ctx.lineTo(1350, 920);
-  ctx.stroke();
-  ctx.fillStyle = "#051d1a";
-  ctx.font = 'italic bold 22px "Brush Script MT", cursive, serif';
-  ctx.fillText("Prof. Alistair Vance", 1200, 905);
-  ctx.font = 'bold 16px "Manrope", sans-serif';
-  ctx.fillText("Controller of Examinations", 1200, 950);
-  ctx.fillStyle = "#64748b";
-  ctx.font = '14px "Manrope", sans-serif';
-  ctx.fillText("CodeLab Campus Accredited Assessor", 1200, 975);
-  ctx.beginPath();
-  ctx.arc(800, 910, 48, 0, Math.PI * 2);
-  ctx.fillStyle = "#c59341";
-  ctx.fill();
-  ctx.lineWidth = 3;
-  ctx.strokeStyle = "#ffffff";
-  ctx.stroke();
-  ctx.fillStyle = "#ffffff";
-  ctx.font = 'bold 12px "Manrope", sans-serif';
-  ctx.fillText("OFFICIAL", 800, 905);
-  ctx.fillText("SEAL", 800, 922);
+  ctx.fillText("Issued automatically from assessed coursework recorded in this system.", 800, issuer ? 935 : 915);
+  ctx.fillText("This document is not signed by hand and carries no external accreditation.", 800, issuer ? 958 : 938);
   const link = document.createElement("a");
-  link.download = `Certificate_${cert.certificateId || "CodeLab"}.png`;
+  link.download = `Certificate_${cert.certificateId}.png`;
   link.href = canvas.toDataURL("image/png");
   link.click();
-  toast("Accredited Certificate downloaded successfully!");
+  toast2("Certificate downloaded.");
 }
 async function renderCoursesManagement() {
   try {
@@ -12721,6 +14191,7 @@ async function renderCoursesManagement() {
           const mDesc = (c.description || "").toLowerCase().includes(q);
           if (!mTitle && !mCode && !mLang && !mDesc) return false;
         }
+        if (comp && comp !== "ALL" && !Number.isFinite(c.completionRate)) return false;
         if (comp === "HIGH" && c.completionRate < 80) return false;
         if (comp === "MED" && (c.completionRate < 60 || c.completionRate >= 80)) return false;
         if (comp === "LOW" && c.completionRate >= 60) return false;
@@ -12730,8 +14201,8 @@ async function renderCoursesManagement() {
         return true;
       });
       filtered.sort((a, b) => {
-        if (sortBy === "COMPLETION_DESC") return b.completionRate - a.completionRate;
-        if (sortBy === "COMPLETION_ASC") return a.completionRate - b.completionRate;
+        if (sortBy === "COMPLETION_DESC") return (b.completionRate ?? -1) - (a.completionRate ?? -1);
+        if (sortBy === "COMPLETION_ASC") return (a.completionRate ?? 101) - (b.completionRate ?? 101);
         if (sortBy === "TITLE_ASC") return (a.title || "").localeCompare(b.title || "");
         if (sortBy === "CODE_ASC") return (a.code || "").localeCompare(b.code || "");
         return 0;
@@ -12758,7 +14229,8 @@ async function renderCoursesManagement() {
         return;
       }
       tbody.innerHTML = filtered.map((c) => {
-        const rate = c.completionRate || 0;
+        const measured = Number.isFinite(c.completionRate);
+        const rate = measured ? c.completionRate : 0;
         const barGradient = rate >= 80 ? "linear-gradient(90deg, #059669, #10b981)" : rate >= 60 ? "linear-gradient(90deg, #0284c7, #38bdf8)" : "linear-gradient(90deg, #ea580c, #f97316)";
         const textColor = rate >= 80 ? "#059669" : rate >= 60 ? "#0284c7" : "#ea580c";
         return `
@@ -12772,7 +14244,7 @@ async function renderCoursesManagement() {
                 <div class="progress" style="width:110px;height:9px;background:#e2e8f0;border-radius:9999px;overflow:hidden;box-shadow:inset 0 1px 2px rgba(0,0,0,0.06);position:relative">
                   <i style="display:block;height:100%;width:${rate}%;background:${barGradient};border-radius:9999px;transition:width 0.4s ease;box-shadow:0 1px 3px rgba(0,0,0,0.1)"></i>
                 </div>
-                <span style="font-size:12px;font-weight:700;color:${textColor};min-width:38px">${rate}%</span>
+                <span style="font-size:12px;font-weight:700;color:${measured ? textColor : "var(--muted)"};min-width:38px">${measured ? rate + "%" : "\u2014"}</span>
               </div>
             </td>
             <td>
@@ -12791,17 +14263,17 @@ async function renderCoursesManagement() {
       if ($("#courses-mgmt-sort")) $("#courses-mgmt-sort").value = "COMPLETION_DESC";
       renderFilteredCourses();
     };
-    const { courses: rawCourses } = await request("/api/courses");
+    const { courses: rawCourses } = await request2("/api/courses");
     const courses = (rawCourses || []).map((c) => ({
       ...c,
-      completionRate: Number(c.completionRate ?? 65),
+      completionRate: Number.isFinite(c.completionRate) ? Number(c.completionRate) : null,
       active: Boolean(c.active)
     }));
-    const isHodOrAdmin = ["SUPER_ADMIN", "HOD"].includes(state.user.role);
+    const isHodOrAdmin = ["SUPER_ADMIN", "HOD"].includes(state2.user.role);
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
-          <div class="eyebrow">${esc(roleLabel(state.user.role))} WORKSPACE</div>
+          <div class="eyebrow">${esc(roleLabel(state2.user.role))} WORKSPACE</div>
           <h1 class="h1">Curriculum &amp; Courses</h1>
           <p class="sub">Degree programs, coding syllabi, course modules, completion rates, and visual status indicators.</p>
         </div>
@@ -12901,7 +14373,7 @@ async function renderCoursesManagement() {
     $("#courses-mgmt-reset-btn")?.addEventListener("click", resetCoursesFilters);
     renderFilteredCourses();
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
 function openCreateCourseModal() {
@@ -12941,23 +14413,23 @@ function openCreateCourseModal() {
     const title = $("#crs-title").value.trim();
     const language = $("#crs-lang").value;
     const description = $("#crs-desc").value.trim();
-    if (!code || !title) return toast("Course code and title are required.", "error");
+    if (!code || !title) return toast2("Course code and title are required.", "error");
     try {
-      await request("/api/courses", {
+      await request2("/api/courses", {
         method: "POST",
         body: JSON.stringify({ code, title, language, description })
       });
-      toast(`Course "${title}" created.`);
+      toast2(`Course "${title}" created.`);
       closeModal();
       renderCoursesManagement();
     } catch (err) {
-      toast(err.message, "error");
+      toast2(err.message, "error");
     }
   };
 }
 async function renderStudentProfileSettings() {
   try {
-    const { profile } = await request("/api/student/profile");
+    const { profile } = await request2("/api/student/profile");
     $("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
@@ -13091,54 +14563,73 @@ async function renderStudentProfileSettings() {
       const password = $("#stu-new-password").value.trim();
       const body = { editorTheme, fontSize };
       if (password) {
-        if (password.length < 6) return toast("Password must be at least 6 characters long.", "error");
+        if (password.length < 6) return toast2("Password must be at least 6 characters long.", "error");
         body.password = password;
       }
       try {
-        await request("/api/student/profile", {
+        await request2("/api/student/profile", {
           method: "PUT",
           body: JSON.stringify(body)
         });
-        toast("Preferences saved successfully!");
+        toast2("Preferences saved successfully!");
         if (password) $("#stu-new-password").value = "";
       } catch (err) {
-        toast(err.message, "error");
+        toast2(err.message, "error");
       }
     };
   } catch (err) {
-    toast(err.message, "error");
+    toast2(err.message, "error");
   }
 }
-function render() {
-  if (!state.user) return login();
+function render2() {
+  if (!state2.user) return login();
   shell();
 }
 async function initialize() {
-  if (!state.authToken) return login();
+  if (!state2.authToken) return login();
   try {
-    const result = await request("/api/auth/me");
-    state.user = result.user;
-    render();
+    const result = await request2("/api/auth/me");
+    state2.user = normaliseUser(result.user);
+    render2();
   } catch {
     localStorage.removeItem("auth_token");
-    state.authToken = null;
+    state2.authToken = null;
     login();
   }
 }
 initialize();
+initOffline({
+  sender: async (item) => {
+    try {
+      const data = await request2("/api/compiler/evaluate", {
+        method: "POST",
+        body: JSON.stringify({
+          questionId: item.questionId,
+          language: item.language,
+          code: item.code,
+          mode: item.mode,
+          assessmentId: item.assessmentId
+        })
+      });
+      return { ok: true, data };
+    } catch (err) {
+      return { ok: false, status: err.status, error: err.message };
+    }
+  }
+});
 if (typeof window !== "undefined") {
-  window.state = state;
+  window.state = state2;
   window.$ = $;
   window.$$ = $$;
   window.esc = esc;
-  window.toast = toast;
-  window.request = request;
+  window.toast = toast2;
+  window.request = request2;
   window.closeModal = closeModal;
   window.showModal = showModal;
   window.login = login;
   window.logout = logout;
   window.shell = shell;
-  window.render = render;
+  window.render = render2;
   window.speakText = speakText;
   window.loadNotificationsModal = loadNotificationsModal;
   window.loadCurrentView = loadCurrentView;
@@ -13150,7 +14641,6 @@ if (typeof window !== "undefined") {
   window.openProvisionHodModal = openProvisionHodModal;
   window.showHodCredentialSlipModal = showHodCredentialSlipModal;
   window.openOnboardUniversityWizard = openOnboardUniversityWizard;
-  window.renderWizard = renderWizard;
   window.viewUniversityProfile = viewUniversityProfile;
   window.editUniversityModal = editUniversityModal;
   window.renderSuperAdminDepartments = renderSuperAdminDepartments;
@@ -13195,8 +14685,6 @@ if (typeof window !== "undefined") {
   window.renderFacultyClasses = renderFacultyClasses;
   window.renderFacultySubjects = renderFacultySubjects;
   window.openSubjectWorkspaceModal = openSubjectWorkspaceModal;
-  window.renderTabContent = renderTabContent;
-  window.renderModalBody = renderModalBody;
   window.renderFacultyAcademicResources = renderFacultyAcademicResources;
   window.openUploadResourceModal = openUploadResourceModal;
   window.openInspectResourceModal = openInspectResourceModal;
@@ -13204,7 +14692,6 @@ if (typeof window !== "undefined") {
   window.openAiQuestionGenModal = openAiQuestionGenModal;
   window.renderFacultyPracticeSessions = renderFacultyPracticeSessions;
   window.openCreatePracticeWizard = openCreatePracticeWizard;
-  window.renderWizardStep = renderWizardStep;
   window.renderFacultyAssignments = renderFacultyAssignments;
   window.renderFacultyLabAssignments = renderFacultyLabAssignments;
   window.openCreateLabAssignmentModal = openCreateLabAssignmentModal;
@@ -13241,17 +14728,8 @@ if (typeof window !== "undefined") {
   window.starterCodeFor = starterCodeFor;
   window.stopAllVoice = stopAllVoice;
   window.renderPracticeTopics = renderPracticeTopics;
-  window.filterTopics = filterTopics;
-  window.renderUI = renderUI;
   window.renderStudentPlayground = renderStudentPlayground;
   window.renderCompilerWorkspace = renderCompilerWorkspace;
-  window.cleanupAndExitAssessment = cleanupAndExitAssessment;
-  window.handleTabViolation = handleTabViolation;
-  window.triggerAiAvatarState = triggerAiAvatarState;
-  window.speakAiMessage = speakAiMessage;
-  window.autoCheckStep = autoCheckStep;
-  window.requestAiHint = requestAiHint;
-  window.executeAndEvaluate = executeAndEvaluate;
   window.renderStudentAssessments = renderStudentAssessments;
   window.startAssessmentFlow = startAssessmentFlow;
   window.renderStudentResults = renderStudentResults;

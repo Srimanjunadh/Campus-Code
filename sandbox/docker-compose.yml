@@ -1,0 +1,47 @@
+# A code sandbox Campus Code runs itself.
+#
+# Student submissions used to go to ce.judge0.com, a free shared service with no agreement
+# behind it, and Python ran as a child process on the web server with no isolation at all.
+# This runs Piston locally instead: every submission gets its own container with its own
+# process, memory and time limits, nothing student code runs can reach this machine's files
+# or the database, and an exam no longer depends on somebody else's free tier.
+#
+#   docker compose -f sandbox/docker-compose.yml up -d
+#   bash sandbox/install-languages.sh        # installs the compilers, once, ~2 GB
+#
+# Then set PISTON_URL=http://127.0.0.1:2000 in .env and restart Campus Code.
+# /api/health reports which sandbox it is using.
+
+services:
+  piston:
+    image: ghcr.io/engineer-man/piston:latest
+    container_name: campus-code-piston
+    restart: unless-stopped
+    # Piston starts the containers it runs code in, so it needs the privilege to do that.
+    # It is bound to localhost only: nothing outside this machine can reach it.
+    privileged: true
+    ports:
+      - '127.0.0.1:2000:2000'
+    volumes:
+      - piston-packages:/piston/packages
+    tmpfs:
+      - /piston/jobs:exec,size=512m
+    environment:
+      # Ceilings for one submission. A question's own limit is sent per run and cannot
+      # exceed these.
+      PISTON_RUN_TIMEOUT: '10000'
+      PISTON_COMPILE_TIMEOUT: '20000'
+      PISTON_OUTPUT_MAX_SIZE: '65536'
+      PISTON_MAX_PROCESS_COUNT: '64'
+      PISTON_RUNNER_UID_MIN: '1001'
+      PISTON_RUNNER_UID_MAX: '1500'
+      PISTON_DISABLE_NETWORKING: 'true'
+    healthcheck:
+      test: ['CMD', 'sh', '-c', 'wget -qO- http://127.0.0.1:2000/api/v2/runtimes || exit 1']
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+volumes:
+  piston-packages:

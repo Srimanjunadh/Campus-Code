@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Campus Code">
+  <rect width="512" height="512" fill="#0d3832"/>
+  <g fill="none" stroke="#dfb76c" stroke-width="30" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M210 200 150 256l60 56"/>
+    <path d="M302 200l60 56-60 56"/>
+  </g>
+  <path d="M240 330l32-148" fill="none" stroke="#f4efe4" stroke-width="22" stroke-linecap="round"/>
+</svg>

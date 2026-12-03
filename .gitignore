@@ -3,3 +3,7 @@ node_modules/
 .env.local
 npm-debug.log*
 .neon
+.env.local.bak*
+
+# Temporary passwords issued by scripts/issue-passwords.mjs — live credentials
+temp-passwords-*.csv
