@@ -32,11 +32,14 @@ import { spawn } from 'node:child_process';
 const servers = [];
 after(() => servers.forEach(p => p.kill()));
 
-async function startServer(port) {
+// PORT=0: the operating system picks a free port and the server prints the one it bound.
+// Hand-picked ports collided across this suite, and a test that reaches a server left running
+// by another file silently asserts against that file's environment.
+async function startServer(_legacyPort) {
   const proc = spawn(process.execPath, ['server.mjs'], {
     env: {
       ...process.env,
-      PORT: String(port),
+      PORT: '0',
       HOST: '127.0.0.1',
       // Empty, so the instance is the seeded campus rather than whatever the hosted
       // database happens to hold. With DATABASE_URL set, boot restores from Postgres and
@@ -49,11 +52,24 @@ async function startServer(port) {
     stdio: ['ignore', 'pipe', 'pipe']
   });
   servers.push(proc);
-  const base = `http://127.0.0.1:${port}`;
+  const base = `http://127.0.0.1:${await boundPort(proc)}`;
   for (let i = 0; i < 50; i++) {
-    try { await fetch(`${base}/api/health`); return base; } catch { await new Promise(r => setTimeout(r, 200)); }
+    try { await fetch(`${base}/api/health`); return base; } catch { await new Promise(r => setTimeout(r, 100)); }
   }
-  throw new Error(`server on ${port} did not start`);
+  throw new Error(`server at ${base} did not answer`);
+}
+
+function boundPort(proc, timeoutMs = 30_000) {
+  return new Promise((resolve, reject) => {
+    let out = '';
+    const timer = setTimeout(() => reject(new Error('server never reported a port')), timeoutMs);
+    proc.stdout.on('data', chunk => {
+      out += chunk;
+      const m = out.match(/LISTENING_ON (\d+)/);
+      if (m) { clearTimeout(timer); resolve(Number(m[1])); }
+    });
+    proc.once('exit', code => { clearTimeout(timer); reject(new Error(`server exited (${code})`)); });
+  });
 }
 
 async function signIn(base, email, password = '1122') {

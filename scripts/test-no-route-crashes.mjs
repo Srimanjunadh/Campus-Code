@@ -30,23 +30,39 @@ let tokens = {};
 
 after(() => servers.forEach(p => p.kill()));
 
-async function startServer(port) {
+// PORT=0: the operating system picks a free port and the server prints the one it bound.
+// Hand-picked ports collided across this suite, and a test that reaches a server left running
+// by another file silently asserts against that file's environment.
+async function startServer(_legacyPort) {
   const proc = spawn(process.execPath, ['server.mjs'], {
     cwd: root,
     env: {
       ...process.env,
-      PORT: String(port), HOST: '127.0.0.1', DATABASE_URL: '',
+      PORT: '0', HOST: '127.0.0.1', DATABASE_URL: '',
       NODE_ENV: 'development', ALLOW_DEMO_LOGIN: 'true',
       JWT_SECRET: 'test-secret-for-crash-sweep-0123456789'
     },
     stdio: ['ignore', 'pipe', 'pipe']
   });
   servers.push(proc);
-  const url = `http://127.0.0.1:${port}`;
+  const url = `http://127.0.0.1:${await boundPort(proc)}`;
   for (let i = 0; i < 60; i++) {
-    try { await fetch(`${url}/api/health`); return url; } catch { await new Promise(r => setTimeout(r, 200)); }
+    try { await fetch(`${url}/api/health`); return url; } catch { await new Promise(r => setTimeout(r, 100)); }
   }
-  throw new Error(`server on ${port} did not start`);
+  throw new Error(`server at ${url} did not answer`);
+}
+
+function boundPort(proc, timeoutMs = 30_000) {
+  return new Promise((resolve, reject) => {
+    let out = '';
+    const timer = setTimeout(() => reject(new Error('server never reported a port')), timeoutMs);
+    proc.stdout.on('data', chunk => {
+      out += chunk;
+      const m = out.match(/LISTENING_ON (\d+)/);
+      if (m) { clearTimeout(timer); resolve(Number(m[1])); }
+    });
+    proc.once('exit', code => { clearTimeout(timer); reject(new Error(`server exited (${code})`)); });
+  });
 }
 
 async function signIn(email) {

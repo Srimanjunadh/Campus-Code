@@ -8,17 +8,38 @@ import { SignJWT } from 'jose';
 const OLD_HARDCODED_SECRET = 'codelab-campus-secure-jwt-secret-key-32-chars-min';
 const servers = [];
 
-async function startServer(port, env) {
+// Was: take a hand-picked port, then poll it until /api/health answers. Thirty ports were
+// assigned by hand across this suite and two of them collided -- but the quieter failure is
+// the dangerous one. If another test's server is still bound to that port, /api/health answers
+// at once and the test talks to THAT server, with that server's environment. A security test
+// can then pass against an instance started with entirely different settings.
+//
+// PORT=0 lets the operating system pick a free one and the server prints what it bound, so the
+// address can only ever be this server's.
+async function startServer(_legacyPort, env) {
   const proc = spawn(process.execPath, ['server.mjs'], {
-    env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', ...env },
+    env: { ...process.env, PORT: '0', HOST: '127.0.0.1', ...env },
     stdio: ['ignore', 'pipe', 'pipe']
   });
   servers.push(proc);
-  const base = `http://127.0.0.1:${port}`;
+  const base = `http://127.0.0.1:${await boundPort(proc)}`;
   for (let i = 0; i < 50; i++) {
-    try { await fetch(`${base}/api/health`); return base; } catch { await new Promise(r => setTimeout(r, 200)); }
+    try { await fetch(`${base}/api/health`); return base; } catch { await new Promise(r => setTimeout(r, 100)); }
   }
-  throw new Error(`server on ${port} did not start`);
+  throw new Error(`server at ${base} did not answer`);
+}
+
+export function boundPort(proc, timeoutMs = 30_000) {
+  return new Promise((resolve, reject) => {
+    let out = '';
+    const timer = setTimeout(() => reject(new Error('server never reported a port')), timeoutMs);
+    proc.stdout.on('data', chunk => {
+      out += chunk;
+      const m = out.match(/LISTENING_ON (\d+)/);
+      if (m) { clearTimeout(timer); resolve(Number(m[1])); }
+    });
+    proc.once('exit', code => { clearTimeout(timer); reject(new Error(`server exited (${code})`)); });
+  });
 }
 
 async function call(base, path, { method = 'GET', body, token, ip } = {}) {

@@ -64,6 +64,7 @@ import { createRateLimiter } from './lib/rate-limit.mjs';
 import { classesForStaff } from './lib/class-roster.mjs';
 import { scheduleFor } from './lib/schedule.mjs';
 import { analyticsFor } from './lib/teaching-analytics.mjs';
+import { recordRemark, latestRemark } from './lib/student-remarks.mjs';
 import { substantiateAll } from './lib/certificate-check.mjs';
 import { cohortFor, courseCompletion, deriveEnrolments, classesTeachingCourse } from './lib/enrolment.mjs';
 import { studentSnapshot, isSolved, labsAssignedTo, testCasePassRate, codingStreak } from './lib/student-progress.mjs';
@@ -8013,6 +8014,19 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
+    // This route answered 'Extracted curriculum approved and synchronized with Subject
+    // Syllabus.' and changed nothing. The document's own status was untouched, so the
+    // resource stayed exactly as it was and the next person to open it saw it still
+    // awaiting approval -- with an audit entry saying it had been approved.
+    const resource = (dbStore.documents || []).find(d => d.id === params.id);
+    if (!resource || !sameTenant(user, resource)) {
+      return json(res, 404, { error: 'No such resource at your university.' });
+    }
+
+    resource.status = 'APPROVED';
+    resource.approvedBy = user.id;
+    resource.approvedAt = new Date().toISOString();
+
     recordAuditLog({
       actorId: user.id,
       actorEmail: user.email,
@@ -8020,10 +8034,10 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       action: 'RESOURCE_APPROVED',
       entityType: 'ACADEMIC_RESOURCE',
       entityId: params.id,
-      details: `Faculty approved extracted curriculum structure for ${params.id}.`
+      details: `Resource ${params.id} marked approved.`
     });
 
-    return json(res, 200, { success: true, message: 'Extracted curriculum approved and synchronized with Subject Syllabus.' });
+    return json(res, 200, { success: true, resource });
   },
 
   // PAGE 5: Syllabus & Curriculum Management
@@ -9158,12 +9172,26 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
           : avgScore < 85 ? 'ON_TRACK' : 'HIGH_PERFORMER',
         totalSubmissions: studentSubs.length,
         gradedSubmissions: scored.length,
-        remarks: s.remarks || null,
+        // Was `s.remarks || null`. Nothing has ever written a `remarks` field onto a
+        // student record, so this was always null and the textarea it fills was always
+        // empty -- including straight after a lecturer had saved one.
+        remarks: latestRemark(dbStore, user, s.id)?.remarks ?? null,
         status: avgScore === null ? null : avgScore >= 85 ? 'EXCELLENT' : avgScore >= 65 ? 'GOOD' : 'NEEDS_ATTENTION'
       };
     });
 
-    return json(res, 200, { students });
+    // The screen's "Recommend Targeted Practice Session" dropdown offered three fixed
+    // options -- 'Python Recursion & Stack Frames Remediation', 'Two-Pointer Techniques &
+    // Array Sliding Window', 'Advanced Graph Traversals (BFS / DFS)'. They were near-copies
+    // of real practice session titles, which made them the hardest kind to notice: a
+    // lecturer would recommend one and no such session existed to send the student to.
+    const myCourseIds = new Set(coursesForStaff(user, dbStore.courses).map(c => c.id));
+    const practiceOptions = (dbStore.assessments || [])
+      .filter(a => a.kind === 'PRACTICE' && myCourseIds.has(a.courseId) && sameTenant(user, a))
+      .map(a => ({ id: a.id, title: a.title }))
+      .filter(o => o.title);
+
+    return json(res, 200, { students, practiceOptions });
   },
 
   'POST /api/faculty/students/:id/remarks': async (req, res, { params }) => {
@@ -9171,6 +9199,28 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
     const { remarks, recommendPracticeSession } = await readBody(req);
+
+    // This route used to read the remark out of the body, store nothing at all, write the
+    // audit entry below saying it had been saved, and answer 'saved'. The textarea it came
+    // from is filled from the student's remarks, so a lecturer who wrote one and reopened
+    // the student found the box empty -- while the audit trail, the one place you would
+    // look to find out whether it had saved, asserted that it had.
+    const student = dbStore.users.find(u => u.id === params.id && u.role === 'STUDENT');
+    if (!student || !sameTenant(user, student)) {
+      return json(res, 404, { error: 'No such student at your university.' });
+    }
+
+    const stored = recordRemark(dbStore, {
+      student,
+      author: user,
+      remarks,
+      recommendation: recommendPracticeSession
+    });
+
+    if (!stored) {
+      return json(res, 400, { error: 'Nothing to save: write a remark or choose a recommendation.' });
+    }
+
     recordAuditLog({
       actorId: user.id,
       actorEmail: user.email,
@@ -9178,10 +9228,13 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       action: 'STUDENT_REMARK_ADDED',
       entityType: 'STUDENT_RECORD',
       entityId: params.id,
-      details: `Faculty saved confidential academic remark for ${params.id}. Recommendation: ${recommendPracticeSession || 'Standard curriculum'}.`
+      // The remark's own text is deliberately not copied into the audit trail: it is
+      // confidential to the staff who can see the student, and the audit log is read more
+      // widely. The entry records that one was written, and its id.
+      details: `Academic remark ${stored.id} recorded for ${params.id}.`
     });
 
-    return json(res, 200, { success: true, message: 'Academic remark and recommendation saved.' });
+    return json(res, 200, { success: true, remark: stored });
   },
 
   // PAGE 12: Reports & Analytics
@@ -9668,7 +9721,20 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-const PORT = Number(process.env.PORT) || 3101;
+// Was `Number(process.env.PORT) || 3101`. Port 0 is a real, useful value -- it asks the
+// operating system for any free port -- and `||` treats it as absent, so PORT=0 silently
+// started the server on 3101 instead. The same shape as discarding a measured zero elsewhere
+// in this codebase: a legitimate value that happens to be falsy, replaced by a default.
+const PORT = (() => {
+  const raw = process.env.PORT;
+  if (raw === undefined || raw === '') return 3101;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0 || n > 65535) {
+    console.error(`PORT is "${raw}", which is not a port number.`);
+    process.exit(1);
+  }
+  return n;
+})();
 const HOST = process.env.HOST || '0.0.0.0';
 
 const stateStore = createStateStore(pool, dbStore);
@@ -9758,7 +9824,13 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
 }
 
 server.listen(PORT, HOST, () => {
-  console.log(`🚀 CodeLab Campus Server running on http://${HOST}:${PORT}`);
+  // Was `${PORT}`: the port it was asked for, not the one it got. With PORT=0 the operating
+  // system picks a free port, and printing the request rather than the result made that
+  // unusable -- which is why the test suite hand-assigned thirty fixed ports instead, two of
+  // which collided.
+  const bound = server.address()?.port ?? PORT;
+  console.log(`LISTENING_ON ${bound}`);
+  console.log(`🚀 CodeLab Campus Server running on http://${HOST}:${bound}`);
   console.log(`✨ Environment: ${process.env.NODE_ENV || 'development'}`);
   console.log(`🔐 Database: ${persisted ? 'PostgreSQL (data is saved)' : 'NOT connected - data is in memory only and is lost on restart'}`);
   for (const [cs, state] of collectionStatus) {

@@ -9538,7 +9538,14 @@ async function renderFacultyStudentPerformance() {
   }
 }
 
-function openStudentDetailModal(st) {
+async function openStudentDetailModal(st) {
+  // The recommendation dropdown offered three fixed session names that did not exist. These
+  // are this lecturer's own practice sessions, so a recommendation points somewhere real.
+  let practiceOptions = [];
+  try {
+    ({ practiceOptions = [] } = await request('/api/faculty/students'));
+  } catch { practiceOptions = []; }
+
   showModal(
     `Student Profile: ${st.name} (${st.rollNumber})`,
     `
@@ -9575,11 +9582,18 @@ function openStudentDetailModal(st) {
         </div>
         <div class="form-group">
           <label>Recommend Targeted Practice Session:</label>
-          <select id="st-rec-practice">
-            <option>Python Recursion & Stack Frames Remediation</option>
-            <option>Two-Pointer Techniques & Array Sliding Window</option>
-            <option>Advanced Graph Traversals (BFS / DFS)</option>
-          </select>
+          <!-- Was three fixed options, near-copies of real session titles, which is what made
+               them hard to notice: a lecturer would recommend one and find no such session. -->
+          ${practiceOptions.length ? `
+            <select id="st-rec-practice">
+              <option value="">No recommendation</option>
+              ${practiceOptions.map(o => `<option>${esc(o.title)}</option>`).join('')}
+            </select>
+          ` : `
+            <select id="st-rec-practice" disabled>
+              <option value="">You have no practice sessions to recommend yet</option>
+            </select>
+          `}
         </div>
       </div>
     `,
@@ -9597,7 +9611,10 @@ function openStudentDetailModal(st) {
         method: 'POST',
         body: JSON.stringify({ remarks, recommendPracticeSession: rec })
       });
-      toast('Confidential academic remark and practice recommendation saved.');
+      // The toast used to say this when the server had stored nothing. It now says it only
+      // because the server answered with the record it wrote.
+      st.remarks = remarks || null;
+      toast('Remark saved.');
       closeModal();
     } catch (err) {
       toast(err.message, 'error');
