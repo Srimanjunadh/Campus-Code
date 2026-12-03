@@ -245,15 +245,13 @@ test('another site is none of the worker\'s business', async () => {
   assert.equal(event.responded, undefined);
 });
 
-test('a new version of the app replaces the cached one for next time', async () => {
+test('a new version of the app shows on the next load, and replaces the cached one', async () => {
   const worker = loadWorker();
   await worker.fire('install');
 
   network['/app.bundle.js'] = { body: 'bundle v2' };
   const served = await (await get(new StubRequest('/app.bundle.js'), worker)).responded;
-  assert.equal(served.body, 'bundle v1', 'this load is the cached one, which is why it is instant');
-
-  // The refresh it kicked off in the background is what the next load will get.
+  assert.equal(served.body, 'bundle v2', 'not the old cached copy, or new menu items would not appear');
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(caches[SHELL].entries.get('/app.bundle.js').body, 'bundle v2');
+  assert.equal(caches[SHELL].entries.get('/app.bundle.js').body, 'bundle v2', 'kept for when the network is gone');
 });

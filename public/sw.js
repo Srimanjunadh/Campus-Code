@@ -11,7 +11,7 @@
 //   * refuses, clearly, anything that would change something on the server
 //
 // Three rules decide how a request is handled:
-//   the app's own files   cache first, because they only change when a new version ships
+//   the app's own files   network first, so a new version shows at once; the cache when offline
 //   reading from the API  network first, falling back to the last good answer
 //   anything else         network only, and a plain answer when there is none
 
@@ -83,25 +83,22 @@ self.addEventListener('fetch', event => {
     return;
   }
 
-  event.respondWith(cacheFirst(request));
+  event.respondWith(appFile(request));
 });
 
-// The app's own files: served from the cache, and quietly refreshed in the background so
-// the next start has the new version.
-async function cacheFirst(request) {
+// The app's own files: from the server when it can be reached, so a new version shows on
+// the next load rather than the one after (serving the cache first kept people on the old
+// version, and new menu items did not appear). The cached copy is for when the network is gone.
+async function appFile(request) {
   const cache = await caches.open(SHELL);
+  const response = await fetch(request).catch(() => null);
+  if (response?.ok) {
+    cache.put(request, response.clone());
+    return response;
+  }
+
   const hit = await cache.match(request, { ignoreSearch: true });
-
-  const fresh = fetch(request)
-    .then(response => {
-      if (response.ok) cache.put(request, response.clone());
-      return response;
-    })
-    .catch(() => null);
-
   if (hit) return hit;
-
-  const response = await fresh;
   if (response) return response;
 
   // A page asked for with no network and nothing cached: give it the app, which knows how
