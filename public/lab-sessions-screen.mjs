@@ -31,16 +31,29 @@ const pre = t => `<pre style="margin:0;white-space:pre-wrap;font-size:12px">${es
 
 const EVENT_TEXT = { TAB_SWITCH: 'left the exam tab', PASTE_ATTEMPT: 'tried to paste', FULLSCREEN_EXIT: 'left full screen', COPY_ATTEMPT: 'tried to copy' };
 
-function examBlock(x) {
+function examinerPicker(x, choices) {
+  if (x.kind !== 'EXTERNAL') return '';
+  const named = x.examiners.length ? x.examiners.map(e => esc(e.name)).join(', ') : 'none yet';
+  if (x.finalizedAt) return `<small>External examiner: ${named}. <span class="pill green">Marks finalised</span></small>`;
+  if (!choices.length) return `<small style="color:var(--muted)">External examiner: ${named}. Ask your HOD to add an External Examiner account first.</small>`;
+  const ids = new Set(x.examiners.map(e => e.id));
+  return `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:12.5px"><span>External examiner:</span>
+    ${choices.map(c => `<label style="display:flex;gap:4px;align-items:center"><input type="checkbox" class="ex-examiner" data-exam="${esc(x.id)}" value="${esc(c.id)}" ${ids.has(c.id) ? 'checked' : ''}> ${esc(c.name)}</label>`).join('')}
+    <button class="btn btn-sm btn-light ex-examiners-save" data-id="${esc(x.id)}">Save examiners</button></div>`;
+}
+
+function examBlock(x, choices = []) {
   const future = Date.parse(x.startsAt) > Date.now();
   const rows = x.results.map(r => {
     const events = Object.entries(r.events).map(([k, n]) => `${n}× ${EVENT_TEXT[k] || k}`).join(', ');
-    return `<tr><td>${esc(r.rollNumber)} ${esc(r.name)}</td><td>${esc(r.experiment)}</td><td>${esc(r.bestPct)}%</td><td><strong>${esc(r.mark)}/${esc(r.outOf)}</strong></td><td>${events ? `<span class="pill orange">${esc(events)}</span>` : '<small style="color:var(--muted)">none</small>'}</td></tr>`;
+    const mark = `<strong>${esc(r.mark)}/${esc(r.outOf)}</strong>${r.moderated ? ` <span class="pill blue" title="${esc(r.moderationReason || '')}">examiner changed from ${esc(r.autoMark)}</span>` : ''}`;
+    return `<tr><td>${esc(r.rollNumber)} ${esc(r.name)}</td><td>${esc(r.experiment)}</td><td>${esc(r.bestPct)}%</td><td>${mark}</td><td>${events ? `<span class="pill orange">${esc(events)}</span>` : '<small style="color:var(--muted)">none</small>'}</td></tr>`;
   }).join('');
   return `<div style="border-top:1px solid var(--line);padding-top:10px;display:grid;gap:8px">
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${x.kind === 'INTERNAL' ? 'Internal' : 'External'} exam</strong>
       <small style="color:var(--muted)">${esc(when(x.startsAt))} · ${esc(x.durationMinutes)} minutes · ${esc(x.marks)} marks${x.partialMarks ? ', partial marks' : ', all or nothing'}</small>
       ${future ? `<button class="btn btn-sm btn-light ex-cancel" data-id="${esc(x.id)}">Cancel</button>` : ''}</div>
+    ${examinerPicker(x, choices)}
     ${x.results.length ? `<div style="overflow-x:auto"><table class="table" style="width:100%"><thead><tr><th>Student</th><th>Experiment drawn</th><th>Best run</th><th>Mark</th><th>Proctoring</th></tr></thead><tbody>${rows}</tbody></table></div>` : ''}
   </div>`;
 }
@@ -213,7 +226,7 @@ async function load(labId) {
         <button class="btn" id="ex-add">Schedule exam</button>
       </div>
       <p style="margin:0;font-size:12.5px;color:var(--muted)">Each student draws one experiment and gets their own test cases. The exam opens and closes by itself at the set time. The internal exam is only for students who finished practice; the external exam is for everyone.</p>
-      ${exams.exams.map(examBlock).join('') || '<p style="margin:0;color:var(--muted)">No exams scheduled yet.</p>'}
+      ${exams.exams.map(x => examBlock(x, exams.examinerChoices || [])).join('') || '<p style="margin:0;color:var(--muted)">No exams scheduled yet.</p>'}
     </div>
 
     <div class="panel" style="display:grid;gap:12px">
@@ -276,6 +289,10 @@ async function load(labId) {
       load(labId);
     } catch (err) { toast(err.message, 'error'); }
   };
+  $$('.ex-examiners-save').forEach(b => { b.onclick = async () => {
+    const examinerIds = $$(`.ex-examiner[data-exam="${b.dataset.id}"]`).filter(c => c.checked).map(c => c.value);
+    try { await request(`/api/faculty/lab-exams/${encodeURIComponent(b.dataset.id)}/examiners`, { method: 'PUT', body: JSON.stringify({ examinerIds }) }); toast('Examiners saved.', 'success'); load(labId); } catch (err) { toast(err.message, 'error'); }
+  }; });
   $$('.ex-cancel').forEach(b => { b.onclick = async () => {
     try { await request(`/api/faculty/lab-exams/${encodeURIComponent(b.dataset.id)}`, { method: 'DELETE' }); toast('Exam cancelled.', 'success'); load(labId); } catch (err) { toast(err.message, 'error'); }
   }; });

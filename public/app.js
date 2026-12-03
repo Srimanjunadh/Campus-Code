@@ -10,6 +10,8 @@ import {
 } from './screens.mjs';
 import { renderFacultySyllabus } from './syllabus-screen.mjs';
 import { renderFacultyLabSessions } from './lab-sessions-screen.mjs';
+import { renderExaminerExams } from './examiner-screen.mjs';
+import { renderLabAuditLog } from './lab-audit-screen.mjs';
 import { renderFacultyClassSeats } from './class-seats-screen.mjs';
 import { renderVivaTake } from './viva-take-screen.mjs';
 import { stagesPanel, wireStages } from './lab-stages.mjs';
@@ -49,7 +51,8 @@ const state = {
       'Settings'
     ],
     HOD: ['Overview', 'Faculty', 'Courses', 'Classes', 'Students', 'Assessments',
-      'Live Lab', 'Vivas', 'Family Updates', 'Department reports'],
+      'Live Lab', 'Vivas', 'Family Updates', 'Department reports', 'Lab audit log'],
+    EXTERNAL_EXAMINER: ['External exams'],
     FACULTY: [
       'Dashboard',
       'My Classes',
@@ -675,7 +678,9 @@ function shell() {
     'Practice library': '💡',
     'Code playground': '⚡',
     'Results': '🏆',
-    'Certificates': '📜'
+    'Certificates': '📜',
+    'External exams': '🎓',
+    'Lab audit log': '🧾'
   };
 
   const isSuperAdmin = u.role === 'SUPER_ADMIN';
@@ -715,6 +720,7 @@ function shell() {
       items: [
         { name: 'Submissions & Evaluation', icon: '📥', badge: '4 New', badgeClass: 'pending' },
         { name: 'Vivas', icon: '🎙' },
+        { name: 'Lab audit log', icon: '🧾' },
         { name: 'Student Performance', icon: '📈' },
         { name: 'Reports & Analytics', icon: '📊' },
         { name: 'Family Updates', icon: '👪' }
@@ -971,7 +977,11 @@ function loadCurrentView() {
     if (view === 'Live Lab') return renderFacultyLiveLab();
     if (view === 'Vivas') return renderFacultyVivas();
     if (view === 'Family Updates') return renderFacultyGuardians();
+    if (view === 'Lab audit log') return renderLabAuditLog();
   }
+
+  // External examiner: only the external exams they are assigned to.
+  if (role === 'EXTERNAL_EXAMINER') return renderExaminerExams();
 
   // Faculty Views (16 Complete Professional Modules)
   if (role === 'FACULTY') {
@@ -982,6 +992,7 @@ function loadCurrentView() {
     if (view === 'Student Credentials & Onboarding' || view === 'Student Credentials' || view === 'Student Onboarding') return renderFacultyStudentCredentials();
     if (view === 'Syllabus & Experiments') return renderFacultySyllabus();
     if (view === 'Lab Sessions & Approvals') return renderFacultyLabSessions();
+    if (view === 'Lab audit log') return renderLabAuditLog();
     if (view === 'Class Seats & Waitlist') return renderFacultyClassSeats();
     if (view === 'AI Question Bank') return renderFacultyAIQuestionBank();
     if (view === 'Lab Assignments') return renderFacultyLabAssignments();
@@ -2479,6 +2490,7 @@ function openRoleAssignmentModal(userId, name, currentRole) {
           <option value="STUDENT" ${currentRole === 'STUDENT' ? 'selected' : ''}>Student</option>
           <option value="FACULTY" ${currentRole === 'FACULTY' ? 'selected' : ''}>Faculty Member</option>
           <option value="HOD" ${currentRole === 'HOD' ? 'selected' : ''}>Department Head (HoD)</option>
+          <option value="EXTERNAL_EXAMINER" ${currentRole === 'EXTERNAL_EXAMINER' ? 'selected' : ''}>External Examiner</option>
           <option value="SUPER_ADMIN" ${currentRole === 'SUPER_ADMIN' ? 'selected' : ''}>Super Administrator</option>
         </select>
       </div>
@@ -2524,6 +2536,7 @@ function openInviteUserModal(tenants, departments) {
             <option value="STUDENT">Student</option>
             <option value="FACULTY">Faculty</option>
             <option value="HOD">Department Head (HoD)</option>
+            <option value="EXTERNAL_EXAMINER">External Examiner</option>
             <option value="SUPER_ADMIN">Super Administrator</option>
           </select>
         </div>
@@ -4698,9 +4711,15 @@ function openHodProvisionFacultyModal(stats) {
       <div style="font-size:12.5px;color:var(--muted);margin-bottom:14px">
         Create an official instructor account with assigned subjects and class sections. Generates secure credentials passcard.
       </div>
-      <div class="form-group">
-        <label>Faculty Full Name</label>
-        <input id="hod-fac-name" placeholder="e.g. Dr. Sunita Rao" required>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Faculty Full Name</label>
+          <input id="hod-fac-name" placeholder="e.g. Dr. Sunita Rao" required>
+        </div>
+        <div class="form-group">
+          <label>Account type</label>
+          <select id="hod-fac-role"><option value="FACULTY">Faculty</option><option value="EXTERNAL_EXAMINER">External examiner (for external lab exams)</option></select>
+        </div>
       </div>
       <div class="form-row">
         <div class="form-group">
@@ -4738,6 +4757,7 @@ function openHodProvisionFacultyModal(stats) {
     const email = $('#hod-fac-email').value.trim();
     const employeeId = $('#hod-fac-empid').value.trim();
     const password = $('#hod-fac-pwd').value.trim();
+    const role = $('#hod-fac-role').value;
 
     if (!fullName || !email) return toast('Name and email are required.', 'error');
 
@@ -4747,17 +4767,17 @@ function openHodProvisionFacultyModal(stats) {
         body: JSON.stringify({
           fullName,
           email,
-          role: 'FACULTY',
+          role,
           employeeId: employeeId || 'EMP-FAC-' + Math.floor(100 + Math.random() * 900),
           password: password || 'CampusCode2026!'
         })
       });
 
-      toast(`Faculty account created for ${fullName}!`);
+      toast(`${role === 'FACULTY' ? 'Faculty' : 'External examiner'} account created for ${fullName}!`);
       showFacultyPasscardModal({
         fullName,
         email,
-        role: 'Faculty Instructor',
+        role: role === 'FACULTY' ? 'Faculty Instructor' : 'External Examiner',
         department: 'Computer Science & Engineering',
         password: password || 'CampusCode2026!',
         loginUrl: 'http://127.0.0.1:3101'
