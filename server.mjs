@@ -83,7 +83,7 @@ import { submissionPct } from './lib/grading-scale.mjs';
 import { extractExperiments, OCR_PROMPT } from './lib/syllabus-extract.mjs';
 import { createGroqChat, ocrPage } from './lib/groq-chat.mjs';
 import { buildSyllabusDraft, applyFacultyEdits, confirmSyllabus, syllabusSummary } from './lib/syllabus-store.mjs';
-import { makeSession, planWeekly, clashes, experimentStatus, decide } from './lib/lab-sessions.mjs';
+import { makeSession, planWeekly, clashes, experimentStatus, decide, missedStudents } from './lib/lab-sessions.mjs';
 import { seatState, placeStudent, fillFromWaitlist, setCapacity, waitlistOf } from './lib/class-seats.mjs';
 import { generateAnswerKey, chooseVersion, testsFor, keySummary, PROGRAM_LANGUAGE } from './lib/answer-key.mjs';
 import { slotOf, slotText, setSlot as setChallengeSlot, windowFor, coveredExperiments, pickExperiments, buildProblem, challengeTests, challengeReady, problemView, FREEZE_MINUTES } from './lib/weekly-challenges.mjs';
@@ -886,6 +886,13 @@ function labExamResults(exam, lab) {
     for (const e of a.events || []) events[e.type] = (events[e.type] || 0) + 1;
     return { studentId: a.studentId, name: s?.fullName || '', rollNumber: s?.rollNumber || '', experiment: titles[a.experimentId] || '', startedAt: a.startedAt, ...examResult(exam, a), moderationReason: a.moderation?.reason || null, events };
   }).sort((x, y) => String(x.rollNumber).localeCompare(String(y.rollNumber)));
+}
+
+const DRAFT_MAX_CHARS = 100_000;
+/** One draft per person, question, exam and language. */
+function draftKey(user, { questionId, labExamId, language }) {
+  if (!questionId || String(questionId).length > 200) return null;
+  return `draft:${user.id}:${questionId}:${labExamId || ''}:${String(language || '').slice(0, 20)}`;
 }
 
 // Weekly coding challenges: one per lab per week, run like a CodeChef contest.
@@ -9296,6 +9303,30 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     return json(res, 200, { accepted: waiting.length });
   },
 
+  // Autosave of the coding workspace. A draft is the person's own and is never marked.
+  'GET /api/drafts': async (req, res, { query }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    const key = draftKey(user, { questionId: query?.get('questionId'), labExamId: query?.get('labExamId'), language: query?.get('language') });
+    if (!key) return json(res, 400, { error: 'Say which question.' });
+    const d = (dbStore.codeDrafts || []).find(x => x.id === key);
+    return json(res, 200, { draft: d ? { code: d.code, language: d.language, savedAt: d.savedAt } : null });
+  },
+
+  'PUT /api/drafts': async (req, res) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    const body = await readBody(req);
+    const key = draftKey(user, body);
+    if (!key) return json(res, 400, { error: 'Say which question.' });
+    const code = String(body.code ?? '');
+    if (code.length > DRAFT_MAX_CHARS) return json(res, 413, { error: 'That code is too long to save.' });
+    const savedAt = new Date().toISOString();
+    const draft = { id: key, userId: user.id, questionId: String(body.questionId), labExamId: body.labExamId || null, language: String(body.language || ''), code, savedAt };
+    dbStore.codeDrafts = [draft, ...(dbStore.codeDrafts || []).filter(x => x.id !== key)];
+    return json(res, 200, { savedAt });
+  },
+
   // Weekly coding challenges (lib/weekly-challenges.mjs).
   'GET /api/faculty/labs/:id/challenge': async (req, res, { params }) => {
     const user = await profile(req);
@@ -9738,7 +9769,9 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const classes = classIds.map(id => ({ id, name: (dbStore.classes || []).find(c => c.id === id)?.name || id }));
     const students = labStudents(lab).map(u => ({ id: u.id, name: u.fullName || u.email, rollNumber: u.rollNumber || '', classId: u.classId }));
     const sessions = (dbStore.labSessions || []).filter(s => s.labId === lab.id).sort((a, b) => a.startsAt.localeCompare(b.startsAt));
-    return json(res, 200, { lab: { id: lab.id, name: lab.name, code: lab.code }, sessions, experiments: experiments.map(e => ({ id: e.id, number: e.number, title: e.title })), classes, students });
+    // Who missed an experiment's session and has no make-up yet, so faculty can plan one in a click.
+    const missed = missedStudents({ experiments, sessions, students, submissions: dbStore.submissions || [] });
+    return json(res, 200, { lab: { id: lab.id, name: lab.name, code: lab.code }, sessions, experiments: experiments.map(e => ({ id: e.id, number: e.number, title: e.title })), classes, students, missed });
   },
 
   'POST /api/faculty/labs/:id/sessions': async (req, res, { params }) => {

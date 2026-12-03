@@ -232,6 +232,13 @@ async function load(labId) {
       <label id="ls-students-wrap" style="display:grid;gap:4px;font-size:12.5px">Students (hold Ctrl to pick several)
         <select id="ls-students" multiple size="6">${info.students.map(s => `<option value="${esc(s.id)}">${esc(s.rollNumber)} ${esc(s.name)}</option>`).join('')}</select>
       </label>
+      ${Object.keys(info.missed || {}).length ? `<div style="display:grid;gap:6px;border-top:1px solid var(--line);padding-top:10px">
+        <strong style="font-size:13px">Students who missed a session</strong>
+        <small style="color:var(--muted)">They did not work on the experiment in its lab session and have no make-up yet. Plan one: their names are picked for you, then choose a time.</small>
+        ${Object.entries(info.missed).map(([expId, ids]) => `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:12.5px">
+          <span>${esc(expTitle[expId] || 'Experiment')}: ${ids.length} student${ids.length === 1 ? '' : 's'} (${esc(ids.map(id => info.students.find(x => x.id === id)?.rollNumber || '').filter(Boolean).join(', '))})</span>
+          <button class="btn btn-sm btn-light ls-plan-makeup" data-exp="${esc(expId)}" data-ids="${esc(ids.join(','))}">Plan make-up</button></div>`).join('')}
+      </div>` : ''}
     </div>
 
     <div class="panel">
@@ -404,6 +411,15 @@ async function load(labId) {
   };
   $('#ls-mode').onchange = syncMode;
   syncMode();
+  $$('.ls-plan-makeup').forEach(b => { b.onclick = () => {
+    $('#ls-mode').value = 'MAKEUP';
+    syncMode();
+    $('#ls-exp').value = b.dataset.exp;
+    const ids = new Set(b.dataset.ids.split(','));
+    [...$('#ls-students').options].forEach(o => { o.selected = ids.has(o.value); });
+    $('#ls-start').focus();
+    toast('Students picked. Choose a start time, then Add to timetable.');
+  }; });
 
   $('#ls-add').onclick = async () => {
     const start = $('#ls-start').value;

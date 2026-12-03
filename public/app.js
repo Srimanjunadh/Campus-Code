@@ -17,6 +17,7 @@ import { renderFacultyClassSeats } from './class-seats-screen.mjs';
 import { renderVivaTake } from './viva-take-screen.mjs';
 import { stagesPanel, wireStages } from './lab-stages.mjs';
 import { renderStudentChallenges } from './challenges-screen.mjs';
+import { startAutosave } from './autosave.mjs';
 const CHALLENGE_HEADING = 'Weekly coding challenge';
 import {
   navIcon, icon as uiIcon, groupStudentNav, greeting, averageScore, scorePct, submissionSeries,
@@ -13247,6 +13248,7 @@ function renderCompilerWorkspace(opts = {}) {
         compilerBlurHandler = null;
       }
       document.body.classList.remove('compiler-fullpage-mode');
+      autosave.flush().finally(() => autosave.stop());
       if (typingInterval) clearInterval(typingInterval);
       if (examTimerInterval) clearInterval(examTimerInterval);
       const targetView = opts.returnView || (opts.labId ? 'University Lab' : (mode === 'EXAMINATION' ? 'Examinations' : (mode === 'ASSIGNMENT' ? 'Assignments' : 'Weekly challenges')));
@@ -13361,6 +13363,7 @@ function renderCompilerWorkspace(opts = {}) {
       lastEvaluatedCode = '';
       textarea.value = blankTemplates[currentLang] || '';
       updateLines();
+      autosave.restore();
 
       const inlineBar = $('#editor-inline-line-hint');
       const inlineBadgeIcon = $('#inline-badge-icon');
@@ -13465,6 +13468,13 @@ function renderCompilerWorkspace(opts = {}) {
         autoCheckStep(true);
       }
     };
+
+    // Autosave: the code comes back after a closed tab, a power cut or a new computer.
+    const isBlankCode = code => !String(code).trim() || Object.values(blankTemplates).some(t => t.trim() === String(code).trim());
+    const autosave = startAutosave({
+      textarea, request, isBlank: isBlankCode, notify: msg => toast(msg),
+      keyOf: () => ({ questionId: q.id, labExamId, language: currentLang })
+    });
 
     textarea.oninput = () => {
       charsEntered = textarea.value.length;
