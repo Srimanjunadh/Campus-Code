@@ -420,7 +420,7 @@ var gradeBand = (pct) => gradeFor(pct);
 var SEGMENT_COLOURS = ["#0f3e37", "#dfb76c", "#148376", "#cad8d4", "#6ee7b7", "#9a6b4f", "#8ba09d"];
 var ENTITIES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 var esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ENTITIES[c]);
-var roleLabel = (r) => ({ SUPER_ADMIN: "Super Admin", HOD: "Department Head (HoD)", FACULTY: "Faculty", STUDENT: "Student", EXTERNAL_EXAMINER: "External Examiner" })[r] || r;
+var roleLabel = (r) => ({ SUPER_ADMIN: "Super Admin", HOD: "Department Head (HoD)", FACULTY: "Faculty", STUDENT: "Student", EXTERNAL_EXAMINER: "External Examiner", MANAGEMENT: "Management" })[r] || r;
 function normaliseUser(user) {
   if (!user) return user;
   return { ...user, name: user.name || user.fullName || user.full_name || user.email || "Account" };
@@ -2073,14 +2073,100 @@ async function renderLabAuditLog(labId = "", search = "") {
   $4("#al-go").onclick = () => renderLabAuditLog($4("#al-lab").value, $4("#al-search").value.trim());
 }
 
-// public/class-seats-screen.mjs
+// public/lab-dashboard-screen.mjs
 var w6 = () => typeof window !== "undefined" ? window : {};
 var request6 = (...a) => w6().request(...a);
 var toast5 = (...a) => w6().toast(...a);
 var $5 = (s) => document.querySelector(s);
+var when5 = (t) => new Date(t).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+var TITLE = { FACULTY: "My lab insights", HOD: "Department lab dashboard", MANAGEMENT: "College lab dashboard" };
+var SUB = {
+  FACULTY: "How your labs are going, what is waiting for you, and which students may need a little extra help.",
+  HOD: "Every lab in your department: progress, what is waiting for faculty, exam results and students who may need support.",
+  MANAGEMENT: "All departments at a glance: lab progress, exam results and where support is needed."
+};
+var LEVEL = { action: "blue", watch: "orange", info: "", good: "green" };
+var tile = (label, value) => `<div class="panel" style="padding:12px 14px;display:grid;gap:2px"><small style="color:var(--muted)">${esc(label)}</small><strong style="font-size:22px">${esc(value)}</strong></div>`;
+function groupTable(title, rows) {
+  if (!rows.length) return "";
+  return `<div class="panel" style="display:grid;gap:10px"><div class="panel-title">${esc(title)}</div>
+    <div style="overflow-x:auto"><table class="table" style="width:100%"><thead><tr><th>Name</th><th>Labs</th><th>Students</th><th>Completed</th><th>Waiting reviews</th><th>Viva marks waiting</th><th>Exam average</th><th>May need support</th></tr></thead>
+    <tbody>${rows.map((r) => `<tr><td>${esc(r.name)}</td><td>${esc(r.labs)}</td><td>${esc(r.students)}</td><td>${esc(r.completionPct)}%</td><td>${esc(r.awaitingReview)}</td><td>${esc(r.vivasWaiting)}</td><td>${r.examAveragePct === null ? "-" : `${esc(r.examAveragePct)}%`}</td><td>${esc(r.studentsNeedingSupport)}</td></tr>`).join("")}</tbody></table></div></div>`;
+}
+function labsTable(labs, audience) {
+  if (!labs.length) return '<div class="panel"><p style="margin:0;color:var(--muted)">No labs yet.</p></div>';
+  return `<div class="panel" style="display:grid;gap:10px"><div class="panel-title">Labs</div>
+    <div style="overflow-x:auto"><table class="table" style="width:100%"><thead><tr><th>Lab</th>${audience === "FACULTY" ? "" : "<th>Faculty</th>"}<th>Students</th><th>Completed</th><th>Re-practice</th><th>Waiting reviews</th><th>Practice finished</th><th>Exams</th></tr></thead>
+    <tbody>${labs.map((l) => `<tr><td>${esc(l.lab)}</td>${audience === "FACULTY" ? "" : `<td>${esc(l.facultyName)}</td>`}<td>${esc(l.students)}</td><td>${esc(l.completionPct)}%</td><td>${esc(l.repractice)}</td><td>${esc(l.awaitingReview)}</td><td>${esc(l.practiceDone)} of ${esc(l.students)}</td>
+      <td>${l.exams.map((e) => `${e.kind === "INTERNAL" ? "Internal" : "External"} ${esc(e.averagePct)}%`).join(", ") || "-"}</td></tr>`).join("")}</tbody></table></div></div>`;
+}
+function supportPanel(labs) {
+  const rows = labs.flatMap((l) => l.support.map((s) => ({ ...s, lab: l.lab })));
+  if (!rows.length) return "";
+  return `<div class="panel" style="display:grid;gap:8px"><div class="panel-title">Students who may need support</div>
+    <small style="color:var(--muted)">A kind word, a recap or extra practice time usually helps.</small>
+    ${rows.map((r) => `<div style="border-top:1px solid var(--line);padding-top:6px;font-size:13px"><strong>${esc(r.rollNumber)} ${esc(r.name)}</strong> <small style="color:var(--muted)">${esc(r.lab)}</small><div>${esc(r.reasons.join(", "))}</div></div>`).join("")}</div>`;
+}
+function aiPanel(d) {
+  const r = d.aiReport;
+  const body = r ? `<p style="margin:0">${esc(r.summary)}</p>${r.recommendations?.length ? `<ol style="margin:0;padding-left:18px">${r.recommendations.map((x) => `<li>${esc(x)}</li>`).join("")}</ol>` : ""}<small style="color:var(--muted)">Written ${esc(when5(r.createdAt))}${r.by === "RULES" ? " from the notes above (the AI was not available)" : " by the AI from the numbers on this page"}.</small>` : '<p style="margin:0;color:var(--muted)">No report yet. A fresh one is written every Monday morning.</p>';
+  return `<div class="panel" style="display:grid;gap:8px"><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><div class="panel-title" style="margin:0">AI report and recommendations</div>
+    ${d.aiAvailable ? '<button class="btn btn-sm btn-light" id="ld-ai">Write a fresh report</button>' : ""}</div>${body}</div>`;
+}
+async function renderLabDashboard() {
+  let d;
+  try {
+    d = await request6("/api/lab-dashboard");
+  } catch (err) {
+    toast5(err.message, "error");
+    return;
+  }
+  const t = d.total;
+  $5("#page").innerHTML = `
+    <div class="welcome"><div>
+      <div class="eyebrow">LAB INSIGHTS</div>
+      <h1 class="h1">${esc(TITLE[d.audience])}</h1>
+      <p class="sub">${esc(SUB[d.audience])}</p>
+    </div></div>
+    <div style="display:grid;gap:14px">
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px">
+        ${tile("Labs", t.labs)}${tile("Students", t.students)}${tile("Experiments completed", `${t.completionPct}%`)}
+        ${tile("Waiting reviews", t.awaitingReview)}${tile("Viva marks waiting", t.vivasWaiting)}
+        ${tile("Exam average", t.examAveragePct === null ? "-" : `${t.examAveragePct}%`)}${tile("May need support", t.studentsNeedingSupport)}
+      </div>
+      <div class="panel" style="display:grid;gap:8px"><div class="panel-title">What needs attention</div>
+        ${d.insights.map((n) => `<div style="display:flex;gap:8px;align-items:flex-start;font-size:13.5px"><span class="pill ${LEVEL[n.level] || ""}" style="flex:none">${esc({ action: "To do", watch: "Watch", info: "Note", good: "Good" }[n.level] || "Note")}</span><span>${esc(n.text)}</span></div>`).join("")}
+      </div>
+      ${aiPanel(d)}
+      ${groupTable("By department", d.byDepartment)}
+      ${groupTable("By faculty", d.byFaculty)}
+      ${labsTable(d.labs, d.audience)}
+      ${supportPanel(d.labs)}
+    </div>`;
+  const ai = $5("#ld-ai");
+  if (ai) ai.onclick = async () => {
+    ai.disabled = true;
+    ai.textContent = "Writing...";
+    try {
+      await request6("/api/lab-dashboard/ai-report", { method: "POST" });
+      toast5("Report ready.", "success");
+      renderLabDashboard();
+    } catch (err) {
+      toast5(err.message, "error");
+      ai.disabled = false;
+      ai.textContent = "Write a fresh report";
+    }
+  };
+}
+
+// public/class-seats-screen.mjs
+var w7 = () => typeof window !== "undefined" ? window : {};
+var request7 = (...a) => w7().request(...a);
+var toast6 = (...a) => w7().toast(...a);
+var $6 = (s) => document.querySelector(s);
 var $$3 = (s) => [...document.querySelectorAll(s)];
 async function renderFacultyClassSeats() {
-  $5("#page").innerHTML = `
+  $6("#page").innerHTML = `
     <div class="welcome">
       <div>
         <div class="eyebrow">CLASS STRENGTH</div>
@@ -2093,10 +2179,10 @@ async function renderFacultyClassSeats() {
   await load3();
 }
 async function load3() {
-  const box = $5("#cs-list");
+  const box = $6("#cs-list");
   let classes = [];
   try {
-    ({ classes } = await request6("/api/faculty/class-seats"));
+    ({ classes } = await request7("/api/faculty/class-seats"));
   } catch (err) {
     box.innerHTML = `<div class="panel"><p style="margin:0;color:var(--muted)">${esc(err.message)}</p></div>`;
     return;
@@ -2126,37 +2212,37 @@ async function load3() {
     b.onclick = async () => {
       const input = $$3(".cs-seats").find((i) => i.dataset.id === b.dataset.id);
       try {
-        const { admitted } = await request6(`/api/faculty/classes/${encodeURIComponent(b.dataset.id)}/seats`, { method: "PUT", body: JSON.stringify({ seats: Number(input.value) }) });
-        toast5(admitted ? `Saved. ${admitted} student${admitted === 1 ? "" : "s"} from the waitlist got a seat.` : "Seats saved.", "success");
+        const { admitted } = await request7(`/api/faculty/classes/${encodeURIComponent(b.dataset.id)}/seats`, { method: "PUT", body: JSON.stringify({ seats: Number(input.value) }) });
+        toast6(admitted ? `Saved. ${admitted} student${admitted === 1 ? "" : "s"} from the waitlist got a seat.` : "Seats saved.", "success");
         load3();
       } catch (err) {
-        toast5(err.message, "error");
+        toast6(err.message, "error");
       }
     };
   });
 }
 
 // public/viva-take-screen.mjs
-var w7 = () => typeof window !== "undefined" ? window : {};
-var request7 = (...a) => w7().request(...a);
-var toast6 = (...a) => w7().toast(...a);
-var $6 = (s) => document.querySelector(s);
+var w8 = () => typeof window !== "undefined" ? window : {};
+var request8 = (...a) => w8().request(...a);
+var toast7 = (...a) => w8().toast(...a);
+var $7 = (s) => document.querySelector(s);
 async function renderVivaTake({ submissionId, vivaId, onDone }) {
   let viva;
   try {
-    viva = vivaId ? (await request7(`/api/viva/${encodeURIComponent(vivaId)}`)).viva : (await request7("/api/viva/start", { method: "POST", body: JSON.stringify({ submissionId }) })).viva;
+    viva = vivaId ? (await request8(`/api/viva/${encodeURIComponent(vivaId)}`)).viva : (await request8("/api/viva/start", { method: "POST", body: JSON.stringify({ submissionId }) })).viva;
   } catch (err) {
-    toast6(err.message, "error");
+    toast7(err.message, "error");
     return;
   }
   if (viva.summary) return showDone(viva.marking?.feedback, onDone);
   const answered = new Set((viva.answers || []).map((a) => a.questionId));
   let i = viva.questions.findIndex((q) => !answered.has(q.id));
   if (i < 0) i = viva.questions.length - 1;
-  const Speech = w7().SpeechRecognition || w7().webkitSpeechRecognition;
+  const Speech = w8().SpeechRecognition || w8().webkitSpeechRecognition;
   const show = () => {
     const q = viva.questions[i];
-    $6("#page").innerHTML = `
+    $7("#page").innerHTML = `
       <div class="welcome"><div>
         <div class="eyebrow">LAB VIVA</div>
         <h1 class="h1">Question ${i + 1} of ${viva.questions.length}</h1>
@@ -2173,47 +2259,47 @@ async function renderVivaTake({ submissionId, vivaId, onDone }) {
       </div>`;
     const started = Date.now();
     if (Speech) {
-      $6("#vt-mic").onclick = () => {
+      $7("#vt-mic").onclick = () => {
         const rec = new Speech();
         rec.lang = viva.speechLanguage || "en-IN";
         rec.interimResults = false;
         rec.onresult = (e) => {
-          $6("#vt-answer").value = `${$6("#vt-answer").value} ${e.results[0][0].transcript}`.trim();
+          $7("#vt-answer").value = `${$7("#vt-answer").value} ${e.results[0][0].transcript}`.trim();
         };
         rec.onend = () => {
-          $6("#vt-status").textContent = "";
+          $7("#vt-status").textContent = "";
         };
         rec.onerror = () => {
-          $6("#vt-status").textContent = "Could not hear you. You can type instead.";
+          $7("#vt-status").textContent = "Could not hear you. You can type instead.";
         };
-        $6("#vt-status").textContent = "Listening\u2026";
+        $7("#vt-status").textContent = "Listening\u2026";
         rec.start();
       };
     }
-    $6("#vt-next").onclick = async () => {
-      const text = $6("#vt-answer").value.trim();
+    $7("#vt-next").onclick = async () => {
+      const text = $7("#vt-answer").value.trim();
       if (!text && !confirm("Skip this question without an answer?")) return;
-      $6("#vt-next").disabled = true;
+      $7("#vt-next").disabled = true;
       try {
-        await request7(`/api/viva/${encodeURIComponent(viva.id)}/answer`, { method: "POST", body: JSON.stringify({ questionId: q.id, text, seconds: Math.round((Date.now() - started) / 1e3) }) });
+        await request8(`/api/viva/${encodeURIComponent(viva.id)}/answer`, { method: "POST", body: JSON.stringify({ questionId: q.id, text, seconds: Math.round((Date.now() - started) / 1e3) }) });
         if (i < viva.questions.length - 1) {
           i++;
           show();
           return;
         }
-        $6("#vt-status").textContent = "Reading your answers\u2026";
-        const { feedback } = await request7(`/api/viva/${encodeURIComponent(viva.id)}/finish`, { method: "POST" });
+        $7("#vt-status").textContent = "Reading your answers\u2026";
+        const { feedback } = await request8(`/api/viva/${encodeURIComponent(viva.id)}/finish`, { method: "POST" });
         showDone(feedback, onDone);
       } catch (err) {
-        toast6(err.message, "error");
-        $6("#vt-next").disabled = false;
+        toast7(err.message, "error");
+        $7("#vt-next").disabled = false;
       }
     };
   };
   show();
 }
 function showDone(feedback, onDone) {
-  $6("#page").innerHTML = `
+  $7("#page").innerHTML = `
     <div class="welcome"><div>
       <div class="eyebrow">LAB VIVA</div>
       <h1 class="h1">Well done, your viva is complete</h1>
@@ -2221,19 +2307,19 @@ function showDone(feedback, onDone) {
     </div></div>
     ${feedback ? `<div class="panel"><div class="panel-title">Feedback</div><p style="margin:0;line-height:1.6">${esc(feedback)}</p></div>` : ""}
     <button class="btn" id="vt-back" style="margin-top:14px">Back to the lab</button>`;
-  $6("#vt-back").onclick = () => onDone && onDone();
+  $7("#vt-back").onclick = () => onDone && onDone();
 }
 
 // public/lab-stages.mjs
-var when5 = (t) => new Date(t).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+var when6 = (t) => new Date(t).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 var KIND = { INTERNAL: "Internal lab exam", EXTERNAL: "External lab exam" };
 function examLine(x) {
   const result = x.result ? `<span class="pill green">${esc(x.result.mark)}/${esc(x.result.outOf)}</span>` : "";
   const body = {
     NOT_ELIGIBLE: '<span class="pill orange">Opens for you after practice</span>',
-    UPCOMING: `<span class="pill blue">Opens ${esc(when5(x.startsAt))}</span>`,
-    OPEN: `<button class="btn btn-sm lx-start" data-id="${esc(x.id)}">Start exam</button><small style="color:var(--muted)">Closes ${esc(when5(x.endsAt))}</small>`,
-    IN_PROGRESS: `<button class="btn btn-sm lx-start" data-id="${esc(x.id)}">Continue exam</button><small style="color:var(--muted)">Closes ${esc(when5(x.endsAt))}</small>`,
+    UPCOMING: `<span class="pill blue">Opens ${esc(when6(x.startsAt))}</span>`,
+    OPEN: `<button class="btn btn-sm lx-start" data-id="${esc(x.id)}">Start exam</button><small style="color:var(--muted)">Closes ${esc(when6(x.endsAt))}</small>`,
+    IN_PROGRESS: `<button class="btn btn-sm lx-start" data-id="${esc(x.id)}">Continue exam</button><small style="color:var(--muted)">Closes ${esc(when6(x.endsAt))}</small>`,
     SUBMITTED: x.result ? "" : '<span class="pill green">Handed in. Marks appear when the exam closes.</span>',
     MISSED: '<span class="pill">Closed</span>'
   }[x.state] || "";
@@ -2251,15 +2337,15 @@ function stagesPanel(stages) {
     ${stages.exams.map(examLine).join("")}
   </div>`;
 }
-function wireStages({ request: request9, toast: toast8, open }) {
+function wireStages({ request: request10, toast: toast9, open }) {
   document.querySelectorAll(".lx-start").forEach((b) => {
     b.onclick = async () => {
       b.disabled = true;
       try {
-        const { attempt, remainingSeconds } = await request9(`/api/student/lab-exams/${encodeURIComponent(b.dataset.id)}/start`, { method: "POST" });
+        const { attempt, remainingSeconds } = await request10(`/api/student/lab-exams/${encodeURIComponent(b.dataset.id)}/start`, { method: "POST" });
         open(attempt, remainingSeconds);
       } catch (err) {
-        toast8(err.message, "error");
+        toast9(err.message, "error");
         b.disabled = false;
       }
     };
@@ -2303,9 +2389,11 @@ var state2 = {
       "Vivas",
       "Family Updates",
       "Department reports",
+      "Lab dashboard",
       "Lab audit log"
     ],
     EXTERNAL_EXAMINER: ["External exams"],
+    MANAGEMENT: ["Lab dashboard"],
     FACULTY: [
       "Dashboard",
       "My Classes",
@@ -2342,7 +2430,7 @@ var state2 = {
   }
 };
 window.state = state2;
-var $7 = (s) => document.querySelector(s);
+var $8 = (s) => document.querySelector(s);
 var $$4 = (s) => document.querySelectorAll(s);
 function generateTempPassword(length = 14) {
   const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
@@ -2451,7 +2539,7 @@ if (typeof window !== "undefined") {
     initTableObserver();
   }
 }
-async function request8(path, opt = {}) {
+async function request9(path, opt = {}) {
   const headers = {
     "Content-Type": "application/json",
     ...state2.authToken ? { Authorization: `Bearer ${state2.authToken}` } : {},
@@ -2479,7 +2567,7 @@ async function request8(path, opt = {}) {
   }
   return d;
 }
-function toast7(msg, type = "info") {
+function toast8(msg, type = "info") {
   const el = document.createElement("div");
   el.className = "toast";
   el.innerHTML = `<span>${type === "error" ? "\u26A0\uFE0F" : "\u2713"}</span> <span>${esc(msg)}</span>`;
@@ -2488,7 +2576,7 @@ function toast7(msg, type = "info") {
   setTimeout(() => el.remove(), 3400);
 }
 function closeModal() {
-  const m = $7("#modal-root");
+  const m = $8("#modal-root");
   if (m) m.innerHTML = "";
 }
 window.closeModal = closeModal;
@@ -2499,7 +2587,7 @@ if (typeof window !== "undefined" && !window.__escapeKeyBound) {
   });
 }
 function showModal(title, bodyHtml, footHtml = "", isWide = false) {
-  let root = $7("#modal-root");
+  let root = $8("#modal-root");
   if (!root) {
     root = document.createElement("div");
     root.id = "modal-root";
@@ -2517,12 +2605,12 @@ function showModal(title, bodyHtml, footHtml = "", isWide = false) {
       </div>
     </div>
   `;
-  const xBtn = $7("#modal-x");
+  const xBtn = $8("#modal-x");
   if (xBtn) xBtn.onclick = (e) => {
     e.preventDefault();
     closeModal();
   };
-  const bg = $7("#modal-bg");
+  const bg = $8("#modal-bg");
   if (bg) bg.onclick = (e) => {
     if (e.target.id === "modal-bg") {
       e.preventDefault();
@@ -2554,7 +2642,7 @@ function logout() {
 }
 function speakText(text) {
   if (!("speechSynthesis" in window)) {
-    toast7("Text-to-speech not supported in this browser.");
+    toast8("Text-to-speech not supported in this browser.");
     return;
   }
   window.speechSynthesis.cancel();
@@ -2563,14 +2651,14 @@ function speakText(text) {
   utter.rate = 1;
   utter.pitch = 1;
   window.speechSynthesis.speak(utter);
-  toast7("\u{1F50A} Playing audio explanation...");
+  toast8("\u{1F50A} Playing audio explanation...");
 }
 async function login(error = "", mode = "signin") {
   document.body.classList.remove("role-student");
   let regOptions = { universities: [], departments: [], classes: [] };
   if (mode === "register") {
     try {
-      regOptions = await request8("/api/auth/registration-options");
+      regOptions = await request9("/api/auth/registration-options");
     } catch (_) {
       regOptions = {
         universities: [{ id: "ten-1", name: "CampusCode University", code: "CCU" }],
@@ -2579,7 +2667,7 @@ async function login(error = "", mode = "signin") {
       };
     }
   }
-  $7("#app").innerHTML = `
+  $8("#app").innerHTML = `
     <div class="auth-wrap">
       <section class="auth-art">
         <div class="brand"><span class="brand-mark">\u2756</span> CodeLab Campus</div>
@@ -2689,19 +2777,19 @@ async function login(error = "", mode = "signin") {
       </section>
     </div>
   `;
-  $7("#auth-tab-signin").onclick = () => login("", "signin");
-  $7("#auth-tab-register").onclick = () => login("", "register");
-  const switchReg = $7("#switch-to-register");
+  $8("#auth-tab-signin").onclick = () => login("", "signin");
+  $8("#auth-tab-register").onclick = () => login("", "register");
+  const switchReg = $8("#switch-to-register");
   if (switchReg) switchReg.onclick = (e) => {
     e.preventDefault();
     login("", "register");
   };
-  const switchSign = $7("#switch-to-signin");
+  const switchSign = $8("#switch-to-signin");
   if (switchSign) switchSign.onclick = (e) => {
     e.preventDefault();
     login("", "signin");
   };
-  const loginForm = $7("#login");
+  const loginForm = $8("#login");
   if (loginForm) {
     loginForm.onsubmit = async (e) => {
       e.preventDefault();
@@ -2709,7 +2797,7 @@ async function login(error = "", mode = "signin") {
       const email = String(f.get("email")).trim().toLowerCase();
       const password = String(f.get("password"));
       try {
-        const result = await request8("/api/auth/login", {
+        const result = await request9("/api/auth/login", {
           method: "POST",
           body: JSON.stringify({ email, password })
         });
@@ -2722,7 +2810,7 @@ async function login(error = "", mode = "signin") {
       }
     };
   }
-  const regForm = $7("#student-register-form");
+  const regForm = $8("#student-register-form");
   if (regForm) {
     regForm.onsubmit = async (e) => {
       e.preventDefault();
@@ -2738,14 +2826,14 @@ async function login(error = "", mode = "signin") {
         return login("Please fill in all required registration fields.", "register");
       }
       try {
-        const result = await request8("/api/auth/register-student", {
+        const result = await request9("/api/auth/register-student", {
           method: "POST",
           body: JSON.stringify({ fullName, rollNumber, tenantId, departmentId, classId, email, password })
         });
         state2.authToken = result.token;
         state2.user = normaliseUser(result.user);
         localStorage.setItem("auth_token", result.token);
-        toast7(result.seat?.status === "WAITLISTED" ? `\u23F3 ${result.message}` : "\u{1F389} Welcome to CodeLab Campus! Registration successful.");
+        toast8(result.seat?.status === "WAITLISTED" ? `\u23F3 ${result.message}` : "\u{1F389} Welcome to CodeLab Campus! Registration successful.");
         render2();
       } catch (err) {
         login(err.message, "register");
@@ -2755,7 +2843,7 @@ async function login(error = "", mode = "signin") {
 }
 async function loadNotificationsModal() {
   try {
-    const d = await request8("/api/notifications");
+    const d = await request9("/api/notifications");
     const notifs = d.notifications || [];
     const html = notifs.length ? notifs.map((n) => `
       <div style="border-bottom:1px solid var(--line);padding:12px 0;display:flex;gap:12px">
@@ -2771,16 +2859,16 @@ async function loadNotificationsModal() {
       <button class="btn btn-sm btn-light" id="mark-read">Mark all as read</button>
       <button class="btn btn-sm" onclick="closeModal()">Close</button>
     `);
-    const markBtn = $7("#mark-read");
+    const markBtn = $8("#mark-read");
     if (markBtn) {
       markBtn.onclick = async () => {
-        await request8("/api/notifications/read-all", { method: "POST" });
-        toast7("All notifications marked as read.");
+        await request9("/api/notifications/read-all", { method: "POST" });
+        toast8("All notifications marked as read.");
         closeModal();
       };
     }
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function shell() {
@@ -2859,7 +2947,9 @@ function shell() {
     "Results": "\u{1F3C6}",
     "Certificates": "\u{1F4DC}",
     "External exams": "\u{1F393}",
-    "Lab audit log": "\u{1F9FE}"
+    "Lab audit log": "\u{1F9FE}",
+    "Lab dashboard": "\u{1F4C8}",
+    "Lab insights": "\u{1F4A1}"
   };
   const isSuperAdmin = u.role === "SUPER_ADMIN";
   const facultyNavSections = [
@@ -2897,6 +2987,7 @@ function shell() {
       items: [
         { name: "Submissions & Evaluation", icon: "\u{1F4E5}", badge: "4 New", badgeClass: "pending" },
         { name: "Vivas", icon: "\u{1F399}" },
+        { name: "Lab insights", icon: "\u{1F4A1}", badge: "AI", badgeClass: "ai" },
         { name: "Lab audit log", icon: "\u{1F9FE}" },
         { name: "Student Performance", icon: "\u{1F4C8}" },
         { name: "Reports & Analytics", icon: "\u{1F4CA}" },
@@ -2914,7 +3005,7 @@ function shell() {
       ]
     }
   ];
-  $7("#app").innerHTML = `
+  $8("#app").innerHTML = `
     <div class="layout ${isStudent ? "role-student student-portal" : ""}">
       <aside class="sidebar ${state2.sidebarCollapsed ? "collapsed" : ""}" id="sidebar">
         <button class="sidebar-toggle-btn" id="sidebar-toggle" title="${state2.sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}">
@@ -3015,7 +3106,7 @@ function shell() {
       </main>
     </div>
   `;
-  const sNav = $7("#sidebar-nav");
+  const sNav = $8("#sidebar-nav");
   if (sNav) {
     sNav.onclick = (e) => {
       const b = e.target.closest("[data-view]");
@@ -3025,7 +3116,7 @@ function shell() {
       }
     };
   }
-  const sToggle = $7("#sidebar-toggle");
+  const sToggle = $8("#sidebar-toggle");
   if (sToggle) {
     sToggle.onclick = (e) => {
       e.stopPropagation();
@@ -3037,10 +3128,10 @@ function shell() {
       shell();
     };
   }
-  $7("#logout").onclick = () => logout();
-  $7("#menu").onclick = () => $7("#sidebar").classList.toggle("open");
-  $7("#notifications").onclick = () => loadNotificationsModal();
-  $7("#help-btn").onclick = () => {
+  $8("#logout").onclick = () => logout();
+  $8("#menu").onclick = () => $8("#sidebar").classList.toggle("open");
+  $8("#notifications").onclick = () => loadNotificationsModal();
+  $8("#help-btn").onclick = () => {
     showModal("Platform Assistance & Documentation", `
       <div style="line-height:1.6;font-size:13.5px">
         <h4 style="margin:0 0 8px;color:var(--teal-dark)">CodeLab Campus Enterprise Platform</h4>
@@ -3055,7 +3146,7 @@ function shell() {
       </div>
     `, '<button class="btn btn-sm" onclick="closeModal()">Got it</button>');
   };
-  $7("#profile-pill").onclick = () => {
+  $8("#profile-pill").onclick = () => {
     showModal("Administrator Profile", `
       <div style="display:flex;gap:16px;align-items:center;margin-bottom:16px">
         <div class="avatar" style="width:54px;height:54px;font-size:20px">${esc(initials)}</div>
@@ -3075,12 +3166,12 @@ function shell() {
       <button class="btn btn-danger" onclick="closeModal();logout()">Sign out</button>
     `);
   };
-  const gSearch = $7("#global-search");
+  const gSearch = $8("#global-search");
   if (gSearch) {
     gSearch.onkeydown = (e) => {
       if (e.key === "Enter" && gSearch.value.trim()) {
         const q = gSearch.value.trim().toLowerCase();
-        toast7(`Searching for "${q}" across platform...`);
+        toast8(`Searching for "${q}" across platform...`);
         if (q.includes("uni") || q.includes("campus") || q.includes("college")) {
           state2.view = "Universities";
           shell();
@@ -3149,7 +3240,9 @@ function loadCurrentView() {
     if (view === "Vivas") return renderFacultyVivas();
     if (view === "Family Updates") return renderFacultyGuardians();
     if (view === "Lab audit log") return renderLabAuditLog();
+    if (view === "Lab dashboard") return renderLabDashboard();
   }
+  if (role === "MANAGEMENT") return renderLabDashboard();
   if (role === "EXTERNAL_EXAMINER") return renderExaminerExams();
   if (role === "FACULTY") {
     if (view === "Dashboard" || view === "Overview") return renderFacultyDashboard();
@@ -3160,6 +3253,7 @@ function loadCurrentView() {
     if (view === "Syllabus & Experiments") return renderFacultySyllabus();
     if (view === "Lab Sessions & Approvals") return renderFacultyLabSessions();
     if (view === "Lab audit log") return renderLabAuditLog();
+    if (view === "Lab insights") return renderLabDashboard();
     if (view === "Class Seats & Waitlist") return renderFacultyClassSeats();
     if (view === "AI Question Bank") return renderFacultyAIQuestionBank();
     if (view === "Lab Assignments") return renderFacultyLabAssignments();
@@ -3193,13 +3287,13 @@ function loadCurrentView() {
     if (view === "Certificates") return renderStudentCertificates();
     if (view === "Profile & Settings" || view === "Settings") return renderStudentProfileSettings();
   }
-  $7("#page").innerHTML = `<div class="empty">Module "${esc(view)}" initialized. Select an item from the sidebar to proceed.</div>`;
+  $8("#page").innerHTML = `<div class="empty">Module "${esc(view)}" initialized. Select an item from the sidebar to proceed.</div>`;
 }
 async function renderSuperAdminOverview() {
   try {
-    const data = await request8("/api/superadmin/overview");
+    const data = await request9("/api/superadmin/overview");
     const { stats, trends, outcomes, performance, services, recentActivity } = data;
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <!-- HERO COMMAND CENTER CARD -->
       <section class="hero-card">
         <div class="hero-left">
@@ -3400,32 +3494,32 @@ async function renderSuperAdminOverview() {
         </article>
       </section>
     `;
-    $7("#hero-insights-btn").onclick = () => {
+    $8("#hero-insights-btn").onclick = () => {
       state2.view = "Reports & Analytics";
       shell();
     };
-    $7("#hero-onboard-btn").onclick = () => openOnboardUniversityWizard();
-    $7("#qa-add-uni").onclick = () => openOnboardUniversityWizard();
-    $7("#qa-create-asm").onclick = () => openSuperAdminCreateAssessmentModal();
-    $7("#qa-add-user").onclick = () => openInviteUserModal();
-    $7("#qa-upload-q").onclick = () => openAddQuestionModal();
-    $7("#view-all-audit-btn").onclick = () => {
+    $8("#hero-onboard-btn").onclick = () => openOnboardUniversityWizard();
+    $8("#qa-add-uni").onclick = () => openOnboardUniversityWizard();
+    $8("#qa-create-asm").onclick = () => openSuperAdminCreateAssessmentModal();
+    $8("#qa-add-user").onclick = () => openInviteUserModal();
+    $8("#qa-upload-q").onclick = () => openAddQuestionModal();
+    $8("#view-all-audit-btn").onclick = () => {
       state2.view = "Audit Logs";
       shell();
     };
-    $7("#system-health-pill").onclick = () => {
+    $8("#system-health-pill").onclick = () => {
       state2.view = "Platform Health";
       shell();
     };
   } catch (err) {
-    $7("#page").innerHTML = `<div class="error">${esc(err.message)}</div>`;
+    $8("#page").innerHTML = `<div class="error">${esc(err.message)}</div>`;
   }
 }
 async function renderSuperAdminUniversities() {
   try {
     const [{ tenants }, revRes] = await Promise.all([
-      request8("/api/tenants"),
-      request8("/api/superadmin/revenue").catch(() => ({ summary: null }))
+      request9("/api/tenants"),
+      request9("/api/superadmin/revenue").catch(() => ({ summary: null }))
     ]);
     const summary = revRes?.summary || {
       mrr: 36e3,
@@ -3436,7 +3530,7 @@ async function renderSuperAdminUniversities() {
       facultySeats: { allocated: 165, used: 134, utilizationPct: 81 },
       studentSeats: { allocated: 3800, used: 3200, utilizationPct: 84 }
     };
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="page-head">
         <div>
           <div class="eyebrow">PLATFORM PROVIDER INFRASTRUCTURE</div>
@@ -3598,15 +3692,15 @@ async function renderSuperAdminUniversities() {
         </div>
       </article>
     `;
-    $7("#refresh-uni-btn").onclick = () => renderSuperAdminUniversities();
-    $7("#onboard-uni-btn").onclick = () => openOnboardUniversityWizard();
-    $7("#uni-filter-input").oninput = (e) => {
+    $8("#refresh-uni-btn").onclick = () => renderSuperAdminUniversities();
+    $8("#onboard-uni-btn").onclick = () => openOnboardUniversityWizard();
+    $8("#uni-filter-input").oninput = (e) => {
       const q = e.target.value.toLowerCase().trim();
       $$4("#uni-table-body tr").forEach((row2) => {
         row2.style.display = row2.textContent.toLowerCase().includes(q) ? "" : "none";
       });
     };
-    $7("#uni-status-select").onchange = (e) => {
+    $8("#uni-status-select").onchange = (e) => {
       const val = e.target.value;
       $$4("#uni-table-body tr").forEach((row2) => {
         if (val === "ALL") row2.style.display = "";
@@ -3614,7 +3708,7 @@ async function renderSuperAdminUniversities() {
       });
     };
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function toggleTenantInstanceState(tenantId, action, uniName) {
@@ -3623,14 +3717,14 @@ async function toggleTenantInstanceState(tenantId, action, uniName) {
 While stopped, all faculty, HOD, and student access for this university will be suspended.` : `Activate live instance for "${uniName}" and restore access for its faculty, HOD, and students?`;
   if (!confirm(confirmMsg)) return;
   try {
-    await request8(`/api/tenants/${tenantId}/instance-control`, {
+    await request9(`/api/tenants/${tenantId}/instance-control`, {
       method: "POST",
       body: JSON.stringify({ action })
     });
-    toast7(`University instance ${action === "STOP" ? "STOPPED" : "ACTIVATED"} successfully.`);
+    toast8(`University instance ${action === "STOP" ? "STOPPED" : "ACTIVATED"} successfully.`);
     renderSuperAdminUniversities();
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function openAdjustQuotasModal(tenantId, uniName, currentFaculty, currentStudents) {
@@ -3658,30 +3752,30 @@ function openAdjustQuotasModal(tenantId, uniName, currentFaculty, currentStudent
       <button class="btn" id="save-quotas-btn">Update Quota Ceilings</button>
     `
   );
-  $7("#save-quotas-btn").onclick = async () => {
-    const maxFaculty = parseInt($7("#adj-fac-limit").value, 10);
-    const maxStudents = parseInt($7("#adj-stu-limit").value, 10);
+  $8("#save-quotas-btn").onclick = async () => {
+    const maxFaculty = parseInt($8("#adj-fac-limit").value, 10);
+    const maxStudents = parseInt($8("#adj-stu-limit").value, 10);
     if (isNaN(maxFaculty) || maxFaculty < 1 || isNaN(maxStudents) || maxStudents < 1) {
-      return toast7("Please enter valid positive numbers for both quotas.", "error");
+      return toast8("Please enter valid positive numbers for both quotas.", "error");
     }
     try {
-      await request8(`/api/tenants/${tenantId}/limits`, {
+      await request9(`/api/tenants/${tenantId}/limits`, {
         method: "POST",
         body: JSON.stringify({ maxFaculty, maxStudents })
       });
-      toast7(`Quotas updated for ${uniName}: Faculty (${maxFaculty}), Students (${maxStudents}).`);
+      toast8(`Quotas updated for ${uniName}: Faculty (${maxFaculty}), Students (${maxStudents}).`);
       closeModal();
       renderSuperAdminUniversities();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
 async function openProvisionHodModal(tenantId, uniName) {
   try {
-    const { departments } = await request8(`/api/departments?tenantId=${tenantId}`);
+    const { departments } = await request9(`/api/departments?tenantId=${tenantId}`);
     if (!departments || !departments.length) {
-      return toast7("Please create at least one department in this university before provisioning an HOD.", "error");
+      return toast8("Please create at least one department in this university before provisioning an HOD.", "error");
     }
     showModal(
       `Provision Department Head (HoD): ${uniName}`,
@@ -3725,28 +3819,28 @@ async function openProvisionHodModal(tenantId, uniName) {
         <button class="btn" id="confirm-hod-prov-btn">Generate HOD Credentials</button>
       `
     );
-    $7("#confirm-hod-prov-btn").onclick = async () => {
-      const departmentId = $7("#hod-prov-dept").value;
-      const fullName = $7("#hod-prov-name").value.trim();
-      const email = $7("#hod-prov-email").value.trim();
-      const employeeId = $7("#hod-prov-empid").value.trim();
-      const phone = $7("#hod-prov-phone").value.trim();
-      const password = $7("#hod-prov-password").value.trim();
-      if (!fullName || !email) return toast7("HOD full name and official email are required.", "error");
+    $8("#confirm-hod-prov-btn").onclick = async () => {
+      const departmentId = $8("#hod-prov-dept").value;
+      const fullName = $8("#hod-prov-name").value.trim();
+      const email = $8("#hod-prov-email").value.trim();
+      const employeeId = $8("#hod-prov-empid").value.trim();
+      const phone = $8("#hod-prov-phone").value.trim();
+      const password = $8("#hod-prov-password").value.trim();
+      if (!fullName || !email) return toast8("HOD full name and official email are required.", "error");
       try {
-        const res = await request8(`/api/tenants/${tenantId}/provision-hod`, {
+        const res = await request9(`/api/tenants/${tenantId}/provision-hod`, {
           method: "POST",
           body: JSON.stringify({ departmentId, fullName, email, employeeId, phone, password })
         });
-        toast7(`HOD credentials generated for ${fullName}!`);
+        toast8(`HOD credentials generated for ${fullName}!`);
         showHodCredentialSlipModal(res.credentials);
         renderSuperAdminUniversities();
       } catch (err) {
-        toast7(err.message, "error");
+        toast8(err.message, "error");
       }
     };
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function showHodCredentialSlipModal(cred) {
@@ -3927,49 +4021,49 @@ function openOnboardUniversityWizard() {
       ${step < 4 ? '<button class="btn" id="wz-next">Continue \u2192</button>' : '<button class="btn btn-gold" id="wz-submit">Provision & Onboard University</button>'}
     `;
     showModal("University Onboarding Workflow", body, foot, true);
-    if ($7("#wz-back")) {
-      $7("#wz-back").onclick = () => {
+    if ($8("#wz-back")) {
+      $8("#wz-back").onclick = () => {
         step--;
         renderWizard();
       };
     }
-    if ($7("#wz-next")) {
-      $7("#wz-next").onclick = () => {
+    if ($8("#wz-next")) {
+      $8("#wz-next").onclick = () => {
         if (step === 1) {
-          formData.name = $7("#wz-name").value.trim();
-          formData.code = $7("#wz-code").value.trim() || formData.name.substring(0, 3).toUpperCase();
-          formData.slug = $7("#wz-slug").value.trim() || formData.name.toLowerCase().replace(/[^a-z0-9]/g, "-");
-          formData.officialEmail = $7("#wz-email").value.trim();
-          formData.phone = $7("#wz-phone").value.trim();
-          formData.address = $7("#wz-address").value.trim();
-          if (!formData.name || !formData.officialEmail) return toast7("Name and Official Email are required.", "error");
+          formData.name = $8("#wz-name").value.trim();
+          formData.code = $8("#wz-code").value.trim() || formData.name.substring(0, 3).toUpperCase();
+          formData.slug = $8("#wz-slug").value.trim() || formData.name.toLowerCase().replace(/[^a-z0-9]/g, "-");
+          formData.officialEmail = $8("#wz-email").value.trim();
+          formData.phone = $8("#wz-phone").value.trim();
+          formData.address = $8("#wz-address").value.trim();
+          if (!formData.name || !formData.officialEmail) return toast8("Name and Official Email are required.", "error");
         } else if (step === 2) {
-          formData.adminName = $7("#wz-admin-name").value.trim() || "Tenant Administrator";
-          formData.adminEmail = $7("#wz-admin-email").value.trim();
-          formData.adminPassword = $7("#wz-admin-pwd").value.trim();
+          formData.adminName = $8("#wz-admin-name").value.trim() || "Tenant Administrator";
+          formData.adminEmail = $8("#wz-admin-email").value.trim();
+          formData.adminPassword = $8("#wz-admin-pwd").value.trim();
           if (formData.adminPassword.length < 10) {
-            return toast7("That temporary password is too short. Use the generated one.", "error");
+            return toast8("That temporary password is too short. Use the generated one.", "error");
           }
-          if (!formData.adminEmail) return toast7("Administrator Email is required.", "error");
+          if (!formData.adminEmail) return toast8("Administrator Email is required.", "error");
         } else if (step === 3) {
-          formData.studentCapacity = Number($7("#wz-capacity").value) || 1e3;
+          formData.studentCapacity = Number($8("#wz-capacity").value) || 1e3;
         }
         step++;
         renderWizard();
       };
     }
-    if ($7("#wz-submit")) {
-      $7("#wz-submit").onclick = async () => {
+    if ($8("#wz-submit")) {
+      $8("#wz-submit").onclick = async () => {
         try {
-          await request8("/api/tenants", {
+          await request9("/api/tenants", {
             method: "POST",
             body: JSON.stringify(formData)
           });
-          toast7(`University "${formData.name}" onboarded successfully!`);
+          toast8(`University "${formData.name}" onboarded successfully!`);
           closeModal();
           renderSuperAdminUniversities();
         } catch (err) {
-          toast7(err.message, "error");
+          toast8(err.message, "error");
         }
       };
     }
@@ -3978,7 +4072,7 @@ function openOnboardUniversityWizard() {
 }
 async function viewUniversityProfile(tenantId) {
   try {
-    const { university } = await request8(`/api/tenants/${tenantId}`);
+    const { university } = await request9(`/api/tenants/${tenantId}`);
     const html = `
       <div style="display:flex;gap:18px;align-items:flex-start;padding-bottom:16px;border-bottom:1px solid var(--line)">
         <div class="stat-icon" style="width:56px;height:56px;font-size:26px">\u{1F3DB}</div>
@@ -4035,12 +4129,12 @@ async function viewUniversityProfile(tenantId) {
     `;
     showModal(`University Profile: ${university.name}`, html, '<button class="btn btn-sm" onclick="closeModal()">Done</button>', true);
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function editUniversityModal(tenantId) {
   try {
-    const { university } = await request8(`/api/tenants/${tenantId}`);
+    const { university } = await request9(`/api/tenants/${tenantId}`);
     showModal(
       `Edit University: ${university.name}`,
       `
@@ -4078,36 +4172,36 @@ async function editUniversityModal(tenantId) {
         <button class="btn" id="save-edit-uni">Save Changes</button>
       `
     );
-    $7("#save-edit-uni").onclick = async () => {
-      const name = $7("#edit-uni-name").value.trim();
-      const code = $7("#edit-uni-code").value.trim();
-      const officialEmail = $7("#edit-uni-email").value.trim();
-      const phone = $7("#edit-uni-phone").value.trim();
-      const website = $7("#edit-uni-web").value.trim();
-      const address = $7("#edit-uni-addr").value.trim();
+    $8("#save-edit-uni").onclick = async () => {
+      const name = $8("#edit-uni-name").value.trim();
+      const code = $8("#edit-uni-code").value.trim();
+      const officialEmail = $8("#edit-uni-email").value.trim();
+      const phone = $8("#edit-uni-phone").value.trim();
+      const website = $8("#edit-uni-web").value.trim();
+      const address = $8("#edit-uni-addr").value.trim();
       try {
-        await request8("/api/tenants/update", {
+        await request9("/api/tenants/update", {
           method: "POST",
           body: JSON.stringify({ id: tenantId, name, code, officialEmail, phone, website, address })
         });
-        toast7("University profile updated.");
+        toast8("University profile updated.");
         closeModal();
         renderSuperAdminUniversities();
       } catch (err) {
-        toast7(err.message, "error");
+        toast8(err.message, "error");
       }
     };
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function renderSuperAdminDepartments() {
   try {
     const [{ departments }, { tenants }] = await Promise.all([
-      request8("/api/departments"),
-      request8("/api/tenants")
+      request9("/api/departments"),
+      request9("/api/tenants")
     ]);
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="page-head">
         <div>
           <div class="eyebrow">ACADEMIC STRUCTURE</div>
@@ -4173,19 +4267,19 @@ async function renderSuperAdminDepartments() {
         </div>
       </article>
     `;
-    $7("#create-dept-btn").onclick = () => openCreateDepartmentModal(tenants);
-    $7("#dept-filter-input").oninput = (e) => {
+    $8("#create-dept-btn").onclick = () => openCreateDepartmentModal(tenants);
+    $8("#dept-filter-input").oninput = (e) => {
       const q = e.target.value.toLowerCase().trim();
       $$4("#dept-table-body tr").forEach((row2) => {
         row2.style.display = row2.textContent.toLowerCase().includes(q) ? "" : "none";
       });
     };
-    $7("#dept-univ-filter").onchange = (e) => {
+    $8("#dept-univ-filter").onchange = (e) => {
       const val = e.target.value;
       if (val === "ALL") {
         renderSuperAdminDepartments();
       } else {
-        request8(`/api/departments?tenantId=${val}`).then((res) => {
+        request9(`/api/departments?tenantId=${val}`).then((res) => {
           renderDepartmentRows(res.departments);
         });
       }
@@ -4197,11 +4291,11 @@ async function renderSuperAdminDepartments() {
       btn.onclick = () => viewDepartmentDetails(btn.dataset.id);
     });
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function renderDepartmentRows(departments) {
-  const tbody = $7("#dept-table-body");
+  const tbody = $8("#dept-table-body");
   if (!tbody) return;
   tbody.innerHTML = departments.map((d) => `
     <tr>
@@ -4246,27 +4340,27 @@ function openCreateDepartmentModal(tenants) {
       <button class="btn" id="save-new-dept">Create Department</button>
     `
   );
-  $7("#save-new-dept").onclick = async () => {
-    const tenantId = $7("#new-dept-tenant").value;
-    const name = $7("#new-dept-name").value.trim();
-    const code = $7("#new-dept-code").value.trim();
-    if (!name || !code) return toast7("Name and code are required.", "error");
+  $8("#save-new-dept").onclick = async () => {
+    const tenantId = $8("#new-dept-tenant").value;
+    const name = $8("#new-dept-name").value.trim();
+    const code = $8("#new-dept-code").value.trim();
+    if (!name || !code) return toast8("Name and code are required.", "error");
     try {
-      await request8("/api/departments", {
+      await request9("/api/departments", {
         method: "POST",
         body: JSON.stringify({ tenantId, name, code })
       });
-      toast7(`Department "${name}" created successfully.`);
+      toast8(`Department "${name}" created successfully.`);
       closeModal();
       renderSuperAdminDepartments();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
 async function openAssignHodModal(deptId) {
   try {
-    const { users } = await request8("/api/users");
+    const { users } = await request9("/api/users");
     const faculty = users.filter((u) => ["FACULTY", "HOD"].includes(u.role));
     showModal(
       "Assign Department Head (HoD)",
@@ -4296,32 +4390,32 @@ async function openAssignHodModal(deptId) {
         <button class="btn" id="confirm-assign-hod">Assign HoD</button>
       `
     );
-    $7("#confirm-assign-hod").onclick = async () => {
-      const userId = $7("#assign-hod-select").value;
-      const newHodName = $7("#new-hod-name").value.trim();
-      const newHodEmail = $7("#new-hod-email").value.trim();
+    $8("#confirm-assign-hod").onclick = async () => {
+      const userId = $8("#assign-hod-select").value;
+      const newHodName = $8("#new-hod-name").value.trim();
+      const newHodEmail = $8("#new-hod-email").value.trim();
       if (!userId && (!newHodName || !newHodEmail)) {
-        return toast7("Please select an existing faculty or provide new HoD details.", "error");
+        return toast8("Please select an existing faculty or provide new HoD details.", "error");
       }
       try {
-        await request8("/api/departments/assign-hod", {
+        await request9("/api/departments/assign-hod", {
           method: "POST",
           body: JSON.stringify({ departmentId: deptId, userId: userId || null, newHodName, newHodEmail })
         });
-        toast7("Head of Department assigned successfully.");
+        toast8("Head of Department assigned successfully.");
         closeModal();
         renderSuperAdminDepartments();
       } catch (err) {
-        toast7(err.message, "error");
+        toast8(err.message, "error");
       }
     };
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function viewDepartmentDetails(deptId) {
   try {
-    const { department } = await request8(`/api/departments/${deptId}/details`);
+    const { department } = await request9(`/api/departments/${deptId}/details`);
     const html = `
       <div style="margin-bottom:18px">
         <h3 style="margin:0 0 6px;color:var(--teal-dark)">${esc(department.name)} (${esc(department.code)})</h3>
@@ -4360,17 +4454,17 @@ async function viewDepartmentDetails(deptId) {
     `;
     showModal(`Department Details: ${department.name}`, html, '<button class="btn btn-sm" onclick="closeModal()">Close</button>', true);
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function renderSuperAdminUsers() {
   try {
     const [{ users }, { tenants }, { departments }] = await Promise.all([
-      request8("/api/users"),
-      request8("/api/tenants"),
-      request8("/api/departments")
+      request9("/api/users"),
+      request9("/api/tenants"),
+      request9("/api/departments")
     ]);
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="page-head">
         <div>
           <div class="eyebrow">IDENTITY & ACCESS MANAGEMENT</div>
@@ -4453,20 +4547,20 @@ async function renderSuperAdminUsers() {
         </div>
       </article>
     `;
-    $7("#user-invite-btn").onclick = () => openInviteUserModal(tenants, departments);
-    $7("#user-csv-import-btn").onclick = () => openCsvImportModal(tenants);
-    $7("#user-filter-input").oninput = (e) => {
+    $8("#user-invite-btn").onclick = () => openInviteUserModal(tenants, departments);
+    $8("#user-csv-import-btn").onclick = () => openCsvImportModal(tenants);
+    $8("#user-filter-input").oninput = (e) => {
       const q = e.target.value.toLowerCase().trim();
       $$4("#user-table-body tr").forEach((row2) => {
         row2.style.display = row2.textContent.toLowerCase().includes(q) ? "" : "none";
       });
     };
-    $7("#user-tenant-filter").onchange = (e) => {
+    $8("#user-tenant-filter").onchange = (e) => {
       const val = e.target.value;
       if (val === "ALL") {
         renderSuperAdminUsers();
       } else {
-        request8(`/api/users?tenantId=${val}`).then((res) => {
+        request9(`/api/users?tenantId=${val}`).then((res) => {
           renderUserRows(res.users);
         });
       }
@@ -4479,7 +4573,7 @@ async function renderSuperAdminUsers() {
         if (role === "ALL") {
           renderSuperAdminUsers();
         } else {
-          request8(`/api/users?role=${role}`).then((res) => {
+          request9(`/api/users?role=${role}`).then((res) => {
             renderUserRows(res.users);
           });
         }
@@ -4487,11 +4581,11 @@ async function renderSuperAdminUsers() {
     });
     bindUserRowActions();
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function renderUserRows(users) {
-  const tbody = $7("#user-table-body");
+  const tbody = $8("#user-table-body");
   if (!tbody) return;
   tbody.innerHTML = users.map((u) => `
     <tr>
@@ -4527,21 +4621,21 @@ function bindUserRowActions() {
   $$4(".reset-user-pwd-btn").forEach((btn) => {
     btn.onclick = async () => {
       try {
-        const res = await request8("/api/users/reset-password", { method: "POST", body: JSON.stringify({ userId: btn.dataset.id }) });
+        const res = await request9("/api/users/reset-password", { method: "POST", body: JSON.stringify({ userId: btn.dataset.id }) });
         alert(res.message);
       } catch (err) {
-        toast7(err.message, "error");
+        toast8(err.message, "error");
       }
     };
   });
   $$4(".toggle-user-btn").forEach((btn) => {
     btn.onclick = async () => {
       try {
-        await request8("/api/users/toggle", { method: "PATCH", body: JSON.stringify({ id: btn.dataset.id }) });
-        toast7("User status toggled.");
+        await request9("/api/users/toggle", { method: "PATCH", body: JSON.stringify({ id: btn.dataset.id }) });
+        toast8("User status toggled.");
         renderSuperAdminUsers();
       } catch (err) {
-        toast7(err.message, "error");
+        toast8(err.message, "error");
       }
     };
   });
@@ -4564,6 +4658,7 @@ function openRoleAssignmentModal(userId, name, currentRole) {
           <option value="FACULTY" ${currentRole === "FACULTY" ? "selected" : ""}>Faculty Member</option>
           <option value="HOD" ${currentRole === "HOD" ? "selected" : ""}>Department Head (HoD)</option>
           <option value="EXTERNAL_EXAMINER" ${currentRole === "EXTERNAL_EXAMINER" ? "selected" : ""}>External Examiner</option>
+          <option value="MANAGEMENT" ${currentRole === "MANAGEMENT" ? "selected" : ""}>Management (principal, director)</option>
           <option value="SUPER_ADMIN" ${currentRole === "SUPER_ADMIN" ? "selected" : ""}>Super Administrator</option>
         </select>
       </div>
@@ -4573,18 +4668,18 @@ function openRoleAssignmentModal(userId, name, currentRole) {
       <button class="btn" id="confirm-role-change">Update Role Privilege</button>
     `
   );
-  $7("#confirm-role-change").onclick = async () => {
-    const newRole = $7("#new-user-role-select").value;
+  $8("#confirm-role-change").onclick = async () => {
+    const newRole = $8("#new-user-role-select").value;
     try {
-      await request8("/api/users/update-role", {
+      await request9("/api/users/update-role", {
         method: "POST",
         body: JSON.stringify({ userId, newRole })
       });
-      toast7(`Role updated to ${newRole} for ${name}.`);
+      toast8(`Role updated to ${newRole} for ${name}.`);
       closeModal();
       renderSuperAdminUsers();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
@@ -4608,6 +4703,7 @@ function openInviteUserModal(tenants, departments) {
             <option value="FACULTY">Faculty</option>
             <option value="HOD">Department Head (HoD)</option>
             <option value="EXTERNAL_EXAMINER">External Examiner</option>
+            <option value="MANAGEMENT">Management (principal, director)</option>
             <option value="SUPER_ADMIN">Super Administrator</option>
           </select>
         </div>
@@ -4636,24 +4732,24 @@ function openInviteUserModal(tenants, departments) {
       <button class="btn" id="confirm-invite-btn">Issue Invitation</button>
     `
   );
-  $7("#confirm-invite-btn").onclick = async () => {
-    const fullName = $7("#inv-full-name").value.trim();
-    const email = $7("#inv-email").value.trim();
-    const role = $7("#inv-role").value;
-    const tenantId = $7("#inv-tenant").value;
-    const departmentId = $7("#inv-dept").value;
-    const rollNumber = $7("#inv-id").value.trim();
-    if (!fullName || !email) return toast7("Name and email are required.", "error");
+  $8("#confirm-invite-btn").onclick = async () => {
+    const fullName = $8("#inv-full-name").value.trim();
+    const email = $8("#inv-email").value.trim();
+    const role = $8("#inv-role").value;
+    const tenantId = $8("#inv-tenant").value;
+    const departmentId = $8("#inv-dept").value;
+    const rollNumber = $8("#inv-id").value.trim();
+    if (!fullName || !email) return toast8("Name and email are required.", "error");
     try {
-      await request8("/api/users", {
+      await request9("/api/users", {
         method: "POST",
         body: JSON.stringify({ fullName, email, role, tenantId, departmentId, rollNumber })
       });
-      toast7(`Account created for ${fullName} with role ${role}.`);
+      toast8(`Account created for ${fullName} with role ${role}.`);
       closeModal();
       renderSuperAdminUsers();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
@@ -4683,7 +4779,7 @@ function openCsvImportModal(tenants) {
       <button class="btn" id="execute-csv-btn">Process CSV Import</button>
     `
   );
-  $7("#download-csv-sample").onclick = () => {
+  $8("#download-csv-sample").onclick = () => {
     const csvContent = "data:text/csv;charset=utf-8,fullName,email,role,rollNumber\nRahul Roy,rahul@campus.edu,STUDENT,CS2026-110\nDr. Ananya Roy,ananya@campus.edu,FACULTY,FAC-110";
     const encoded = encodeURI(csvContent);
     const link = document.createElement("a");
@@ -4693,31 +4789,31 @@ function openCsvImportModal(tenants) {
     link.click();
     link.remove();
   };
-  $7("#execute-csv-btn").onclick = async () => {
-    const csvData = $7("#csv-bulk-text").value.trim();
-    const defaultTenantId = $7("#csv-target-tenant").value;
-    if (!csvData) return toast7("Please paste CSV records.", "error");
+  $8("#execute-csv-btn").onclick = async () => {
+    const csvData = $8("#csv-bulk-text").value.trim();
+    const defaultTenantId = $8("#csv-target-tenant").value;
+    if (!csvData) return toast8("Please paste CSV records.", "error");
     try {
-      const res = await request8("/api/users/import-csv", {
+      const res = await request9("/api/users/import-csv", {
         method: "POST",
         body: JSON.stringify({ csvData, defaultTenantId })
       });
-      toast7(`Successfully imported ${res.imported} users. Errors: ${res.errors.length}`);
+      toast8(`Successfully imported ${res.imported} users. Errors: ${res.errors.length}`);
       closeModal();
       renderSuperAdminUsers();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
 async function renderSuperAdminCourses() {
   try {
     let renderSaCoursesTable = function() {
-      const q = ($7("#sa-course-search")?.value || "").toLowerCase().trim();
-      const comp = $7("#sa-course-comp-filter")?.value || "ALL";
-      const lang = $7("#sa-course-lang-filter")?.value || "ALL";
-      const status = $7("#sa-course-status-filter")?.value || "ALL";
-      const sortBy = $7("#sa-course-sort")?.value || "COMPLETION_DESC";
+      const q = ($8("#sa-course-search")?.value || "").toLowerCase().trim();
+      const comp = $8("#sa-course-comp-filter")?.value || "ALL";
+      const lang = $8("#sa-course-lang-filter")?.value || "ALL";
+      const status = $8("#sa-course-status-filter")?.value || "ALL";
+      const sortBy = $8("#sa-course-sort")?.value || "COMPLETION_DESC";
       let filtered = courses.filter((c) => {
         if (q) {
           const mTitle = (c.title || "").toLowerCase().includes(q);
@@ -4741,9 +4837,9 @@ async function renderSuperAdminCourses() {
         if (sortBy === "CODE_ASC") return (a.code || "").localeCompare(b.code || "");
         return 0;
       });
-      const counter = $7("#sa-course-counter");
+      const counter = $8("#sa-course-counter");
       if (counter) counter.textContent = `Showing ${filtered.length} of ${courses.length} Courses`;
-      const tbody = $7("#sa-course-table-body");
+      const tbody = $8("#sa-course-table-body");
       if (!tbody) return;
       if (filtered.length === 0) {
         tbody.innerHTML = `
@@ -4807,26 +4903,26 @@ async function renderSuperAdminCourses() {
       $$4(".archive-course-btn").forEach((btn) => {
         btn.onclick = async () => {
           try {
-            await request8("/api/courses/archive", { method: "PATCH", body: JSON.stringify({ id: btn.dataset.id }) });
-            toast7("Course status updated.");
+            await request9("/api/courses/archive", { method: "PATCH", body: JSON.stringify({ id: btn.dataset.id }) });
+            toast8("Course status updated.");
             renderSuperAdminCourses();
           } catch (err) {
-            toast7(err.message, "error");
+            toast8(err.message, "error");
           }
         };
       });
     }, resetSaCoursesFilters = function() {
-      if ($7("#sa-course-search")) $7("#sa-course-search").value = "";
-      if ($7("#sa-course-comp-filter")) $7("#sa-course-comp-filter").value = "ALL";
-      if ($7("#sa-course-lang-filter")) $7("#sa-course-lang-filter").value = "ALL";
-      if ($7("#sa-course-status-filter")) $7("#sa-course-status-filter").value = "ALL";
-      if ($7("#sa-course-sort")) $7("#sa-course-sort").value = "COMPLETION_DESC";
+      if ($8("#sa-course-search")) $8("#sa-course-search").value = "";
+      if ($8("#sa-course-comp-filter")) $8("#sa-course-comp-filter").value = "ALL";
+      if ($8("#sa-course-lang-filter")) $8("#sa-course-lang-filter").value = "ALL";
+      if ($8("#sa-course-status-filter")) $8("#sa-course-status-filter").value = "ALL";
+      if ($8("#sa-course-sort")) $8("#sa-course-sort").value = "COMPLETION_DESC";
       renderSaCoursesTable();
     };
     const [{ courses: rawCourses }, { tenants }, { departments }] = await Promise.all([
-      request8("/api/courses"),
-      request8("/api/tenants"),
-      request8("/api/departments")
+      request9("/api/courses"),
+      request9("/api/tenants"),
+      request9("/api/departments")
     ]);
     const courses = (rawCourses || []).map((c) => ({
       ...c,
@@ -4834,7 +4930,7 @@ async function renderSuperAdminCourses() {
       completionRate: Number.isFinite(c.completionRate) ? Number(c.completionRate) : null,
       active: Boolean(c.active)
     }));
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="page-head" style="margin-bottom:20px">
         <div>
           <div class="eyebrow">CURRICULUM ARCHITECTURE</div>
@@ -4929,16 +5025,16 @@ async function renderSuperAdminCourses() {
         </div>
       </article>
     `;
-    $7("#new-course-btn").onclick = () => openSuperAdminCreateCourseModal(tenants, departments);
-    $7("#sa-course-search")?.addEventListener("input", renderSaCoursesTable);
-    $7("#sa-course-comp-filter")?.addEventListener("change", renderSaCoursesTable);
-    $7("#sa-course-lang-filter")?.addEventListener("change", renderSaCoursesTable);
-    $7("#sa-course-status-filter")?.addEventListener("change", renderSaCoursesTable);
-    $7("#sa-course-sort")?.addEventListener("change", renderSaCoursesTable);
-    $7("#sa-course-reset-btn")?.addEventListener("click", resetSaCoursesFilters);
+    $8("#new-course-btn").onclick = () => openSuperAdminCreateCourseModal(tenants, departments);
+    $8("#sa-course-search")?.addEventListener("input", renderSaCoursesTable);
+    $8("#sa-course-comp-filter")?.addEventListener("change", renderSaCoursesTable);
+    $8("#sa-course-lang-filter")?.addEventListener("change", renderSaCoursesTable);
+    $8("#sa-course-status-filter")?.addEventListener("change", renderSaCoursesTable);
+    $8("#sa-course-sort")?.addEventListener("change", renderSaCoursesTable);
+    $8("#sa-course-reset-btn")?.addEventListener("click", resetSaCoursesFilters);
     renderSaCoursesTable();
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function openSuperAdminCreateCourseModal(tenants, departments) {
@@ -4994,24 +5090,24 @@ function openSuperAdminCreateCourseModal(tenants, departments) {
       <button class="btn" id="save-new-c">Create Course</button>
     `
   );
-  $7("#save-new-c").onclick = async () => {
-    const code = $7("#new-c-code").value.trim();
-    const language = $7("#new-c-lang").value;
-    const title = $7("#new-c-title").value.trim();
-    const category = $7("#new-c-cat").value;
-    const tenantId = $7("#new-c-tenant").value;
-    const description = $7("#new-c-desc").value.trim();
-    if (!code || !title) return toast7("Code and title are required.", "error");
+  $8("#save-new-c").onclick = async () => {
+    const code = $8("#new-c-code").value.trim();
+    const language = $8("#new-c-lang").value;
+    const title = $8("#new-c-title").value.trim();
+    const category = $8("#new-c-cat").value;
+    const tenantId = $8("#new-c-tenant").value;
+    const description = $8("#new-c-desc").value.trim();
+    if (!code || !title) return toast8("Code and title are required.", "error");
     try {
-      await request8("/api/courses", {
+      await request9("/api/courses", {
         method: "POST",
         body: JSON.stringify({ code, language, title, category, tenantId, description })
       });
-      toast7(`Course ${code}: ${title} created successfully.`);
+      toast8(`Course ${code}: ${title} created successfully.`);
       closeModal();
       renderSuperAdminCourses();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
@@ -5037,30 +5133,30 @@ function openAssignCourseModal(courseId, tenants, departments) {
       <button class="btn" id="confirm-c-assign">Reassign Course</button>
     `
   );
-  $7("#confirm-c-assign").onclick = async () => {
-    const tenantId = $7("#assign-c-tenant").value;
-    const departmentId = $7("#assign-c-dept").value;
+  $8("#confirm-c-assign").onclick = async () => {
+    const tenantId = $8("#assign-c-tenant").value;
+    const departmentId = $8("#assign-c-dept").value;
     try {
-      await request8("/api/courses/assign", {
+      await request9("/api/courses/assign", {
         method: "POST",
         body: JSON.stringify({ courseId, tenantId, departmentId })
       });
-      toast7("Course assigned successfully.");
+      toast8("Course assigned successfully.");
       closeModal();
       renderSuperAdminCourses();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
 async function renderSuperAdminAssessments() {
   try {
     const [{ assessments }, { courses }, { tenants }] = await Promise.all([
-      request8("/api/assessments"),
-      request8("/api/courses"),
-      request8("/api/tenants")
+      request9("/api/assessments"),
+      request9("/api/courses"),
+      request9("/api/tenants")
     ]);
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="page-head">
         <div>
           <div class="eyebrow">ASSESSMENT OVERSIGHT</div>
@@ -5131,7 +5227,7 @@ async function renderSuperAdminAssessments() {
         </div>
       </article>
     `;
-    $7("#new-asm-btn").onclick = () => openSuperAdminCreateAssessmentModal(courses, tenants);
+    $8("#new-asm-btn").onclick = () => openSuperAdminCreateAssessmentModal(courses, tenants);
     $$4("#asm-kind-tabs button").forEach((tab) => {
       tab.onclick = () => {
         $$4("#asm-kind-tabs button").forEach((b) => b.classList.remove("active"));
@@ -5147,7 +5243,7 @@ async function renderSuperAdminAssessments() {
       btn.onclick = () => openSubmissionsModal(btn.dataset.id);
     });
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function openSuperAdminCreateAssessmentModal(courses, tenants) {
@@ -5198,30 +5294,30 @@ function openSuperAdminCreateAssessmentModal(courses, tenants) {
       <button class="btn" id="confirm-create-asm">Schedule Assessment</button>
     `
   );
-  $7("#confirm-create-asm").onclick = async () => {
-    const title = $7("#new-asm-title").value.trim();
-    const kind = $7("#new-asm-kind").value;
-    const courseId = $7("#new-asm-course").value;
-    const tenantId = $7("#new-asm-tenant").value;
-    const durationMinutes = Number($7("#new-asm-duration").value) || 90;
-    const aiPolicy = { hints: $7("#ai-allow-hints").checked, mentor: false };
-    if (!title) return toast7("Title is required.", "error");
+  $8("#confirm-create-asm").onclick = async () => {
+    const title = $8("#new-asm-title").value.trim();
+    const kind = $8("#new-asm-kind").value;
+    const courseId = $8("#new-asm-course").value;
+    const tenantId = $8("#new-asm-tenant").value;
+    const durationMinutes = Number($8("#new-asm-duration").value) || 90;
+    const aiPolicy = { hints: $8("#ai-allow-hints").checked, mentor: false };
+    if (!title) return toast8("Title is required.", "error");
     try {
-      await request8("/api/assessments", {
+      await request9("/api/assessments", {
         method: "POST",
         body: JSON.stringify({ title, kind, courseId, tenantId, durationMinutes, aiPolicy })
       });
-      toast7(`Assessment "${title}" published successfully.`);
+      toast8(`Assessment "${title}" published successfully.`);
       closeModal();
       renderSuperAdminAssessments();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
 async function openSubmissionsModal(assessmentId) {
   try {
-    const { assessment, submissions } = await request8(`/api/assessments/${assessmentId}/submissions`);
+    const { assessment, submissions } = await request9(`/api/assessments/${assessmentId}/submissions`);
     const html = `
       <div style="margin-bottom:14px">
         <h4 style="margin:0 0 4px;color:var(--teal-dark)">${esc(assessment.title)}</h4>
@@ -5267,7 +5363,7 @@ async function openSubmissionsModal(assessmentId) {
       };
     });
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function openEvaluateModal(sub) {
@@ -5294,28 +5390,28 @@ function openEvaluateModal(sub) {
       <button class="btn" id="save-eval-btn">Save Evaluation</button>
     `
   );
-  $7("#save-eval-btn").onclick = async () => {
-    const score = Number($7("#eval-score").value);
-    const feedback = $7("#eval-feedback").value.trim();
+  $8("#save-eval-btn").onclick = async () => {
+    const score = Number($8("#eval-score").value);
+    const feedback = $8("#eval-feedback").value.trim();
     try {
-      await request8("/api/submissions/evaluate", {
+      await request9("/api/submissions/evaluate", {
         method: "POST",
         body: JSON.stringify({ id: sub.id, score, feedback })
       });
-      toast7("Submission evaluated successfully.");
+      toast8("Submission evaluated successfully.");
       closeModal();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
 async function renderSuperAdminQuestionBank() {
   try {
     const [{ questions }, { courses }] = await Promise.all([
-      request8("/api/questions"),
-      request8("/api/courses")
+      request9("/api/questions"),
+      request9("/api/courses")
     ]);
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="page-head">
         <div>
           <div class="eyebrow">QUESTION REPOSITORY</div>
@@ -5398,14 +5494,14 @@ async function renderSuperAdminQuestionBank() {
         </div>
       </article>
     `;
-    $7("#new-q-btn").onclick = () => openAddQuestionModal(courses);
-    $7("#q-filter-input").oninput = (e) => {
+    $8("#new-q-btn").onclick = () => openAddQuestionModal(courses);
+    $8("#q-filter-input").oninput = (e) => {
       const val = e.target.value.toLowerCase().trim();
       $$4("#q-table-body tr").forEach((row2) => {
         row2.style.display = row2.textContent.toLowerCase().includes(val) ? "" : "none";
       });
     };
-    $7("#q-diff-filter").onchange = (e) => {
+    $8("#q-diff-filter").onchange = (e) => {
       const val = e.target.value;
       $$4("#q-table-body tr").forEach((row2) => {
         if (val === "ALL") row2.style.display = "";
@@ -5415,14 +5511,14 @@ async function renderSuperAdminQuestionBank() {
     $$4(".approve-q-btn").forEach((btn) => {
       btn.onclick = async () => {
         try {
-          await request8("/api/questions/approve", {
+          await request9("/api/questions/approve", {
             method: "PATCH",
             body: JSON.stringify({ id: btn.dataset.id, approvalStatus: "APPROVED" })
           });
-          toast7("Question approved for assessment catalogue.");
+          toast8("Question approved for assessment catalogue.");
           renderSuperAdminQuestionBank();
         } catch (err) {
-          toast7(err.message, "error");
+          toast8(err.message, "error");
         }
       };
     });
@@ -5433,7 +5529,7 @@ async function renderSuperAdminQuestionBank() {
       };
     });
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function openAddQuestionModal(courses) {
@@ -5495,26 +5591,26 @@ function openAddQuestionModal(courses) {
     `,
     true
   );
-  $7("#confirm-save-q").onclick = async () => {
-    const title = $7("#new-q-title").value.trim();
-    const language = $7("#new-q-lang").value;
-    const difficulty = $7("#new-q-diff").value;
-    const topic = $7("#new-q-topic").value.trim();
-    const marks = Number($7("#new-q-marks").value) || 10;
-    const statement = $7("#new-q-statement").value.trim();
-    const sampleInput = $7("#new-q-sample-in").value;
-    const sampleOutput = $7("#new-q-sample-out").value;
-    if (!title || !statement) return toast7("Title and statement are required.", "error");
+  $8("#confirm-save-q").onclick = async () => {
+    const title = $8("#new-q-title").value.trim();
+    const language = $8("#new-q-lang").value;
+    const difficulty = $8("#new-q-diff").value;
+    const topic = $8("#new-q-topic").value.trim();
+    const marks = Number($8("#new-q-marks").value) || 10;
+    const statement = $8("#new-q-statement").value.trim();
+    const sampleInput = $8("#new-q-sample-in").value;
+    const sampleOutput = $8("#new-q-sample-out").value;
+    if (!title || !statement) return toast8("Title and statement are required.", "error");
     try {
-      await request8("/api/questions", {
+      await request9("/api/questions", {
         method: "POST",
         body: JSON.stringify({ title, language, difficulty, topic, marks, statement, sampleInput, sampleOutput })
       });
-      toast7(`Question "${title}" added successfully.`);
+      toast8(`Question "${title}" added successfully.`);
       closeModal();
       renderSuperAdminQuestionBank();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
@@ -5549,7 +5645,7 @@ function viewQuestionDetails(q) {
 }
 async function renderSuperAdminPlatformHealth() {
   try {
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="page-head">
         <div>
           <div class="eyebrow">OBSERVABILITY & RELIABILITY</div>
@@ -5563,18 +5659,18 @@ async function renderSuperAdminPlatformHealth() {
         <div class="loading">Probing 8 core platform services in real-time...</div>
       </div>
     `;
-    $7("#run-health-probe-btn").onclick = () => pollLiveHealth();
+    $8("#run-health-probe-btn").onclick = () => pollLiveHealth();
     await pollLiveHealth();
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function pollLiveHealth() {
-  const zone = $7("#health-results-zone");
+  const zone = $8("#health-results-zone");
   if (!zone) return;
   zone.innerHTML = '<div class="loading">Probing services...</div>';
   try {
-    const data = await request8("/api/platform/health-live");
+    const data = await request9("/api/platform/health-live");
     const { overallStatus, services, durationMs } = data;
     zone.innerHTML = `
       <div style="background:var(--white);border:1px solid var(--line);border-radius:16px;padding:20px 24px;margin-bottom:24px;display:flex;justify-content:space-between;align-items:center;box-shadow:var(--shadow-card)">
@@ -5620,9 +5716,9 @@ async function pollLiveHealth() {
 }
 async function renderSuperAdminIntegrations() {
   try {
-    const config = await request8("/api/integrations/config");
+    const config = await request9("/api/integrations/config");
     const { groq, compiler, limits } = config;
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="page-head">
         <div>
           <div class="eyebrow">INTELLIGENCE & THIRD-PARTY SERVICES</div>
@@ -5752,75 +5848,75 @@ async function renderSuperAdminIntegrations() {
         </article>
       </div>
     `;
-    $7("#test-groq-btn").onclick = async () => {
-      const resEl = $7("#groq-test-res");
+    $8("#test-groq-btn").onclick = async () => {
+      const resEl = $8("#groq-test-res");
       resEl.innerHTML = '<span style="color:var(--muted)">Pinging Groq AI...</span>';
       try {
-        const d = await request8("/api/integrations/test-groq", { method: "POST" });
+        const d = await request9("/api/integrations/test-groq", { method: "POST" });
         resEl.innerHTML = `<span class="pill green">\u2713 ${esc(d.response)} (${d.latencyMs} ms)</span>`;
       } catch (e) {
         resEl.innerHTML = `<span class="pill red">\u2717 ${esc(e.message)}</span>`;
       }
     };
-    $7("#test-comp-btn").onclick = async () => {
-      const resEl = $7("#comp-test-res");
+    $8("#test-comp-btn").onclick = async () => {
+      const resEl = $8("#comp-test-res");
       resEl.innerHTML = '<span style="color:var(--muted)">Executing Python test program...</span>';
       try {
-        const d = await request8("/api/integrations/test-compiler", { method: "POST" });
+        const d = await request9("/api/integrations/test-compiler", { method: "POST" });
         resEl.innerHTML = `<span class="pill green">\u2713 Output: ${esc(d.stdout)} (${d.latencyMs} ms)</span>`;
       } catch (e) {
         resEl.innerHTML = `<span class="pill red">\u2717 ${esc(e.message)}</span>`;
       }
     };
-    $7("#test-db-btn").onclick = async () => {
-      const resEl = $7("#db-test-res");
+    $8("#test-db-btn").onclick = async () => {
+      const resEl = $8("#db-test-res");
       resEl.innerHTML = '<span style="color:var(--muted)">Testing DB query roundtrip...</span>';
       try {
-        const d = await request8("/api/integrations/test-database", { method: "POST" });
+        const d = await request9("/api/integrations/test-database", { method: "POST" });
         resEl.innerHTML = `<span class="pill green">\u2713 ${esc(d.message)} (${d.latencyMs} ms)</span>`;
       } catch (e) {
         resEl.innerHTML = `<span class="pill red">\u2717 ${esc(e.message)}</span>`;
       }
     };
-    $7("#save-integrations-btn").onclick = async () => {
+    $8("#save-integrations-btn").onclick = async () => {
       try {
-        await request8("/api/integrations/save", {
+        await request9("/api/integrations/save", {
           method: "POST",
           body: JSON.stringify({
             groq: {
-              apiKey: $7("#cfg-groq-key").value,
-              model: $7("#cfg-groq-model").value,
-              temperature: $7("#cfg-groq-temp").value,
-              maxTokens: $7("#cfg-groq-tokens").value
+              apiKey: $8("#cfg-groq-key").value,
+              model: $8("#cfg-groq-model").value,
+              temperature: $8("#cfg-groq-temp").value,
+              maxTokens: $8("#cfg-groq-tokens").value
             },
             compiler: {
-              apiKey: $7("#cfg-comp-key").value,
-              defaultTimeoutSec: $7("#cfg-comp-timeout").value,
-              memoryLimitMb: $7("#cfg-comp-mem").value
+              apiKey: $8("#cfg-comp-key").value,
+              defaultTimeoutSec: $8("#cfg-comp-timeout").value,
+              memoryLimitMb: $8("#cfg-comp-mem").value
             },
             limits: {
-              maxConcurrentSubmissions: $7("#cfg-max-subs").value,
-              dailyStudentAiQueries: $7("#cfg-daily-ai").value,
-              rateLimitPerMinute: $7("#cfg-rate-limit").value
+              maxConcurrentSubmissions: $8("#cfg-max-subs").value,
+              dailyStudentAiQueries: $8("#cfg-daily-ai").value,
+              rateLimitPerMinute: $8("#cfg-rate-limit").value
             }
           })
         });
-        toast7("Integration parameters saved successfully.");
+        toast8("Integration parameters saved successfully.");
       } catch (err) {
-        toast7(err.message, "error");
+        toast8(err.message, "error");
       }
     };
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function renderSuperAdminNotifications() {
   try {
     const [{ broadcasts }, { tenants }] = await Promise.all([
-      request8("/api/admin/notifications"),
-      request8("/api/tenants")
+      request9("/api/admin/notifications"),
+      request9("/api/tenants")
     ]);
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="page-head">
         <div>
           <div class="eyebrow">COMMUNICATIONS DISPATCHER</div>
@@ -5873,20 +5969,20 @@ async function renderSuperAdminNotifications() {
         </div>
       </article>
     `;
-    $7("#new-broadcast-btn").onclick = () => openBroadcastComposer(tenants);
+    $8("#new-broadcast-btn").onclick = () => openBroadcastComposer(tenants);
     $$4(".del-broadcast-btn").forEach((btn) => {
       btn.onclick = async () => {
         try {
-          await request8(`/api/admin/notifications/${btn.dataset.id}`, { method: "DELETE" });
-          toast7("Announcement deleted.");
+          await request9(`/api/admin/notifications/${btn.dataset.id}`, { method: "DELETE" });
+          toast8("Announcement deleted.");
           renderSuperAdminNotifications();
         } catch (err) {
-          toast7(err.message, "error");
+          toast8(err.message, "error");
         }
       };
     });
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function openBroadcastComposer(tenants) {
@@ -5934,30 +6030,30 @@ function openBroadcastComposer(tenants) {
       <button class="btn btn-gold" id="confirm-send-bc">Dispatch Broadcast</button>
     `
   );
-  $7("#confirm-send-bc").onclick = async () => {
-    const title = $7("#bc-title").value.trim();
-    const body = $7("#bc-body").value.trim();
-    const targetTenantId = $7("#bc-tenant").value || null;
-    const targetRole = $7("#bc-role").value;
-    const type = $7("#bc-type").value;
-    if (!title || !body) return toast7("Title and content are required.", "error");
+  $8("#confirm-send-bc").onclick = async () => {
+    const title = $8("#bc-title").value.trim();
+    const body = $8("#bc-body").value.trim();
+    const targetTenantId = $8("#bc-tenant").value || null;
+    const targetRole = $8("#bc-role").value;
+    const type = $8("#bc-type").value;
+    if (!title || !body) return toast8("Title and content are required.", "error");
     try {
-      await request8("/api/admin/notifications/broadcast", {
+      await request9("/api/admin/notifications/broadcast", {
         method: "POST",
         body: JSON.stringify({ title, body, targetTenantId, targetRole, type })
       });
-      toast7("Broadcast announcement dispatched to users.");
+      toast8("Broadcast announcement dispatched to users.");
       closeModal();
       renderSuperAdminNotifications();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
 async function renderSuperAdminAuditLogs() {
   try {
-    const { logs } = await request8("/api/audit-logs");
-    $7("#page").innerHTML = `
+    const { logs } = await request9("/api/audit-logs");
+    $8("#page").innerHTML = `
       <div class="page-head">
         <div>
           <div class="eyebrow">GOVERNANCE & COMPLIANCE</div>
@@ -6023,13 +6119,13 @@ async function renderSuperAdminAuditLogs() {
         </div>
       </article>
     `;
-    $7("#audit-filter-input").oninput = (e) => {
+    $8("#audit-filter-input").oninput = (e) => {
       const q = e.target.value.toLowerCase().trim();
       $$4("#audit-table-body tr").forEach((row2) => {
         row2.style.display = row2.textContent.toLowerCase().includes(q) ? "" : "none";
       });
     };
-    $7("#audit-action-filter").onchange = (e) => {
+    $8("#audit-action-filter").onchange = (e) => {
       const val = e.target.value;
       $$4("#audit-table-body tr").forEach((row2) => {
         if (val === "ALL") row2.style.display = "";
@@ -6037,14 +6133,14 @@ async function renderSuperAdminAuditLogs() {
       });
     };
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function renderSuperAdminReports() {
   try {
-    const data = await request8("/api/reports/platform");
+    const data = await request9("/api/reports/platform");
     const { universityBreakdown, departmentPerformance, assessmentStats } = data;
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="page-head">
         <div>
           <div class="eyebrow">ENTERPRISE TELEMETRY</div>
@@ -6155,16 +6251,16 @@ async function renderSuperAdminReports() {
         </div>
       </article>
     `;
-    $7("#print-pdf-report-btn").onclick = () => window.print();
+    $8("#print-pdf-report-btn").onclick = () => window.print();
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function renderSuperAdminSettings() {
   try {
-    const { settings } = await request8("/api/settings/platform");
+    const { settings } = await request9("/api/settings/platform");
     const { platform, academicDefaults, security, branding } = settings;
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="page-head">
         <div>
           <div class="eyebrow">GOVERNANCE & SYSTEM CONTROLS</div>
@@ -6269,52 +6365,52 @@ async function renderSuperAdminSettings() {
         </article>
       </div>
     `;
-    $7("#save-platform-settings-btn").onclick = async () => {
+    $8("#save-platform-settings-btn").onclick = async () => {
       try {
-        await request8("/api/settings/platform", {
+        await request9("/api/settings/platform", {
           method: "POST",
           body: JSON.stringify({
             platform: {
-              name: $7("#set-plat-name").value.trim(),
-              supportEmail: $7("#set-plat-support").value.trim(),
-              timezone: $7("#set-plat-tz").value.trim(),
-              academicYear: $7("#set-plat-year").value.trim()
+              name: $8("#set-plat-name").value.trim(),
+              supportEmail: $8("#set-plat-support").value.trim(),
+              timezone: $8("#set-plat-tz").value.trim(),
+              academicYear: $8("#set-plat-year").value.trim()
             },
             academicDefaults: {
-              passingScorePct: Number($7("#set-acad-pass").value),
-              defaultAssessmentDurationMin: Number($7("#set-acad-dur").value),
-              maxAttemptsAllowed: Number($7("#set-acad-att").value),
-              codeExecutionTimeoutSec: Number($7("#set-acad-timeout").value)
+              passingScorePct: Number($8("#set-acad-pass").value),
+              defaultAssessmentDurationMin: Number($8("#set-acad-dur").value),
+              maxAttemptsAllowed: Number($8("#set-acad-att").value),
+              codeExecutionTimeoutSec: Number($8("#set-acad-timeout").value)
             },
             security: {
-              sessionTimeoutMinutes: Number($7("#set-sec-timeout").value),
-              maxFailedLogins: Number($7("#set-sec-lockout").value),
-              requireComplexPassword: $7("#set-sec-pwd").checked
+              sessionTimeoutMinutes: Number($8("#set-sec-timeout").value),
+              maxFailedLogins: Number($8("#set-sec-lockout").value),
+              requireComplexPassword: $8("#set-sec-pwd").checked
             },
             branding: {
-              portalTitle: $7("#set-brand-title").value.trim(),
-              primaryColor: $7("#set-brand-primary").value,
-              accentColor: $7("#set-brand-accent").value
+              portalTitle: $8("#set-brand-title").value.trim(),
+              primaryColor: $8("#set-brand-primary").value,
+              accentColor: $8("#set-brand-accent").value
             }
           })
         });
-        toast7("Platform governance settings updated and saved.");
+        toast8("Platform governance settings updated and saved.");
       } catch (err) {
-        toast7(err.message, "error");
+        toast8(err.message, "error");
       }
     };
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function renderHodOverview() {
   try {
     const [coursesRes, usersRes, classesRes, hodRes, reportRes] = await Promise.all([
-      request8("/api/courses"),
-      request8("/api/users"),
-      request8("/api/classes"),
-      request8("/api/hod/overview").catch(() => ({ stats: {} })),
-      request8("/api/reports/department").catch(() => ({ report: null }))
+      request9("/api/courses"),
+      request9("/api/users"),
+      request9("/api/classes"),
+      request9("/api/hod/overview").catch(() => ({ stats: {} })),
+      request9("/api/reports/department").catch(() => ({ report: null }))
     ]);
     const report = reportRes.report;
     const students = usersRes.users.filter((u) => u.role === "STUDENT");
@@ -6324,7 +6420,7 @@ async function renderHodOverview() {
     const facQuotaPct = Math.round((stats.tenantFacultyCount || faculty.length) / maxFac * 100);
     const maxStu = stats.maxStudents || 1e3;
     const stuQuotaPct = Math.round((stats.tenantStudentCount || students.length) / maxStu * 100);
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="welcome">
         <div>
           <div class="eyebrow">${esc((hodRes?.department?.name || report?.department?.name || "Your department").toUpperCase())}</div>
@@ -6469,30 +6565,30 @@ async function renderHodOverview() {
         </div>
       </div>
     `;
-    $7("#hod-refresh-btn").onclick = () => renderHodOverview();
-    $7("#hod-report-btn").onclick = () => {
+    $8("#hod-refresh-btn").onclick = () => renderHodOverview();
+    $8("#hod-report-btn").onclick = () => {
       state2.view = "Department reports";
       shell();
     };
-    $7("#hod-view-courses").onclick = () => {
+    $8("#hod-view-courses").onclick = () => {
       state2.view = "Courses";
       shell();
     };
-    $7("#hod-invite-faculty").onclick = () => openHodProvisionFacultyModal(stats);
-    $7("#hod-add-class").onclick = () => openCreateClassModal();
-    $7("#hod-view-scoreboard").onclick = () => {
+    $8("#hod-invite-faculty").onclick = () => openHodProvisionFacultyModal(stats);
+    $8("#hod-add-class").onclick = () => openCreateClassModal();
+    $8("#hod-view-scoreboard").onclick = () => {
       state2.view = "Students";
       shell();
     };
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function renderHodFaculty() {
   try {
     let renderFacultyDirectory = function() {
-      const q = ($7("#hod-fac-search")?.value || "").toLowerCase().trim();
-      const sec = $7("#hod-fac-sec-filter")?.value || "ALL";
+      const q = ($8("#hod-fac-search")?.value || "").toLowerCase().trim();
+      const sec = $8("#hod-fac-sec-filter")?.value || "ALL";
       const filtered = faculty.filter((f) => {
         if (q) {
           const matchName = (f.fullName || "").toLowerCase().includes(q);
@@ -6505,9 +6601,9 @@ async function renderHodFaculty() {
         }
         return true;
       });
-      const counter = $7("#hod-fac-counter");
+      const counter = $8("#hod-fac-counter");
       if (counter) counter.textContent = `Showing ${filtered.length} of ${faculty.length} Instructors`;
-      const tbody = $7("#fac-table-body");
+      const tbody = $8("#fac-table-body");
       if (!tbody) return;
       if (filtered.length === 0) {
         tbody.innerHTML = `
@@ -6544,8 +6640,8 @@ async function renderHodFaculty() {
       });
     };
     const [{ users }, hodRes] = await Promise.all([
-      request8("/api/users"),
-      request8("/api/hod/overview").catch(() => ({ stats: {} }))
+      request9("/api/users"),
+      request9("/api/hod/overview").catch(() => ({ stats: {} }))
     ]);
     const faculty = users.filter((u) => u.role === "FACULTY").map((f) => ({
       ...f,
@@ -6555,7 +6651,7 @@ async function renderHodFaculty() {
     const maxFac = stats.maxFaculty || 50;
     const usedFac = stats.tenantFacultyCount || faculty.length;
     const isFull = stats.isFacultyQuotaFull || usedFac >= maxFac;
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow">DEPARTMENT ROSTER &amp; FACULTY CREDENTIALING</div>
@@ -6614,24 +6710,24 @@ async function renderHodFaculty() {
         </div>
       </article>
     `;
-    if ($7("#new-fac-btn")) {
-      $7("#new-fac-btn").onclick = () => openHodProvisionFacultyModal(stats);
+    if ($8("#new-fac-btn")) {
+      $8("#new-fac-btn").onclick = () => openHodProvisionFacultyModal(stats);
     }
-    $7("#hod-fac-search")?.addEventListener("input", renderFacultyDirectory);
-    $7("#hod-fac-sec-filter")?.addEventListener("change", renderFacultyDirectory);
-    $7("#hod-fac-reset-btn")?.addEventListener("click", () => {
-      if ($7("#hod-fac-search")) $7("#hod-fac-search").value = "";
-      if ($7("#hod-fac-sec-filter")) $7("#hod-fac-sec-filter").value = "ALL";
+    $8("#hod-fac-search")?.addEventListener("input", renderFacultyDirectory);
+    $8("#hod-fac-sec-filter")?.addEventListener("change", renderFacultyDirectory);
+    $8("#hod-fac-reset-btn")?.addEventListener("click", () => {
+      if ($8("#hod-fac-search")) $8("#hod-fac-search").value = "";
+      if ($8("#hod-fac-sec-filter")) $8("#hod-fac-sec-filter").value = "ALL";
       renderFacultyDirectory();
     });
     renderFacultyDirectory();
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function openHodProvisionFacultyModal(stats) {
   if (stats && stats.isFacultyQuotaFull) {
-    return toast7(`University faculty quota reached (${stats.maxFaculty} seats). Contact Super Admin to increase limit.`, "error");
+    return toast8(`University faculty quota reached (${stats.maxFaculty} seats). Contact Super Admin to increase limit.`, "error");
   }
   showModal(
     "Provision Faculty Instructor Account",
@@ -6679,15 +6775,15 @@ function openHodProvisionFacultyModal(stats) {
       <button class="btn" id="confirm-fac-prov-btn">Issue Faculty Credentials</button>
     `
   );
-  $7("#confirm-fac-prov-btn").onclick = async () => {
-    const fullName = $7("#hod-fac-name").value.trim();
-    const email = $7("#hod-fac-email").value.trim();
-    const employeeId = $7("#hod-fac-empid").value.trim();
-    const password = $7("#hod-fac-pwd").value.trim();
-    const role = $7("#hod-fac-role").value;
-    if (!fullName || !email) return toast7("Name and email are required.", "error");
+  $8("#confirm-fac-prov-btn").onclick = async () => {
+    const fullName = $8("#hod-fac-name").value.trim();
+    const email = $8("#hod-fac-email").value.trim();
+    const employeeId = $8("#hod-fac-empid").value.trim();
+    const password = $8("#hod-fac-pwd").value.trim();
+    const role = $8("#hod-fac-role").value;
+    if (!fullName || !email) return toast8("Name and email are required.", "error");
     try {
-      const res = await request8("/api/users", {
+      const res = await request9("/api/users", {
         method: "POST",
         body: JSON.stringify({
           fullName,
@@ -6697,7 +6793,7 @@ function openHodProvisionFacultyModal(stats) {
           password: password || "CampusCode2026!"
         })
       });
-      toast7(`${role === "FACULTY" ? "Faculty" : "External examiner"} account created for ${fullName}!`);
+      toast8(`${role === "FACULTY" ? "Faculty" : "External examiner"} account created for ${fullName}!`);
       showFacultyPasscardModal({
         fullName,
         email,
@@ -6708,7 +6804,7 @@ function openHodProvisionFacultyModal(stats) {
       });
       renderHodFaculty();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
@@ -6759,11 +6855,11 @@ function showFacultyPasscardModal(cred) {
 async function renderHodClasses() {
   try {
     let renderClassesTable = function() {
-      const q = ($7("#hod-cls-search")?.value || "").toLowerCase().trim();
-      const sec = $7("#hod-cls-sec-filter")?.value || "ALL";
-      const sem = $7("#hod-cls-sem-filter")?.value || "ALL";
-      const status = $7("#hod-cls-status-filter")?.value || "ALL";
-      const sortBy = $7("#hod-cls-sort")?.value || "STUDENTS_DESC";
+      const q = ($8("#hod-cls-search")?.value || "").toLowerCase().trim();
+      const sec = $8("#hod-cls-sec-filter")?.value || "ALL";
+      const sem = $8("#hod-cls-sem-filter")?.value || "ALL";
+      const status = $8("#hod-cls-status-filter")?.value || "ALL";
+      const sortBy = $8("#hod-cls-sort")?.value || "STUDENTS_DESC";
       let filtered = classes.filter((c) => {
         if (q) {
           const mName = (c.name || "").toLowerCase().includes(q);
@@ -6783,9 +6879,9 @@ async function renderHodClasses() {
         if (sortBy === "NAME_ASC") return (a.name || "").localeCompare(b.name || "");
         return 0;
       });
-      const counter = $7("#hod-cls-counter");
+      const counter = $8("#hod-cls-counter");
       if (counter) counter.textContent = `Showing ${filtered.length} of ${classes.length} Classes`;
-      const tbody = $7("#hod-cls-tbody");
+      const tbody = $8("#hod-cls-tbody");
       if (!tbody) return;
       if (filtered.length === 0) {
         tbody.innerHTML = `
@@ -6817,21 +6913,21 @@ async function renderHodClasses() {
         `;
       }).join("");
     }, resetHodClsFilters = function() {
-      if ($7("#hod-cls-search")) $7("#hod-cls-search").value = "";
-      if ($7("#hod-cls-sec-filter")) $7("#hod-cls-sec-filter").value = "ALL";
-      if ($7("#hod-cls-sem-filter")) $7("#hod-cls-sem-filter").value = "ALL";
-      if ($7("#hod-cls-status-filter")) $7("#hod-cls-status-filter").value = "ALL";
-      if ($7("#hod-cls-sort")) $7("#hod-cls-sort").value = "STUDENTS_DESC";
+      if ($8("#hod-cls-search")) $8("#hod-cls-search").value = "";
+      if ($8("#hod-cls-sec-filter")) $8("#hod-cls-sec-filter").value = "ALL";
+      if ($8("#hod-cls-sem-filter")) $8("#hod-cls-sem-filter").value = "ALL";
+      if ($8("#hod-cls-status-filter")) $8("#hod-cls-status-filter").value = "ALL";
+      if ($8("#hod-cls-sort")) $8("#hod-cls-sort").value = "STUDENTS_DESC";
       renderClassesTable();
     };
-    const { classes: rawClasses } = await request8("/api/classes");
+    const { classes: rawClasses } = await request9("/api/classes");
     const classes = (rawClasses || []).map((c) => ({
       ...c,
       studentCount: Number(c.studentCount || 0),
       maxCapacity: Number(c.maxCapacity || 70),
       active: Boolean(c.active)
     }));
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow">ACADEMIC SECTIONS &amp; COHORTS</div>
@@ -6920,16 +7016,16 @@ async function renderHodClasses() {
         </div>
       </article>
     `;
-    $7("#new-class-btn").onclick = () => openCreateClassModal();
-    $7("#hod-cls-search")?.addEventListener("input", renderClassesTable);
-    $7("#hod-cls-sec-filter")?.addEventListener("change", renderClassesTable);
-    $7("#hod-cls-sem-filter")?.addEventListener("change", renderClassesTable);
-    $7("#hod-cls-status-filter")?.addEventListener("change", renderClassesTable);
-    $7("#hod-cls-sort")?.addEventListener("change", renderClassesTable);
-    $7("#hod-cls-reset-btn")?.addEventListener("click", resetHodClsFilters);
+    $8("#new-class-btn").onclick = () => openCreateClassModal();
+    $8("#hod-cls-search")?.addEventListener("input", renderClassesTable);
+    $8("#hod-cls-sec-filter")?.addEventListener("change", renderClassesTable);
+    $8("#hod-cls-sem-filter")?.addEventListener("change", renderClassesTable);
+    $8("#hod-cls-status-filter")?.addEventListener("change", renderClassesTable);
+    $8("#hod-cls-sort")?.addEventListener("change", renderClassesTable);
+    $8("#hod-cls-reset-btn")?.addEventListener("click", resetHodClsFilters);
     renderClassesTable();
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function openCreateClassModal() {
@@ -6956,33 +7052,33 @@ function openCreateClassModal() {
       <button class="btn" id="save-cls-btn">Create Section</button>
     `
   );
-  $7("#save-cls-btn").onclick = async () => {
-    const name = $7("#cls-name").value.trim();
-    const academicYear = $7("#cls-year").value.trim();
-    const semester = $7("#cls-sem").value.trim();
-    if (!name) return toast7("Class name is required.", "error");
+  $8("#save-cls-btn").onclick = async () => {
+    const name = $8("#cls-name").value.trim();
+    const academicYear = $8("#cls-year").value.trim();
+    const semester = $8("#cls-sem").value.trim();
+    if (!name) return toast8("Class name is required.", "error");
     try {
-      await request8("/api/classes", {
+      await request9("/api/classes", {
         method: "POST",
         body: JSON.stringify({ name, academicYear, semester })
       });
-      toast7(`Section "${name}" created.`);
+      toast8(`Section "${name}" created.`);
       closeModal();
       if (state2.view === "Classes") renderHodClasses();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
 async function renderHodStudents() {
   try {
     let renderFilteredTable = function() {
-      const q = ($7("#hod-stu-search")?.value || "").toLowerCase().trim();
-      const sec = $7("#hod-stu-sec-filter")?.value || "ALL";
-      const labs = $7("#hod-stu-labs-filter")?.value || "ALL";
-      const streak = $7("#hod-stu-streak-filter")?.value || "ALL";
-      const support = $7("#hod-stu-support-filter")?.value || "ALL";
-      const sortBy = $7("#hod-stu-sort")?.value || "STREAK_DESC";
+      const q = ($8("#hod-stu-search")?.value || "").toLowerCase().trim();
+      const sec = $8("#hod-stu-sec-filter")?.value || "ALL";
+      const labs = $8("#hod-stu-labs-filter")?.value || "ALL";
+      const streak = $8("#hod-stu-streak-filter")?.value || "ALL";
+      const support = $8("#hod-stu-support-filter")?.value || "ALL";
+      const sortBy = $8("#hod-stu-sort")?.value || "STREAK_DESC";
       let filtered = allStudents.filter((s) => {
         if (q) {
           const matchName = s.fullName.toLowerCase().includes(q);
@@ -7014,12 +7110,12 @@ async function renderHodStudents() {
         if (sortBy === "ROLL_ASC") return (a.rollNumber || "").localeCompare(b.rollNumber || "");
         return 0;
       });
-      const counterEl = $7("#hod-stu-counter");
+      const counterEl = $8("#hod-stu-counter");
       if (counterEl) {
         counterEl.textContent = `Showing ${filtered.length} of ${allStudents.length} Students`;
         counterEl.className = filtered.length === 0 ? "pill orange" : "pill green";
       }
-      const tbody = $7("#hod-stu-tbody");
+      const tbody = $8("#hod-stu-tbody");
       if (!tbody) return;
       if (filtered.length === 0) {
         tbody.innerHTML = `
@@ -7032,7 +7128,7 @@ async function renderHodStudents() {
             </td>
           </tr>
         `;
-        $7("#hod-stu-empty-reset")?.addEventListener("click", resetHodFilters);
+        $8("#hod-stu-empty-reset")?.addEventListener("click", resetHodFilters);
         return;
       }
       tbody.innerHTML = filtered.map((s) => {
@@ -7088,15 +7184,15 @@ async function renderHodStudents() {
         };
       });
     }, resetHodFilters = function() {
-      if ($7("#hod-stu-search")) $7("#hod-stu-search").value = "";
-      if ($7("#hod-stu-sec-filter")) $7("#hod-stu-sec-filter").value = "ALL";
-      if ($7("#hod-stu-labs-filter")) $7("#hod-stu-labs-filter").value = "ALL";
-      if ($7("#hod-stu-streak-filter")) $7("#hod-stu-streak-filter").value = "ALL";
-      if ($7("#hod-stu-support-filter")) $7("#hod-stu-support-filter").value = "ALL";
-      if ($7("#hod-stu-sort")) $7("#hod-stu-sort").value = "STREAK_DESC";
+      if ($8("#hod-stu-search")) $8("#hod-stu-search").value = "";
+      if ($8("#hod-stu-sec-filter")) $8("#hod-stu-sec-filter").value = "ALL";
+      if ($8("#hod-stu-labs-filter")) $8("#hod-stu-labs-filter").value = "ALL";
+      if ($8("#hod-stu-streak-filter")) $8("#hod-stu-streak-filter").value = "ALL";
+      if ($8("#hod-stu-support-filter")) $8("#hod-stu-support-filter").value = "ALL";
+      if ($8("#hod-stu-sort")) $8("#hod-stu-sort").value = "STREAK_DESC";
       renderFilteredTable();
     };
-    const { users } = await request8("/api/users");
+    const { users } = await request9("/api/users");
     let allStudents = users.filter((u) => u.role === "STUDENT").map((s) => {
       const avg = Number.isFinite(s.overallAvgScore) ? s.overallAvgScore : null;
       return {
@@ -7110,7 +7206,7 @@ async function renderHodStudents() {
         academicSupport: avg === null ? null : avg < 50 ? "CRITICAL" : avg < 65 ? "NEEDS_SUPPORT" : avg < 85 ? "ON_TRACK" : "HONORS"
       };
     });
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow">DEPARTMENT STUDENT ROSTER &amp; ACTIVITY</div>
@@ -7218,25 +7314,25 @@ async function renderHodStudents() {
         </div>
       </article>
     `;
-    $7("#hod-csv-btn").onclick = () => openCsvImportModal();
-    $7("#hod-stu-search")?.addEventListener("input", renderFilteredTable);
-    $7("#hod-stu-sec-filter")?.addEventListener("change", renderFilteredTable);
-    $7("#hod-stu-labs-filter")?.addEventListener("change", renderFilteredTable);
-    $7("#hod-stu-streak-filter")?.addEventListener("change", renderFilteredTable);
-    $7("#hod-stu-support-filter")?.addEventListener("change", renderFilteredTable);
-    $7("#hod-stu-sort")?.addEventListener("change", renderFilteredTable);
-    $7("#hod-stu-reset-btn")?.addEventListener("click", resetHodFilters);
+    $8("#hod-csv-btn").onclick = () => openCsvImportModal();
+    $8("#hod-stu-search")?.addEventListener("input", renderFilteredTable);
+    $8("#hod-stu-sec-filter")?.addEventListener("change", renderFilteredTable);
+    $8("#hod-stu-labs-filter")?.addEventListener("change", renderFilteredTable);
+    $8("#hod-stu-streak-filter")?.addEventListener("change", renderFilteredTable);
+    $8("#hod-stu-support-filter")?.addEventListener("change", renderFilteredTable);
+    $8("#hod-stu-sort")?.addEventListener("change", renderFilteredTable);
+    $8("#hod-stu-reset-btn")?.addEventListener("click", resetHodFilters);
     renderFilteredTable();
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function renderDepartmentReports() {
   try {
-    const { report } = await request8("/api/reports/department");
+    const { report } = await request9("/api/reports/department");
     const { department, counts, overall, courses, topics, passMark, caveat } = report;
     const pct = (value) => typeof value === "number" ? value + "%" : "\u2014";
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="welcome">
         <div>
           <div class="eyebrow">DEPARTMENT REPORT</div>
@@ -7330,7 +7426,7 @@ async function renderDepartmentReports() {
         </article>
       </div>
     `;
-    $7("#export-csv").onclick = () => {
+    $8("#export-csv").onclick = () => {
       const esc2 = (v) => '"' + String(v ?? "").replace(/"/g, '""') + '"';
       const rows = [
         ["Department", department.name],
@@ -7362,11 +7458,11 @@ async function renderDepartmentReports() {
       a.href = URL.createObjectURL(blob);
       a.download = `${department.code || "department"}-report.csv`;
       a.click();
-      toast7("Report exported.");
+      toast8("Report exported.");
     };
   } catch (err) {
-    $7("#page").innerHTML = `<div class="empty">${esc(err.message)}</div>`;
-    toast7(err.message, "error");
+    $8("#page").innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+    toast8(err.message, "error");
   }
 }
 async function renderFacultyOverview() {
@@ -7374,13 +7470,13 @@ async function renderFacultyOverview() {
 }
 async function renderFacultyDashboard() {
   try {
-    const data = await request8("/api/faculty/dashboard");
+    const data = await request9("/api/faculty/dashboard");
     const s = data.summary || {};
     const schedule = data.todaysSchedule || [];
     const activities = data.upcomingActivities || [];
     const recent = data.recentStudentActivity || [];
     const perf = data.performanceOverview || {};
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px;flex-wrap:wrap;gap:14px">
         <div>
           <div class="eyebrow" style="color:var(--teal-accent);font-weight:700">ACADEMIC TEACHING SUITE</div>
@@ -7601,66 +7697,66 @@ async function renderFacultyDashboard() {
         </div>
       </div>
     `;
-    $7("#dash-upload-syl").onclick = () => {
+    $8("#dash-upload-syl").onclick = () => {
       state2.view = "Academic Resources";
       shell();
     };
-    $7("#dash-gen-q").onclick = () => {
+    $8("#dash-gen-q").onclick = () => {
       state2.view = "AI Question Bank";
       shell();
     };
-    $7("#dash-create-prac").onclick = () => {
+    $8("#dash-create-prac").onclick = () => {
       state2.view = "Practice Sessions";
       shell();
     };
-    $7("#dash-create-asm").onclick = () => {
+    $8("#dash-create-asm").onclick = () => {
       state2.view = "Assignments";
       shell();
     };
-    $7("#qa-upload-syl").onclick = () => {
+    $8("#qa-upload-syl").onclick = () => {
       state2.view = "Academic Resources";
       shell();
     };
-    $7("#qa-gen-q").onclick = () => {
+    $8("#qa-gen-q").onclick = () => {
       state2.view = "AI Question Bank";
       shell();
     };
-    $7("#qa-create-practice").onclick = () => {
+    $8("#qa-create-practice").onclick = () => {
       state2.view = "Practice Sessions";
       shell();
     };
-    $7("#qa-create-assignment").onclick = () => {
+    $8("#qa-create-assignment").onclick = () => {
       state2.view = "Assignments";
       shell();
     };
-    $7("#qa-schedule-exam").onclick = () => {
+    $8("#qa-schedule-exam").onclick = () => {
       state2.view = "Examinations";
       shell();
     };
-    $7("#qa-view-reports").onclick = () => {
+    $8("#qa-view-reports").onclick = () => {
       state2.view = "Reports & Analytics";
       shell();
     };
-    $7("#goto-all-asms").onclick = () => {
+    $8("#goto-all-asms").onclick = () => {
       state2.view = "Practice Sessions";
       shell();
     };
-    $7("#goto-all-subs").onclick = () => {
+    $8("#goto-all-subs").onclick = () => {
       state2.view = "Submissions & Evaluation";
       shell();
     };
-    $7("#goto-analytics").onclick = () => {
+    $8("#goto-analytics").onclick = () => {
       state2.view = "Reports & Analytics";
       shell();
     };
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function renderFacultyClasses() {
   try {
-    const { classes } = await request8("/api/faculty/classes");
-    const studentsRes = await request8("/api/faculty/students");
+    const { classes } = await request9("/api/faculty/classes");
+    const studentsRes = await request9("/api/faculty/students");
     const allStudents = (studentsRes.students || []).map((s) => {
       const avg = Number.isFinite(s.overallAvgScore) ? s.overallAvgScore : null;
       const sec = s.section || null;
@@ -7675,7 +7771,7 @@ async function renderFacultyClasses() {
         academicSupport: s.academicSupport || (avg < 50 ? "CRITICAL" : avg < 65 ? "NEEDS_SUPPORT" : avg < 85 ? "ON_TRACK" : "HONORS")
       };
     });
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow">COHORT MANAGEMENT</div>
@@ -7815,12 +7911,12 @@ async function renderFacultyClasses() {
     classes.forEach((c) => {
       const cid = c.id;
       function filterCohortTable() {
-        const q = ($7(`#cohort-search-${cid}`)?.value || "").toLowerCase().trim();
-        const sec = $7(`#cohort-sec-${cid}`)?.value || "ALL";
-        const labs = $7(`#cohort-labs-${cid}`)?.value || "ALL";
-        const streak = $7(`#cohort-streak-${cid}`)?.value || "ALL";
-        const support = $7(`#cohort-support-${cid}`)?.value || "ALL";
-        const sortBy = $7(`#cohort-sort-${cid}`)?.value || "SCORE_DESC";
+        const q = ($8(`#cohort-search-${cid}`)?.value || "").toLowerCase().trim();
+        const sec = $8(`#cohort-sec-${cid}`)?.value || "ALL";
+        const labs = $8(`#cohort-labs-${cid}`)?.value || "ALL";
+        const streak = $8(`#cohort-streak-${cid}`)?.value || "ALL";
+        const support = $8(`#cohort-support-${cid}`)?.value || "ALL";
+        const sortBy = $8(`#cohort-sort-${cid}`)?.value || "SCORE_DESC";
         let filtered = allStudents.filter((s) => {
           if (q) {
             const mName = s.fullName.toLowerCase().includes(q);
@@ -7851,9 +7947,9 @@ async function renderFacultyClasses() {
           if (sortBy === "NAME_ASC") return a.fullName.localeCompare(b.fullName);
           return 0;
         });
-        const counter = $7(`#cohort-counter-${cid}`);
+        const counter = $8(`#cohort-counter-${cid}`);
         if (counter) counter.textContent = `Showing ${filtered.length} of ${allStudents.length} Students`;
-        const tbody = $7(`#student-tbody-${cid}`);
+        const tbody = $8(`#student-tbody-${cid}`);
         if (!tbody) return;
         if (filtered.length === 0) {
           tbody.innerHTML = `
@@ -7908,31 +8004,31 @@ async function renderFacultyClasses() {
           };
         });
       }
-      $7(`#cohort-search-${cid}`)?.addEventListener("input", filterCohortTable);
-      $7(`#cohort-sec-${cid}`)?.addEventListener("change", filterCohortTable);
-      $7(`#cohort-labs-${cid}`)?.addEventListener("change", filterCohortTable);
-      $7(`#cohort-streak-${cid}`)?.addEventListener("change", filterCohortTable);
-      $7(`#cohort-support-${cid}`)?.addEventListener("change", filterCohortTable);
-      $7(`#cohort-sort-${cid}`)?.addEventListener("change", filterCohortTable);
-      $7(`#cohort-reset-${cid}`)?.addEventListener("click", () => {
-        if ($7(`#cohort-search-${cid}`)) $7(`#cohort-search-${cid}`).value = "";
-        if ($7(`#cohort-sec-${cid}`)) $7(`#cohort-sec-${cid}`).value = "ALL";
-        if ($7(`#cohort-labs-${cid}`)) $7(`#cohort-labs-${cid}`).value = "ALL";
-        if ($7(`#cohort-streak-${cid}`)) $7(`#cohort-streak-${cid}`).value = "ALL";
-        if ($7(`#cohort-support-${cid}`)) $7(`#cohort-support-${cid}`).value = "ALL";
-        if ($7(`#cohort-sort-${cid}`)) $7(`#cohort-sort-${cid}`).value = "SCORE_DESC";
+      $8(`#cohort-search-${cid}`)?.addEventListener("input", filterCohortTable);
+      $8(`#cohort-sec-${cid}`)?.addEventListener("change", filterCohortTable);
+      $8(`#cohort-labs-${cid}`)?.addEventListener("change", filterCohortTable);
+      $8(`#cohort-streak-${cid}`)?.addEventListener("change", filterCohortTable);
+      $8(`#cohort-support-${cid}`)?.addEventListener("change", filterCohortTable);
+      $8(`#cohort-sort-${cid}`)?.addEventListener("change", filterCohortTable);
+      $8(`#cohort-reset-${cid}`)?.addEventListener("click", () => {
+        if ($8(`#cohort-search-${cid}`)) $8(`#cohort-search-${cid}`).value = "";
+        if ($8(`#cohort-sec-${cid}`)) $8(`#cohort-sec-${cid}`).value = "ALL";
+        if ($8(`#cohort-labs-${cid}`)) $8(`#cohort-labs-${cid}`).value = "ALL";
+        if ($8(`#cohort-streak-${cid}`)) $8(`#cohort-streak-${cid}`).value = "ALL";
+        if ($8(`#cohort-support-${cid}`)) $8(`#cohort-support-${cid}`).value = "ALL";
+        if ($8(`#cohort-sort-${cid}`)) $8(`#cohort-sort-${cid}`).value = "SCORE_DESC";
         filterCohortTable();
       });
       filterCohortTable();
     });
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function renderFacultySubjects() {
   try {
-    const { subjects } = await request8("/api/faculty/subjects");
-    $7("#page").innerHTML = `
+    const { subjects } = await request9("/api/faculty/subjects");
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow">CURRICULUM PORTFOLIO</div>
@@ -7991,7 +8087,7 @@ async function renderFacultySubjects() {
       b.onclick = () => openSubjectWorkspaceModal(b.dataset.id, "Syllabus");
     });
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
@@ -8107,7 +8203,7 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
         </div>
       `;
     };
-    const data = await request8(`/api/faculty/subjects/${subjectId}/workspace`);
+    const data = await request9(`/api/faculty/subjects/${subjectId}/workspace`);
     const sub = data.subject || {};
     const units = data.units || [];
     const questions = data.questions || [];
@@ -8118,7 +8214,7 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
     $$4(".tab-btn").forEach((btn) => {
       btn.onclick = () => {
         activeTab = btn.dataset.tab;
-        $7("#sub-workspace-tab-content").innerHTML = renderTabContent();
+        $8("#sub-workspace-tab-content").innerHTML = renderTabContent();
         $$4(".tab-btn").forEach((b) => {
           b.style.fontWeight = b.dataset.tab === activeTab ? "700" : "500";
           b.style.color = b.dataset.tab === activeTab ? "var(--teal-primary)" : "var(--muted)";
@@ -8127,13 +8223,13 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
       };
     });
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function renderFacultyAcademicResources() {
   try {
-    const { documents } = await request8("/api/faculty/resources");
-    $7("#page").innerHTML = `
+    const { documents } = await request9("/api/faculty/resources");
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow">CURRICULUM INGESTION</div>
@@ -8186,7 +8282,7 @@ async function renderFacultyAcademicResources() {
         </table>
       </article>
     `;
-    $7("#upload-doc-modal-btn").onclick = () => openUploadResourceModal();
+    $8("#upload-doc-modal-btn").onclick = () => openUploadResourceModal();
     $$4(".inspect-doc-btn").forEach((b) => {
       b.onclick = () => {
         const doc = documents.find((d) => d.id === b.dataset.id);
@@ -8195,13 +8291,13 @@ async function renderFacultyAcademicResources() {
     });
     $$4(".approve-doc-btn").forEach((b) => {
       b.onclick = async () => {
-        await request8(`/api/faculty/resources/${b.dataset.id}/approve`, { method: "POST" });
-        toast7("Extracted curriculum approved and synchronized with syllabus.");
+        await request9(`/api/faculty/resources/${b.dataset.id}/approve`, { method: "POST" });
+        toast8("Extracted curriculum approved and synchronized with syllabus.");
         renderFacultyAcademicResources();
       };
     });
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function openUploadResourceModal() {
@@ -8259,24 +8355,24 @@ function openUploadResourceModal() {
       <button class="btn" id="submit-upload-btn">Ingest & Run AI Extraction</button>
     `
   );
-  $7("#submit-upload-btn").onclick = async () => {
-    const title = $7("#up-title").value.trim();
-    const type = $7("#up-type").value;
-    const subjectId = $7("#up-subject").value;
-    const academicYear = $7("#up-year").value.trim();
-    const semester = $7("#up-sem").value.trim();
-    const description = $7("#up-desc").value.trim();
-    if (!title) return toast7("Document title is required.", "error");
+  $8("#submit-upload-btn").onclick = async () => {
+    const title = $8("#up-title").value.trim();
+    const type = $8("#up-type").value;
+    const subjectId = $8("#up-subject").value;
+    const academicYear = $8("#up-year").value.trim();
+    const semester = $8("#up-sem").value.trim();
+    const description = $8("#up-desc").value.trim();
+    if (!title) return toast8("Document title is required.", "error");
     try {
-      await request8("/api/faculty/resources/upload", {
+      await request9("/api/faculty/resources/upload", {
         method: "POST",
         body: JSON.stringify({ title, type, subjectId, academicYear, semester, description, fileName: title, fileSize: "2.6 MB" })
       });
-      toast7("Document uploaded! AI topic extraction completed.");
+      toast8("Document uploaded! AI topic extraction completed.");
       closeModal();
       renderFacultyAcademicResources();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
@@ -8308,11 +8404,11 @@ function openInspectResourceModal(doc) {
 async function renderFacultyAIQuestionBank() {
   try {
     let renderQuestionsTable = function() {
-      const q = ($7("#q-filter-text")?.value || "").toLowerCase().trim();
-      const diff = $7("#q-diff-filter")?.value || "ALL";
-      const topic = $7("#q-topic-filter")?.value || "ALL";
-      const status = $7("#q-status-filter")?.value || "ALL";
-      const sortBy = $7("#q-sort")?.value || "TITLE_ASC";
+      const q = ($8("#q-filter-text")?.value || "").toLowerCase().trim();
+      const diff = $8("#q-diff-filter")?.value || "ALL";
+      const topic = $8("#q-topic-filter")?.value || "ALL";
+      const status = $8("#q-status-filter")?.value || "ALL";
+      const sortBy = $8("#q-sort")?.value || "TITLE_ASC";
       let filtered = questions.filter((item2) => {
         if (q) {
           const mTitle = (item2.title || "").toLowerCase().includes(q);
@@ -8334,9 +8430,9 @@ async function renderFacultyAIQuestionBank() {
         }
         return 0;
       });
-      const counter = $7("#q-counter");
+      const counter = $8("#q-counter");
       if (counter) counter.textContent = `Showing ${filtered.length} of ${questions.length} Questions`;
-      const tbody = $7("#q-tbody");
+      const tbody = $8("#q-tbody");
       if (!tbody) return;
       if (filtered.length === 0) {
         tbody.innerHTML = `
@@ -8378,30 +8474,30 @@ async function renderFacultyAIQuestionBank() {
       });
       $$4(".variant-q-btn").forEach((b) => {
         b.onclick = () => {
-          toast7("Anti-cheating dynamic variant matrix generated.");
+          toast8("Anti-cheating dynamic variant matrix generated.");
         };
       });
       $$4(".approve-q-btn").forEach((b) => {
         b.onclick = () => {
-          toast7("Question curriculum approval verified.");
+          toast8("Question curriculum approval verified.");
         };
       });
     }, resetQFilters = function() {
-      if ($7("#q-filter-text")) $7("#q-filter-text").value = "";
-      if ($7("#q-diff-filter")) $7("#q-diff-filter").value = "ALL";
-      if ($7("#q-topic-filter")) $7("#q-topic-filter").value = "ALL";
-      if ($7("#q-status-filter")) $7("#q-status-filter").value = "ALL";
-      if ($7("#q-sort")) $7("#q-sort").value = "TITLE_ASC";
+      if ($8("#q-filter-text")) $8("#q-filter-text").value = "";
+      if ($8("#q-diff-filter")) $8("#q-diff-filter").value = "ALL";
+      if ($8("#q-topic-filter")) $8("#q-topic-filter").value = "ALL";
+      if ($8("#q-status-filter")) $8("#q-status-filter").value = "ALL";
+      if ($8("#q-sort")) $8("#q-sort").value = "TITLE_ASC";
       renderQuestionsTable();
     };
-    const { questions: rawQuestions } = await request8("/api/questions");
+    const { questions: rawQuestions } = await request9("/api/questions");
     const questions = (rawQuestions || []).map((q) => ({
       ...q,
       marks: Number(q.marks || 10),
       difficulty: String(q.difficulty || "EASY").toUpperCase(),
       status: String(q.status || "APPROVED").toUpperCase()
     }));
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow">ASSESSMENT REPOSITORY</div>
@@ -8497,17 +8593,17 @@ async function renderFacultyAIQuestionBank() {
         </div>
       </article>
     `;
-    if ($7("#gen-ai-q-btn")) $7("#gen-ai-q-btn").onclick = () => openAiQuestionGenModal();
-    if ($7("#create-manual-q-btn")) $7("#create-manual-q-btn").onclick = () => openCreateQuestionModal();
-    $7("#q-filter-text")?.addEventListener("input", renderQuestionsTable);
-    $7("#q-diff-filter")?.addEventListener("change", renderQuestionsTable);
-    $7("#q-topic-filter")?.addEventListener("change", renderQuestionsTable);
-    $7("#q-status-filter")?.addEventListener("change", renderQuestionsTable);
-    $7("#q-sort")?.addEventListener("change", renderQuestionsTable);
-    $7("#q-reset-btn")?.addEventListener("click", resetQFilters);
+    if ($8("#gen-ai-q-btn")) $8("#gen-ai-q-btn").onclick = () => openAiQuestionGenModal();
+    if ($8("#create-manual-q-btn")) $8("#create-manual-q-btn").onclick = () => openCreateQuestionModal();
+    $8("#q-filter-text")?.addEventListener("input", renderQuestionsTable);
+    $8("#q-diff-filter")?.addEventListener("change", renderQuestionsTable);
+    $8("#q-topic-filter")?.addEventListener("change", renderQuestionsTable);
+    $8("#q-status-filter")?.addEventListener("change", renderQuestionsTable);
+    $8("#q-sort")?.addEventListener("change", renderQuestionsTable);
+    $8("#q-reset-btn")?.addEventListener("click", resetQFilters);
     renderQuestionsTable();
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function openAiQuestionGenModal() {
@@ -8581,35 +8677,35 @@ function openAiQuestionGenModal() {
       <button class="btn" id="run-ai-gen-btn">\u2728 Generate Questions</button>
     `
   );
-  $7("#run-ai-gen-btn").onclick = async () => {
-    const subjectId = $7("#gen-sub").value;
-    const sourceDocTitle = $7("#gen-doc").value;
-    const topic = $7("#gen-topic").value;
-    const type = $7("#gen-type").value;
-    const difficulty = $7("#gen-diff").value;
-    const count = Number($7("#gen-count").value) || 1;
+  $8("#run-ai-gen-btn").onclick = async () => {
+    const subjectId = $8("#gen-sub").value;
+    const sourceDocTitle = $8("#gen-doc").value;
+    const topic = $8("#gen-topic").value;
+    const type = $8("#gen-type").value;
+    const difficulty = $8("#gen-diff").value;
+    const count = Number($8("#gen-count").value) || 1;
     try {
-      $7("#run-ai-gen-btn").innerText = "Generating with AI...";
-      $7("#run-ai-gen-btn").disabled = true;
-      const res = await request8("/api/faculty/questions/generate", {
+      $8("#run-ai-gen-btn").innerText = "Generating with AI...";
+      $8("#run-ai-gen-btn").disabled = true;
+      const res = await request9("/api/faculty/questions/generate", {
         method: "POST",
         body: JSON.stringify({ subjectId, sourceDocTitle, unit: 2, topic, type, difficulty, count })
       });
-      toast7(`Successfully generated ${res.questions.length} questions from approved syllabus!`);
+      toast8(`Successfully generated ${res.questions.length} questions from approved syllabus!`);
       closeModal();
       renderFacultyAIQuestionBank();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
 async function renderFacultyPracticeSessions() {
   try {
     let renderPracticeTable = function() {
-      const q = ($7("#practice-search")?.value || "").toLowerCase().trim();
-      const cohort = $7("#practice-cohort-filter")?.value || "ALL";
-      const status = $7("#practice-status-filter")?.value || "ALL";
-      const sortBy = $7("#practice-sort")?.value || "SUBS_DESC";
+      const q = ($8("#practice-search")?.value || "").toLowerCase().trim();
+      const cohort = $8("#practice-cohort-filter")?.value || "ALL";
+      const status = $8("#practice-status-filter")?.value || "ALL";
+      const sortBy = $8("#practice-sort")?.value || "SUBS_DESC";
       let filtered = practiceSets.filter((p) => {
         if (q && !(p.title || "").toLowerCase().includes(q)) return false;
         if (cohort !== "ALL" && !p.targetSectionsStr.includes(cohort)) return false;
@@ -8623,9 +8719,9 @@ async function renderFacultyPracticeSessions() {
         if (sortBy === "TITLE_ASC") return (a.title || "").localeCompare(b.title || "");
         return 0;
       });
-      const counter = $7("#practice-counter");
+      const counter = $8("#practice-counter");
       if (counter) counter.textContent = `Showing ${filtered.length} of ${practiceSets.length} Sessions`;
-      const tbody = $7("#practice-tbody");
+      const tbody = $8("#practice-tbody");
       if (!tbody) return;
       if (filtered.length === 0) {
         tbody.innerHTML = `
@@ -8668,22 +8764,22 @@ async function renderFacultyPracticeSessions() {
       }).join("");
       $$4(".inspect-practice-btn").forEach((b) => {
         b.onclick = () => {
-          toast7("Opening practice session inspection workbench.");
+          toast8("Opening practice session inspection workbench.");
         };
       });
       $$4(".dup-practice-btn").forEach((b) => {
         b.onclick = () => {
-          toast7("Cloned practice session template for upcoming cohort.");
+          toast8("Cloned practice session template for upcoming cohort.");
         };
       });
     }, resetPracticeFilters = function() {
-      if ($7("#practice-search")) $7("#practice-search").value = "";
-      if ($7("#practice-cohort-filter")) $7("#practice-cohort-filter").value = "ALL";
-      if ($7("#practice-status-filter")) $7("#practice-status-filter").value = "ALL";
-      if ($7("#practice-sort")) $7("#practice-sort").value = "SUBS_DESC";
+      if ($8("#practice-search")) $8("#practice-search").value = "";
+      if ($8("#practice-cohort-filter")) $8("#practice-cohort-filter").value = "ALL";
+      if ($8("#practice-status-filter")) $8("#practice-status-filter").value = "ALL";
+      if ($8("#practice-sort")) $8("#practice-sort").value = "SUBS_DESC";
       renderPracticeTable();
     };
-    const { assessments } = await request8("/api/faculty/assessments");
+    const { assessments } = await request9("/api/faculty/assessments");
     const practiceSets = (assessments || []).filter((a) => a.kind === "PRACTICE").map((p) => ({
       ...p,
       submissionsCount: Number(p.submissionsCount || 42),
@@ -8692,7 +8788,7 @@ async function renderFacultyPracticeSessions() {
       durationMinutes: Number(p.durationMinutes || 60),
       targetSectionsStr: (p.targetSections || ["CS Section A"]).join(", ")
     }));
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow">FORMATIVE LEARNING</div>
@@ -8769,17 +8865,17 @@ async function renderFacultyPracticeSessions() {
         </div>
       </article>
     `;
-    if ($7("#create-practice-wizard-btn")) {
-      $7("#create-practice-wizard-btn").onclick = () => openCreatePracticeWizard();
+    if ($8("#create-practice-wizard-btn")) {
+      $8("#create-practice-wizard-btn").onclick = () => openCreatePracticeWizard();
     }
-    $7("#practice-search")?.addEventListener("input", renderPracticeTable);
-    $7("#practice-cohort-filter")?.addEventListener("change", renderPracticeTable);
-    $7("#practice-status-filter")?.addEventListener("change", renderPracticeTable);
-    $7("#practice-sort")?.addEventListener("change", renderPracticeTable);
-    $7("#practice-reset-btn")?.addEventListener("click", resetPracticeFilters);
+    $8("#practice-search")?.addEventListener("input", renderPracticeTable);
+    $8("#practice-cohort-filter")?.addEventListener("change", renderPracticeTable);
+    $8("#practice-status-filter")?.addEventListener("change", renderPracticeTable);
+    $8("#practice-sort")?.addEventListener("change", renderPracticeTable);
+    $8("#practice-reset-btn")?.addEventListener("click", resetPracticeFilters);
     renderPracticeTable();
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function openCreatePracticeWizard() {
@@ -8942,26 +9038,26 @@ function openCreatePracticeWizard() {
     `;
     showModal("Guided Practice Session Creator", bodyHtml, footerHtml);
     if (step > 1) {
-      $7("#wiz-prev-btn").onclick = () => {
+      $8("#wiz-prev-btn").onclick = () => {
         step--;
         renderWizardStep();
       };
     }
     if (step < 5) {
-      $7("#wiz-next-btn").onclick = () => {
+      $8("#wiz-next-btn").onclick = () => {
         if (step === 1) {
-          const t = $7("#wiz-title").value.trim();
-          if (!t) return toast7("Please enter a session title.", "error");
+          const t = $8("#wiz-title").value.trim();
+          if (!t) return toast8("Please enter a session title.", "error");
           formData.title = t;
-          formData.description = $7("#wiz-desc").value.trim();
+          formData.description = $8("#wiz-desc").value.trim();
         }
         step++;
         renderWizardStep();
       };
     } else {
-      $7("#wiz-pub-btn").onclick = async () => {
+      $8("#wiz-pub-btn").onclick = async () => {
         try {
-          await request8("/api/faculty/assessments", {
+          await request9("/api/faculty/assessments", {
             method: "POST",
             body: JSON.stringify({
               title: formData.title || "Python Algorithmic Logic Practice",
@@ -8974,11 +9070,11 @@ function openCreatePracticeWizard() {
               published: true
             })
           });
-          toast7("Practice session successfully published! Targeted students notified.");
+          toast8("Practice session successfully published! Targeted students notified.");
           closeModal();
           renderFacultyPracticeSessions();
         } catch (err) {
-          toast7(err.message, "error");
+          toast8(err.message, "error");
         }
       };
     }
@@ -8988,11 +9084,11 @@ function openCreatePracticeWizard() {
 async function renderFacultyAssignments() {
   try {
     let renderAssignmentsTable = function() {
-      const q = ($7("#asm-search")?.value || "").toLowerCase().trim();
-      const cohort = $7("#asm-cohort-filter")?.value || "ALL";
-      const review = $7("#asm-review-filter")?.value || "ALL";
-      const scoreTier = $7("#asm-score-filter")?.value || "ALL";
-      const sortBy = $7("#asm-sort")?.value || "SCORE_DESC";
+      const q = ($8("#asm-search")?.value || "").toLowerCase().trim();
+      const cohort = $8("#asm-cohort-filter")?.value || "ALL";
+      const review = $8("#asm-review-filter")?.value || "ALL";
+      const scoreTier = $8("#asm-score-filter")?.value || "ALL";
+      const sortBy = $8("#asm-sort")?.value || "SCORE_DESC";
       let filtered = assignments.filter((a) => {
         if (q && !(a.title || "").toLowerCase().includes(q)) return false;
         if (cohort !== "ALL" && !a.targetCohortStr.includes(cohort)) return false;
@@ -9010,9 +9106,9 @@ async function renderFacultyAssignments() {
         if (sortBy === "TITLE_ASC") return (a.title || "").localeCompare(b.title || "");
         return 0;
       });
-      const counter = $7("#asm-counter");
+      const counter = $8("#asm-counter");
       if (counter) counter.textContent = `Showing ${filtered.length} of ${assignments.length} Assignments`;
-      const tbody = $7("#asm-tbody");
+      const tbody = $8("#asm-tbody");
       if (!tbody) return;
       if (filtered.length === 0) {
         tbody.innerHTML = `
@@ -9067,14 +9163,14 @@ async function renderFacultyAssignments() {
         };
       });
     }, resetAsmFilters = function() {
-      if ($7("#asm-search")) $7("#asm-search").value = "";
-      if ($7("#asm-cohort-filter")) $7("#asm-cohort-filter").value = "ALL";
-      if ($7("#asm-review-filter")) $7("#asm-review-filter").value = "ALL";
-      if ($7("#asm-score-filter")) $7("#asm-score-filter").value = "ALL";
-      if ($7("#asm-sort")) $7("#asm-sort").value = "SCORE_DESC";
+      if ($8("#asm-search")) $8("#asm-search").value = "";
+      if ($8("#asm-cohort-filter")) $8("#asm-cohort-filter").value = "ALL";
+      if ($8("#asm-review-filter")) $8("#asm-review-filter").value = "ALL";
+      if ($8("#asm-score-filter")) $8("#asm-score-filter").value = "ALL";
+      if ($8("#asm-sort")) $8("#asm-sort").value = "SCORE_DESC";
       renderAssignmentsTable();
     };
-    const { assessments } = await request8("/api/faculty/assessments");
+    const { assessments } = await request9("/api/faculty/assessments");
     const assignments = (assessments || []).filter((a) => a.kind === "ASSIGNMENT").map((a) => ({
       ...a,
       submissionsCount: Number(a.submissionsCount || 28),
@@ -9083,7 +9179,7 @@ async function renderFacultyAssignments() {
       averageScore: Number(a.averageScore || 84),
       targetCohortStr: (a.targetSections || [a.className || "CS Section A"]).join(", ")
     }));
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow">FORMAL ASSESSMENTS</div>
@@ -9172,27 +9268,27 @@ async function renderFacultyAssignments() {
         </div>
       </article>
     `;
-    if ($7("#create-asm-btn")) {
-      $7("#create-asm-btn").onclick = () => openCreateFormalAssessmentModal();
+    if ($8("#create-asm-btn")) {
+      $8("#create-asm-btn").onclick = () => openCreateFormalAssessmentModal();
     }
-    $7("#asm-search")?.addEventListener("input", renderAssignmentsTable);
-    $7("#asm-cohort-filter")?.addEventListener("change", renderAssignmentsTable);
-    $7("#asm-review-filter")?.addEventListener("change", renderAssignmentsTable);
-    $7("#asm-score-filter")?.addEventListener("change", renderAssignmentsTable);
-    $7("#asm-sort")?.addEventListener("change", renderAssignmentsTable);
-    $7("#asm-reset-btn")?.addEventListener("click", resetAsmFilters);
+    $8("#asm-search")?.addEventListener("input", renderAssignmentsTable);
+    $8("#asm-cohort-filter")?.addEventListener("change", renderAssignmentsTable);
+    $8("#asm-review-filter")?.addEventListener("change", renderAssignmentsTable);
+    $8("#asm-score-filter")?.addEventListener("change", renderAssignmentsTable);
+    $8("#asm-sort")?.addEventListener("change", renderAssignmentsTable);
+    $8("#asm-reset-btn")?.addEventListener("click", resetAsmFilters);
     renderAssignmentsTable();
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function renderFacultyLabAssignments() {
   try {
     let renderLabAsmTable = function() {
-      const q = ($7("#lab-asm-search")?.value || "").toLowerCase().trim();
-      const cohort = $7("#lab-asm-cohort-filter")?.value || "ALL";
-      const course = $7("#lab-asm-course-filter")?.value || "ALL";
-      const sortBy = $7("#lab-asm-sort")?.value || "EXP_ASC";
+      const q = ($8("#lab-asm-search")?.value || "").toLowerCase().trim();
+      const cohort = $8("#lab-asm-cohort-filter")?.value || "ALL";
+      const course = $8("#lab-asm-course-filter")?.value || "ALL";
+      const sortBy = $8("#lab-asm-sort")?.value || "EXP_ASC";
       let filtered = labAssignments.filter((a) => {
         if (q) {
           const mTitle = (a.title || "").toLowerCase().includes(q);
@@ -9210,9 +9306,9 @@ async function renderFacultyLabAssignments() {
         if (sortBy === "TITLE_ASC") return (a.title || "").localeCompare(b.title || "");
         return 0;
       });
-      const counter = $7("#lab-asm-counter");
+      const counter = $8("#lab-asm-counter");
       if (counter) counter.textContent = `Showing ${filtered.length} of ${labAssignments.length} Experiments`;
-      const tbody = $7("#lab-asm-tbody");
+      const tbody = $8("#lab-asm-tbody");
       if (!tbody) return;
       if (filtered.length === 0) {
         tbody.innerHTML = `
@@ -9269,16 +9365,16 @@ async function renderFacultyLabAssignments() {
         };
       });
     }, resetLabAsmFilters = function() {
-      if ($7("#lab-asm-search")) $7("#lab-asm-search").value = "";
-      if ($7("#lab-asm-cohort-filter")) $7("#lab-asm-cohort-filter").value = "ALL";
-      if ($7("#lab-asm-course-filter")) $7("#lab-asm-course-filter").value = "ALL";
-      if ($7("#lab-asm-sort")) $7("#lab-asm-sort").value = "EXP_ASC";
+      if ($8("#lab-asm-search")) $8("#lab-asm-search").value = "";
+      if ($8("#lab-asm-cohort-filter")) $8("#lab-asm-cohort-filter").value = "ALL";
+      if ($8("#lab-asm-course-filter")) $8("#lab-asm-course-filter").value = "ALL";
+      if ($8("#lab-asm-sort")) $8("#lab-asm-sort").value = "EXP_ASC";
       renderLabAsmTable();
     };
     const [{ labAssignments: rawAsm }, { courses }, { classes }] = await Promise.all([
-      request8("/api/faculty/lab-assignments"),
-      request8("/api/courses"),
-      request8("/api/classes")
+      request9("/api/faculty/lab-assignments"),
+      request9("/api/courses"),
+      request9("/api/classes")
     ]);
     const labAssignments = (rawAsm || []).map((a) => ({
       ...a,
@@ -9287,7 +9383,7 @@ async function renderFacultyLabAssignments() {
       className: a.className || "CS Section A",
       courseCode: a.courseCode || "CS101"
     }));
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow" style="color:#0284c7;font-weight:700">PRACTICAL CURRICULUM &amp; LAB ASSIGNMENTS</div>
@@ -9396,23 +9492,23 @@ async function renderFacultyLabAssignments() {
         </div>
       </article>
     `;
-    if ($7("#btn-manage-creds-quick")) {
-      $7("#btn-manage-creds-quick").onclick = () => {
+    if ($8("#btn-manage-creds-quick")) {
+      $8("#btn-manage-creds-quick").onclick = () => {
         state2.view = "Student Credentials";
         shell();
       };
     }
-    if ($7("#btn-create-lab-asm")) {
-      $7("#btn-create-lab-asm").onclick = () => openCreateLabAssignmentModal(courses, classes);
+    if ($8("#btn-create-lab-asm")) {
+      $8("#btn-create-lab-asm").onclick = () => openCreateLabAssignmentModal(courses, classes);
     }
-    $7("#lab-asm-search")?.addEventListener("input", renderLabAsmTable);
-    $7("#lab-asm-cohort-filter")?.addEventListener("change", renderLabAsmTable);
-    $7("#lab-asm-course-filter")?.addEventListener("change", renderLabAsmTable);
-    $7("#lab-asm-sort")?.addEventListener("change", renderLabAsmTable);
-    $7("#lab-asm-reset-btn")?.addEventListener("click", resetLabAsmFilters);
+    $8("#lab-asm-search")?.addEventListener("input", renderLabAsmTable);
+    $8("#lab-asm-cohort-filter")?.addEventListener("change", renderLabAsmTable);
+    $8("#lab-asm-course-filter")?.addEventListener("change", renderLabAsmTable);
+    $8("#lab-asm-sort")?.addEventListener("change", renderLabAsmTable);
+    $8("#lab-asm-reset-btn")?.addEventListener("click", resetLabAsmFilters);
     renderLabAsmTable();
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function openCreateLabAssignmentModal(courses, classes) {
@@ -9516,23 +9612,23 @@ Explanation: The contiguous subarray [5, 1, 3] of length 3 yields the maximum su
       </div>
     `
   );
-  $7("#btn-trigger-module-scan").onclick = async () => {
-    const moduleText = $7("#lab-module-text").value.trim();
-    const moduleTitle = $7("#lab-module-name").value.trim();
-    const courseId = $7("#lab-asm-course").value;
+  $8("#btn-trigger-module-scan").onclick = async () => {
+    const moduleText = $8("#lab-module-text").value.trim();
+    const moduleTitle = $8("#lab-module-name").value.trim();
+    const courseId = $8("#lab-asm-course").value;
     if (!moduleText) {
-      toast7("Please enter module text to scan.", "error");
+      toast8("Please enter module text to scan.", "error");
       return;
     }
     try {
-      toast7("Scanning module and formulating verified test suites\u2026");
-      const res = await request8("/api/faculty/modules/scan-questions", {
+      toast8("Scanning module and formulating verified test suites\u2026");
+      const res = await request9("/api/faculty/modules/scan-questions", {
         method: "POST",
         body: JSON.stringify({ moduleText, moduleTitle, courseId })
       });
       scannedQuestions = res.questions || [];
-      $7("#module-scan-preview-wrap").style.display = "block";
-      $7("#module-scanned-list").innerHTML = scannedQuestions.map((q, idx) => `
+      $8("#module-scan-preview-wrap").style.display = "block";
+      $8("#module-scanned-list").innerHTML = scannedQuestions.map((q, idx) => `
         <div style="background:#fff;border:1px solid #bae6fd;border-radius:6px;padding:10px;margin-bottom:8px">
           <div style="display:flex;justify-content:space-between;align-items:center">
             <strong>${idx + 1}. ${esc(q.title)}</strong>
@@ -9545,27 +9641,27 @@ Explanation: The contiguous subarray [5, 1, 3] of length 3 yields the maximum su
           </div>
         </div>
       `).join("");
-      toast7(`Extracted ${scannedQuestions.length} complete questions with Expected I/O.`);
+      toast8(`Extracted ${scannedQuestions.length} complete questions with Expected I/O.`);
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
-  $7("#btn-save-lab-asm").onclick = async () => {
-    const title = $7("#lab-asm-title").value.trim();
-    const courseId = $7("#lab-asm-course").value;
-    const classId = $7("#lab-asm-class").value;
-    const experimentNumber = $7("#lab-asm-exp-no").value;
-    const moduleName = $7("#lab-module-name").value.trim();
-    const durationMinutes = $7("#lab-asm-duration").value;
-    const deadline = $7("#lab-asm-deadline").value;
-    const attemptsAllowed = $7("#lab-asm-attempts").value;
-    const antiCheatingEnabled = $7("#lab-asm-anticheat").checked;
+  $8("#btn-save-lab-asm").onclick = async () => {
+    const title = $8("#lab-asm-title").value.trim();
+    const courseId = $8("#lab-asm-course").value;
+    const classId = $8("#lab-asm-class").value;
+    const experimentNumber = $8("#lab-asm-exp-no").value;
+    const moduleName = $8("#lab-module-name").value.trim();
+    const durationMinutes = $8("#lab-asm-duration").value;
+    const deadline = $8("#lab-asm-deadline").value;
+    const attemptsAllowed = $8("#lab-asm-attempts").value;
+    const antiCheatingEnabled = $8("#lab-asm-anticheat").checked;
     if (!title) {
-      toast7("Please enter assignment title.", "error");
+      toast8("Please enter assignment title.", "error");
       return;
     }
     try {
-      await request8("/api/faculty/lab-assignments", {
+      await request9("/api/faculty/lab-assignments", {
         method: "POST",
         body: JSON.stringify({
           title,
@@ -9580,18 +9676,18 @@ Explanation: The contiguous subarray [5, 1, 3] of length 3 yields the maximum su
           questions: scannedQuestions
         })
       });
-      toast7(`Lab Assignment "${title}" published successfully!`);
+      toast8(`Lab Assignment "${title}" published successfully!`);
       closeModal();
       renderFacultyLabAssignments();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
 async function openStudentVariantMatrixModal(assignmentId) {
   try {
-    toast7("Generating student variant matrix\u2026");
-    const { assignmentTitle, questionTitle, matrix } = await request8(`/api/faculty/lab-assignments/${assignmentId}/variant-matrix`);
+    toast8("Generating student variant matrix\u2026");
+    const { assignmentTitle, questionTitle, matrix } = await request9(`/api/faculty/lab-assignments/${assignmentId}/variant-matrix`);
     showModal(
       `Anti-Cheating Student Variant Matrix: ${assignmentTitle}`,
       `
@@ -9643,16 +9739,16 @@ async function openStudentVariantMatrixModal(assignmentId) {
       `
     );
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function renderFacultyStudentCredentials() {
   try {
     const [{ students }, { classes }] = await Promise.all([
-      request8("/api/faculty/students/credentials"),
-      request8("/api/classes")
+      request9("/api/faculty/students/credentials"),
+      request9("/api/classes")
     ]);
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow" style="color:#0f766e;font-weight:700">STUDENT IDENTITY & ACCESS MANAGEMENT</div>
@@ -9860,11 +9956,11 @@ async function renderFacultyStudentCredentials() {
       { btn: "#tab-creds-single", view: "#view-creds-single" }
     ];
     tabs.forEach((t) => {
-      $7(t.btn).onclick = () => {
+      $8(t.btn).onclick = () => {
         tabs.forEach((other) => {
-          $7(other.btn).style.borderBottomColor = other.btn === t.btn ? "#0284c7" : "transparent";
-          $7(other.btn).style.color = other.btn === t.btn ? "#0284c7" : "var(--muted)";
-          $7(other.view).style.display = other.btn === t.btn ? "block" : "none";
+          $8(other.btn).style.borderBottomColor = other.btn === t.btn ? "#0284c7" : "transparent";
+          $8(other.btn).style.color = other.btn === t.btn ? "#0284c7" : "var(--muted)";
+          $8(other.view).style.display = other.btn === t.btn ? "block" : "none";
         });
       };
     });
@@ -9873,7 +9969,7 @@ async function renderFacultyStudentCredentials() {
         if (!confirm(`Issue a new temporary password for ${btn.dataset.roll}? Their current password will stop working.`)) return;
         btn.disabled = true;
         try {
-          const res = await request8("/api/users/reset-password", {
+          const res = await request9("/api/users/reset-password", {
             method: "POST",
             body: JSON.stringify({ userId: btn.dataset.id })
           });
@@ -9883,15 +9979,15 @@ Login ID / Roll: ${btn.dataset.roll}
 Temporary password: ${res.temporaryPassword}`;
           await navigator.clipboard.writeText(text).catch(() => {
           });
-          toast7(`New password for ${btn.dataset.roll} copied to the clipboard. It is shown only once.`);
+          toast8(`New password for ${btn.dataset.roll} copied to the clipboard. It is shown only once.`);
           loadCurrentView();
         } catch (err) {
-          toast7(err.message, "error");
+          toast8(err.message, "error");
           btn.disabled = false;
         }
       };
     });
-    $7("#btn-export-creds-csv").onclick = () => {
+    $8("#btn-export-creds-csv").onclick = () => {
       const csvContent = "Roll Number,Full Name,Email,Password status,Class,Portal URL\n" + students.map((s) => `"${s.rollNumber || ""}","${s.fullName || ""}","${s.email || ""}","${s.passwordPending ? "Temporary, not yet changed" : "Set by student"}","${s.className || ""}","${s.loginUrl || location.origin}"`).join("\n");
       const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
       const url = URL.createObjectURL(blob);
@@ -9901,10 +9997,10 @@ Temporary password: ${res.temporaryPassword}`;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
-      toast7("Student credentials exported to CSV successfully.");
+      toast8("Student credentials exported to CSV successfully.");
     };
-    $7("#btn-print-student-cards").onclick = () => openPrintStudentCardsModal(students);
-    $7("#btn-download-csv-template").onclick = () => {
+    $8("#btn-print-student-cards").onclick = () => openPrintStudentCardsModal(students);
+    $8("#btn-download-csv-template").onclick = () => {
       const sample = "Roll Number,Full Name,Email,Section\nCS2026-201,Aarav Sharma,aarav.s@campuscode.edu,Section A\nCS2026-202,Diya Patel,diya.p@campuscode.edu,Section A\nCS2026-203,Rohan Verma,rohan.v@campuscode.edu,Section B";
       const blob = new Blob([sample], { type: "text/csv;charset=utf-8;" });
       const url = URL.createObjectURL(blob);
@@ -9915,25 +10011,25 @@ Temporary password: ${res.temporaryPassword}`;
       link.click();
       document.body.removeChild(link);
     };
-    $7("#btn-submit-excel-import").onclick = async () => {
-      const csvText = $7("#excel-paste-area").value.trim();
-      const fileInput = $7("#excel-file-input");
-      const className = $7("#excel-target-class").value;
+    $8("#btn-submit-excel-import").onclick = async () => {
+      const csvText = $8("#excel-paste-area").value.trim();
+      const fileInput = $8("#excel-file-input");
+      const className = $8("#excel-target-class").value;
       let payloadText = csvText;
       if (fileInput.files.length > 0) {
         payloadText = await fileInput.files[0].text();
       }
       if (!payloadText) {
-        toast7("Please paste roster lines or upload a CSV file.", "error");
+        toast8("Please paste roster lines or upload a CSV file.", "error");
         return;
       }
       try {
-        const res = await request8("/api/faculty/students/import-excel", {
+        const res = await request9("/api/faculty/students/import-excel", {
           method: "POST",
           body: JSON.stringify({ csvText: payloadText, className })
         });
-        toast7(`Successfully onboarded ${res.importedCount} students!`);
-        $7("#excel-import-results").innerHTML = `
+        toast8(`Successfully onboarded ${res.importedCount} students!`);
+        $8("#excel-import-results").innerHTML = `
           <div style="background:#f0fdf4;border:1px solid #86efac;padding:12px;border-radius:8px">
             <strong>\u2705 Import Complete:</strong> ${res.importedCount} student accounts provisioned. Skipped ${res.skippedCount} existing entries.
             <div style="margin-top:8px">
@@ -9941,17 +10037,17 @@ Temporary password: ${res.temporaryPassword}`;
             </div>
           </div>
         `;
-        $7("#btn-refresh-creds-list").onclick = () => renderFacultyStudentCredentials();
+        $8("#btn-refresh-creds-list").onclick = () => renderFacultyStudentCredentials();
       } catch (err) {
-        toast7(err.message, "error");
+        toast8(err.message, "error");
       }
     };
     let extractedOcrCandidates = [];
-    $7("#btn-run-ocr-scan").onclick = async () => {
-      const documentText = $7("#ocr-paste-area").value.trim();
-      const ocrApiKey = $7("#ocr-key-input").value.trim();
-      const ocrApiEndpoint = $7("#ocr-endpoint-input").value.trim();
-      const fileInput = $7("#ocr-file-input");
+    $8("#btn-run-ocr-scan").onclick = async () => {
+      const documentText = $8("#ocr-paste-area").value.trim();
+      const ocrApiKey = $8("#ocr-key-input").value.trim();
+      const ocrApiEndpoint = $8("#ocr-endpoint-input").value.trim();
+      const fileInput = $8("#ocr-file-input");
       let base64Data = null;
       if (fileInput.files.length > 0) {
         const file = fileInput.files[0];
@@ -9962,22 +10058,22 @@ Temporary password: ${res.temporaryPassword}`;
         });
       }
       if (!documentText && !base64Data) {
-        toast7("Please upload an attendance image/document or paste OCR text.", "error");
+        toast8("Please upload an attendance image/document or paste OCR text.", "error");
         return;
       }
       try {
-        toast7("Scanning document with OCR engine\u2026");
-        const res = await request8("/api/faculty/students/ocr-import", {
+        toast8("Scanning document with OCR engine\u2026");
+        const res = await request9("/api/faculty/students/ocr-import", {
           method: "POST",
           body: JSON.stringify({ documentText, base64Data, ocrApiKey, ocrApiEndpoint })
         });
         extractedOcrCandidates = res.candidates || [];
         if (!extractedOcrCandidates.length) {
-          toast7("No student records could be identified. Please check the document format.", "error");
+          toast8("No student records could be identified. Please check the document format.", "error");
           return;
         }
-        $7("#ocr-preview-wrap").style.display = "block";
-        $7("#ocr-candidates-table-wrap").innerHTML = `
+        $8("#ocr-preview-wrap").style.display = "block";
+        $8("#ocr-candidates-table-wrap").innerHTML = `
           <table class="table">
             <thead>
               <tr>
@@ -10001,59 +10097,59 @@ Temporary password: ${res.temporaryPassword}`;
             </tbody>
           </table>
         `;
-        toast7(`Identified ${extractedOcrCandidates.length} students from document OCR.`);
+        toast8(`Identified ${extractedOcrCandidates.length} students from document OCR.`);
       } catch (err) {
-        toast7(err.message, "error");
+        toast8(err.message, "error");
       }
     };
-    $7("#btn-confirm-ocr-register").onclick = async () => {
+    $8("#btn-confirm-ocr-register").onclick = async () => {
       const finalized = extractedOcrCandidates.map((c, idx) => ({
-        rollNumber: $7(`#ocr-roll-${idx}`) ? $7(`#ocr-roll-${idx}`).value.trim() : c.rollNumber,
-        fullName: $7(`#ocr-name-${idx}`) ? $7(`#ocr-name-${idx}`).value.trim() : c.fullName,
-        email: $7(`#ocr-email-${idx}`) ? $7(`#ocr-email-${idx}`).value.trim() : c.email,
+        rollNumber: $8(`#ocr-roll-${idx}`) ? $8(`#ocr-roll-${idx}`).value.trim() : c.rollNumber,
+        fullName: $8(`#ocr-name-${idx}`) ? $8(`#ocr-name-${idx}`).value.trim() : c.fullName,
+        email: $8(`#ocr-email-${idx}`) ? $8(`#ocr-email-${idx}`).value.trim() : c.email,
         generatedPassword: c.generatedPassword,
         className: "CS Section A"
       }));
       try {
-        const res = await request8("/api/faculty/students/ocr-confirm", {
+        const res = await request9("/api/faculty/students/ocr-confirm", {
           method: "POST",
           body: JSON.stringify({ candidates: finalized })
         });
-        toast7(`Successfully provisioned ${res.createdCount} student accounts from OCR!`);
+        toast8(`Successfully provisioned ${res.createdCount} student accounts from OCR!`);
         renderFacultyStudentCredentials();
       } catch (err) {
-        toast7(err.message, "error");
+        toast8(err.message, "error");
       }
     };
-    $7("#btn-submit-single-student").onclick = async () => {
-      const fullName = $7("#single-name").value.trim();
-      const rollNumber = $7("#single-roll").value.trim();
-      const email = $7("#single-email").value.trim();
-      const className = $7("#single-class").value;
-      const password = $7("#single-pass").value.trim();
+    $8("#btn-submit-single-student").onclick = async () => {
+      const fullName = $8("#single-name").value.trim();
+      const rollNumber = $8("#single-roll").value.trim();
+      const email = $8("#single-email").value.trim();
+      const className = $8("#single-class").value;
+      const password = $8("#single-pass").value.trim();
       if (!fullName || !rollNumber) {
-        toast7("Please enter full name and roll number.", "error");
+        toast8("Please enter full name and roll number.", "error");
         return;
       }
       try {
-        await request8("/api/faculty/students/register-single", {
+        await request9("/api/faculty/students/register-single", {
           method: "POST",
           body: JSON.stringify({ fullName, rollNumber, email, className, password })
         });
-        toast7(`Registered student ${fullName} with credentials!`);
+        toast8(`Registered student ${fullName} with credentials!`);
         renderFacultyStudentCredentials();
       } catch (err) {
-        toast7(err.message, "error");
+        toast8(err.message, "error");
       }
     };
-    $7("#creds-search").oninput = (e) => {
+    $8("#creds-search").oninput = (e) => {
       const q = e.target.value.toLowerCase();
       $$4("#creds-table tbody tr").forEach((row2) => {
         row2.style.display = row2.innerText.toLowerCase().includes(q) ? "" : "none";
       });
     };
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function openPrintStudentCardsModal(students) {
@@ -10097,11 +10193,11 @@ function openPrintStudentCardsModal(students) {
 async function renderFacultyExaminations() {
   try {
     let updateExamsTable = function() {
-      const q = ($7("#exam-search")?.value || "").trim().toLowerCase();
-      const cohort = $7("#exam-cohort-filter")?.value || "ALL";
-      const status = $7("#exam-status-filter")?.value || "ALL";
-      const dur = $7("#exam-duration-filter")?.value || "ALL";
-      const sort = $7("#exam-sort")?.value || "TITLE_ASC";
+      const q = ($8("#exam-search")?.value || "").trim().toLowerCase();
+      const cohort = $8("#exam-cohort-filter")?.value || "ALL";
+      const status = $8("#exam-status-filter")?.value || "ALL";
+      const dur = $8("#exam-duration-filter")?.value || "ALL";
+      const sort = $8("#exam-sort")?.value || "TITLE_ASC";
       let filtered = exams.filter((e) => {
         if (q) {
           const matchTitle = (e.title || "").toLowerCase().includes(q);
@@ -10123,9 +10219,9 @@ async function renderFacultyExaminations() {
       } else if (sort === "DURATION_ASC") {
         filtered.sort((a, b) => a.durationMinutes - b.durationMinutes);
       }
-      const counter = $7("#exam-counter");
+      const counter = $8("#exam-counter");
       if (counter) counter.textContent = `Showing ${filtered.length} of ${exams.length} Examinations`;
-      const tbody = $7("#exam-table-body");
+      const tbody = $8("#exam-table-body");
       if (!tbody) return;
       if (filtered.length === 0) {
         tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;padding:24px;color:var(--muted)">No examinations match the applied filter criteria.</td></tr>`;
@@ -10165,7 +10261,7 @@ async function renderFacultyExaminations() {
         };
       });
     };
-    const { assessments } = await request8("/api/faculty/assessments");
+    const { assessments } = await request9("/api/faculty/assessments");
     const exams = (assessments || []).filter((a) => a.kind === "EXAMINATION").map((e) => ({
       ...e,
       targetCohortStr: (e.targetSections || ["Section A & B"]).join(", "),
@@ -10175,7 +10271,7 @@ async function renderFacultyExaminations() {
       negativeMarking: e.negativeMarking || "None"
     }));
     const cohorts = Array.from(new Set(exams.map((e) => e.targetCohortStr))).filter(Boolean);
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow">HIGH-STAKES PROCTORING</div>
@@ -10294,27 +10390,27 @@ async function renderFacultyExaminations() {
       </article>
     `;
     ["#exam-search", "#exam-cohort-filter", "#exam-status-filter", "#exam-duration-filter", "#exam-sort"].forEach((sel) => {
-      const el = $7(sel);
+      const el = $8(sel);
       if (el) {
         el.oninput = updateExamsTable;
         el.onchange = updateExamsTable;
       }
     });
-    const resetBtn = $7("#exam-reset-btn");
+    const resetBtn = $8("#exam-reset-btn");
     if (resetBtn) {
       resetBtn.onclick = () => {
-        if ($7("#exam-search")) $7("#exam-search").value = "";
-        if ($7("#exam-cohort-filter")) $7("#exam-cohort-filter").value = "ALL";
-        if ($7("#exam-status-filter")) $7("#exam-status-filter").value = "ALL";
-        if ($7("#exam-duration-filter")) $7("#exam-duration-filter").value = "ALL";
-        if ($7("#exam-sort")) $7("#exam-sort").value = "TITLE_ASC";
+        if ($8("#exam-search")) $8("#exam-search").value = "";
+        if ($8("#exam-cohort-filter")) $8("#exam-cohort-filter").value = "ALL";
+        if ($8("#exam-status-filter")) $8("#exam-status-filter").value = "ALL";
+        if ($8("#exam-duration-filter")) $8("#exam-duration-filter").value = "ALL";
+        if ($8("#exam-sort")) $8("#exam-sort").value = "TITLE_ASC";
         updateExamsTable();
       };
     }
     updateExamsTable();
-    $7("#schedule-exam-btn").onclick = () => openCreateFormalAssessmentModal("EXAMINATION");
+    $8("#schedule-exam-btn").onclick = () => openCreateFormalAssessmentModal("EXAMINATION");
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function openCreateFormalAssessmentModal(kind = "ASSIGNMENT") {
@@ -10364,14 +10460,14 @@ function openCreateFormalAssessmentModal(kind = "ASSIGNMENT") {
       <button class="btn" id="submit-formal-asm-btn">Publish ${isExam ? "Examination" : "Assignment"}</button>
     `
   );
-  $7("#submit-formal-asm-btn").onclick = async () => {
-    const title = $7("#form-asm-title").value.trim();
-    const courseId = $7("#form-asm-sub").value;
-    const durationMinutes = Number($7("#form-asm-dur").value) || 90;
-    const totalMarks = Number($7("#form-asm-marks").value) || 50;
-    if (!title) return toast7("Title is required.", "error");
+  $8("#submit-formal-asm-btn").onclick = async () => {
+    const title = $8("#form-asm-title").value.trim();
+    const courseId = $8("#form-asm-sub").value;
+    const durationMinutes = Number($8("#form-asm-dur").value) || 90;
+    const totalMarks = Number($8("#form-asm-marks").value) || 50;
+    if (!title) return toast8("Title is required.", "error");
     try {
-      await request8("/api/faculty/assessments", {
+      await request9("/api/faculty/assessments", {
         method: "POST",
         body: JSON.stringify({
           title,
@@ -10382,25 +10478,25 @@ function openCreateFormalAssessmentModal(kind = "ASSIGNMENT") {
           published: true
         })
       });
-      toast7(`${isExam ? "Examination" : "Assignment"} published! Target students notified.`);
+      toast8(`${isExam ? "Examination" : "Assignment"} published! Target students notified.`);
       closeModal();
       if (isExam) renderFacultyExaminations();
       else renderFacultyAssignments();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
 async function renderFacultySubmissionsEvaluation() {
   try {
     let updateSubTable = function() {
-      const q = ($7("#sub-search")?.value || "").trim().toLowerCase();
-      const asm = $7("#sub-asm-filter")?.value || "ALL";
-      const sec = $7("#sub-sec-filter")?.value || "ALL";
-      const lang = $7("#sub-lang-filter")?.value || "ALL";
-      const status = $7("#sub-status-filter")?.value || "ALL";
-      const scoreTier = $7("#sub-score-filter")?.value || "ALL";
-      const sort = $7("#sub-sort")?.value || "SCORE_DESC";
+      const q = ($8("#sub-search")?.value || "").trim().toLowerCase();
+      const asm = $8("#sub-asm-filter")?.value || "ALL";
+      const sec = $8("#sub-sec-filter")?.value || "ALL";
+      const lang = $8("#sub-lang-filter")?.value || "ALL";
+      const status = $8("#sub-status-filter")?.value || "ALL";
+      const scoreTier = $8("#sub-score-filter")?.value || "ALL";
+      const sort = $8("#sub-sort")?.value || "SCORE_DESC";
       let filtered = subs.filter((s) => {
         if (q) {
           const matchName = (s.studentName || "").toLowerCase().includes(q);
@@ -10427,9 +10523,9 @@ async function renderFacultySubmissionsEvaluation() {
       } else if (sort === "RECENT") {
         filtered.sort((a, b) => new Date(b.submittedAt) - new Date(a.submittedAt));
       }
-      const counter = $7("#sub-counter");
+      const counter = $8("#sub-counter");
       if (counter) counter.textContent = `Showing ${filtered.length} of ${subs.length} Submissions`;
-      const tbody = $7("#sub-table-body");
+      const tbody = $8("#sub-table-body");
       if (!tbody) return;
       if (filtered.length === 0) {
         tbody.innerHTML = `<tr><td colspan="9" style="text-align:center;padding:24px;color:var(--muted)">No submissions match the filter criteria.</td></tr>`;
@@ -10468,7 +10564,7 @@ async function renderFacultySubmissionsEvaluation() {
         };
       });
     };
-    const { submissions } = await request8("/api/faculty/submissions");
+    const { submissions } = await request9("/api/faculty/submissions");
     const subs = (submissions || []).map((s) => {
       const score = Number(s.score || 0);
       const maxScore = Number(s.maxScore || 10);
@@ -10488,7 +10584,7 @@ async function renderFacultySubmissionsEvaluation() {
     const assessments = Array.from(new Set(subs.map((s) => s.assessmentTitle))).filter(Boolean);
     const sections = Array.from(new Set(subs.map((s) => s.section))).filter(Boolean);
     const languages = Array.from(new Set(subs.map((s) => s.language))).filter(Boolean);
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow">GRADING & FEEDBACK</div>
@@ -10599,28 +10695,28 @@ async function renderFacultySubmissionsEvaluation() {
       </article>
     `;
     ["#sub-search", "#sub-asm-filter", "#sub-sec-filter", "#sub-lang-filter", "#sub-status-filter", "#sub-score-filter", "#sub-sort"].forEach((sel) => {
-      const el = $7(sel);
+      const el = $8(sel);
       if (el) {
         el.oninput = updateSubTable;
         el.onchange = updateSubTable;
       }
     });
-    const resetBtn = $7("#sub-reset-btn");
+    const resetBtn = $8("#sub-reset-btn");
     if (resetBtn) {
       resetBtn.onclick = () => {
-        if ($7("#sub-search")) $7("#sub-search").value = "";
-        if ($7("#sub-asm-filter")) $7("#sub-asm-filter").value = "ALL";
-        if ($7("#sub-sec-filter")) $7("#sub-sec-filter").value = "ALL";
-        if ($7("#sub-lang-filter")) $7("#sub-lang-filter").value = "ALL";
-        if ($7("#sub-status-filter")) $7("#sub-status-filter").value = "ALL";
-        if ($7("#sub-score-filter")) $7("#sub-score-filter").value = "ALL";
-        if ($7("#sub-sort")) $7("#sub-sort").value = "SCORE_DESC";
+        if ($8("#sub-search")) $8("#sub-search").value = "";
+        if ($8("#sub-asm-filter")) $8("#sub-asm-filter").value = "ALL";
+        if ($8("#sub-sec-filter")) $8("#sub-sec-filter").value = "ALL";
+        if ($8("#sub-lang-filter")) $8("#sub-lang-filter").value = "ALL";
+        if ($8("#sub-status-filter")) $8("#sub-status-filter").value = "ALL";
+        if ($8("#sub-score-filter")) $8("#sub-score-filter").value = "ALL";
+        if ($8("#sub-sort")) $8("#sub-sort").value = "SCORE_DESC";
         updateSubTable();
       };
     }
     updateSubTable();
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function openEvaluateSubmissionModal(s) {
@@ -10664,32 +10760,32 @@ function openEvaluateSubmissionModal(s) {
       <button class="btn" id="save-eval-btn">Save Evaluation & Feedback</button>
     `
   );
-  $7("#save-eval-btn").onclick = async () => {
-    const score = Number($7("#eval-score").value);
-    const reason = $7("#eval-reason").value.trim();
-    const feedback = $7("#eval-feedback").value.trim();
+  $8("#save-eval-btn").onclick = async () => {
+    const score = Number($8("#eval-score").value);
+    const reason = $8("#eval-reason").value.trim();
+    const feedback = $8("#eval-feedback").value.trim();
     try {
-      await request8(`/api/faculty/submissions/${s.id}/evaluate`, {
+      await request9(`/api/faculty/submissions/${s.id}/evaluate`, {
         method: "POST",
         body: JSON.stringify({ score, reason, feedback })
       });
-      toast7("Evaluation and feedback saved to student record.");
+      toast8("Evaluation and feedback saved to student record.");
       closeModal();
       renderFacultySubmissionsEvaluation();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
 async function renderFacultyStudentPerformance() {
   try {
     let renderFacultyTable = function() {
-      const q = ($7("#fac-perf-search")?.value || "").toLowerCase().trim();
-      const sec = $7("#fac-perf-sec-filter")?.value || "ALL";
-      const labs = $7("#fac-perf-labs-filter")?.value || "ALL";
-      const streak = $7("#fac-perf-streak-filter")?.value || "ALL";
-      const support = $7("#fac-perf-support-filter")?.value || "ALL";
-      const sortBy = $7("#fac-perf-sort")?.value || "SCORE_DESC";
+      const q = ($8("#fac-perf-search")?.value || "").toLowerCase().trim();
+      const sec = $8("#fac-perf-sec-filter")?.value || "ALL";
+      const labs = $8("#fac-perf-labs-filter")?.value || "ALL";
+      const streak = $8("#fac-perf-streak-filter")?.value || "ALL";
+      const support = $8("#fac-perf-support-filter")?.value || "ALL";
+      const sortBy = $8("#fac-perf-sort")?.value || "SCORE_DESC";
       let filtered = allStudents.filter((s) => {
         if (q) {
           const matchName = s.fullName.toLowerCase().includes(q);
@@ -10721,12 +10817,12 @@ async function renderFacultyStudentPerformance() {
         if (sortBy === "ROLL_ASC") return (a.rollNumber || "").localeCompare(b.rollNumber || "");
         return 0;
       });
-      const counterEl = $7("#fac-perf-counter");
+      const counterEl = $8("#fac-perf-counter");
       if (counterEl) {
         counterEl.textContent = `Showing ${filtered.length} of ${allStudents.length} Students`;
         counterEl.className = filtered.length === 0 ? "pill orange" : "pill green";
       }
-      const tbody = $7("#fac-perf-tbody");
+      const tbody = $8("#fac-perf-tbody");
       if (!tbody) return;
       if (filtered.length === 0) {
         tbody.innerHTML = `
@@ -10739,7 +10835,7 @@ async function renderFacultyStudentPerformance() {
             </td>
           </tr>
         `;
-        $7("#fac-perf-empty-reset")?.addEventListener("click", resetFacFilters);
+        $8("#fac-perf-empty-reset")?.addEventListener("click", resetFacFilters);
         return;
       }
       tbody.innerHTML = filtered.map((st) => {
@@ -10794,15 +10890,15 @@ async function renderFacultyStudentPerformance() {
         };
       });
     }, resetFacFilters = function() {
-      if ($7("#fac-perf-search")) $7("#fac-perf-search").value = "";
-      if ($7("#fac-perf-sec-filter")) $7("#fac-perf-sec-filter").value = "ALL";
-      if ($7("#fac-perf-labs-filter")) $7("#fac-perf-labs-filter").value = "ALL";
-      if ($7("#fac-perf-streak-filter")) $7("#fac-perf-streak-filter").value = "ALL";
-      if ($7("#fac-perf-support-filter")) $7("#fac-perf-support-filter").value = "ALL";
-      if ($7("#fac-perf-sort")) $7("#fac-perf-sort").value = "SCORE_DESC";
+      if ($8("#fac-perf-search")) $8("#fac-perf-search").value = "";
+      if ($8("#fac-perf-sec-filter")) $8("#fac-perf-sec-filter").value = "ALL";
+      if ($8("#fac-perf-labs-filter")) $8("#fac-perf-labs-filter").value = "ALL";
+      if ($8("#fac-perf-streak-filter")) $8("#fac-perf-streak-filter").value = "ALL";
+      if ($8("#fac-perf-support-filter")) $8("#fac-perf-support-filter").value = "ALL";
+      if ($8("#fac-perf-sort")) $8("#fac-perf-sort").value = "SCORE_DESC";
       renderFacultyTable();
     };
-    const { students: rawStudents } = await request8("/api/faculty/students");
+    const { students: rawStudents } = await request9("/api/faculty/students");
     const allStudents = (rawStudents || []).map((s) => {
       const avg = Number.isFinite(s.overallAvgScore) ? s.overallAvgScore : null;
       const sec = s.section || null;
@@ -10817,7 +10913,7 @@ async function renderFacultyStudentPerformance() {
         academicSupport: s.academicSupport || (avg < 50 ? "CRITICAL" : avg < 65 ? "NEEDS_SUPPORT" : avg < 85 ? "ON_TRACK" : "HONORS")
       };
     });
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow">STUDENT MONITORING &amp; SCOREBOARD</div>
@@ -10922,16 +11018,16 @@ async function renderFacultyStudentPerformance() {
         </div>
       </article>
     `;
-    $7("#fac-perf-search")?.addEventListener("input", renderFacultyTable);
-    $7("#fac-perf-sec-filter")?.addEventListener("change", renderFacultyTable);
-    $7("#fac-perf-labs-filter")?.addEventListener("change", renderFacultyTable);
-    $7("#fac-perf-streak-filter")?.addEventListener("change", renderFacultyTable);
-    $7("#fac-perf-support-filter")?.addEventListener("change", renderFacultyTable);
-    $7("#fac-perf-sort")?.addEventListener("change", renderFacultyTable);
-    $7("#fac-perf-reset-btn")?.addEventListener("click", resetFacFilters);
+    $8("#fac-perf-search")?.addEventListener("input", renderFacultyTable);
+    $8("#fac-perf-sec-filter")?.addEventListener("change", renderFacultyTable);
+    $8("#fac-perf-labs-filter")?.addEventListener("change", renderFacultyTable);
+    $8("#fac-perf-streak-filter")?.addEventListener("change", renderFacultyTable);
+    $8("#fac-perf-support-filter")?.addEventListener("change", renderFacultyTable);
+    $8("#fac-perf-sort")?.addEventListener("change", renderFacultyTable);
+    $8("#fac-perf-reset-btn")?.addEventListener("click", resetFacFilters);
     renderFacultyTable();
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function openStudentDetailModal(st) {
@@ -10980,25 +11076,25 @@ function openStudentDetailModal(st) {
       <button class="btn" id="save-st-remarks-btn">Save Remarks & Recommendation</button>
     `
   );
-  $7("#save-st-remarks-btn").onclick = async () => {
-    const remarks = $7("#st-remarks").value.trim();
-    const rec = $7("#st-rec-practice").value;
+  $8("#save-st-remarks-btn").onclick = async () => {
+    const remarks = $8("#st-remarks").value.trim();
+    const rec = $8("#st-rec-practice").value;
     try {
-      await request8(`/api/faculty/students/${st.id}/remarks`, {
+      await request9(`/api/faculty/students/${st.id}/remarks`, {
         method: "POST",
         body: JSON.stringify({ remarks, recommendPracticeSession: rec })
       });
-      toast7("Confidential academic remark and practice recommendation saved.");
+      toast8("Confidential academic remark and practice recommendation saved.");
       closeModal();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
 async function renderFacultyReportsAnalytics() {
   try {
-    const { analytics } = await request8("/api/faculty/analytics");
-    $7("#page").innerHTML = `
+    const { analytics } = await request9("/api/faculty/analytics");
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow">ACADEMIC INTELLIGENCE</div>
@@ -11059,7 +11155,7 @@ async function renderFacultyReportsAnalytics() {
         </div>
       </article>
     `;
-    $7("#exp-csv-btn").onclick = () => {
+    $8("#exp-csv-btn").onclick = () => {
       const csv = `Section,Students,Average Score,Pass Rate,Submission Rate
 ${analytics.sectionPerformance.map((s) => `"${s.section}",${s.count},"${s.avgScore}%","${s.passRate}%","${s.submissionRate}%"`).join("\n")}`;
       const blob = new Blob([csv], { type: "text/csv" });
@@ -11067,23 +11163,23 @@ ${analytics.sectionPerformance.map((s) => `"${s.section}",${s.count},"${s.avgSco
       a.href = URL.createObjectURL(blob);
       a.download = "faculty-analytics-report.csv";
       a.click();
-      toast7("Analytics exported to CSV format.");
+      toast8("Analytics exported to CSV format.");
     };
-    $7("#exp-excel-btn").onclick = () => {
-      toast7("Excel-compatible spreadsheet generated.");
-      $7("#exp-csv-btn").click();
+    $8("#exp-excel-btn").onclick = () => {
+      toast8("Excel-compatible spreadsheet generated.");
+      $8("#exp-csv-btn").click();
     };
-    $7("#exp-pdf-btn").onclick = () => {
+    $8("#exp-pdf-btn").onclick = () => {
       window.print();
     };
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function renderFacultyAnnouncements() {
   try {
-    const { announcements } = await request8("/api/faculty/announcements");
-    $7("#page").innerHTML = `
+    const { announcements } = await request9("/api/faculty/announcements");
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow">STUDENT COMMUNICATION</div>
@@ -11112,9 +11208,9 @@ async function renderFacultyAnnouncements() {
         `).join("")}
       </div>
     `;
-    $7("#new-ann-btn").onclick = () => openCreateAnnouncementModal();
+    $8("#new-ann-btn").onclick = () => openCreateAnnouncementModal();
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function openCreateAnnouncementModal() {
@@ -11162,33 +11258,33 @@ function openCreateAnnouncementModal() {
       <button class="btn" id="send-ann-btn">Publish & Notify Students</button>
     `
   );
-  $7("#send-ann-btn").onclick = async () => {
-    const title = $7("#ann-title").value.trim();
-    const message = $7("#ann-msg").value.trim();
-    const priority = $7("#ann-prio").value;
-    if (!title || !message) return toast7("Title and message are required.", "error");
+  $8("#send-ann-btn").onclick = async () => {
+    const title = $8("#ann-title").value.trim();
+    const message = $8("#ann-msg").value.trim();
+    const priority = $8("#ann-prio").value;
+    if (!title || !message) return toast8("Title and message are required.", "error");
     try {
-      await request8("/api/faculty/announcements", {
+      await request9("/api/faculty/announcements", {
         method: "POST",
         body: JSON.stringify({ title, message, priority, targetSections: ["Section A", "Section B"] })
       });
-      toast7("Announcement published and student notifications sent.");
+      toast8("Announcement published and student notifications sent.");
       closeModal();
       renderFacultyAnnouncements();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
 async function renderFacultyCertificates() {
   try {
     let updateCertTable = function() {
-      const q = ($7("#cert-search")?.value || "").trim().toLowerCase();
-      const sec = $7("#cert-sec-filter")?.value || "ALL";
-      const crs = $7("#cert-course-filter")?.value || "ALL";
-      const elig = $7("#cert-elig-filter")?.value || "ALL";
-      const tier = $7("#cert-tier-filter")?.value || "ALL";
-      const sort = $7("#cert-sort")?.value || "SCORE_DESC";
+      const q = ($8("#cert-search")?.value || "").trim().toLowerCase();
+      const sec = $8("#cert-sec-filter")?.value || "ALL";
+      const crs = $8("#cert-course-filter")?.value || "ALL";
+      const elig = $8("#cert-elig-filter")?.value || "ALL";
+      const tier = $8("#cert-tier-filter")?.value || "ALL";
+      const sort = $8("#cert-sort")?.value || "SCORE_DESC";
       let filtered = certs.filter((c) => {
         if (q) {
           const matchName = (c.studentName || "").toLowerCase().includes(q);
@@ -11220,9 +11316,9 @@ async function renderFacultyCertificates() {
       } else if (sort === "SECTION_ASC") {
         filtered.sort((a, b) => (a.section || "").localeCompare(b.section || ""));
       }
-      const counter = $7("#cert-counter");
+      const counter = $8("#cert-counter");
       if (counter) counter.textContent = `Showing ${filtered.length} of ${certs.length} Certificates`;
-      const tbody = $7("#cert-table-body");
+      const tbody = $8("#cert-table-body");
       if (!tbody) return;
       if (filtered.length === 0) {
         tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;padding:24px;color:var(--muted)">No student certificates match the applied filter criteria.</td></tr>`;
@@ -11269,7 +11365,7 @@ async function renderFacultyCertificates() {
         };
       });
     };
-    const { certificates } = await request8("/api/faculty/certificates");
+    const { certificates } = await request9("/api/faculty/certificates");
     const certs = (certificates || []).map((c) => ({
       ...c,
       completionScorePct: Number.isFinite(Number(c.completionScorePct)) && c.completionScorePct !== null ? Number(c.completionScorePct) : null,
@@ -11279,7 +11375,7 @@ async function renderFacultyCertificates() {
     }));
     const sections = Array.from(new Set(certs.map((c) => c.section))).filter(Boolean);
     const courses = Array.from(new Set(certs.map((c) => c.courseName))).filter(Boolean);
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow">ACADEMIC CREDENTIALS</div>
@@ -11390,27 +11486,27 @@ async function renderFacultyCertificates() {
       </article>
     `;
     ["#cert-search", "#cert-sec-filter", "#cert-course-filter", "#cert-elig-filter", "#cert-tier-filter", "#cert-sort"].forEach((sel) => {
-      const el = $7(sel);
+      const el = $8(sel);
       if (el) {
         el.oninput = updateCertTable;
         el.onchange = updateCertTable;
       }
     });
-    const resetBtn = $7("#cert-reset-btn");
+    const resetBtn = $8("#cert-reset-btn");
     if (resetBtn) {
       resetBtn.onclick = () => {
-        if ($7("#cert-search")) $7("#cert-search").value = "";
-        if ($7("#cert-sec-filter")) $7("#cert-sec-filter").value = "ALL";
-        if ($7("#cert-course-filter")) $7("#cert-course-filter").value = "ALL";
-        if ($7("#cert-elig-filter")) $7("#cert-elig-filter").value = "ALL";
-        if ($7("#cert-tier-filter")) $7("#cert-tier-filter").value = "ALL";
-        if ($7("#cert-sort")) $7("#cert-sort").value = "SCORE_DESC";
+        if ($8("#cert-search")) $8("#cert-search").value = "";
+        if ($8("#cert-sec-filter")) $8("#cert-sec-filter").value = "ALL";
+        if ($8("#cert-course-filter")) $8("#cert-course-filter").value = "ALL";
+        if ($8("#cert-elig-filter")) $8("#cert-elig-filter").value = "ALL";
+        if ($8("#cert-tier-filter")) $8("#cert-tier-filter").value = "ALL";
+        if ($8("#cert-sort")) $8("#cert-sort").value = "SCORE_DESC";
         updateCertTable();
       };
     }
     updateCertTable();
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function openCertificatePreviewModal(cert) {
@@ -11440,8 +11536,8 @@ function openCertificatePreviewModal(cert) {
 }
 async function renderFacultyCalendar() {
   try {
-    const { events } = await request8("/api/faculty/calendar");
-    $7("#page").innerHTML = `
+    const { events } = await request9("/api/faculty/calendar");
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow">ACADEMIC TIMETABLE</div>
@@ -11481,13 +11577,13 @@ async function renderFacultyCalendar() {
       </article>
     `;
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function renderFacultyNotifications() {
   try {
-    const { notifications } = await request8("/api/faculty/notifications");
-    $7("#page").innerHTML = `
+    const { notifications } = await request9("/api/faculty/notifications");
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow">INBOX & ALERTS</div>
@@ -11512,17 +11608,17 @@ async function renderFacultyNotifications() {
         `).join("")}
       </div>
     `;
-    $7("#mark-all-read-btn").onclick = () => {
-      toast7("All faculty notifications marked as read.");
+    $8("#mark-all-read-btn").onclick = () => {
+      toast8("All faculty notifications marked as read.");
     };
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function renderFacultyProfileSettings() {
   try {
-    const { profile, settings } = await request8("/api/faculty/profile");
-    $7("#page").innerHTML = `
+    const { profile, settings } = await request9("/api/faculty/profile");
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow">ACCOUNT & PREFERENCES</div>
@@ -11588,29 +11684,29 @@ async function renderFacultyProfileSettings() {
         </article>
       </div>
     `;
-    $7("#save-settings-btn").onclick = async () => {
-      await request8("/api/faculty/profile/settings", {
+    $8("#save-settings-btn").onclick = async () => {
+      await request9("/api/faculty/profile/settings", {
         method: "PUT",
         body: JSON.stringify({
-          submissionAlerts: $7("#set-sub-alerts").checked,
-          atRiskStudentAlerts: $7("#set-risk-alerts").checked,
-          autoSaveDrafts: $7("#set-autosave").checked
+          submissionAlerts: $8("#set-sub-alerts").checked,
+          atRiskStudentAlerts: $8("#set-risk-alerts").checked,
+          autoSaveDrafts: $8("#set-autosave").checked
         })
       });
-      toast7("Faculty preferences saved successfully.");
+      toast8("Faculty preferences saved successfully.");
     };
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function renderQuestionBank() {
   try {
     let updateQuestionTable = function() {
-      const q = ($7("#q-search")?.value || "").trim().toLowerCase();
-      const topic = $7("#q-topic-filter")?.value || "ALL";
-      const diff = $7("#q-diff-filter")?.value || "ALL";
-      const status = $7("#q-status-filter")?.value || "ALL";
-      const sort = $7("#q-sort")?.value || "TITLE_ASC";
+      const q = ($8("#q-search")?.value || "").trim().toLowerCase();
+      const topic = $8("#q-topic-filter")?.value || "ALL";
+      const diff = $8("#q-diff-filter")?.value || "ALL";
+      const status = $8("#q-status-filter")?.value || "ALL";
+      const sort = $8("#q-sort")?.value || "TITLE_ASC";
       let filtered = questions.filter((item2) => {
         if (q) {
           const matchTitle = (item2.title || "").toLowerCase().includes(q);
@@ -11632,9 +11728,9 @@ async function renderQuestionBank() {
         const order = { EASY: 1, MODERATE: 2, HARD: 3 };
         filtered.sort((a, b) => (order[a.difficulty.toUpperCase()] || 0) - (order[b.difficulty.toUpperCase()] || 0));
       }
-      const counter = $7("#q-counter");
+      const counter = $8("#q-counter");
       if (counter) counter.textContent = `Showing ${filtered.length} of ${questions.length} Questions`;
-      const tbody = $7("#q-table-body");
+      const tbody = $8("#q-table-body");
       if (!tbody) return;
       if (filtered.length === 0) {
         tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;padding:24px;color:var(--muted)">No questions match the applied filter criteria.</td></tr>`;
@@ -11685,16 +11781,16 @@ async function renderQuestionBank() {
       });
       $$4(".approve-q").forEach((b) => {
         b.onclick = async () => {
-          await request8("/api/questions/approve", {
+          await request9("/api/questions/approve", {
             method: "PATCH",
             body: JSON.stringify({ id: b.dataset.id, status: "APPROVED" })
           });
-          toast7("Question approved and added to live bank.");
+          toast8("Question approved and added to live bank.");
           renderQuestionBank();
         };
       });
     };
-    const { questions: rawQuestions } = await request8("/api/questions");
+    const { questions: rawQuestions } = await request9("/api/questions");
     const questions = (rawQuestions || []).map((q) => ({
       ...q,
       difficulty: q.difficulty || "EASY",
@@ -11706,7 +11802,7 @@ async function renderQuestionBank() {
     }));
     const topics = Array.from(new Set(questions.map((q) => q.topic))).filter(Boolean);
     const difficulties = ["EASY", "MODERATE", "HARD"];
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow">QUESTION REPOSITORY</div>
@@ -11796,27 +11892,27 @@ async function renderQuestionBank() {
       </article>
     `;
     ["#q-search", "#q-topic-filter", "#q-diff-filter", "#q-status-filter", "#q-sort"].forEach((sel) => {
-      const el = $7(sel);
+      const el = $8(sel);
       if (el) {
         el.oninput = updateQuestionTable;
         el.onchange = updateQuestionTable;
       }
     });
-    const resetBtn = $7("#q-reset-btn");
+    const resetBtn = $8("#q-reset-btn");
     if (resetBtn) {
       resetBtn.onclick = () => {
-        if ($7("#q-search")) $7("#q-search").value = "";
-        if ($7("#q-topic-filter")) $7("#q-topic-filter").value = "ALL";
-        if ($7("#q-diff-filter")) $7("#q-diff-filter").value = "ALL";
-        if ($7("#q-status-filter")) $7("#q-status-filter").value = "ALL";
-        if ($7("#q-sort")) $7("#q-sort").value = "TITLE_ASC";
+        if ($8("#q-search")) $8("#q-search").value = "";
+        if ($8("#q-topic-filter")) $8("#q-topic-filter").value = "ALL";
+        if ($8("#q-diff-filter")) $8("#q-diff-filter").value = "ALL";
+        if ($8("#q-status-filter")) $8("#q-status-filter").value = "ALL";
+        if ($8("#q-sort")) $8("#q-sort").value = "TITLE_ASC";
         updateQuestionTable();
       };
     }
     updateQuestionTable();
-    $7("#new-q-btn").onclick = () => openCreateQuestionModal();
+    $8("#new-q-btn").onclick = () => openCreateQuestionModal();
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function showQuestionPreviewModal(q) {
@@ -11899,33 +11995,33 @@ function openCreateQuestionModal() {
       <button class="btn" id="save-q-btn">Save to Bank</button>
     `
   );
-  $7("#save-q-btn").onclick = async () => {
-    const title = $7("#q-title").value.trim();
-    const topic = $7("#q-topic").value.trim();
-    const language = $7("#q-lang").value;
-    const difficulty = $7("#q-diff").value;
-    const marks = Number($7("#q-marks").value) || 10;
-    const statement = $7("#q-stmt").value.trim();
-    const sampleInput = $7("#q-in").value.trim();
-    const sampleOutput = $7("#q-out").value.trim();
-    if (!title || !statement) return toast7("Title and statement are required.", "error");
+  $8("#save-q-btn").onclick = async () => {
+    const title = $8("#q-title").value.trim();
+    const topic = $8("#q-topic").value.trim();
+    const language = $8("#q-lang").value;
+    const difficulty = $8("#q-diff").value;
+    const marks = Number($8("#q-marks").value) || 10;
+    const statement = $8("#q-stmt").value.trim();
+    const sampleInput = $8("#q-in").value.trim();
+    const sampleOutput = $8("#q-out").value.trim();
+    if (!title || !statement) return toast8("Title and statement are required.", "error");
     try {
-      await request8("/api/questions", {
+      await request9("/api/questions", {
         method: "POST",
         body: JSON.stringify({ title, topic, language, difficulty, marks, statement, sampleInput, sampleOutput })
       });
-      toast7(`Question "${title}" drafted.`);
+      toast8(`Question "${title}" drafted.`);
       closeModal();
       if (state2.view === "Question bank") renderQuestionBank();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
 async function renderDocumentsWorkflow() {
   try {
-    const { documents } = await request8("/api/documents");
-    $7("#page").innerHTML = `
+    const { documents } = await request9("/api/documents");
+    $8("#page").innerHTML = `
       <div class="welcome">
         <div>
           <div class="eyebrow">DOCUMENT INGESTION & AI COMPOSER</div>
@@ -11971,12 +12067,12 @@ async function renderDocumentsWorkflow() {
         </div>
       </div>
     `;
-    $7("#upload-doc-btn").onclick = () => openUploadDocumentModal();
+    $8("#upload-doc-btn").onclick = () => openUploadDocumentModal();
     $$4(".generate-ai-btn").forEach((b) => {
       b.onclick = () => openAiGenerateModal(b.dataset.id, documents);
     });
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function openUploadDocumentModal() {
@@ -11997,20 +12093,20 @@ function openUploadDocumentModal() {
       <button class="btn" id="save-doc-btn">Ingest & Extract Topics</button>
     `
   );
-  $7("#save-doc-btn").onclick = async () => {
-    const title = $7("#doc-title").value.trim();
-    const textContent = $7("#doc-text").value.trim();
-    if (!title) return toast7("Document title is required.", "error");
+  $8("#save-doc-btn").onclick = async () => {
+    const title = $8("#doc-title").value.trim();
+    const textContent = $8("#doc-text").value.trim();
+    if (!title) return toast8("Document title is required.", "error");
     try {
-      await request8("/api/documents/upload", {
+      await request9("/api/documents/upload", {
         method: "POST",
         body: JSON.stringify({ title, textContent })
       });
-      toast7("Document ingested and topics extracted.");
+      toast8("Document ingested and topics extracted.");
       closeModal();
       if (state2.view === "Documents") renderDocumentsWorkflow();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
@@ -12053,13 +12149,13 @@ function openAiGenerateModal(docId, docs) {
       <button class="btn" id="start-gen-btn">Generate AI Draft</button>
     `
   );
-  $7("#start-gen-btn").onclick = async () => {
-    const topic = $7("#gen-topic").value;
-    const language = $7("#gen-lang").value;
-    const difficulty = $7("#gen-diff").value;
-    toast7("Groq is synthesizing assessment question...");
+  $8("#start-gen-btn").onclick = async () => {
+    const topic = $8("#gen-topic").value;
+    const language = $8("#gen-lang").value;
+    const difficulty = $8("#gen-diff").value;
+    toast8("Groq is synthesizing assessment question...");
     try {
-      const res = await request8("/api/documents/generate-questions", {
+      const res = await request9("/api/documents/generate-questions", {
         method: "POST",
         body: JSON.stringify({ documentId: docId, topic, language, difficulty })
       });
@@ -12083,24 +12179,24 @@ function openAiGenerateModal(docId, docs) {
           <button class="btn" id="approve-draft-btn">Approve & Publish to Bank</button>
         `
       );
-      $7("#approve-draft-btn").onclick = async () => {
-        await request8("/api/questions/approve", {
+      $8("#approve-draft-btn").onclick = async () => {
+        await request9("/api/questions/approve", {
           method: "PATCH",
           body: JSON.stringify({ id: res.question.id, status: "APPROVED" })
         });
-        toast7("Question approved!");
+        toast8("Question approved!");
         closeModal();
       };
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
 async function renderGlobalAssessments() {
   try {
-    const { assessments } = await request8("/api/assessments");
+    const { assessments } = await request9("/api/assessments");
     const isFaculty = state2.user.role === "FACULTY";
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="welcome">
         <div>
           <div class="eyebrow">${esc(roleLabel(state2.user.role))} WORKSPACE</div>
@@ -12143,11 +12239,11 @@ async function renderGlobalAssessments() {
         </table>
       </article>
     `;
-    if (isFaculty && $7("#new-asm-btn")) {
-      $7("#new-asm-btn").onclick = () => openCreateAssessmentModal();
+    if (isFaculty && $8("#new-asm-btn")) {
+      $8("#new-asm-btn").onclick = () => openCreateAssessmentModal();
     }
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function openCreateAssessmentModal() {
@@ -12185,28 +12281,28 @@ function openCreateAssessmentModal() {
       <button class="btn" id="save-asm-btn">Publish Assessment</button>
     `
   );
-  $7("#save-asm-btn").onclick = async () => {
-    const title = $7("#asm-title").value.trim();
-    const kind = $7("#asm-kind").value;
-    const durationMinutes = Number($7("#asm-dur").value) || 90;
-    if (!title) return toast7("Title is required.", "error");
+  $8("#save-asm-btn").onclick = async () => {
+    const title = $8("#asm-title").value.trim();
+    const kind = $8("#asm-kind").value;
+    const durationMinutes = Number($8("#asm-dur").value) || 90;
+    if (!title) return toast8("Title is required.", "error");
     try {
-      await request8("/api/assessments", {
+      await request9("/api/assessments", {
         method: "POST",
         body: JSON.stringify({ title, kind, durationMinutes })
       });
-      toast7(`Assessment "${title}" published.`);
+      toast8(`Assessment "${title}" published.`);
       closeModal();
       if (["Assessments", "Assignments", "Examinations"].includes(state2.view)) renderGlobalAssessments();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
 async function renderFacultySubmissions() {
   try {
-    const { submissions } = await request8("/api/submissions");
-    $7("#page").innerHTML = `
+    const { submissions } = await request9("/api/submissions");
+    $8("#page").innerHTML = `
       <div class="welcome">
         <div>
           <div class="eyebrow">SUBMISSION EVALUATION</div>
@@ -12250,7 +12346,7 @@ async function renderFacultySubmissions() {
       b.onclick = () => openGradeSubmissionModal(b.dataset.id, submissions);
     });
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function openGradeSubmissionModal(subId, subs) {
@@ -12283,31 +12379,31 @@ function openGradeSubmissionModal(subId, subs) {
       <button class="btn" id="save-grade-btn">Save Evaluation</button>
     `
   );
-  $7("#save-grade-btn").onclick = async () => {
-    const score = Number($7("#grade-score").value);
-    const feedback = $7("#grade-feedback").value.trim();
+  $8("#save-grade-btn").onclick = async () => {
+    const score = Number($8("#grade-score").value);
+    const feedback = $8("#grade-feedback").value.trim();
     try {
-      await request8("/api/submissions/evaluate", {
+      await request9("/api/submissions/evaluate", {
         method: "POST",
         body: JSON.stringify({ id: s.id, score, feedback })
       });
-      toast7("Student evaluation and marks saved.");
+      toast8("Student evaluation and marks saved.");
       closeModal();
       if (state2.view === "Submissions" || state2.view === "Overview") loadCurrentView();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
 async function renderStudentOverview() {
   try {
     const [coursesRes, asmsRes, subsRes, labsRes, snapRes, certsRes] = await Promise.all([
-      request8("/api/courses"),
-      request8("/api/assessments"),
-      request8("/api/submissions"),
-      request8("/api/student/labs").catch(() => ({ labs: [] })),
-      request8("/api/student/snapshot"),
-      request8("/api/certificates").catch(() => ({ certificates: [] }))
+      request9("/api/courses"),
+      request9("/api/assessments"),
+      request9("/api/submissions"),
+      request9("/api/student/labs").catch(() => ({ labs: [] })),
+      request9("/api/student/snapshot"),
+      request9("/api/certificates").catch(() => ({ certificates: [] }))
     ]);
     const certificates = certsRes.certificates || [];
     const snap = snapRes.snapshot;
@@ -12315,7 +12411,7 @@ async function renderStudentOverview() {
     const labs = labsRes.labs || [];
     const assessments = asmsRes.assessments || [];
     const submissions = subsRes.submissions || [];
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <!-- EXECUTIVE STUDENT HERO BANNER -->
       <section class="student-hero-banner">
         <div class="student-hero-left">
@@ -12593,35 +12689,35 @@ async function renderStudentOverview() {
         </div>
       </div>
     `;
-    $7("#hero-open-full-compiler").onclick = () => {
+    $8("#hero-open-full-compiler").onclick = () => {
       state2.view = "Practice Topics";
       shell();
     };
-    $7("#hero-goto-labs").onclick = () => {
+    $8("#hero-goto-labs").onclick = () => {
       state2.view = "University Lab";
       shell();
     };
-    $7("#hero-goto-asms").onclick = () => {
+    $8("#hero-goto-asms").onclick = () => {
       state2.view = "Assignments";
       shell();
     };
-    $7("#view-all-labs-link").onclick = () => {
+    $8("#view-all-labs-link").onclick = () => {
       state2.view = "University Lab";
       shell();
     };
-    $7("#goto-all-asms").onclick = () => {
+    $8("#goto-all-asms").onclick = () => {
       state2.view = "Assignments";
       shell();
     };
-    if ($7("#goto-all-subs")) $7("#goto-all-subs").onclick = () => {
+    if ($8("#goto-all-subs")) $8("#goto-all-subs").onclick = () => {
       state2.view = "Results";
       shell();
     };
-    $7("#goto-student-certs").onclick = () => {
+    $8("#goto-student-certs").onclick = () => {
       state2.view = "Certificates";
       shell();
     };
-    if ($7("#quick-track-cert")) $7("#quick-track-cert").onclick = () => {
+    if ($8("#quick-track-cert")) $8("#quick-track-cert").onclick = () => {
       state2.view = "Certificates";
       shell();
     };
@@ -12638,23 +12734,23 @@ async function renderStudentOverview() {
       };
     });
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function renderStudentLabs() {
   try {
-    const data = await request8("/api/student/labs");
+    const data = await request9("/api/student/labs");
     const labs = data.labs || [];
     const tellThem = async () => {
       for (const lab of labs) {
         const banner = await labObservationBanner(lab.id);
-        if (banner && $7("#lab-observation")) {
-          $7("#lab-observation").innerHTML = banner;
+        if (banner && $8("#lab-observation")) {
+          $8("#lab-observation").innerHTML = banner;
           return;
         }
       }
     };
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:14px;margin-bottom:20px">
         <div>
           <div class="eyebrow" style="color:var(--teal-accent);font-weight:700">CAMPUS LABORATORY PORTAL</div>
@@ -12710,7 +12806,7 @@ async function renderStudentLabs() {
       </div>
     `;
     tellThem();
-    $7("#open-standalone-practice").onclick = () => {
+    $8("#open-standalone-practice").onclick = () => {
       state2.view = "Practice Topics";
       shell();
     };
@@ -12718,18 +12814,18 @@ async function renderStudentLabs() {
       b.onclick = () => openLabWorkspace(b.dataset.id);
     });
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function openLabWorkspace(labId) {
   try {
-    const data = await request8(`/api/student/labs/${labId}`);
-    const stages = state2.user?.role === "STUDENT" ? await request8(`/api/student/labs/${encodeURIComponent(labId)}/stages`).catch(() => null) : null;
+    const data = await request9(`/api/student/labs/${labId}`);
+    const stages = state2.user?.role === "STUDENT" ? await request9(`/api/student/labs/${encodeURIComponent(labId)}/stages`).catch(() => null) : null;
     const lab = data.lab || {};
     const experiments = data.experiments || [];
     const submissions = data.submissions || [];
     const isFacultyOrAdmin = ["FACULTY", "HOD", "SUPER_ADMIN"].includes(state2.user?.role);
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:10px">
         <div>
           <button class="text-link" id="back-to-labs" style="margin-bottom:4px">\u2190 Back to All Laboratories</button>
@@ -12768,13 +12864,13 @@ async function openLabWorkspace(labId) {
       const isExpired = Boolean(exp.isExpired);
       const canAttemptPractice = isUnlocked && isOpen && !isExpired;
       const canAttemptExam = isUnlocked && isOpen && !isExpired && (exp.labExamUnlocked || isFacultyOrAdmin);
-      const when6 = (t) => new Date(t).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+      const when7 = (t) => new Date(t).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
       const LAB_BADGE = {
-        OPEN: (ls) => `<span class="pill green">\u{1F7E2} Open now, until ${esc(when6(ls.closesAt))}</span>`,
-        LOCKED: (ls) => `<span class="pill orange">\u{1F512} ${ls.nextOpensAt ? `Opens ${esc(when6(ls.nextOpensAt))}` : "Opens in its lab session"}</span>`,
+        OPEN: (ls) => `<span class="pill green">\u{1F7E2} Open now, until ${esc(when7(ls.closesAt))}</span>`,
+        LOCKED: (ls) => `<span class="pill orange">\u{1F512} ${ls.nextOpensAt ? `Opens ${esc(when7(ls.nextOpensAt))}` : "Opens in its lab session"}</span>`,
         AWAITING_REVIEW: () => `<span class="pill blue">\u23F3 Submitted. Waiting for your faculty to review</span>`,
         COMPLETED: () => `<span class="pill green">\u2705 Completed</span>`,
-        REPRACTICE: (ls) => `<span class="pill orange">\u{1F501} Re-practice${ls.nextOpensAt ? `, next session ${esc(when6(ls.nextOpensAt))}` : ""}</span>`
+        REPRACTICE: (ls) => `<span class="pill orange">\u{1F501} Re-practice${ls.nextOpensAt ? `, next session ${esc(when7(ls.nextOpensAt))}` : ""}</span>`
       };
       const scheduleBadge = exp.labStatus ? LAB_BADGE[exp.labStatus.status](exp.labStatus) + (exp.practiceOpen && exp.labStatus.status !== "OPEN" ? ' <span class="pill blue">\u{1F4DD} Practice open</span>' : "") : isExpired ? `<span class="pill red">\u26D4 Closed (${new Date(exp.closeAt).toLocaleDateString([], { month: "short", day: "numeric" })})</span>` : !isOpen ? exp.openAt ? `<span class="pill orange">\u23F1 Scheduled (Opens ${new Date(exp.openAt).toLocaleDateString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })})</span>` : `<span class="pill orange">\u{1F512} Opens in its lab session</span>` : `<span class="pill green">\u{1F7E2} Open until ${new Date(exp.closeAt).toLocaleDateString([], { month: "short", day: "numeric" })}</span>`;
       return `
@@ -12925,18 +13021,18 @@ async function openLabWorkspace(labId) {
         $$4(".lab-tab-btn").forEach((b) => b.classList.remove("active"));
         $$4(".lab-tab-content").forEach((c) => c.style.display = "none");
         btn.classList.add("active");
-        const target = $7("#" + btn.dataset.tab);
+        const target = $8("#" + btn.dataset.tab);
         if (target) target.style.display = "block";
       };
     });
-    $7("#back-to-labs").onclick = () => renderStudentLabs();
-    $7("#lab-quick-compiler").onclick = () => renderCompilerWorkspace({ mode: "PRACTICE", labId });
+    $8("#back-to-labs").onclick = () => renderStudentLabs();
+    $8("#lab-quick-compiler").onclick = () => renderCompilerWorkspace({ mode: "PRACTICE", labId });
     $$4(".run-exp-practice").forEach((b) => {
       b.onclick = () => renderCompilerWorkspace({ questionId: b.dataset.qId, mode: "PRACTICE", labId, experimentId: b.dataset.expId });
     });
     wireStages({
-      request: request8,
-      toast: toast7,
+      request: request9,
+      toast: toast8,
       open: (attempt, remainingSeconds) => renderCompilerWorkspace({ mode: "LAB_EXAM", labId, experimentId: attempt.experimentId, labExamId: attempt.examId, durationMinutes: remainingSeconds / 60 })
     });
     $$4(".run-viva").forEach((b) => {
@@ -12945,7 +13041,7 @@ async function openLabWorkspace(labId) {
     $$4(".run-exp-exam").forEach((b) => {
       b.onclick = () => renderCompilerWorkspace({ questionId: b.dataset.qId, mode: "LAB_EXAM", labId, experimentId: b.dataset.expId });
     });
-    const midtermBtn = $7("#launch-lab-midterm-exam");
+    const midtermBtn = $8("#launch-lab-midterm-exam");
     if (midtermBtn) {
       midtermBtn.onclick = () => renderCompilerWorkspace({ questionId: "q-1", mode: "LAB_EXAM", labId });
     }
@@ -12986,38 +13082,38 @@ async function openLabWorkspace(labId) {
             <button class="btn" id="btn-save-exp-schedule">Save Schedule Window</button>
           `
         );
-        $7("#btn-save-exp-schedule").onclick = async () => {
-          const openAt = $7("#faculty-exp-open")?.value;
-          const closeAt = $7("#faculty-exp-close")?.value;
+        $8("#btn-save-exp-schedule").onclick = async () => {
+          const openAt = $8("#faculty-exp-open")?.value;
+          const closeAt = $8("#faculty-exp-close")?.value;
           try {
-            await request8(`/api/faculty/labs/${labId}/experiments/${expId}/schedule`, {
+            await request9(`/api/faculty/labs/${labId}/experiments/${expId}/schedule`, {
               method: "POST",
               body: JSON.stringify({ openAt, closeAt })
             });
-            toast7(`Schedule updated for Experiment 0${expNum}.`);
+            toast8(`Schedule updated for Experiment 0${expNum}.`);
             closeModal();
             openLabWorkspace(labId);
           } catch (err) {
-            toast7(err.message, "error");
+            toast8(err.message, "error");
           }
         };
-        $7("#btn-force-unlock-exam").onclick = async () => {
+        $8("#btn-force-unlock-exam").onclick = async () => {
           try {
-            await request8(`/api/faculty/labs/${labId}/experiments/${expId}/unlock-exam`, {
+            await request9(`/api/faculty/labs/${labId}/experiments/${expId}/unlock-exam`, {
               method: "POST",
               body: JSON.stringify({ forceAll: true })
             });
-            toast7(`Lab exam authorized and unlocked for Experiment 0${expNum}.`);
+            toast8(`Lab exam authorized and unlocked for Experiment 0${expNum}.`);
             closeModal();
             openLabWorkspace(labId);
           } catch (err) {
-            toast7(err.message, "error");
+            toast8(err.message, "error");
           }
         };
       };
     });
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function starterCodeFor(lang) {
@@ -13090,7 +13186,7 @@ async function renderPracticeTopics() {
       });
     }, renderUI = function() {
       const filtered = filterTopics();
-      $7("#page").innerHTML = `
+      $8("#page").innerHTML = `
         <!-- BREADCRUMB -->
         <div style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--ink-secondary);margin-bottom:14px">
           <span style="cursor:pointer;color:var(--teal-primary);font-weight:600" id="bc-student-overview">Student Portal</span>
@@ -13207,33 +13303,33 @@ async function renderPracticeTopics() {
           </div>
         `}
       `;
-      $7("#bc-student-overview")?.addEventListener("click", () => {
+      $8("#bc-student-overview")?.addEventListener("click", () => {
         state2.view = "Overview";
         shell();
       });
-      $7("#btn-quick-practice")?.addEventListener("click", () => {
+      $8("#btn-quick-practice")?.addEventListener("click", () => {
         const firstTopic = topics[0];
         const firstQId = firstTopic?.questions?.[0]?.id || "q-1";
         renderCompilerWorkspace({ mode: "PRACTICE", topic: firstTopic?.name, questionId: firstQId });
       });
-      $7("#btn-reset-filters")?.addEventListener("click", () => {
+      $8("#btn-reset-filters")?.addEventListener("click", () => {
         activeFilter = "ALL";
         searchQuery = "";
         renderUI();
       });
-      const sInput = $7("#practice-search-input");
+      const sInput = $8("#practice-search-input");
       if (sInput) {
         sInput.addEventListener("input", (e) => {
           searchQuery = e.target.value.toLowerCase().trim();
           renderUI();
-          const inp = $7("#practice-search-input");
+          const inp = $8("#practice-search-input");
           if (inp) {
             inp.focus();
             inp.setSelectionRange(inp.value.length, inp.value.length);
           }
         });
       }
-      $7("#practice-search-clear")?.addEventListener("click", () => {
+      $8("#practice-search-clear")?.addEventListener("click", () => {
         searchQuery = "";
         renderUI();
       });
@@ -13253,7 +13349,7 @@ async function renderPracticeTopics() {
       $$4(".toggle-questions-btn").forEach((btn) => {
         btn.addEventListener("click", () => {
           const tid = btn.dataset.topicId;
-          const accordion = $7(`#accordion-${tid}`);
+          const accordion = $8(`#accordion-${tid}`);
           if (accordion) {
             const isHidden = accordion.style.display === "none";
             accordion.style.display = isHidden ? "block" : "none";
@@ -13269,15 +13365,15 @@ async function renderPracticeTopics() {
         });
       });
     };
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div style="padding:60px 20px;text-align:center">
         <div class="pulse-dot" style="margin:0 auto 14px"></div>
         <div style="color:var(--ink-secondary);font-weight:700;font-size:14px">Loading Practice Arena & Topics...</div>
       </div>
     `;
     const [topicsRes, questionsRes] = await Promise.all([
-      request8("/api/practice/topics").catch(() => null),
-      request8("/api/questions").catch(() => ({ questions: [] }))
+      request9("/api/practice/topics").catch(() => null),
+      request9("/api/questions").catch(() => ({ questions: [] }))
     ]);
     let topics = topicsRes?.topics;
     const allQuestions = questionsRes.questions || [];
@@ -13308,7 +13404,7 @@ async function renderPracticeTopics() {
     let searchQuery = "";
     renderUI();
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function renderStudentPlayground() {
@@ -13357,10 +13453,10 @@ function renderCompilerWorkspace(opts = {}) {
   };
   let currentLang = state2.language || "Python";
   const fetchPromises = [
-    request8("/api/questions"),
-    assessmentId ? request8("/api/assessments") : null,
+    request9("/api/questions"),
+    assessmentId ? request9("/api/assessments") : null,
     // A syllabus experiment brings its own statement and the student's own test cases.
-    labId && experimentId ? request8(`/api/student/labs/${encodeURIComponent(labId)}/experiments/${encodeURIComponent(experimentId)}${labExamId ? `?labExamId=${encodeURIComponent(labExamId)}` : ""}`).catch(() => null) : null
+    labId && experimentId ? request9(`/api/student/labs/${encodeURIComponent(labId)}/experiments/${encodeURIComponent(experimentId)}${labExamId ? `?labExamId=${encodeURIComponent(labExamId)}` : ""}`).catch(() => null) : null
   ];
   Promise.all(fetchPromises).then(([res, asmRes, labDetail]) => {
     if (thisSessionId !== activePracticeSessionId) {
@@ -13378,7 +13474,7 @@ function renderCompilerWorkspace(opts = {}) {
     if (labQ) {
       questions.unshift(labQ);
       questionId = labQ.id;
-      if (!labQ.testsReady) toast7("Your test cases for this experiment are still being prepared. Please check back in a few minutes.");
+      if (!labQ.testsReady) toast8("Your test cases for this experiment are still being prepared. Please check back in a few minutes.");
     }
     let activeAssessment = null;
     if (asmRes && asmRes.assessments) {
@@ -13427,7 +13523,7 @@ function renderCompilerWorkspace(opts = {}) {
     }
     const answeredSet = assessmentId && state2.assessmentAnswered[assessmentId] ? state2.assessmentAnswered[assessmentId] : /* @__PURE__ */ new Set();
     const tabViolations = state2.currentTabViolations || 0;
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="compiler-container">
         <!-- IMMERSIVE FULL-PAGE TOPBAR: PROCTORED EXAMINATION WORKSPACE -->
         ${isExamMode ? `
@@ -13794,8 +13890,8 @@ function renderCompilerWorkspace(opts = {}) {
         ` : ""}
       </div>
     `;
-    const textarea = $7("#compiler-textarea");
-    const lineNumbers = $7("#editor-line-numbers");
+    const textarea = $8("#compiler-textarea");
+    const lineNumbers = $8("#editor-line-numbers");
     const updateLines = () => {
       if (!textarea || !lineNumbers) return;
       const linesCount = textarea.value.split("\n").length;
@@ -13813,27 +13909,27 @@ function renderCompilerWorkspace(opts = {}) {
         if (editor) updateLines();
       });
     }
-    const reviewHelpBtn = $7("#btn-review-help");
-    const continuousToggle = $7("#continuous-monitoring-toggle");
-    const inlineHintBox = $7("#editor-inline-line-hint");
-    const inlineHintText = $7("#inline-hint-text");
-    const inlineBadgeIcon = $7("#inline-badge-icon");
-    const inlineBadgeStep = $7("#inline-badge-step");
+    const reviewHelpBtn = $8("#btn-review-help");
+    const continuousToggle = $8("#continuous-monitoring-toggle");
+    const inlineHintBox = $8("#editor-inline-line-hint");
+    const inlineHintText = $8("#inline-hint-text");
+    const inlineBadgeIcon = $8("#inline-badge-icon");
+    const inlineBadgeStep = $8("#inline-badge-step");
     let helpDismissTimer = null;
     function showAiHelpModal({ speechText, nextStepHint, status, isError }) {
-      const modal = $7("#ai-help-toast");
+      const modal = $8("#ai-help-toast");
       if (!modal) return;
       clearTimeout(helpDismissTimer);
       modal.classList.remove("fade-out");
       modal.style.display = "block";
-      const speechEl = $7("#ai-help-speech-text");
-      const hintBox = $7("#ai-help-hint-box");
-      const hintContent = $7("#ai-help-hint-content");
-      const subEl = $7("#ai-help-sub");
-      const orbEl = $7("#ai-help-orb");
-      const banner = $7("#ai-help-status-banner");
-      const bannerIcon = $7("#ai-help-banner-icon");
-      const bannerText = $7("#ai-help-banner-text");
+      const speechEl = $8("#ai-help-speech-text");
+      const hintBox = $8("#ai-help-hint-box");
+      const hintContent = $8("#ai-help-hint-content");
+      const subEl = $8("#ai-help-sub");
+      const orbEl = $8("#ai-help-orb");
+      const banner = $8("#ai-help-status-banner");
+      const bannerIcon = $8("#ai-help-banner-icon");
+      const bannerText = $8("#ai-help-banner-text");
       if (speechEl) speechEl.textContent = speechText || "Reviewing your code...";
       if (hintBox && hintContent) {
         if (nextStepHint) {
@@ -13860,7 +13956,7 @@ function renderCompilerWorkspace(opts = {}) {
     function dismissAiHelpModal() {
       clearTimeout(helpDismissTimer);
       stopAllVoice();
-      const modal = $7("#ai-help-toast");
+      const modal = $8("#ai-help-toast");
       if (!modal || modal.style.display === "none") return;
       modal.classList.add("fade-out");
       setTimeout(() => {
@@ -13875,9 +13971,9 @@ function renderCompilerWorkspace(opts = {}) {
       }
     }
     function onAiSpeechEnd() {
-      const orbEl = $7("#ai-help-orb");
+      const orbEl = $8("#ai-help-orb");
       if (orbEl) orbEl.classList.remove("speaking");
-      const subEl = $7("#ai-help-sub");
+      const subEl = $8("#ai-help-sub");
       if (subEl) subEl.textContent = "Guidance complete";
       if (reviewHelpBtn) {
         reviewHelpBtn.innerHTML = "\u{1F399}\uFE0F Review &amp; Help";
@@ -13900,7 +13996,7 @@ function renderCompilerWorkspace(opts = {}) {
         reviewHelpBtn.disabled = true;
         reviewHelpBtn.innerHTML = "\u23F3 AI Reviewing...";
         try {
-          const resp = await request8("/api/compiler/review-help", {
+          const resp = await request9("/api/compiler/review-help", {
             method: "POST",
             body: JSON.stringify({
               questionId: q.id,
@@ -13934,18 +14030,18 @@ function renderCompilerWorkspace(opts = {}) {
             onAiSpeechEnd();
           }
         } catch (err) {
-          toast7(err.message, "error");
+          toast8(err.message, "error");
           dismissAiHelpModal();
         } finally {
           reviewHelpBtn.disabled = false;
         }
       };
     }
-    const helpCloseBtn = $7("#ai-help-close-btn");
+    const helpCloseBtn = $8("#ai-help-close-btn");
     if (helpCloseBtn) helpCloseBtn.onclick = dismissAiHelpModal;
-    const helpDismissBtn = $7("#ai-help-dismiss-btn");
+    const helpDismissBtn = $8("#ai-help-dismiss-btn");
     if (helpDismissBtn) helpDismissBtn.onclick = dismissAiHelpModal;
-    const helpStopBtn = $7("#ai-help-stop-btn");
+    const helpStopBtn = $8("#ai-help-stop-btn");
     if (helpStopBtn) helpStopBtn.onclick = () => {
       stopAllVoice();
       dismissAiHelpModal();
@@ -14027,7 +14123,7 @@ function renderCompilerWorkspace(opts = {}) {
       state2.view = targetView;
       shell();
     }
-    const exitBtn = $7("#ide-exit-btn");
+    const exitBtn = $8("#ide-exit-btn");
     if (exitBtn) {
       exitBtn.onclick = () => {
         if (isExamMode) {
@@ -14050,7 +14146,7 @@ function renderCompilerWorkspace(opts = {}) {
               <button class="btn exam-finish-btn" id="confirm-finish-assessment-btn">Confirm & Exit Assessment</button>
             `
           );
-          $7("#confirm-finish-assessment-btn").onclick = () => {
+          $8("#confirm-finish-assessment-btn").onclick = () => {
             closeModal();
             cleanupAndExitAssessment();
           };
@@ -14068,8 +14164,8 @@ function renderCompilerWorkspace(opts = {}) {
         });
       }
     };
-    if ($7("#ide-prev-q")) $7("#ide-prev-q").onclick = goToPrevQ;
-    if ($7("#btn-strip-prev")) $7("#btn-strip-prev").onclick = goToPrevQ;
+    if ($8("#ide-prev-q")) $8("#ide-prev-q").onclick = goToPrevQ;
+    if ($8("#btn-strip-prev")) $8("#btn-strip-prev").onclick = goToPrevQ;
     const goToNextQ = () => {
       if (nextQ) {
         renderCompilerWorkspace({
@@ -14079,8 +14175,8 @@ function renderCompilerWorkspace(opts = {}) {
         });
       }
     };
-    if ($7("#ide-next-q")) $7("#ide-next-q").onclick = goToNextQ;
-    if ($7("#btn-strip-next")) $7("#btn-strip-next").onclick = goToNextQ;
+    if ($8("#ide-next-q")) $8("#ide-next-q").onclick = goToNextQ;
+    if ($8("#btn-strip-next")) $8("#btn-strip-next").onclick = goToNextQ;
     $$4(".exam-palette-btn, .palette-btn").forEach((btn) => {
       btn.onclick = () => {
         const targetQid = btn.dataset.qid;
@@ -14092,13 +14188,13 @@ function renderCompilerWorkspace(opts = {}) {
         }
       };
     });
-    const probSelect = $7("#ide-problem-select");
+    const probSelect = $8("#ide-problem-select");
     if (probSelect) {
       probSelect.onchange = (e) => {
         renderCompilerWorkspace({ ...opts, topic: activeTopic, questionId: e.target.value });
       };
     }
-    const topicFilterSelect = $7("#ide-topic-filter");
+    const topicFilterSelect = $8("#ide-topic-filter");
     if (topicFilterSelect) {
       topicFilterSelect.onchange = (e) => {
         const val = e.target.value;
@@ -14107,7 +14203,7 @@ function renderCompilerWorkspace(opts = {}) {
         renderCompilerWorkspace({ ...opts, topic: targetTopic, questionId: sub[0]?.id || questions[0]?.id });
       };
     }
-    const fsBtn = $7("#ide-fullscreen-btn");
+    const fsBtn = $8("#ide-fullscreen-btn");
     if (fsBtn) {
       fsBtn.onclick = () => {
         if (!document.fullscreenElement) {
@@ -14119,18 +14215,18 @@ function renderCompilerWorkspace(opts = {}) {
         }
       };
     }
-    $7("#compiler-lang-select").onchange = (e) => {
+    $8("#compiler-lang-select").onchange = (e) => {
       currentLang = e.target.value;
       state2.language = currentLang;
       state2.mentorStep = 1;
       lastEvaluatedCode = "";
       textarea.value = blankTemplates[currentLang] || "";
       updateLines();
-      const inlineBar = $7("#editor-inline-line-hint");
-      const inlineBadgeIcon2 = $7("#inline-badge-icon");
-      const inlineBadgeStep2 = $7("#inline-badge-step");
-      const inlineHintText2 = $7("#inline-hint-text");
-      const actionWrap = $7("#inline-hint-action-wrap");
+      const inlineBar = $8("#editor-inline-line-hint");
+      const inlineBadgeIcon2 = $8("#inline-badge-icon");
+      const inlineBadgeStep2 = $8("#inline-badge-step");
+      const inlineHintText2 = $8("#inline-hint-text");
+      const actionWrap = $8("#inline-hint-action-wrap");
       const hint = initialStepHints[currentLang] || initialStepHints.Python;
       if (inlineBar) inlineBar.className = "editor-inline-line-hint default";
       if (inlineBadgeIcon2) inlineBadgeIcon2.textContent = "\u{1F4A1}";
@@ -14138,29 +14234,29 @@ function renderCompilerWorkspace(opts = {}) {
       if (inlineHintText2) inlineHintText2.textContent = hint;
       if (actionWrap) actionWrap.innerHTML = "";
       for (let i = 1; i <= 3; i++) {
-        const chip = $7(`#chip-step-${i}`);
+        const chip = $8(`#chip-step-${i}`);
         if (chip) chip.className = i === 1 ? "step-chip active" : "step-chip";
       }
-      toast7(`Switched to ${currentLang}. Editor reset.`);
+      toast8(`Switched to ${currentLang}. Editor reset.`);
       speakAiMessage(`Switched to ${currentLang}. Step 1: Read the two space-separated numbers.`);
     };
-    $7("#btn-editor-reset").onclick = () => {
+    $8("#btn-editor-reset").onclick = () => {
       state2.mentorStep = 1;
       lastEvaluatedCode = "";
       textarea.value = blankTemplates[currentLang] || "";
       updateLines();
-      const inlineBar = $7("#editor-inline-line-hint");
-      const inlineBadgeIcon2 = $7("#inline-badge-icon");
-      const inlineBadgeStep2 = $7("#inline-badge-step");
-      const inlineHintText2 = $7("#inline-hint-text");
-      const actionWrap = $7("#inline-hint-action-wrap");
+      const inlineBar = $8("#editor-inline-line-hint");
+      const inlineBadgeIcon2 = $8("#inline-badge-icon");
+      const inlineBadgeStep2 = $8("#inline-badge-step");
+      const inlineHintText2 = $8("#inline-hint-text");
+      const actionWrap = $8("#inline-hint-action-wrap");
       const hint = initialStepHints[currentLang] || initialStepHints.Python;
       if (inlineBar) inlineBar.className = "editor-inline-line-hint default";
       if (inlineBadgeIcon2) inlineBadgeIcon2.textContent = "\u{1F4A1}";
       if (inlineBadgeStep2) inlineBadgeStep2.textContent = "STEP 1 HINT:";
       if (inlineHintText2) inlineHintText2.textContent = hint;
       if (actionWrap) actionWrap.innerHTML = "";
-      toast7("Editor reset.");
+      toast8("Editor reset.");
     };
     typingInterval = setInterval(() => {
       idleTimerSeconds++;
@@ -14168,12 +14264,12 @@ function renderCompilerWorkspace(opts = {}) {
         activeTypingSeconds++;
         const m = Math.floor(activeTypingSeconds / 60);
         const s = activeTypingSeconds % 60;
-        $7("#metric-active-time").textContent = `${m < 10 ? "0" : ""}${m}:${s < 10 ? "0" : ""}${s}`;
-        $7("#metric-typing-status").textContent = "Typing active";
-        $7("#metric-typing-status").style.color = "#10b981";
+        $8("#metric-active-time").textContent = `${m < 10 ? "0" : ""}${m}:${s < 10 ? "0" : ""}${s}`;
+        $8("#metric-typing-status").textContent = "Typing active";
+        $8("#metric-typing-status").style.color = "#10b981";
       } else {
-        $7("#metric-typing-status").textContent = "Paused / Idle (10s+)";
-        $7("#metric-typing-status").style.color = "#f59e0b";
+        $8("#metric-typing-status").textContent = "Paused / Idle (10s+)";
+        $8("#metric-typing-status").style.color = "#f59e0b";
         if (!isExamMode && idleTimerSeconds === 10 && !isSpeaking) {
           triggerAiAvatarState("thinking", "Analyzing progress...");
           requestAiHint("inactivity", "Student has been inactive for 10 seconds. Give one short, friendly encouraging suggestion.");
@@ -14183,7 +14279,7 @@ function renderCompilerWorkspace(opts = {}) {
     textarea.onkeydown = (e) => {
       idleTimerSeconds = 0;
       totalKeystrokes++;
-      $7("#metric-keystrokes").textContent = totalKeystrokes;
+      $8("#metric-keystrokes").textContent = totalKeystrokes;
       if (e.key === "Tab" && !textarea.dataset.monaco) {
         e.preventDefault();
         const start = textarea.selectionStart;
@@ -14194,9 +14290,9 @@ function renderCompilerWorkspace(opts = {}) {
       }
       if ((e.ctrlKey || e.metaKey) && (e.key === "v" || e.key === "V")) {
         e.preventDefault();
-        toast7("Paste operation is restricted in CodeLab Campus. Please type your code.", "error");
+        toast8("Paste operation is restricted in CodeLab Campus. Please type your code.", "error");
         if (isExamMode) {
-          request8("/api/exam/log-activity", {
+          request9("/api/exam/log-activity", {
             method: "POST",
             body: JSON.stringify({ assessmentId: labExamId ? `labexam:${labExamId}` : assessmentId || "EXAM", eventType: "PASTE_ATTEMPT", details: "Student attempted Ctrl+V in exam editor." })
           });
@@ -14213,12 +14309,12 @@ function renderCompilerWorkspace(opts = {}) {
     };
     textarea.oninput = () => {
       charsEntered = textarea.value.length;
-      $7("#metric-chars").textContent = charsEntered;
+      $8("#metric-chars").textContent = charsEntered;
       updateLines();
     };
     textarea.onpaste = (e) => {
       e.preventDefault();
-      toast7("Paste operation is blocked.", "error");
+      toast8("Paste operation is blocked.", "error");
     };
     let lastViolationTime = 0;
     function handleTabViolation(triggerSource) {
@@ -14228,7 +14324,7 @@ function renderCompilerWorkspace(opts = {}) {
       lastViolationTime = now;
       state2.currentTabViolations = (state2.currentTabViolations || 0) + 1;
       const count = state2.currentTabViolations;
-      request8("/api/exam/log-activity", {
+      request9("/api/exam/log-activity", {
         method: "POST",
         body: JSON.stringify({
           assessmentId: labExamId ? `labexam:${labExamId}` : assessmentId || "EXAM",
@@ -14237,8 +14333,8 @@ function renderCompilerWorkspace(opts = {}) {
           details: `Tab switch or window defocus detected (${triggerSource}). Violation ${count} of 3.`
         })
       });
-      const badge = $7("#exam-proctor-badge");
-      const counter = $7("#exam-violation-counter");
+      const badge = $8("#exam-proctor-badge");
+      const counter = $8("#exam-violation-counter");
       if (counter) counter.textContent = `${count} / 3 Allowed`;
       if (badge) {
         if (count === 1) badge.className = "exam-security-badge warning";
@@ -14307,7 +14403,7 @@ function renderCompilerWorkspace(opts = {}) {
             <button class="btn" style="background:#b91c1c;color:#fff" id="btn-lockout-exit">View Evaluation & Exit</button>
           `
         );
-        $7("#btn-lockout-exit").onclick = () => {
+        $8("#btn-lockout-exit").onclick = () => {
           closeModal();
           cleanupAndExitAssessment();
         };
@@ -14340,14 +14436,14 @@ function renderCompilerWorkspace(opts = {}) {
     window.addEventListener("blur", compilerBlurHandler);
     function triggerAiAvatarState(stateClass, text) {
       if (isExamMode) return;
-      const orb = $7("#ai-help-orb");
-      const speechText = $7("#ai-help-speech-text");
-      const sub = $7("#ai-help-sub");
+      const orb = $8("#ai-help-orb");
+      const speechText = $8("#ai-help-speech-text");
+      const sub = $8("#ai-help-sub");
       if (orb) {
         if (stateClass === "speaking") orb.classList.add("speaking");
         else orb.classList.remove("speaking");
       }
-      if (text && speechText && $7("#ai-help-toast")?.style.display !== "none") {
+      if (text && speechText && $8("#ai-help-toast")?.style.display !== "none") {
         speechText.textContent = text;
       }
       if (sub) {
@@ -14375,7 +14471,7 @@ function renderCompilerWorkspace(opts = {}) {
       isSpeaking = true;
       triggerAiAvatarState("speaking", text);
       try {
-        const ttsRes = await request8("/api/ai/tts", {
+        const ttsRes = await request9("/api/ai/tts", {
           method: "POST",
           body: JSON.stringify({
             text: text.replace(/[*_#`]/g, ""),
@@ -14474,11 +14570,11 @@ function renderCompilerWorkspace(opts = {}) {
     async function autoCheckStep(isImmediate = false) {
       if (isExamMode || isEvaluatingStep || !isCurrentlyInPracticeSession || thisSessionId !== activePracticeSessionId) return;
       const currentCode = textarea.value.trim();
-      const inlineBar = $7("#editor-inline-line-hint");
-      const inlineBadgeIcon2 = $7("#inline-badge-icon");
-      const inlineBadgeStep2 = $7("#inline-badge-step");
-      const inlineHintText2 = $7("#inline-hint-text");
-      const actionWrap = $7("#inline-hint-action-wrap");
+      const inlineBar = $8("#editor-inline-line-hint");
+      const inlineBadgeIcon2 = $8("#inline-badge-icon");
+      const inlineBadgeStep2 = $8("#inline-badge-step");
+      const inlineHintText2 = $8("#inline-hint-text");
+      const actionWrap = $8("#inline-hint-action-wrap");
       if (!currentCode) {
         state2.mentorStep = 1;
         if (inlineBar) inlineBar.className = "editor-inline-line-hint default";
@@ -14493,7 +14589,7 @@ function renderCompilerWorkspace(opts = {}) {
       isEvaluatingStep = true;
       triggerAiAvatarState("thinking", "Checking your code line...");
       try {
-        const res2 = await request8("/api/compiler/check-step", {
+        const res2 = await request9("/api/compiler/check-step", {
           method: "POST",
           body: JSON.stringify({
             questionId: q.id,
@@ -14508,10 +14604,10 @@ function renderCompilerWorkspace(opts = {}) {
           return;
         }
         lastEvaluatedCode = currentCode;
-        const banner = $7("#step-status-banner");
-        const bannerText = $7("#step-banner-text");
-        const hintBox = $7("#step-hint-box");
-        const contentText = $7("#siri-text-content");
+        const banner = $8("#step-status-banner");
+        const bannerText = $8("#step-banner-text");
+        const hintBox = $8("#step-hint-box");
+        const contentText = $8("#siri-text-content");
         if (res2.isStepCorrect) {
           if (inlineBar) {
             if (res2.isCompleted) {
@@ -14521,7 +14617,7 @@ function renderCompilerWorkspace(opts = {}) {
               if (inlineHintText2) inlineHintText2.textContent = res2.hint || "All steps verified! Click Run Code to test your solution.";
               if (actionWrap) {
                 actionWrap.innerHTML = '<button id="btn-run-ready" class="inline-hint-insert-btn" style="background:#059669">\u25B6 Run Code</button>';
-                $7("#btn-run-ready").onclick = () => $7("#btn-compiler-run")?.click();
+                $8("#btn-run-ready").onclick = () => $8("#btn-compiler-run")?.click();
               }
             } else {
               inlineBar.className = "editor-inline-line-hint correct";
@@ -14542,7 +14638,7 @@ function renderCompilerWorkspace(opts = {}) {
             contentText.textContent = `"${res2.voiceMessage}"`;
           }
           for (let i = 1; i <= (res2.totalSteps || 3); i++) {
-            const chip = $7(`#chip-step-${i}`);
+            const chip = $8(`#chip-step-${i}`);
             if (chip) {
               if (i < res2.nextStep || res2.isCompleted) {
                 chip.className = "step-chip completed";
@@ -14589,7 +14685,7 @@ function renderCompilerWorkspace(opts = {}) {
       if (isExamMode) return;
       triggerAiAvatarState("thinking", "Consulting AI mentor...");
       try {
-        const res2 = await request8("/api/compiler/ai-hint", {
+        const res2 = await request9("/api/compiler/ai-hint", {
           method: "POST",
           body: JSON.stringify({
             questionId: q.id,
@@ -14608,47 +14704,47 @@ function renderCompilerWorkspace(opts = {}) {
       }
     }
     if (!isExamMode) {
-      const voiceSelect = $7("#mentor-voice-select");
+      const voiceSelect = $8("#mentor-voice-select");
       if (voiceSelect) {
         voiceSelect.onchange = (e) => {
           currentSpeaker = e.target.value;
-          toast7(`Sweet Voice changed to ${e.target.options[e.target.selectedIndex].text}`);
+          toast8(`Sweet Voice changed to ${e.target.options[e.target.selectedIndex].text}`);
         };
       }
-      const toggleBubbleBtn = $7("#siri-toggle-bubble-btn");
+      const toggleBubbleBtn = $8("#siri-toggle-bubble-btn");
       if (toggleBubbleBtn) {
         toggleBubbleBtn.onclick = () => {
-          const bubble = $7("#siri-bubble");
+          const bubble = $8("#siri-bubble");
           if (bubble) {
             bubble.classList.toggle("collapsed");
             toggleBubbleBtn.textContent = bubble.classList.contains("collapsed") ? "\u2922" : "\u2014";
           }
         };
       }
-      const orbLabel = $7("#siri-orb-label");
+      const orbLabel = $8("#siri-orb-label");
       if (orbLabel) {
         orbLabel.onclick = () => {
-          const bubble = $7("#siri-bubble");
+          const bubble = $8("#siri-bubble");
           if (bubble) {
             bubble.classList.toggle("collapsed");
             if (toggleBubbleBtn) toggleBubbleBtn.textContent = bubble.classList.contains("collapsed") ? "\u2922" : "\u2014";
           }
         };
       }
-      const insertBtn = $7("#btn-insert-inline-hint");
+      const insertBtn = $8("#btn-insert-inline-hint");
       if (insertBtn) {
         insertBtn.onclick = handleInsertInlineHint;
       }
-      const siriAvatar = $7("#siri-avatar");
+      const siriAvatar = $8("#siri-avatar");
       if (siriAvatar) siriAvatar.onclick = () => autoCheckStep(true);
-      const siriAsk = $7("#siri-ask-btn");
+      const siriAsk = $8("#siri-ask-btn");
       if (siriAsk) siriAsk.onclick = () => requestAiHint("next-step");
-      const siriStop = $7("#siri-stop-btn");
+      const siriStop = $8("#siri-stop-btn");
       if (siriStop) siriStop.onclick = () => {
         stopAllVoice();
         triggerAiAvatarState("idle", "Speech stopped.");
       };
-      const siriMute = $7("#siri-mute-btn");
+      const siriMute = $8("#siri-mute-btn");
       if (siriMute) siriMute.onclick = () => {
         state2.voiceMuted = !state2.voiceMuted;
         if (state2.voiceMuted) {
@@ -14664,15 +14760,15 @@ function renderCompilerWorkspace(opts = {}) {
     async function executeAndEvaluate(isFullSubmit = false) {
       const code = textarea.value.trim();
       if (!code) {
-        toast7("Please write code in the editor before executing.", "error");
+        toast8("Please write code in the editor before executing.", "error");
         return;
       }
-      $7("#eval-status-pill").textContent = "Evaluating sandbox...";
-      $7("#eval-status-pill").className = "pill orange";
-      $7("#raw-console-output").textContent = "Sending payload to isolated compiler sandbox...";
+      $8("#eval-status-pill").textContent = "Evaluating sandbox...";
+      $8("#eval-status-pill").className = "pill orange";
+      $8("#raw-console-output").textContent = "Sending payload to isolated compiler sandbox...";
       if (!isExamMode) triggerAiAvatarState("thinking", "Compiling and verifying test cases...");
       try {
-        const evalRes = await request8("/api/compiler/evaluate", {
+        const evalRes = await request9("/api/compiler/evaluate", {
           method: "POST",
           body: JSON.stringify({
             questionId: q.id,
@@ -14686,10 +14782,10 @@ function renderCompilerWorkspace(opts = {}) {
           })
         });
         (evalRes.visibleResults || []).forEach((vr) => {
-          const card2 = $7(`#tc-card-${vr.id}`);
-          const pill = $7(`#tc-status-${vr.id}`);
-          const actWrap = $7(`#tc-actual-wrap-${vr.id}`);
-          const actCode = $7(`#tc-actual-${vr.id}`);
+          const card2 = $8(`#tc-card-${vr.id}`);
+          const pill = $8(`#tc-status-${vr.id}`);
+          const actWrap = $8(`#tc-actual-wrap-${vr.id}`);
+          const actCode = $8(`#tc-actual-${vr.id}`);
           if (card2 && pill) {
             card2.className = `test-case-card ${vr.passed ? "passed" : "failed"}`;
             pill.textContent = vr.passed ? "\u2713 Passed" : "\u2717 Failed";
@@ -14702,30 +14798,30 @@ function renderCompilerWorkspace(opts = {}) {
         });
         const hiddenPassed = evalRes.hiddenSummary?.passed || 0;
         const hiddenTotal = evalRes.hiddenSummary?.total || 5;
-        const hiddenPill = $7("#hidden-tests-status");
+        const hiddenPill = $8("#hidden-tests-status");
         if (hiddenPill) {
           hiddenPill.textContent = `${hiddenPassed} / ${hiddenTotal} Passed`;
           hiddenPill.className = `pill ${hiddenPassed === hiddenTotal ? "green" : "orange"}`;
         }
-        const evalPill = $7("#eval-status-pill");
+        const evalPill = $8("#eval-status-pill");
         if (evalPill) {
           evalPill.textContent = `${evalRes.status} (${evalRes.totalPassed} / ${evalRes.totalTests} Passed)`;
           evalPill.className = `pill ${evalRes.status === "Accepted" ? "green" : "orange"}`;
         }
         const firstActual = evalRes.visibleResults?.[0]?.actual || "";
-        $7("#raw-console-output").textContent = `[Program Output]:
+        $8("#raw-console-output").textContent = `[Program Output]:
 ${firstActual}
 
 Execution Time: ${evalRes.executionTime}ms | Peak Memory: ${evalRes.memory} KB
 Verdict: ${evalRes.status}`;
         if (evalRes.compileError) {
-          $7("#compiler-diag-box").innerHTML = `<div class="error" style="margin:0">${esc(evalRes.compileError)}</div>`;
+          $8("#compiler-diag-box").innerHTML = `<div class="error" style="margin:0">${esc(evalRes.compileError)}</div>`;
           if (!isExamMode) {
             triggerAiAvatarState("error-help", "Compilation error detected.");
             requestAiHint("compiler-error", evalRes.compileError);
           }
         } else {
-          $7("#compiler-diag-box").textContent = `Compilation successful. Clean exit with 0 errors. Memory usage within bounds.`;
+          $8("#compiler-diag-box").textContent = `Compilation successful. Clean exit with 0 errors. Memory usage within bounds.`;
           if (!isExamMode && evalRes.status === "Accepted") {
             triggerAiAvatarState("encouraging", "Brilliant job! All test cases passed cleanly!");
             speakAiMessage("Brilliant job! All test cases passed cleanly! You are ready for submission.");
@@ -14736,7 +14832,7 @@ Verdict: ${evalRes.status}`;
             state2.assessmentAnswered = state2.assessmentAnswered || {};
             state2.assessmentAnswered[assessmentId] = state2.assessmentAnswered[assessmentId] || /* @__PURE__ */ new Set();
             state2.assessmentAnswered[assessmentId].add(q.id);
-            const curPaletteBtn = $7('.exam-palette-btn[data-qid="' + q.id + '"], .palette-btn[data-qid="' + q.id + '"]');
+            const curPaletteBtn = $8('.exam-palette-btn[data-qid="' + q.id + '"], .palette-btn[data-qid="' + q.id + '"]');
             if (curPaletteBtn) {
               curPaletteBtn.classList.add("answered");
               if (!curPaletteBtn.textContent.includes("\u2713")) {
@@ -14753,7 +14849,7 @@ Verdict: ${evalRes.status}`;
                 <p style="color:var(--muted);margin:6px 0 16px">${evalRes.totalPassed} of ${evalRes.totalTests} test cases passed (${evalRes.hiddenSummary?.passed || 0}/5 hidden).</p>
                 <div class="hint">
                   <strong>Verdict:</strong> ${esc(evalRes.status)}<br>
-                  \u2022 Active Typing Time: <strong>${$7("#metric-active-time")?.textContent || "00:00"}</strong><br>
+                  \u2022 Active Typing Time: <strong>${$8("#metric-active-time")?.textContent || "00:00"}</strong><br>
                   \u2022 Submission recorded with verifiable cryptographic audit timestamp.
                 </div>
               </div>
@@ -14781,7 +14877,7 @@ Verdict: ${evalRes.status}`;
               <button class="btn btn-sm btn-light" onclick="closeModal()">Close & Review Code</button>
             `
           );
-          const modalNextBtn = $7("#modal-next-q-btn");
+          const modalNextBtn = $8("#modal-next-q-btn");
           if (modalNextBtn) {
             modalNextBtn.onclick = () => {
               closeModal();
@@ -14791,16 +14887,16 @@ Verdict: ${evalRes.status}`;
               });
             };
           }
-          const modalFinishBtn = $7("#modal-finish-btn");
+          const modalFinishBtn = $8("#modal-finish-btn");
           if (modalFinishBtn) {
             modalFinishBtn.onclick = () => {
               closeModal();
               cleanupAndExitAssessment();
-              toast7("Assessment submitted successfully! Final results recorded.");
+              toast8("Assessment submitted successfully! Final results recorded.");
             };
           }
         } else {
-          toast7(`Run complete: ${evalRes.totalPassed}/${evalRes.totalTests} passed.`);
+          toast8(`Run complete: ${evalRes.totalPassed}/${evalRes.totalTests} passed.`);
         }
       } catch (err) {
         if (err.offline) {
@@ -14811,43 +14907,43 @@ Verdict: ${evalRes.status}`;
             mode,
             assessmentId: assessmentId || null
           });
-          const pill = $7("#eval-status-pill");
+          const pill = $8("#eval-status-pill");
           if (pill) {
             pill.textContent = kept.queued ? "Saved \u2014 not marked yet" : "Not saved";
             pill.className = `pill ${kept.queued ? "orange" : "red"}`;
           }
-          $7("#raw-console-output").textContent = kept.message;
-          toast7(kept.message, kept.queued ? "info" : "error");
+          $8("#raw-console-output").textContent = kept.message;
+          toast8(kept.message, kept.queued ? "info" : "error");
           return;
         }
-        toast7(err.message, "error");
-        $7("#raw-console-output").textContent = `Execution error: ${err.message}`;
+        toast8(err.message, "error");
+        $8("#raw-console-output").textContent = `Execution error: ${err.message}`;
       }
     }
-    $7("#btn-compiler-run").onclick = () => executeAndEvaluate(false);
-    $7("#btn-compiler-submit").onclick = () => executeAndEvaluate(true);
-    if ($7("#btn-strip-run")) $7("#btn-strip-run").onclick = () => executeAndEvaluate(false);
-    if ($7("#btn-strip-submit")) $7("#btn-strip-submit").onclick = () => executeAndEvaluate(true);
-    $7("#tab-tc-btn").onclick = () => {
+    $8("#btn-compiler-run").onclick = () => executeAndEvaluate(false);
+    $8("#btn-compiler-submit").onclick = () => executeAndEvaluate(true);
+    if ($8("#btn-strip-run")) $8("#btn-strip-run").onclick = () => executeAndEvaluate(false);
+    if ($8("#btn-strip-submit")) $8("#btn-strip-submit").onclick = () => executeAndEvaluate(true);
+    $8("#tab-tc-btn").onclick = () => {
       $$4(".terminal-tab-btn").forEach((b) => b.classList.remove("active"));
-      $7("#tab-tc-btn").classList.add("active");
-      $7("#terminal-content-tests").style.display = "flex";
-      $7("#terminal-content-console").style.display = "none";
-      $7("#terminal-content-diag").style.display = "none";
+      $8("#tab-tc-btn").classList.add("active");
+      $8("#terminal-content-tests").style.display = "flex";
+      $8("#terminal-content-console").style.display = "none";
+      $8("#terminal-content-diag").style.display = "none";
     };
-    $7("#tab-console-btn").onclick = () => {
+    $8("#tab-console-btn").onclick = () => {
       $$4(".terminal-tab-btn").forEach((b) => b.classList.remove("active"));
-      $7("#tab-console-btn").classList.add("active");
-      $7("#terminal-content-tests").style.display = "none";
-      $7("#terminal-content-console").style.display = "block";
-      $7("#terminal-content-diag").style.display = "none";
+      $8("#tab-console-btn").classList.add("active");
+      $8("#terminal-content-tests").style.display = "none";
+      $8("#terminal-content-console").style.display = "block";
+      $8("#terminal-content-diag").style.display = "none";
     };
-    $7("#tab-diag-btn").onclick = () => {
+    $8("#tab-diag-btn").onclick = () => {
       $$4(".terminal-tab-btn").forEach((b) => b.classList.remove("active"));
-      $7("#tab-diag-btn").classList.add("active");
-      $7("#terminal-content-tests").style.display = "none";
-      $7("#terminal-content-console").style.display = "none";
-      $7("#terminal-content-diag").style.display = "block";
+      $8("#tab-diag-btn").classList.add("active");
+      $8("#terminal-content-tests").style.display = "none";
+      $8("#terminal-content-console").style.display = "none";
+      $8("#terminal-content-diag").style.display = "block";
     };
     if (isExamMode) {
       let secondsLeft = (Number.isFinite(durationMinutes) ? durationMinutes : 0) * 60;
@@ -14856,7 +14952,7 @@ Verdict: ${evalRes.status}`;
         const h = Math.floor(secondsLeft / 3600);
         const m = Math.floor(secondsLeft % 3600 / 60);
         const s = secondsLeft % 60;
-        const clock = $7("#exam-timer-display");
+        const clock = $8("#exam-timer-display");
         if (clock) {
           if (h > 0) {
             clock.textContent = `\u23F1 ${h < 10 ? "0" : ""}${h}:${m < 10 ? "0" : ""}${m}:${s < 10 ? "0" : ""}${s}`;
@@ -14866,7 +14962,7 @@ Verdict: ${evalRes.status}`;
         }
         if (secondsLeft <= 0) {
           clearInterval(examTimerInterval);
-          toast7("Assessment duration expired! Automatically submitting solutions.", "error");
+          toast8("Assessment duration expired! Automatically submitting solutions.", "error");
           executeAndEvaluate(true);
         }
       }, 1e3);
@@ -14875,9 +14971,9 @@ Verdict: ${evalRes.status}`;
 }
 async function renderStudentAssessments(kindFilter) {
   try {
-    const { assessments } = await request8("/api/assessments");
+    const { assessments } = await request9("/api/assessments");
     const filtered = kindFilter ? assessments.filter((a) => a.kind === kindFilter) : assessments;
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="welcome">
         <div>
           <div class="eyebrow">ASSESSMENT REPOSITORY</div>
@@ -14924,7 +15020,7 @@ async function renderStudentAssessments(kindFilter) {
       };
     });
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function startAssessmentFlow(a) {
@@ -14963,7 +15059,7 @@ function startAssessmentFlow(a) {
       </button>
     `
   );
-  $7("#confirm-asm-start-btn").onclick = () => {
+  $8("#confirm-asm-start-btn").onclick = () => {
     closeModal();
     renderCompilerWorkspace({
       questionId: a.questionIds?.[0] || "q-1",
@@ -14977,8 +15073,8 @@ function startAssessmentFlow(a) {
 }
 async function renderStudentResults() {
   try {
-    const { submissions } = await request8("/api/submissions");
-    $7("#page").innerHTML = `
+    const { submissions } = await request9("/api/submissions");
+    $8("#page").innerHTML = `
       <div class="welcome">
         <div>
           <div class="eyebrow">PERFORMANCE SCORECARDS</div>
@@ -15015,13 +15111,13 @@ async function renderStudentResults() {
       </article>
     `;
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 async function renderStudentCertificates() {
   try {
-    const { certificates } = await request8("/api/certificates");
-    $7("#page").innerHTML = `
+    const { certificates } = await request9("/api/certificates");
+    $8("#page").innerHTML = `
       <div class="welcome">
         <div>
           <div class="eyebrow">COURSE CREDENTIALS</div>
@@ -15067,19 +15163,19 @@ async function renderStudentCertificates() {
     }).join("")}
       </div>
     `;
-    $7("#claim-cert-btn").onclick = async () => {
+    $8("#claim-cert-btn").onclick = async () => {
       try {
-        const res = await request8("/api/certificates/generate", {
+        const res = await request9("/api/certificates/generate", {
           method: "POST",
           body: JSON.stringify({
             courseId: "crs-2",
             courseName: "Data Structures and Algorithms (C++)"
           })
         });
-        toast7("New certificate issued!");
+        toast8("New certificate issued!");
         renderStudentCertificates();
       } catch (err) {
-        toast7(err.message, "error");
+        toast8(err.message, "error");
       }
     };
     $$4(".print-cert-btn").forEach((b) => {
@@ -15093,12 +15189,12 @@ async function renderStudentCertificates() {
       };
     });
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function downloadOfficialCertificate(cert) {
   if (!cert || !cert.certificateId) {
-    toast7("That certificate is not on record, so there is nothing to download.", "error");
+    toast8("That certificate is not on record, so there is nothing to download.", "error");
     return;
   }
   const canvas = document.createElement("canvas");
@@ -15200,16 +15296,16 @@ function downloadOfficialCertificate(cert) {
   link.download = `Certificate_${cert.certificateId}.png`;
   link.href = canvas.toDataURL("image/png");
   link.click();
-  toast7("Certificate downloaded.");
+  toast8("Certificate downloaded.");
 }
 async function renderCoursesManagement() {
   try {
     let renderFilteredCourses = function() {
-      const q = ($7("#courses-mgmt-search")?.value || "").toLowerCase().trim();
-      const comp = $7("#courses-mgmt-completion-filter")?.value || "ALL";
-      const lang = $7("#courses-mgmt-lang-filter")?.value || "ALL";
-      const status = $7("#courses-mgmt-status-filter")?.value || "ALL";
-      const sortBy = $7("#courses-mgmt-sort")?.value || "COMPLETION_DESC";
+      const q = ($8("#courses-mgmt-search")?.value || "").toLowerCase().trim();
+      const comp = $8("#courses-mgmt-completion-filter")?.value || "ALL";
+      const lang = $8("#courses-mgmt-lang-filter")?.value || "ALL";
+      const status = $8("#courses-mgmt-status-filter")?.value || "ALL";
+      const sortBy = $8("#courses-mgmt-sort")?.value || "COMPLETION_DESC";
       let filtered = courses.filter((c) => {
         if (q) {
           const mTitle = (c.title || "").toLowerCase().includes(q);
@@ -15234,12 +15330,12 @@ async function renderCoursesManagement() {
         if (sortBy === "CODE_ASC") return (a.code || "").localeCompare(b.code || "");
         return 0;
       });
-      const counter = $7("#courses-mgmt-counter");
+      const counter = $8("#courses-mgmt-counter");
       if (counter) {
         counter.textContent = `Showing ${filtered.length} of ${courses.length} Courses`;
         counter.className = filtered.length === 0 ? "pill orange" : "pill green";
       }
-      const tbody = $7("#courses-mgmt-tbody");
+      const tbody = $8("#courses-mgmt-tbody");
       if (!tbody) return;
       if (filtered.length === 0) {
         tbody.innerHTML = `
@@ -15252,7 +15348,7 @@ async function renderCoursesManagement() {
             </td>
           </tr>
         `;
-        $7("#courses-mgmt-empty-reset")?.addEventListener("click", resetCoursesFilters);
+        $8("#courses-mgmt-empty-reset")?.addEventListener("click", resetCoursesFilters);
         return;
       }
       tbody.innerHTML = filtered.map((c) => {
@@ -15283,21 +15379,21 @@ async function renderCoursesManagement() {
         `;
       }).join("");
     }, resetCoursesFilters = function() {
-      if ($7("#courses-mgmt-search")) $7("#courses-mgmt-search").value = "";
-      if ($7("#courses-mgmt-completion-filter")) $7("#courses-mgmt-completion-filter").value = "ALL";
-      if ($7("#courses-mgmt-lang-filter")) $7("#courses-mgmt-lang-filter").value = "ALL";
-      if ($7("#courses-mgmt-status-filter")) $7("#courses-mgmt-status-filter").value = "ALL";
-      if ($7("#courses-mgmt-sort")) $7("#courses-mgmt-sort").value = "COMPLETION_DESC";
+      if ($8("#courses-mgmt-search")) $8("#courses-mgmt-search").value = "";
+      if ($8("#courses-mgmt-completion-filter")) $8("#courses-mgmt-completion-filter").value = "ALL";
+      if ($8("#courses-mgmt-lang-filter")) $8("#courses-mgmt-lang-filter").value = "ALL";
+      if ($8("#courses-mgmt-status-filter")) $8("#courses-mgmt-status-filter").value = "ALL";
+      if ($8("#courses-mgmt-sort")) $8("#courses-mgmt-sort").value = "COMPLETION_DESC";
       renderFilteredCourses();
     };
-    const { courses: rawCourses } = await request8("/api/courses");
+    const { courses: rawCourses } = await request9("/api/courses");
     const courses = (rawCourses || []).map((c) => ({
       ...c,
       completionRate: Number.isFinite(c.completionRate) ? Number(c.completionRate) : null,
       active: Boolean(c.active)
     }));
     const isHodOrAdmin = ["SUPER_ADMIN", "HOD"].includes(state2.user.role);
-    $7("#page").innerHTML = `
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow">${esc(roleLabel(state2.user.role))} WORKSPACE</div>
@@ -15389,18 +15485,18 @@ async function renderCoursesManagement() {
         </div>
       </article>
     `;
-    if (isHodOrAdmin && $7("#new-course-btn")) {
-      $7("#new-course-btn").onclick = () => openCreateCourseModal();
+    if (isHodOrAdmin && $8("#new-course-btn")) {
+      $8("#new-course-btn").onclick = () => openCreateCourseModal();
     }
-    $7("#courses-mgmt-search")?.addEventListener("input", renderFilteredCourses);
-    $7("#courses-mgmt-completion-filter")?.addEventListener("change", renderFilteredCourses);
-    $7("#courses-mgmt-lang-filter")?.addEventListener("change", renderFilteredCourses);
-    $7("#courses-mgmt-status-filter")?.addEventListener("change", renderFilteredCourses);
-    $7("#courses-mgmt-sort")?.addEventListener("change", renderFilteredCourses);
-    $7("#courses-mgmt-reset-btn")?.addEventListener("click", resetCoursesFilters);
+    $8("#courses-mgmt-search")?.addEventListener("input", renderFilteredCourses);
+    $8("#courses-mgmt-completion-filter")?.addEventListener("change", renderFilteredCourses);
+    $8("#courses-mgmt-lang-filter")?.addEventListener("change", renderFilteredCourses);
+    $8("#courses-mgmt-status-filter")?.addEventListener("change", renderFilteredCourses);
+    $8("#courses-mgmt-sort")?.addEventListener("change", renderFilteredCourses);
+    $8("#courses-mgmt-reset-btn")?.addEventListener("click", resetCoursesFilters);
     renderFilteredCourses();
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function openCreateCourseModal() {
@@ -15435,29 +15531,29 @@ function openCreateCourseModal() {
       <button class="btn" id="save-crs-btn">Create Course</button>
     `
   );
-  $7("#save-crs-btn").onclick = async () => {
-    const code = $7("#crs-code").value.trim();
-    const title = $7("#crs-title").value.trim();
-    const language = $7("#crs-lang").value;
-    const description = $7("#crs-desc").value.trim();
-    if (!code || !title) return toast7("Course code and title are required.", "error");
+  $8("#save-crs-btn").onclick = async () => {
+    const code = $8("#crs-code").value.trim();
+    const title = $8("#crs-title").value.trim();
+    const language = $8("#crs-lang").value;
+    const description = $8("#crs-desc").value.trim();
+    if (!code || !title) return toast8("Course code and title are required.", "error");
     try {
-      await request8("/api/courses", {
+      await request9("/api/courses", {
         method: "POST",
         body: JSON.stringify({ code, title, language, description })
       });
-      toast7(`Course "${title}" created.`);
+      toast8(`Course "${title}" created.`);
       closeModal();
       renderCoursesManagement();
     } catch (err) {
-      toast7(err.message, "error");
+      toast8(err.message, "error");
     }
   };
 }
 async function renderStudentProfileSettings() {
   try {
-    const { profile } = await request8("/api/student/profile");
-    $7("#page").innerHTML = `
+    const { profile } = await request9("/api/student/profile");
+    $8("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
           <div class="eyebrow" style="color:#0f766e;font-weight:700">STUDENT RECORD &amp; ENVIRONMENT</div>
@@ -15584,28 +15680,28 @@ async function renderStudentProfileSettings() {
         </div>
       </div>
     `;
-    $7("#save-student-prefs-btn").onclick = async () => {
-      const editorTheme = $7("#stu-theme-select").value;
-      const fontSize = $7("#stu-font-select").value;
-      const password = $7("#stu-new-password").value.trim();
+    $8("#save-student-prefs-btn").onclick = async () => {
+      const editorTheme = $8("#stu-theme-select").value;
+      const fontSize = $8("#stu-font-select").value;
+      const password = $8("#stu-new-password").value.trim();
       const body = { editorTheme, fontSize };
       if (password) {
-        if (password.length < 6) return toast7("Password must be at least 6 characters long.", "error");
+        if (password.length < 6) return toast8("Password must be at least 6 characters long.", "error");
         body.password = password;
       }
       try {
-        await request8("/api/student/profile", {
+        await request9("/api/student/profile", {
           method: "PUT",
           body: JSON.stringify(body)
         });
-        toast7("Preferences saved successfully!");
-        if (password) $7("#stu-new-password").value = "";
+        toast8("Preferences saved successfully!");
+        if (password) $8("#stu-new-password").value = "";
       } catch (err) {
-        toast7(err.message, "error");
+        toast8(err.message, "error");
       }
     };
   } catch (err) {
-    toast7(err.message, "error");
+    toast8(err.message, "error");
   }
 }
 function render2() {
@@ -15615,7 +15711,7 @@ function render2() {
 async function initialize() {
   if (!state2.authToken) return login();
   try {
-    const result = await request8("/api/auth/me");
+    const result = await request9("/api/auth/me");
     state2.user = normaliseUser(result.user);
     render2();
   } catch {
@@ -15628,7 +15724,7 @@ initialize();
 initOffline({
   sender: async (item2) => {
     try {
-      const data = await request8("/api/compiler/evaluate", {
+      const data = await request9("/api/compiler/evaluate", {
         method: "POST",
         body: JSON.stringify({
           questionId: item2.questionId,
@@ -15646,11 +15742,11 @@ initOffline({
 });
 if (typeof window !== "undefined") {
   window.state = state2;
-  window.$ = $7;
+  window.$ = $8;
   window.$$ = $$4;
   window.esc = esc;
-  window.toast = toast7;
-  window.request = request8;
+  window.toast = toast8;
+  window.request = request9;
   window.closeModal = closeModal;
   window.showModal = showModal;
   window.login = login;
