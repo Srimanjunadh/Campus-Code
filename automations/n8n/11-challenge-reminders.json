@@ -1,0 +1,183 @@
+{
+  "id": "CcChallengeRem011",
+  "name": "Campus Code - Weekly challenge reminders",
+  "nodes": [
+    {
+      "id": "wr-1",
+      "name": "Every day 6 PM",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1,
+              "triggerAtHour": 18
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "wr-2",
+      "name": "Run on demand",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "wr-3",
+      "name": "Sign in to Campus Code",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CAMPUS_BASE_URL }}/api/auth/login",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ email: $env.CAMPUS_AUTOMATION_EMAIL, password: $env.CAMPUS_AUTOMATION_PASSWORD }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "wr-4",
+      "name": "Challenges starting tomorrow",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.CAMPUS_BASE_URL }}/api/automation/challenges/reminders",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Sign in to Campus Code').item.json.token }}"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "wr-5",
+      "name": "One kind reminder per student",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// One friendly reminder per student, the day before their lab's weekly challenge.\nconst reminders = $input.first().json.reminders || [];\nconst base = $env.CAMPUS_BASE_URL;\nconst when = t => new Date(t).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', weekday: 'long', hour: '2-digit', minute: '2-digit' });\nconst out = [];\nfor (const r of reminders) {\n  for (const s of r.students) {\n    const text = [`Hi ${s.name || 'there'},`, '', `Your ${r.lab} weekly coding challenge starts ${when(r.startsAt)} and ends ${when(r.endsAt)}.`, 'Three problems (easy, medium and hard) on experiments you have already done. It is for practice and is not part of your marks, so just give it your best.', '', `Open Campus Code and go to Weekly challenges: ${base}`, '', 'Good luck!', 'Campus Code'].join('\\n');\n    out.push({ json: { to: s.email, subject: `Weekly coding challenge: ${r.lab}`, text } });\n  }\n}\nreturn out;"
+      }
+    },
+    {
+      "id": "wr-6",
+      "name": "Email each student",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "fromEmail": "={{ $env.ALERT_FROM_EMAIL }}",
+        "toEmail": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "text",
+        "text": "={{ $json.text }}",
+        "options": {}
+      },
+      "credentials": {
+        "smtp": {
+          "id": "CampusCodeSmtp01",
+          "name": "Campus Code SMTP"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Sign in to Campus Code": {
+      "main": [
+        [
+          {
+            "node": "Challenges starting tomorrow",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Challenges starting tomorrow": {
+      "main": [
+        [
+          {
+            "node": "One kind reminder per student",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "One kind reminder per student": {
+      "main": [
+        [
+          {
+            "node": "Email each student",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every day 6 PM": {
+      "main": [
+        [
+          {
+            "node": "Sign in to Campus Code",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run on demand": {
+      "main": [
+        [
+          {
+            "node": "Sign in to Campus Code",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Kolkata",
+    "errorWorkflow": ""
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}

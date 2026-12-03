@@ -31,6 +31,58 @@ const pre = t => `<pre style="margin:0;white-space:pre-wrap;font-size:12px">${es
 
 const EVENT_TEXT = { TAB_SWITCH: 'left the exam tab', PASTE_ATTEMPT: 'tried to paste', FULLSCREEN_EXIT: 'left full screen', COPY_ATTEMPT: 'tried to copy' };
 
+const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const STATE_TEXT = { DRAFT: ['orange', 'Being prepared'], UPCOMING: ['blue', 'Ready, starts soon'], RUNNING: ['green', 'Running now'], FROZEN: ['green', 'Running (leaderboard frozen)'], ENDED: ['', 'Finished'] };
+
+/** The leaderboard table, for faculty here and for students in the challenges screen. */
+export function boardTable(board) {
+  if (!board.rows.length) return '<p style="margin:0;color:var(--muted)">Nobody has entered yet.</p>';
+  const ids = board.questionIds;
+  return `<div style="overflow-x:auto"><table class="table" style="width:100%"><thead><tr><th>Rank</th><th>Student</th><th>Solved</th><th>Penalty</th>${ids.map((_, i) => `<th>P${i + 1}</th>`).join('')}</tr></thead><tbody>
+    ${board.rows.map(r => `<tr><td>${esc(r.rank)}</td><td>${r.rollNumber ? `${esc(r.rollNumber)} ` : ''}${esc(r.name)}</td><td>${esc(r.solved)}</td><td>${esc(r.penalty)}</td>
+      ${ids.map(id => { const p = r.problems[id]; return `<td>${p?.solved ? `<span class="pill green">✓ ${esc(p.atMinute)}′${p.wrongBefore ? ` (+${esc(p.wrongBefore)})` : ''}</span>` : p?.attempts ? `<span class="pill orange">−${esc(p.attempts)}</span>` : ''}</td>`; }).join('')}</tr>`).join('')}
+  </tbody></table></div>${board.frozen ? '<small style="color:var(--muted)">The leaderboard is frozen for the last minutes. Your own results still update.</small>' : ''}`;
+}
+
+function challengePanel(c, experiments) {
+  const expTitle = Object.fromEntries(experiments.map(e => [e.id, `${e.number}. ${e.title}`]));
+  const cur = c.current;
+  const editable = cur && Date.parse(cur.startsAt) > Date.now();
+  const [pill, label] = cur ? STATE_TEXT[cur.state] || ['', cur.state] : ['', ''];
+  const problem = p => `<div style="border-top:1px solid var(--line);padding-top:8px;display:grid;gap:6px">
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="pill ${p.difficulty === 'EASY' ? 'green' : p.difficulty === 'MEDIUM' ? 'blue' : 'orange'}">${esc(p.difficulty.toLowerCase())}</span>
+      <strong>${esc(p.title || 'Being written')}</strong><small style="color:var(--muted)">from ${esc(expTitle[p.experimentId] || 'an experiment')}</small>
+      ${p.status === 'READY' ? '' : `<span class="pill orange">${esc(p.error || 'Waiting for the AI')}</span>`}</div>
+    ${p.statement ? `<details><summary style="cursor:pointer;font-size:12.5px">Read the problem</summary><p style="white-space:pre-wrap;font-size:12.5px">${esc(p.statement)}</p>
+      <small>Input: ${esc(p.inputFormat)}<br>Output: ${esc(p.outputFormat)}</small></details>` : ''}
+    ${editable ? `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12.5px">Swap for a new problem from
+      <select class="wc-swap-exp" data-id="${esc(p.id)}">${c.covered.map(e => `<option value="${esc(e.id)}" ${e.id === p.experimentId ? 'selected' : ''}>${esc(e.number)}. ${esc(e.title)}</option>`).join('')}</select>
+      <button class="btn btn-sm btn-light wc-swap" data-challenge="${esc(cur.id)}" data-id="${esc(p.id)}">Swap</button></div>` : ''}
+  </div>`;
+  return `<div class="panel" style="display:grid;gap:12px">
+    <div class="panel-title">Weekly coding challenge</div>
+    <p style="margin:0;font-size:12.5px;color:var(--muted)">Once a week, like CodeChef: the AI writes an easy, a medium and a hard problem from experiments the class has already done, with hidden test cases. Students enter, solve, and see a live leaderboard (frozen for the last 15 minutes). It builds skill and is not part of marks. It is prepared by itself every Monday.</p>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
+      <label style="display:grid;gap:4px;font-size:12.5px">Day <select id="wc-day">${DAYS.map((d, i) => `<option value="${i}" ${c.slot.day === i ? 'selected' : ''}>${d}</option>`).join('')}</select></label>
+      <label style="display:grid;gap:4px;font-size:12.5px">Starts (India time) <input id="wc-time" type="time" value="${esc(c.slot.time)}"></label>
+      <label style="display:grid;gap:4px;font-size:12.5px">Length <select id="wc-len">${[60, 90, 120, 180].map(m => `<option value="${m}" ${c.slot.minutes === m ? 'selected' : ''}>${m} minutes</option>`).join('')}</select></label>
+      <button class="btn btn-sm btn-light" id="wc-slot-save">Save time</button>
+    </div>
+    ${cur ? `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>This week</strong><span class="pill ${pill}">${esc(label)}</span>
+        <small style="color:var(--muted)">${esc(when(cur.startsAt))} · ${esc(cur.entrantCount)} entered</small>
+        ${cur.state === 'DRAFT' ? '<button class="btn btn-sm" id="wc-prepare">Try writing the problems again</button>' : ''}
+        <button class="btn btn-sm btn-light" id="wc-board" data-id="${esc(cur.id)}">Show leaderboard</button></div>
+      ${cur.problems.map(problem).join('')}
+      <div id="wc-board-box"></div>`
+    : c.covered.length
+      ? `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><small style="color:var(--muted)">This week's challenge (${esc(when(c.window.startsAt))}) is not prepared yet.</small>
+          ${Date.parse(c.window.endsAt) > Date.now() ? '<button class="btn btn-sm" id="wc-prepare">Prepare it now</button>' : ''}</div>`
+      : '<p style="margin:0;color:var(--muted)">The first challenge is prepared after the first lab session has finished.</p>'}
+    ${c.aiReady ? '' : '<small style="color:var(--muted)">The AI is not set up on this server yet, so problems cannot be written.</small>'}
+    ${c.past.length ? `<small style="color:var(--muted)">Earlier: ${c.past.map(x => `${esc(x.weekKey)} (${esc(x.entrantCount)} entered)`).join(', ')}</small>` : ''}
+  </div>`;
+}
+
 function examinerPicker(x, choices) {
   if (x.kind !== 'EXTERNAL') return '';
   const named = x.examiners.length ? x.examiners.map(e => esc(e.name)).join(', ') : 'none yet';
@@ -129,14 +181,15 @@ export async function renderFacultyLabSessions() {
 
 async function load(labId) {
   const box = $('#ls-body');
-  let info, grid, keys, vivas, exams;
+  let info, grid, keys, vivas, exams, challenge;
   try {
-    [info, grid, keys, vivas, exams] = await Promise.all([
+    [info, grid, keys, vivas, exams, challenge] = await Promise.all([
       request(`/api/faculty/labs/${encodeURIComponent(labId)}/sessions`),
       request(`/api/faculty/labs/${encodeURIComponent(labId)}/progress`),
       request(`/api/faculty/labs/${encodeURIComponent(labId)}/answer-keys`),
       request(`/api/faculty/labs/${encodeURIComponent(labId)}/vivas`),
-      request(`/api/faculty/labs/${encodeURIComponent(labId)}/exams`)
+      request(`/api/faculty/labs/${encodeURIComponent(labId)}/exams`),
+      request(`/api/faculty/labs/${encodeURIComponent(labId)}/challenge`)
     ]);
   } catch (err) {
     box.innerHTML = `<div class="panel"><p style="margin:0;color:var(--muted)">${esc(err.message)}</p></div>`;
@@ -202,16 +255,13 @@ async function load(labId) {
       ${keys.experiments.map(keyRow).join('')}
     </div>
 
+    ${challengePanel(challenge, info.experiments)}
+
     <div class="panel" style="display:grid;gap:12px">
-      <div class="panel-title">Practice &amp; exams</div>
-      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
-        <label style="font-size:12.5px">Practice
-          <select id="px-mode">
-            ${[['AUTO', 'Opens by itself after all lab sessions'], ['OPEN', 'Open now'], ['CLOSED', 'Closed']].map(([v, t]) => `<option value="${v}" ${exams.practiceMode === v ? 'selected' : ''}>${t}</option>`).join('')}
-          </select>
-        </label>
-        <button class="btn btn-sm btn-light" id="px-save">Save</button>
-        <small style="color:var(--muted)">${exams.practiceDone} of ${exams.students} students have finished practice.</small>
+      <div class="panel-title">Exams</div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
+        <label style="display:grid;gap:4px;font-size:12.5px">End semester exams start on <input id="ex-endsem" type="date" value="${esc((exams.endSemesterStartsAt || '').slice(0, 10))}"></label>
+        <button class="btn btn-sm btn-light" id="ex-endsem-save">Save date</button>
       </div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
         <label style="display:grid;gap:4px;font-size:12.5px">Exam
@@ -225,7 +275,7 @@ async function load(labId) {
         <label style="font-size:12.5px;display:flex;gap:6px;align-items:center"><input id="ex-partial" type="checkbox" checked> Partial marks</label>
         <button class="btn" id="ex-add">Schedule exam</button>
       </div>
-      <p style="margin:0;font-size:12.5px;color:var(--muted)">Each student draws one experiment and gets their own test cases. The exam opens and closes by itself at the set time. The internal exam is only for students who finished practice; the external exam is for everyone.</p>
+      <p style="margin:0;font-size:12.5px;color:var(--muted)">The internal exam comes after the syllabus is complete (after the last lab session). The external exam comes after the internal exam and before the end semester exams. Each student draws one experiment and gets their own test cases. Each exam opens and closes by itself at the set time, for every student of the lab.</p>
       ${exams.exams.map(x => examBlock(x, exams.examinerChoices || [])).join('') || '<p style="margin:0;color:var(--muted)">No exams scheduled yet.</p>'}
     </div>
 
@@ -278,8 +328,43 @@ async function load(labId) {
     } catch (err) { toast(err.message, 'error'); }
   }; });
 
-  $('#px-save').onclick = async () => {
-    try { await request(`/api/faculty/labs/${encodeURIComponent(labId)}/practice`, { method: 'PUT', body: JSON.stringify({ mode: $('#px-mode').value }) }); toast('Practice setting saved.', 'success'); load(labId); } catch (err) { toast(err.message, 'error'); }
+  $('#wc-slot-save').onclick = async () => {
+    try {
+      const { slotText } = await request(`/api/faculty/labs/${encodeURIComponent(labId)}/challenge/slot`, { method: 'PUT', body: JSON.stringify({ day: Number($('#wc-day').value), time: $('#wc-time').value, minutes: Number($('#wc-len').value) }) });
+      toast(`Weekly challenge: ${slotText}.`, 'success');
+      load(labId);
+    } catch (err) { toast(err.message, 'error'); }
+  };
+  if ($('#wc-prepare')) $('#wc-prepare').onclick = async () => {
+    const b = $('#wc-prepare');
+    b.disabled = true;
+    b.textContent = 'Writing problems… (a few minutes)';
+    try { await request(`/api/faculty/labs/${encodeURIComponent(labId)}/challenge/prepare`, { method: 'POST' }); toast("This week's challenge is ready.", 'success'); } catch (err) { toast(err.message, 'error'); }
+    load(labId);
+  };
+  $$('.wc-swap').forEach(b => { b.onclick = async () => {
+    const pick = $$('.wc-swap-exp').find(x => x.dataset.id === b.dataset.id);
+    b.disabled = true;
+    b.textContent = 'Writing a new problem…';
+    try {
+      await request(`/api/faculty/challenges/${encodeURIComponent(b.dataset.challenge)}/problems/${encodeURIComponent(b.dataset.id)}/swap`, { method: 'POST', body: JSON.stringify({ experimentId: pick?.value || null }) });
+      toast('Problem swapped.', 'success');
+    } catch (err) { toast(err.message, 'error'); }
+    load(labId);
+  }; });
+  if ($('#wc-board')) $('#wc-board').onclick = async () => {
+    try {
+      const board = await request(`/api/challenges/${encodeURIComponent($('#wc-board').dataset.id)}/standings`);
+      $('#wc-board-box').innerHTML = boardTable(board);
+    } catch (err) { toast(err.message, 'error'); }
+  };
+  $('#ex-endsem-save').onclick = async () => {
+    const v = $('#ex-endsem').value;
+    try {
+      await request(`/api/faculty/labs/${encodeURIComponent(labId)}/end-semester`, { method: 'PUT', body: JSON.stringify({ startsAt: v ? new Date(`${v}T00:00:00`).toISOString() : null }) });
+      toast(v ? 'Saved. The external exam must finish before this date.' : 'Date cleared.', 'success');
+      load(labId);
+    } catch (err) { toast(err.message, 'error'); }
   };
   $('#ex-add').onclick = async () => {
     if (!$('#ex-start').value) return toast('Choose when the exam starts.', 'error');

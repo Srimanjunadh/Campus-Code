@@ -86,8 +86,9 @@ import { buildSyllabusDraft, applyFacultyEdits, confirmSyllabus, syllabusSummary
 import { makeSession, planWeekly, clashes, experimentStatus, decide } from './lib/lab-sessions.mjs';
 import { seatState, placeStudent, fillFromWaitlist, setCapacity, waitlistOf } from './lib/class-seats.mjs';
 import { generateAnswerKey, chooseVersion, testsFor, keySummary, PROGRAM_LANGUAGE } from './lib/answer-key.mjs';
+import { slotOf, slotText, setSlot as setChallengeSlot, windowFor, coveredExperiments, pickExperiments, buildProblem, challengeTests, challengeReady, problemView, FREEZE_MINUTES } from './lib/weekly-challenges.mjs';
 import { questionCountFor, setQuestionCount, questionsPrompt, parseQuestions, markingPrompt, parseMarking, confirmMark, vivaStateFor } from './lib/viva-marks.mjs';
-import { practiceState, makeExam, examState, startAttempt as startLabExamAttempt, recordEvent as recordLabExamEvent, examMark, PRACTICE_MODES } from './lib/lab-exams.mjs';
+import { makeExam, examOrderError, examState, startAttempt as startLabExamAttempt, recordEvent as recordLabExamEvent, examMark } from './lib/lab-exams.mjs';
 import { examinerOf, assignExaminers, finalMark, moderate, finalize } from './lib/external-examiner.mjs';
 import { summariseLab, consolidate, ruleInsights, insightsPrompt, parseInsights } from './lib/lab-insights.mjs';
 
@@ -813,7 +814,7 @@ function labStatusFor(experiment, student) {
     experiment, student,
     sessions: dbStore.labSessions || [],
     approvals: dbStore.labApprovals || [],
-    // Only lab-session work waits for a Completed / Re-practice decision; practice and exam runs do not.
+    // Only lab-session work waits for a Completed / Re-practice decision; exam runs do not.
     submissions: (dbStore.submissions || []).filter(s => !s.stage || s.stage === 'LAB')
   });
 }
@@ -864,11 +865,6 @@ function vivaForViewer(viva, user) {
   return { ...viva, marking: { ...rest, perQuestion: (perQuestion || []).map(p => ({ feedback: p.feedback })) } };
 }
 
-/** Practice for one student in one lab. */
-function labPractice(lab, student) {
-  return practiceState({ lab, experiments: labExperiments(lab), sessions: dbStore.labSessions || [], student, submissions: dbStore.submissions || [] });
-}
-
 /** An exam uses its own pair of test cases for each student, different from the lab pair. */
 function examTests(experiment, user, exam) {
   const key = (dbStore.answerKeys || []).find(k => k.experimentId === experiment.id);
@@ -892,6 +888,128 @@ function labExamResults(exam, lab) {
   }).sort((x, y) => String(x.rollNumber).localeCompare(String(y.rollNumber)));
 }
 
+// Weekly coding challenges: one per lab per week, run like a CodeChef contest.
+
+function labName(lab) {
+  return `${lab.code ? `${lab.code} ` : ''}${lab.name || lab.title || ''}`.trim();
+}
+
+function labChallenges(lab) {
+  return (dbStore.weeklyChallenges || []).filter(c => c.labId === lab.id).sort((a, b) => b.startsAt.localeCompare(a.startsAt));
+}
+
+/** Students who have entered at least one of the lab's weekly challenges. */
+function challengeStudentIds(lab) {
+  return [...new Set(labChallenges(lab).flatMap(c => (c.entrants || []).map(e => e.userId)))];
+}
+
+const isEntrant = (challenge, user) => (challenge.entrants || []).some(e => e.userId === user.id);
+
+/** What a person may see of a challenge. Problems show to staff, to entrants once it starts, and to everyone once it ends. */
+function challengeView(challenge, user, now = Date.now()) {
+  const lab = (dbStore.labs || []).find(l => l.id === challenge.labId);
+  const state = stateOf(challenge, now);
+  const entered = isEntrant(challenge, user);
+  const staff = user.role !== 'STUDENT';
+  const showProblems = staff || state === 'ENDED' || (entered && (state === 'RUNNING' || state === 'FROZEN'));
+  return {
+    id: challenge.id, labId: challenge.labId, lab: lab ? labName(lab) : '', title: challenge.title, weekKey: challenge.weekKey,
+    state, startsAt: challenge.startsAt, endsAt: challenge.endsAt, freezeMinutes: challenge.freezeMinutes,
+    problemCount: challenge.problems.length, entrantCount: (challenge.entrants || []).length, entered, ...clockOf(challenge, now),
+    problems: showProblems ? challenge.problems.map(p => {
+      const view = problemView(p, { withTests: true });
+      return staff ? view : { ...view, error: null };
+    }) : []
+  };
+}
+
+/** Where this week's challenge stands for a student, for the lab journey panel. */
+function studentChallengeSummary(lab, user, now = Date.now()) {
+  const win = windowFor(lab, now);
+  const current = labChallenges(lab).find(c => c.weekKey === win.weekKey);
+  return {
+    slot: slotText(slotOf(lab)),
+    current: current ? { id: current.id, state: stateOf(current, now), startsAt: current.startsAt, endsAt: current.endsAt, entered: isEntrant(current, user) } : null
+  };
+}
+
+/**
+ * A challenge problem a user is about to run. Before the start it is closed; while it runs
+ * only entrants may answer; after the end anyone in the lab may practise it (those runs do
+ * not count for the leaderboard, because they fall outside the window).
+ */
+function challengeProblemFor(user, questionId, now = Date.now()) {
+  const problemId = String(questionId).slice(4);
+  const challenge = (dbStore.weeklyChallenges || []).find(c => c.problems.some(p => p.id === problemId));
+  const lab = challenge && (dbStore.labs || []).find(l => l.id === challenge.labId);
+  if (!lab) return { status: 404, error: 'Question not found.' };
+  const staff = user.role !== 'STUDENT';
+  if (staff ? !canManageLab(user, lab) : !labsAssignedTo(user, [lab]).length) return { status: 404, error: 'Question not found.' };
+  const state = stateOf(challenge, now);
+  if (!staff) {
+    if (state === 'DRAFT' || state === 'UPCOMING') return { status: 403, error: 'This challenge has not started yet.' };
+    if (state !== 'ENDED' && !isEntrant(challenge, user)) return { status: 403, error: 'Enter the challenge first, then you can submit.' };
+  }
+  const problem = challenge.problems.find(p => p.id === problemId);
+  const tests = challengeTests(problem);
+  if (!tests) return { status: 409, error: 'The test cases for this problem are still being prepared.' };
+  return { challenge, problem, question: { id: `chq:${problem.id}`, title: problem.title, antiCheatEnabled: false, testCases: tests } };
+}
+
+const challengeJobs = new Set();
+
+/** Write (or write again) every problem of a challenge that is not ready. Publishes it once all are ready. */
+async function buildChallengeProblems(challenge) {
+  const chat = createGroqChat();
+  if (!chat) return { status: 503, error: 'The AI is not set up on this server (GROQ_API_KEY is missing), so challenge problems cannot be written yet.' };
+  if (challengeJobs.has(challenge.id)) return { status: 409, error: 'The problems for this challenge are already being written.' };
+  challengeJobs.add(challenge.id);
+  try {
+    const run = async (code, stdin) => {
+      const r = await executeMultiLanguage(PROGRAM_LANGUAGE, code, stdin);
+      return { stdout: r.stdout, stderr: r.stderr, compileOutput: r.compile_output, status: r.status };
+    };
+    for (const [i, p] of challenge.problems.entries()) {
+      if (p.status === 'READY') continue;
+      const experiment = (dbStore.experiments || []).find(e => e.id === p.experimentId);
+      if (!experiment) { challenge.problems[i] = { ...p, status: 'FAILED', error: 'Its experiment no longer exists. Swap this problem.' }; continue; }
+      let built;
+      try { built = await buildProblem({ id: p.id, experiment, difficulty: p.difficulty, chat, run }); } catch (err) { built = { ...p, status: 'FAILED', error: `The AI could not be reached: ${err.message}` }; }
+      challenge.problems[i] = built;
+    }
+    challenge.published = challengeReady(challenge);
+    challenge.updatedAt = new Date().toISOString();
+    return { challenge };
+  } finally {
+    challengeJobs.delete(challenge.id);
+  }
+}
+
+/** Create this week's challenge for a lab if needed, then write its problems. */
+async function prepareChallenge(lab, user, now = Date.now()) {
+  const win = windowFor(lab, now);
+  let challenge = labChallenges(lab).find(c => c.weekKey === win.weekKey);
+  if (!challenge) {
+    if (Date.parse(win.endsAt) <= now) return { status: 409, error: "This week's challenge time is over. Next week's challenge is prepared on Monday." };
+    const picks = pickExperiments(coveredExperiments(labExperiments(lab), dbStore.labSessions || [], now));
+    if (!picks.length) return { status: 409, error: 'No lab sessions have happened yet, so there is nothing to base a challenge on.' };
+    const id = `wch-${Date.now().toString(36)}-${randomBytes(4).toString('hex')}`;
+    const problems = picks.map((p, i) => ({ id: `${id}-p${i + 1}`, experimentId: p.experiment.id, difficulty: p.difficulty, status: 'PENDING' }));
+    challenge = {
+      id, kind: 'WEEKLY_CHALLENGE', labId: lab.id, tenantId: labTenant(lab), title: `${labName(lab)} weekly challenge`, weekKey: win.weekKey,
+      startsAt: win.startsAt, endsAt: win.endsAt, freezeMinutes: FREEZE_MINUTES, published: false,
+      problems, questionIds: problems.map(p => `chq:${p.id}`), entrants: [], createdBy: user.id, createdAt: new Date(now).toISOString()
+    };
+    dbStore.weeklyChallenges = [challenge, ...(dbStore.weeklyChallenges || [])];
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'CHALLENGE_CREATED', entityType: 'LAB', entityId: lab.id, details: `Weekly challenge ${win.weekKey} for ${labName(lab)}: ${slotText(slotOf(lab))}.` });
+  }
+  if (challengeReady(challenge)) return { challenge };
+  const built = await buildChallengeProblems(challenge);
+  if (built.error) return { ...built, challenge };
+  recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'CHALLENGE_PREPARED', entityType: 'LAB', entityId: lab.id, details: `Weekly challenge ${challenge.weekKey}: ${challenge.problems.filter(p => p.status === 'READY').length} of ${challenge.problems.length} problems ready.`, status: challenge.published ? 'SUCCESS' : 'FAILURE' });
+  return { challenge };
+}
+
 /** One lab's dashboard numbers. */
 function labSnapshot(lab) {
   const experiments = labExperiments(lab);
@@ -908,7 +1026,7 @@ function labSnapshot(lab) {
     lab, students, experiments, statuses,
     keys: (dbStore.answerKeys || []).filter(k => expIds.has(k.experimentId)),
     vivas: (dbStore.vivas || []).filter(v => v.labId === lab.id),
-    practiceDoneIds: students.filter(s => labPractice(lab, s).done).map(s => s.id),
+    challengeStudentIds: challengeStudentIds(lab),
     examResults
   });
 }
@@ -7435,14 +7553,19 @@ const routes = {
 
     // A syllabus experiment is checked against its AI answer key, not a question bank item.
     const labExp = experimentId && (dbStore.experiments || []).find(e => e.id === experimentId);
-    let q = labExp?.source === 'SYLLABUS' ? null : dbStore.questions.find(item => item.id === questionId);
+    // A weekly challenge problem lives in its challenge, not in the question bank.
+    const challengeRun = String(questionId || '').startsWith('chq:') ? challengeProblemFor(user, questionId) : null;
+    if (challengeRun?.error) return json(res, challengeRun.status, { error: challengeRun.error });
+    let q = challengeRun ? challengeRun.question : labExp?.source === 'SYLLABUS' ? null : dbStore.questions.find(item => item.id === questionId);
     if (!q && labExp?.source !== 'SYLLABUS') return json(res, 404, { error: 'Question not found.' });
 
-    // A syllabus experiment takes work in its running lab session, in practice once practice
-    // is open, or in a lab exam the student is sitting. Each stage has its own test cases.
+    // A syllabus experiment takes work in its running lab session, or in a lab exam the
+    // student is sitting. Each stage has its own test cases.
     let labStage = null;
     let labExam = null;
-    if (labExp?.source === 'SYLLABUS') {
+    if (challengeRun) {
+      labStage = 'CHALLENGE';
+    } else if (labExp?.source === 'SYLLABUS') {
       let tests;
       if (labExamId) {
         labExam = (dbStore.labExams || []).find(x => x.id === labExamId && x.labId === labExp.labId);
@@ -7453,12 +7576,10 @@ const routes = {
         tests = examTests(labExp, user, labExam);
       } else if (user.role === 'STUDENT') {
         const labStatus = labStatusFor(labExp, user);
-        const lab = (dbStore.labs || []).find(l => l.id === labExp.labId);
         if (labStatus.open) labStage = 'LAB';
-        else if (lab && labPractice(lab, user).unlocked) labStage = 'PRACTICE';
         else {
           const message = labStatus.status === 'COMPLETED'
-            ? 'Your faculty have already marked this experiment as completed. You can practise it again once practice opens.'
+            ? 'Your faculty have already marked this experiment as completed. You can practise this idea in the weekly coding challenge.'
             : 'This experiment opens in its lab session. You can work on it then.';
           return json(res, 403, { error: message, labStatus });
         }
@@ -7472,7 +7593,7 @@ const routes = {
 
     // Graded work goes through the same gate as a submission: the right campus, a
     // published assessment, inside its window, and within the attempts allowed.
-    const graded = labExp?.source !== 'SYLLABUS' && (assessmentId !== null || ['ASSIGNMENT', 'EXAMINATION', 'EXAM', 'LAB_EXAM'].includes(mode));
+    const graded = !challengeRun && labExp?.source !== 'SYLLABUS' && (assessmentId !== null || ['ASSIGNMENT', 'EXAMINATION', 'EXAM', 'LAB_EXAM'].includes(mode));
     if (graded) {
       const assessment = dbStore.assessments.find(x => x.id === assessmentId);
       const allowed = checkAttempt(dbStore, { user, assessment, question: q });
@@ -7558,7 +7679,8 @@ const routes = {
       questionId: q.id,
       questionTitle: q.title,
       assessmentId: assessmentId || null,
-      experimentId: experimentId || null,
+      experimentId: challengeRun ? null : experimentId || null,
+      challengeId: challengeRun ? challengeRun.challenge.id : null,
       stage: labStage,
       labExamId: labExam ? labExam.id : null,
       mode,
@@ -8151,7 +8273,6 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const submissions = (dbStore.submissions || []).filter(s => s.userId === user.id && experiments.some(e => e.id === s.experimentId));
 
     const now = new Date();
-    const practiceOpen = user.role === 'STUDENT' && labPractice(lab, user).unlocked;
     // Compute sequential unlock: Exp 1 is always unlocked. Exp N unlocks only if Exp N-1 is submitted.
     const enrichedExperiments = experiments.map((exp, idx) => {
       const prevExp = idx > 0 ? experiments[idx - 1] : null;
@@ -8161,7 +8282,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       // A syllabus experiment opens only while its timetabled lab session is running.
       if (exp.source === 'SYLLABUS') {
         const labStatus = labStatusFor(exp, user);
-        const canWork = labStatus.open || practiceOpen;
+        const canWork = labStatus.open;
         return {
           ...exp,
           isUnlocked: canWork,
@@ -8169,7 +8290,6 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
           isOpen: canWork,
           isExpired: false,
           scheduleStatus: canWork ? 'OPEN' : 'NOT_STARTED',
-          practiceOpen,
           labStatus,
           viva: vivaStateFor({ experimentId: exp.id, studentId: user.id, submissions: dbStore.submissions, vivas: dbStore.vivas }),
           practiceCompleted: false,
@@ -9176,33 +9296,158 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     return json(res, 200, { accepted: waiting.length });
   },
 
-  // After the lab sessions: practice, then the internal exam, then the external exam.
-  'PUT /api/faculty/labs/:id/practice': async (req, res, { params }) => {
+  // Weekly coding challenges (lib/weekly-challenges.mjs).
+  'GET /api/faculty/labs/:id/challenge': async (req, res, { params }) => {
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
     const lab = (dbStore.labs || []).find(l => l.id === params.id);
     if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
-    const { mode } = await readBody(req);
-    if (!PRACTICE_MODES.includes(mode)) return json(res, 400, { error: 'Choose automatic, open now or closed.' });
-    lab.practiceMode = mode;
-    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_PRACTICE_MODE', entityType: 'LAB', entityId: lab.id, details: `Practice for ${lab.code || lab.id} set to ${mode}.` });
-    return json(res, 200, { practiceMode: mode });
+    const now = Date.now();
+    const win = windowFor(lab, now);
+    const challenges = labChallenges(lab);
+    const current = challenges.find(c => c.weekKey === win.weekKey);
+    const covered = coveredExperiments(labExperiments(lab), dbStore.labSessions || [], now).map(e => ({ id: e.id, number: e.number, title: e.title }));
+    return json(res, 200, {
+      slot: slotOf(lab), slotText: slotText(slotOf(lab)), window: win, aiReady: Boolean(createGroqChat()), covered,
+      current: current ? challengeView(current, user, now) : null,
+      past: challenges.filter(c => c !== current).slice(0, 8).map(c => ({ id: c.id, weekKey: c.weekKey, state: stateOf(c, now), startsAt: c.startsAt, entrantCount: (c.entrants || []).length }))
+    });
   },
 
+  'PUT /api/faculty/labs/:id/challenge/slot': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const result = setChallengeSlot(lab, await readBody(req));
+    if (result.error) return json(res, 400, { error: result.error });
+    // This week's challenge moves with the slot if it has not started yet.
+    const now = Date.now();
+    const win = windowFor(lab, now);
+    const current = labChallenges(lab).find(c => c.weekKey === win.weekKey);
+    if (current && Date.parse(current.startsAt) > now && Date.parse(win.startsAt) > now) Object.assign(current, { startsAt: win.startsAt, endsAt: win.endsAt });
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'CHALLENGE_SLOT_SET', entityType: 'LAB', entityId: lab.id, details: `Weekly challenge for ${labName(lab)}: ${slotText(result.slot)}.` });
+    return json(res, 200, { slot: result.slot, slotText: slotText(result.slot) });
+  },
+
+  'POST /api/faculty/labs/:id/challenge/prepare': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const result = await prepareChallenge(lab, user);
+    if (result.error) return json(res, result.status, { error: result.error, challenge: result.challenge ? challengeView(result.challenge, user) : null });
+    return json(res, 200, { challenge: challengeView(result.challenge, user) });
+  },
+
+  // Faculty swap a problem before the challenge starts: the AI writes a new one, from the
+  // experiment they choose or the same one.
+  'POST /api/faculty/challenges/:id/problems/:problemId/swap': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const challenge = (dbStore.weeklyChallenges || []).find(c => c.id === params.id);
+    const lab = challenge && (dbStore.labs || []).find(l => l.id === challenge.labId);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Challenge not found.' });
+    if (Date.now() >= Date.parse(challenge.startsAt)) return json(res, 409, { error: 'This challenge has started, so its problems can no longer change.' });
+    const i = challenge.problems.findIndex(p => p.id === params.problemId);
+    if (i < 0) return json(res, 404, { error: 'Problem not found.' });
+    const { experimentId } = await readBody(req);
+    const experiment = experimentId ? labExperiments(lab).find(e => e.id === experimentId) : null;
+    if (experimentId && !experiment) return json(res, 400, { error: 'Choose an experiment from this lab.' });
+    const old = challenge.problems[i];
+    challenge.problems[i] = { id: old.id, experimentId: experiment?.id || old.experimentId, difficulty: old.difficulty, status: 'PENDING' };
+    challenge.published = false;
+    const built = await buildChallengeProblems(challenge);
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'CHALLENGE_PROBLEM_SWAPPED', entityType: 'LAB', entityId: lab.id, details: `Weekly challenge ${challenge.weekKey}: ${old.difficulty.toLowerCase()} problem "${old.title || ''}" swapped.` });
+    if (built.error) return json(res, built.status, { error: built.error, challenge: challengeView(challenge, user) });
+    return json(res, 200, { challenge: challengeView(challenge, user) });
+  },
+
+  // Students: this week's challenge and recent ones, for every lab of their class.
+  'GET /api/student/challenges': async (req, res) => {
+    const user = await profile(req);
+    if (!user || user.role !== 'STUDENT') return json(res, 403, { error: 'Only students take part in weekly challenges.' });
+    const now = Date.now();
+    const labs = labsAssignedTo(user, dbStore.labs || []).map(lab => {
+      const win = windowFor(lab, now);
+      const challenges = labChallenges(lab);
+      const current = challenges.find(c => c.weekKey === win.weekKey);
+      return {
+        labId: lab.id, lab: labName(lab), slotText: slotText(slotOf(lab)),
+        current: current ? challengeView(current, user, now) : null,
+        past: challenges.filter(c => c !== current && stateOf(c, now) === 'ENDED').slice(0, 6).map(c => ({ id: c.id, weekKey: c.weekKey, startsAt: c.startsAt, entered: isEntrant(c, user) }))
+      };
+    });
+    return json(res, 200, { labs });
+  },
+
+  'GET /api/challenges/:id': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    const challenge = (dbStore.weeklyChallenges || []).find(c => c.id === params.id);
+    const lab = challenge && (dbStore.labs || []).find(l => l.id === challenge.labId);
+    const allowed = lab && (user.role === 'STUDENT' ? labsAssignedTo(user, [lab]).length : canManageLab(user, lab));
+    if (!allowed) return json(res, 404, { error: 'Challenge not found.' });
+    return json(res, 200, { challenge: challengeView(challenge, user), me: isEntrant(challenge, user) ? myProgress(challenge, dbStore.submissions, user.id) : null });
+  },
+
+  'POST /api/challenges/:id/enter': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || user.role !== 'STUDENT') return json(res, 403, { error: 'Only students take part in weekly challenges.' });
+    const challenge = (dbStore.weeklyChallenges || []).find(c => c.id === params.id);
+    const lab = challenge && (dbStore.labs || []).find(l => l.id === challenge.labId);
+    if (!lab || !labsAssignedTo(user, [lab]).length) return json(res, 404, { error: 'Challenge not found.' });
+    const state = stateOf(challenge);
+    if (state === 'DRAFT') return json(res, 409, { error: 'This challenge is still being prepared.' });
+    if (state === 'ENDED') return json(res, 409, { error: 'This challenge is over. You can still practise its problems.' });
+    challenge.entrants ||= [];
+    if (!isEntrant(challenge, user)) challenge.entrants.push({ userId: user.id, enteredAt: new Date().toISOString() });
+    return json(res, 200, { challenge: challengeView(challenge, user) });
+  },
+
+  'GET /api/challenges/:id/standings': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user) return json(res, 401, { error: 'Please sign in.' });
+    const challenge = (dbStore.weeklyChallenges || []).find(c => c.id === params.id);
+    const lab = challenge && (dbStore.labs || []).find(l => l.id === challenge.labId);
+    const staff = user.role !== 'STUDENT';
+    if (!lab || !(staff ? canManageLab(user, lab) : labsAssignedTo(user, [lab]).length)) return json(res, 404, { error: 'Challenge not found.' });
+    const board = standings(challenge, dbStore.submissions, dbStore.users, { asAdmin: staff });
+    // Students see names and ranks, never another student's roll number.
+    const rows = staff ? board.rows : board.rows.map(({ rollNumber, ...r }) => r);
+    return json(res, 200, { ...board, rows, title: challenge.title, version: standingsVersion(challenge, dbStore.submissions), ...clockOf(challenge), me: myProgress(challenge, dbStore.submissions, user.id) });
+  },
+
+  // After the lab sessions: the internal exam, then the external exam.
   'GET /api/faculty/labs/:id/exams': async (req, res, { params }) => {
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
     const lab = (dbStore.labs || []).find(l => l.id === params.id);
     if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
     const students = labStudents(lab);
-    const practiceDone = students.filter(s => labPractice(lab, s).done).length;
     const exams = (dbStore.labExams || []).filter(x => x.labId === lab.id).sort((a, b) => a.startsAt.localeCompare(b.startsAt)).map(exam => ({
       ...exam,
       examiners: examinerNames(exam),
       results: labExamResults(exam, lab)
     }));
     const examinerChoices = dbStore.users.filter(u => u.role === 'EXTERNAL_EXAMINER' && isActive(u) && u.tenantId === labTenant(lab)).map(u => ({ id: u.id, name: u.fullName, email: u.email }));
-    return json(res, 200, { practiceMode: lab.practiceMode || 'AUTO', students: students.length, practiceDone, exams, examinerChoices });
+    return json(res, 200, { students: students.length, exams, examinerChoices, endSemesterStartsAt: lab.endSemesterStartsAt || null });
+  },
+
+  // When the end semester exams start: the external exam must finish before it.
+  'PUT /api/faculty/labs/:id/end-semester': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const { startsAt } = await readBody(req);
+    const t = startsAt ? Date.parse(startsAt) : null;
+    if (startsAt && !Number.isFinite(t)) return json(res, 400, { error: 'Choose a valid date.' });
+    const late = t && (dbStore.labExams || []).find(x => x.labId === lab.id && x.kind === 'EXTERNAL' && Date.parse(x.endsAt) > t);
+    if (late) return json(res, 409, { error: 'The external exam already scheduled finishes after that date. Move or cancel it first.' });
+    lab.endSemesterStartsAt = t ? new Date(t).toISOString() : null;
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'END_SEMESTER_DATE_SET', entityType: 'LAB', entityId: lab.id, details: `End semester exams for ${labName(lab)} start ${lab.endSemesterStartsAt || '(not set)'}.` });
+    return json(res, 200, { endSemesterStartsAt: lab.endSemesterStartsAt });
   },
 
   'POST /api/faculty/labs/:id/exams': async (req, res, { params }) => {
@@ -9214,6 +9459,8 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const body = await readBody(req);
     const result = makeExam({ lab, kind: body.kind, startsAt: body.startsAt, durationMinutes: body.durationMinutes, marks: body.marks, partialMarks: body.partialMarks !== false, createdBy: user.id });
     if (result.error) return json(res, 400, { error: result.error });
+    const orderError = examOrderError(result.exam, { experiments: labExperiments(lab), sessions: dbStore.labSessions || [], exams: (dbStore.labExams || []).filter(x => x.labId === lab.id), endSemesterStartsAt: lab.endSemesterStartsAt || null });
+    if (orderError) return json(res, 400, { error: orderError });
     (dbStore.labExams ||= []).push(result.exam);
     recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_EXAM_SCHEDULED', entityType: 'LAB', entityId: lab.id, details: `${result.exam.kind} exam for ${lab.code || lab.id} on ${result.exam.startsAt}, ${result.exam.durationMinutes} minutes, ${result.exam.marks} marks.` });
     return json(res, 201, { exam: result.exam });
@@ -9344,6 +9591,35 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     return json(res, 200, { reports });
   },
 
+  // For the Monday n8n workflow: create this week's challenge for every lab that has had a
+  // lab session, and write its problems.
+  'POST /api/automation/challenges/weekly': async (req, res) => {
+    const user = await profile(req);
+    if (!user || user.role !== 'SUPER_ADMIN') return json(res, 403, { error: 'Forbidden.' });
+    const results = [];
+    for (const lab of (dbStore.labs || []).filter(l => labExperiments(l).length)) {
+      const r = await prepareChallenge(lab, user);
+      results.push({ labId: lab.id, lab: labName(lab), ready: Boolean(r.challenge?.published), startsAt: r.challenge?.startsAt || null, error: r.error || null });
+    }
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'CHALLENGES_WEEKLY', entityType: 'PLATFORM', details: `${results.filter(r => r.ready).length} of ${results.length} weekly challenge(s) ready.` });
+    return json(res, 200, { results });
+  },
+
+  // For the daily n8n reminder: challenges starting in the next 24 hours, with who to remind.
+  'GET /api/automation/challenges/reminders': async (req, res) => {
+    const user = await profile(req);
+    if (!user || user.role !== 'SUPER_ADMIN') return json(res, 403, { error: 'Forbidden.' });
+    const now = Date.now();
+    const reminders = (dbStore.weeklyChallenges || []).filter(c => c.published && Date.parse(c.startsAt) > now && Date.parse(c.startsAt) - now <= 864e5).map(c => {
+      const lab = (dbStore.labs || []).find(l => l.id === c.labId);
+      return lab && {
+        challengeId: c.id, lab: labName(lab), startsAt: c.startsAt, endsAt: c.endsAt, slotText: slotText(slotOf(lab)),
+        students: labStudents(lab).filter(s => s.email).map(s => ({ email: s.email, name: s.fullName || s.name || '' }))
+      };
+    }).filter(Boolean);
+    return json(res, 200, { reminders });
+  },
+
   // The audit log of the labs this person runs: faculty see their labs, the HOD their department.
   'GET /api/lab-audit-logs': async (req, res, { query }) => {
     const user = await profile(req);
@@ -9373,11 +9649,10 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     if (!user) return json(res, 401, { error: 'Please sign in.' });
     const lab = (dbStore.labs || []).find(l => l.id === params.id);
     if (!lab || (user.role === 'STUDENT' && !labsAssignedTo(user, [lab]).length)) return json(res, 404, { error: 'Lab not found.' });
-    const practice = labPractice(lab, user);
     const now = Date.now();
     const exams = (dbStore.labExams || []).filter(x => x.labId === lab.id).sort((a, b) => a.startsAt.localeCompare(b.startsAt)).map(exam => {
       const attempt = (dbStore.labExamAttempts || []).find(a => a.examId === exam.id && a.studentId === user.id);
-      const state = examState(exam, { practiceDone: practice.done, attempt, now });
+      const state = examState(exam, { attempt, now });
       return {
         id: exam.id, kind: exam.kind, startsAt: exam.startsAt, endsAt: exam.endsAt, durationMinutes: exam.durationMinutes, marks: exam.marks, state,
         experimentId: attempt && state === 'IN_PROGRESS' ? attempt.experimentId : null,
@@ -9385,7 +9660,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         result: attempt && now >= Date.parse(exam.endsAt) ? examResult(exam, attempt) : null
       };
     });
-    return json(res, 200, { practice, exams });
+    return json(res, 200, { challenge: studentChallengeSummary(lab, user), exams });
   },
 
   'POST /api/student/lab-exams/:id/start': async (req, res, { params }) => {
@@ -9396,8 +9671,8 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     if (!exam || !lab || !labsAssignedTo(user, [lab]).length) return json(res, 404, { error: 'Exam not found.' });
     const attempts = (dbStore.labExamAttempts ||= []);
     const existing = attempts.find(a => a.examId === exam.id && a.studentId === user.id);
-    const state = examState(exam, { practiceDone: labPractice(lab, user).done, attempt: existing });
-    const messages = { NOT_ELIGIBLE: 'Finish practice for every experiment first. The internal exam opens for you after that.', UPCOMING: `This exam opens at ${exam.startsAt}.`, MISSED: 'This exam has closed.', SUBMITTED: 'You have already handed this exam in.' };
+    const state = examState(exam, { attempt: existing });
+    const messages = { UPCOMING: `This exam opens at ${exam.startsAt}.`, MISSED: 'This exam has closed.', SUBMITTED: 'You have already handed this exam in.' };
     if (messages[state]) return json(res, 403, { error: messages[state] });
     const result = startLabExamAttempt({ exam, student: user, experiments: labExperiments(lab), attempts });
     if (result.error) return json(res, 400, { error: result.error });

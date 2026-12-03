@@ -1,4 +1,4 @@
-// Practice, internal and external lab exams through the real server.
+// Internal and external lab exams through the real server.
 // Run: node --test scripts/test-lab-exams-routes.mjs
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -74,7 +74,7 @@ const PAGES = ['List of Experiments:\nWeek 1:\nWrite a program to find the large
 
 const CODE_OK = 'MAX\n# reads three numbers and prints the largest';
 
-test('practice after the sessions, internal exam after practice, with its own clock and proctoring', async () => {
+test('the internal exam opens for every student on its date, with its own clock and proctoring', async () => {
   const groq = await fakeGroq();
   const piston = await fakePiston();
   const base = await startServer(3248, { GROQ_API_KEY: 'test-key', GROQ_API_URL: `${groq}/chat`, PISTON_URL: piston });
@@ -87,31 +87,26 @@ test('practice after the sessions, internal exam after practice, with its own cl
   for (const e of exps) assert.equal((await call(base, `/api/faculty/experiments/${e.id}/answer-key/generate`, { method: 'POST', token: fac })).data.key.status, 'READY');
 
   // Before the sessions have happened, nothing is open.
-  let stages = await call(base, '/api/student/labs/lab-1/stages', { token: student });
-  assert.equal(stages.data.practice.unlocked, false);
   assert.equal((await call(base, '/api/compiler/evaluate', { method: 'POST', token: student, body: { experimentId: exps[0].id, code: CODE_OK } })).status, 403);
 
-  // Both sessions are over (they were last week), so practice opens.
+  // Both sessions are over (they were last week). Experiments stay closed after their
+  // session: practice now happens in the weekly challenges.
   const weekAgo = Date.now() - 7 * 864e5;
   for (const [i, e] of exps.entries()) {
     const r = await call(base, '/api/faculty/labs/lab-1/sessions', { method: 'POST', token: fac, body: { mode: 'SINGLE', classId: 'cls-1', experimentId: e.id, startsAt: new Date(weekAgo + i * 864e5).toISOString(), durationMinutes: 120 } });
     assert.equal(r.status, 201, JSON.stringify(r.data));
   }
-  stages = await call(base, '/api/student/labs/lab-1/stages', { token: student });
-  assert.deepEqual([stages.data.practice.unlocked, stages.data.practice.done], [true, false]);
+  assert.equal((await call(base, '/api/compiler/evaluate', { method: 'POST', token: student, body: { experimentId: exps[0].id, code: CODE_OK } })).status, 403);
 
-  // An internal exam open now: not yet for a student who has not finished practice.
+  // The external exam comes after the internal one.
+  const tooSoon = await call(base, '/api/faculty/labs/lab-1/exams', { method: 'POST', token: fac, body: { kind: 'EXTERNAL', startsAt: new Date(Date.now() + 864e5).toISOString(), durationMinutes: 180, marks: 50 } });
+  assert.match(tooSoon.data.error, /internal exam first/);
+
+  // An internal exam open now opens for every student, with no practice condition.
   const internal = await call(base, '/api/faculty/labs/lab-1/exams', { method: 'POST', token: fac, body: { kind: 'INTERNAL', startsAt: new Date(Date.now() - 60_000).toISOString(), durationMinutes: 60, marks: 20, partialMarks: true } });
   assert.equal(internal.status, 201, JSON.stringify(internal.data));
   const examId = internal.data.exam.id;
-  assert.match((await call(base, `/api/student/lab-exams/${examId}/start`, { method: 'POST', token: student })).data.error, /Finish practice/);
-
-  for (const e of exps) {
-    const r = await call(base, '/api/compiler/evaluate', { method: 'POST', token: student, body: { experimentId: e.id, code: CODE_OK } });
-    assert.equal(r.data.scorePct, 100, JSON.stringify(r.data));
-  }
-  stages = await call(base, '/api/student/labs/lab-1/stages', { token: student });
-  assert.equal(stages.data.practice.done, true);
+  const stages = await call(base, '/api/student/labs/lab-1/stages', { token: student });
   assert.equal(stages.data.exams[0].state, 'OPEN');
 
   const started = await call(base, `/api/student/lab-exams/${examId}/start`, { method: 'POST', token: student });
@@ -134,7 +129,13 @@ test('practice after the sessions, internal exam after practice, with its own cl
   const results = await call(base, '/api/faculty/labs/lab-1/exams', { token: fac });
   const row = results.data.exams[0].results[0];
   assert.deepEqual([row.mark, row.outOf, row.events.TAB_SWITCH], [20, 20, 1]);
-  assert.equal(results.data.practiceDone, 1);
+
+  // The external exam finishes before the end semester exams.
+  const endSem = (startsAt) => call(base, '/api/faculty/labs/lab-1/end-semester', { method: 'PUT', token: fac, body: { startsAt } });
+  assert.equal((await endSem(new Date(Date.now() + 864e5 + 3_600_000).toISOString())).status, 200);
+  const clash = await call(base, '/api/faculty/labs/lab-1/exams', { method: 'POST', token: fac, body: { kind: 'EXTERNAL', startsAt: new Date(Date.now() + 864e5).toISOString(), durationMinutes: 180, marks: 50 } });
+  assert.match(clash.data.error, /before the end semester exams/);
+  assert.equal((await endSem(new Date(Date.now() + 3 * 864e5).toISOString())).status, 200);
 
   // The external exam opens on its date, for everyone.
   const later = await call(base, '/api/faculty/labs/lab-1/exams', { method: 'POST', token: fac, body: { kind: 'EXTERNAL', startsAt: new Date(Date.now() + 864e5).toISOString(), durationMinutes: 180, marks: 50 } });
