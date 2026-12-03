@@ -6939,8 +6939,50 @@ async function renderFacultyAIQuestionBank() {
   }
 }
 
+// The modal promises questions drawn "strictly from approved university syllabus topics
+// and lab manual experiments". It then offered two documents and six units that were
+// typed into the page: "CS101 Official University Syllabus 2025-26.pdf (v1.2 Approved)",
+// "Unit 1: Variables, Type Inference & Expressions" and so on. No document by that name
+// exists -- no document exists at all on a fresh campus -- and there are no units in this
+// system. The promise and the dropdowns contradicted each other.
+//
+// Both lists now come from the subject that is actually selected, and reload when it
+// changes, because the curriculum of CS101 is not the curriculum of CS305.
+async function curriculumFor(subjectId) {
+  if (!subjectId) return { documents: [], topics: [] };
+  try {
+    const [workspace, resources] = await Promise.all([
+      request(`/api/faculty/subjects/${encodeURIComponent(subjectId)}/workspace`),
+      request('/api/faculty/resources').catch(() => ({ documents: [] }))
+    ]);
+    const syllabusTopics = (workspace?.syllabus?.topics || []).map(t => t.name);
+    const questionTopics = (workspace?.questions || []).map(q => q.topic);
+    return {
+      documents: (resources?.documents || []).filter(d =>
+        (d.courseId ?? d.course_id) === subjectId),
+      topics: [...new Set([...syllabusTopics, ...questionTopics]
+        .map(t => String(t ?? '').trim()).filter(Boolean))].sort((x, y) => x.localeCompare(y))
+    };
+  } catch {
+    return { documents: [], topics: [] };
+  }
+}
+
+function curriculumOptions({ documents, topics }) {
+  return {
+    docs: documents.length
+      ? documents.map(d => `<option value="${esc(d.id)}">${esc(d.title)}${d.version
+          ? ` (v${esc(d.version)})` : ''}${d.status ? ` — ${esc(d.status)}` : ''}</option>`).join('')
+      : '<option value="">No syllabus or manual uploaded for this subject</option>',
+    topics: topics.length
+      ? topics.map(t => `<option value="${esc(t)}">${esc(t)}</option>`).join('')
+      : '<option value="">No topics recorded for this subject</option>'
+  };
+}
+
 async function openAiQuestionGenModal() {
   const subjects = await mySubjects();
+  const curriculum = curriculumOptions(await curriculumFor(subjects[0]?.id));
   showModal(
     '✨ AI Question Generator (Approved Curriculum Grounded)',
     `
@@ -6958,8 +7000,7 @@ async function openAiQuestionGenModal() {
           <div class="form-group">
             <label>Approved Curriculum Source</label>
             <select id="gen-doc">
-              <option>CS101 Official University Syllabus 2025-26.pdf (v1.2 Approved)</option>
-              <option>CS101 Programming Lab Practical Manual.pdf (v1.0 Approved)</option>
+              ${curriculum.docs}
             </select>
           </div>
         </div>
@@ -6967,12 +7008,7 @@ async function openAiQuestionGenModal() {
           <div class="form-group">
             <label>Unit & Topic</label>
             <select id="gen-topic">
-              <option value="Unit 1: Variables, Type Inference & Expressions">Unit 1: Variables, Type Inference & Expressions</option>
-              <option value="Unit 2: Function Definitions, Parameters & Scope">Unit 2: Function Definitions, Parameters & Scope</option>
-              <option value="Unit 2: Recursive Decomposition & Base Cases">Unit 2: Recursive Decomposition & Base Cases</option>
-              <option value="Unit 3: Hash Map Key-Value Pairs & Frequency Counting">Unit 3: Hash Map Key-Value Pairs & Frequency Counting</option>
-              <option value="Unit 3: Two-Pointer Technique & Sliding Windows">Unit 3: Two-Pointer Technique & Sliding Windows</option>
-              <option value="Unit 4: Classes, Attributes & Custom Exceptions">Unit 4: Classes, Attributes & Custom Exceptions</option>
+              ${curriculum.topics}
             </select>
           </div>
           <div class="form-group">
@@ -7010,6 +7046,12 @@ async function openAiQuestionGenModal() {
       <button class="btn" id="run-ai-gen-btn">✨ Generate Questions</button>
     `
   );
+
+  $('#gen-sub')?.addEventListener('change', async (e) => {
+    const next = curriculumOptions(await curriculumFor(e.target.value));
+    if ($('#gen-doc')) $('#gen-doc').innerHTML = next.docs;
+    if ($('#gen-topic')) $('#gen-topic').innerHTML = next.topics;
+  });
 
   $('#run-ai-gen-btn').onclick = async () => {
     const subjectId = $('#gen-sub').value;
