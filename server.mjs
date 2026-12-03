@@ -87,6 +87,7 @@ import { makeSession, planWeekly, clashes, experimentStatus, decide, missedStude
 import { seatState, placeStudent, fillFromWaitlist, setCapacity, waitlistOf } from './lib/class-seats.mjs';
 import { generateAnswerKey, chooseVersion, testsFor, keySummary, PROGRAM_LANGUAGE } from './lib/answer-key.mjs';
 import { labRecord, marksRow, marksCsv } from './lib/lab-record.mjs';
+import { readinessChecks } from './lib/readiness.mjs';
 import { slotOf, slotText, setSlot as setChallengeSlot, windowFor, coveredExperiments, pickExperiments, buildProblem, challengeTests, challengeReady, problemView, FREEZE_MINUTES } from './lib/weekly-challenges.mjs';
 import { questionCountFor, setQuestionCount, questionsPrompt, parseQuestions, markingPrompt, parseMarking, confirmMark, vivaStateFor } from './lib/viva-marks.mjs';
 import { makeExam, examOrderError, examState, startAttempt as startLabExamAttempt, recordEvent as recordLabExamEvent, examMark } from './lib/lab-exams.mjs';
@@ -9332,6 +9333,40 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       threshold, experiments,
       note: 'Similarity compares the shape of the code, so renaming variables does not hide it. A high figure is a reason to talk with the students, not proof that anyone copied: a short experiment with one natural answer gives high figures honestly.'
     });
+  },
+
+  // "Ready for lab day?": live checks before a session or an exam.
+  'GET /api/faculty/labs/:id/readiness': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const now = Date.now();
+    const experiments = labExperiments(lab);
+    const expIds = new Set(experiments.map(e => e.id));
+    const students = labStudents(lab);
+    // A real run through the same runner students use.
+    let runner;
+    try {
+      const r = await codeRunner.run({ language: 'python', code: 'print(6*7)', timeoutMs: 10_000 });
+      runner = String(r.stdout).trim() === '42' ? { ok: true, backend: r.backend, sandboxed: r.sandboxed, timeMs: r.timeMs } : { ok: false, error: r.stderr || r.status };
+    } catch (err) { runner = { ok: false, error: err.message }; }
+    const configured = codeRunner.posture.configured;
+    const when = t => new Date(t).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' });
+    const next = (dbStore.labSessions || []).filter(x => x.labId === lab.id && Date.parse(x.endsAt) > now).sort((a, b) => a.startsAt.localeCompare(b.startsAt))[0];
+    const result = readinessChecks({
+      experiments: experiments.length,
+      keysReady: (dbStore.answerKeys || []).filter(k => expIds.has(k.experimentId) && k.status === 'READY').length,
+      students: students.length,
+      firstPassword: students.filter(s => s.mustChangePassword === true).length,
+      runner, runnerCount: configured.length, runnerNames: configured,
+      publicRunner: configured.includes('judge0-hosted'),
+      aiReady: Boolean(createGroqChat()),
+      persistent: Boolean(pool),
+      nextSession: next ? when(next.startsAt) : null,
+      upcomingExams: (dbStore.labExams || []).filter(x => x.labId === lab.id && Date.parse(x.endsAt) > now).map(x => ({ kind: x.kind, startsAt: when(x.startsAt), examiners: (x.examinerIds || []).length }))
+    });
+    return json(res, 200, result);
   },
 
   // The lab record: a student's own, or any student of the lab for its faculty.

@@ -219,6 +219,13 @@ async function load(labId) {
   const now = Date.now();
 
   box.innerHTML = `
+    <div class="panel" style="display:grid;gap:10px">
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><div class="panel-title" style="margin:0">Ready for lab day?</div>
+        <button class="btn btn-sm btn-light" id="rd-check">Run the checks</button></div>
+      <small style="color:var(--muted)">Before a session or an exam: checks the syllabus, test cases, students, code runner (with a real test run), backup runner, AI and the database.</small>
+      <div id="rd-box"></div>
+    </div>
+
     <div class="panel" style="display:grid;gap:12px">
       <div class="panel-title">Schedule</div>
       <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end">
@@ -422,6 +429,18 @@ async function load(labId) {
   }; });
 
   $('#ex-marks-csv').onclick = () => downloadMarksSheet(labId);
+  $('#rd-check').onclick = async () => {
+    $('#rd-box').innerHTML = '<small style="color:var(--muted)">Checking…</small>';
+    try {
+      const r = await request(`/api/faculty/labs/${encodeURIComponent(labId)}/readiness`);
+      const ICON = { ok: ['green', '✓'], warn: ['orange', '!'], fail: ['red', '✗'] };
+      $('#rd-box').innerHTML = `<div style="display:grid;gap:6px">
+        <strong style="font-size:13px">${r.ready ? 'Ready. Nothing will stop students working.' : 'Not ready yet. Fix the items marked ✗ first.'}</strong>
+        ${r.checks.map(c => `<div style="display:flex;gap:8px;align-items:flex-start;font-size:12.5px"><span class="pill ${ICON[c.level][0]}">${ICON[c.level][1]}</span>
+          <div><div>${esc(c.title)}</div>${c.detail ? `<small style="color:var(--muted)">${esc(c.detail)}</small>` : ''}${c.fix ? `<div><small><strong>Fix:</strong> ${esc(c.fix)}</small></div>` : ''}</div></div>`).join('')}
+      </div>`;
+    } catch (err) { toast(err.message, 'error'); $('#rd-box').innerHTML = ''; }
+  };
   $('#lr-open').onclick = () => openLabRecord(labId, $('#lr-student').value);
   $('#sim-check').onclick = async () => {
     $('#sim-box').innerHTML = '<small style="color:var(--muted)">Comparing…</small>';
