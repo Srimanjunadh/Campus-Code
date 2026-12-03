@@ -17,6 +17,8 @@ import { renderFacultyClassSeats } from './class-seats-screen.mjs';
 import { renderVivaTake } from './viva-take-screen.mjs';
 import { stagesPanel, wireStages } from './lab-stages.mjs';
 import { renderStudentChallenges } from './challenges-screen.mjs';
+import { startAutosave } from './autosave.mjs';
+import { openLabRecord } from './lab-record-screen.mjs';
 const CHALLENGE_HEADING = 'Weekly coding challenge';
 import {
   navIcon, icon as uiIcon, groupStudentNav, greeting, averageScore, scorePct, submissionSeries,
@@ -11855,6 +11857,7 @@ async function openLabWorkspace(labId) {
       </div>
 
       ${stagesPanel(stages)}
+      ${stages ? '<div style="margin:-6px 0 14px"><button class="btn btn-sm btn-light" id="my-lab-record">My lab record (print or save as PDF)</button></div>' : ''}
 
       <!-- Laboratory Navigation Tabs -->
       <div class="terminal-tabs" style="margin-bottom:18px;border-radius:8px;border:1px solid var(--line);overflow:hidden">
@@ -12054,6 +12057,7 @@ async function openLabWorkspace(labId) {
     });
 
     $('#back-to-labs').onclick = () => renderStudentLabs();
+    if ($('#my-lab-record')) $('#my-lab-record').onclick = () => openLabRecord(labId);
     $('#lab-quick-compiler').onclick = () => renderCompilerWorkspace({ mode: 'PRACTICE', labId });
 
     $$('.run-exp-practice').forEach(b => {
@@ -13247,6 +13251,7 @@ function renderCompilerWorkspace(opts = {}) {
         compilerBlurHandler = null;
       }
       document.body.classList.remove('compiler-fullpage-mode');
+      autosave.flush().finally(() => autosave.stop());
       if (typingInterval) clearInterval(typingInterval);
       if (examTimerInterval) clearInterval(examTimerInterval);
       const targetView = opts.returnView || (opts.labId ? 'University Lab' : (mode === 'EXAMINATION' ? 'Examinations' : (mode === 'ASSIGNMENT' ? 'Assignments' : 'Weekly challenges')));
@@ -13361,6 +13366,7 @@ function renderCompilerWorkspace(opts = {}) {
       lastEvaluatedCode = '';
       textarea.value = blankTemplates[currentLang] || '';
       updateLines();
+      autosave.restore();
 
       const inlineBar = $('#editor-inline-line-hint');
       const inlineBadgeIcon = $('#inline-badge-icon');
@@ -13465,6 +13471,13 @@ function renderCompilerWorkspace(opts = {}) {
         autoCheckStep(true);
       }
     };
+
+    // Autosave: the code comes back after a closed tab, a power cut or a new computer.
+    const isBlankCode = code => !String(code).trim() || Object.values(blankTemplates).some(t => t.trim() === String(code).trim());
+    const autosave = startAutosave({
+      textarea, request, isBlank: isBlankCode, notify: msg => toast(msg),
+      keyOf: () => ({ questionId: q.id, labExamId, language: currentLang })
+    });
 
     textarea.oninput = () => {
       charsEntered = textarea.value.length;

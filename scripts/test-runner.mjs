@@ -175,3 +175,16 @@ test('empty code is refused before any sandbox is called', async () => {
   assert.equal(called, false);
   assert.equal(result.status, 'Nothing to run');
 });
+
+test('a second Piston server takes over when the first is down', async () => {
+  const { fetchJson, calls } = fakeHttp([
+    ['http://main:2000', () => { throw new Error('connection refused'); }],
+    ['http://backup:2000', pistonOk]
+  ]);
+  const runner = createRunner({ env: { PISTON_URL: 'http://main:2000', PISTON_BACKUP_URL: 'http://backup:2000' }, fetchJson, log: quiet });
+  const result = await runner.run({ language: 'python', code: 'print(1)' });
+  assert.equal(result.backend, 'piston-backup');
+  assert.deepEqual(result.tried.map(t => t.backend), ['piston']);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(runner.posture.configured, ['piston', 'piston-backup']);
+});

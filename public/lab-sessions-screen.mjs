@@ -2,6 +2,7 @@
 // Completed / Re-practice decisions. Passing the tests never completes an experiment;
 // only a faculty decision here does.
 import { esc } from './view-helpers.mjs';
+import { openLabRecord, downloadMarksSheet } from './lab-record-screen.mjs';
 
 const w = () => (typeof window !== 'undefined' ? window : {});
 const request = (...a) => w().request(...a);
@@ -82,6 +83,19 @@ function challengePanel(c, experiments) {
     ${c.aiReady ? '' : '<small style="color:var(--muted)">The AI is not set up on this server yet, so problems cannot be written.</small>'}
     ${c.past.length ? `<small style="color:var(--muted)">Earlier: ${c.past.map(x => `${esc(x.weekKey)} (${esc(x.entrantCount)} entered)`).join(', ')}</small>` : ''}
   </div>`;
+}
+
+function similarList(r) {
+  const found = r.experiments.filter(e => e.pairs.length);
+  if (!found.length) return `<p style="margin:0;color:var(--muted)">No pairs at ${esc(r.threshold)}% or more. Compared ${esc(r.experiments.reduce((t, e) => t + e.compared, 0))} pieces of lab work.</p>`;
+  const who = x => `${esc(x.rollNumber || '')} ${esc(x.name || '')}`.trim();
+  return found.map(e => `<div style="border-top:1px solid var(--line);padding-top:8px;display:grid;gap:6px">
+    <strong style="font-size:13px">${esc(e.number)}. ${esc(e.title)}</strong>
+    ${e.pairs.map(p => `<details><summary style="cursor:pointer;font-size:12.5px"><span class="pill ${p.similarityPct >= 95 ? 'orange' : 'blue'}">${esc(p.similarityPct)}% alike</span> ${who(p.left)} and ${who(p.right)}</summary>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px;margin-top:6px">
+        ${[p.left, p.right].map(x => `<div><small>${who(x)}</small>${pre(x.code)}</div>`).join('')}
+      </div></details>`).join('')}
+  </div>`).join('');
 }
 
 function examinerPicker(x, choices) {
@@ -205,6 +219,13 @@ async function load(labId) {
   const now = Date.now();
 
   box.innerHTML = `
+    <div class="panel" style="display:grid;gap:10px">
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><div class="panel-title" style="margin:0">Ready for lab day?</div>
+        <button class="btn btn-sm btn-light" id="rd-check">Run the checks</button></div>
+      <small style="color:var(--muted)">Before a session or an exam: checks the syllabus, test cases, students, code runner (with a real test run), backup runner, AI and the database.</small>
+      <div id="rd-box"></div>
+    </div>
+
     <div class="panel" style="display:grid;gap:12px">
       <div class="panel-title">Schedule</div>
       <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end">
@@ -232,6 +253,13 @@ async function load(labId) {
       <label id="ls-students-wrap" style="display:grid;gap:4px;font-size:12.5px">Students (hold Ctrl to pick several)
         <select id="ls-students" multiple size="6">${info.students.map(s => `<option value="${esc(s.id)}">${esc(s.rollNumber)} ${esc(s.name)}</option>`).join('')}</select>
       </label>
+      ${Object.keys(info.missed || {}).length ? `<div style="display:grid;gap:6px;border-top:1px solid var(--line);padding-top:10px">
+        <strong style="font-size:13px">Students who missed a session</strong>
+        <small style="color:var(--muted)">They did not work on the experiment in its lab session and have no make-up yet. Plan one: their names are picked for you, then choose a time.</small>
+        ${Object.entries(info.missed).map(([expId, ids]) => `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:12.5px">
+          <span>${esc(expTitle[expId] || 'Experiment')}: ${ids.length} student${ids.length === 1 ? '' : 's'} (${esc(ids.map(id => info.students.find(x => x.id === id)?.rollNumber || '').filter(Boolean).join(', '))})</span>
+          <button class="btn btn-sm btn-light ls-plan-makeup" data-exp="${esc(expId)}" data-ids="${esc(ids.join(','))}">Plan make-up</button></div>`).join('')}
+      </div>` : ''}
     </div>
 
     <div class="panel">
@@ -276,8 +304,19 @@ async function load(labId) {
         <label style="font-size:12.5px;display:flex;gap:6px;align-items:center"><input id="ex-partial" type="checkbox" checked> Partial marks</label>
         <button class="btn" id="ex-add">Schedule exam</button>
       </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+        <button class="btn btn-sm btn-light" id="ex-marks-csv">Download internal marks (JNTUK, CSV)</button>
+        <small style="color:var(--muted)">R23 split: day-to-day 15 (experiments completed 10, viva 5) + internal lab exam 15 = 30 internal; external lab exam 70.</small>
+      </div>
       <p style="margin:0;font-size:12.5px;color:var(--muted)">The internal exam comes after the syllabus is complete (after the last lab session). The external exam comes after the internal exam and before the end semester exams. Each student draws one experiment and gets their own test cases. Each exam opens and closes by itself at the set time, for every student of the lab.</p>
       ${exams.exams.map(x => examBlock(x, exams.examinerChoices || [])).join('') || '<p style="margin:0;color:var(--muted)">No exams scheduled yet.</p>'}
+    </div>
+
+    <div class="panel" style="display:grid;gap:12px">
+      <div class="panel-title">Similar code</div>
+      <p style="margin:0;font-size:12.5px;color:var(--muted)">Compares each student's latest lab-session code with their classmates', by the shape of the code, so renaming variables does not hide it. A high figure is a reason to talk with the students, not proof of copying.</p>
+      <div><button class="btn btn-sm btn-light" id="sim-check">Check for similar code</button></div>
+      <div id="sim-box"></div>
     </div>
 
     <div class="panel" style="display:grid;gap:12px">
@@ -293,6 +332,12 @@ async function load(labId) {
 
     <div class="panel" style="display:grid;gap:12px">
       <div class="panel-title">Progress &amp; approvals</div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
+        <label style="display:grid;gap:4px;font-size:12.5px">Lab record of
+          <select id="lr-student">${info.students.map(s => `<option value="${esc(s.id)}">${esc(s.rollNumber)} ${esc(s.name)}</option>`).join('')}</select>
+        </label>
+        <button class="btn btn-sm btn-light" id="lr-open">Open lab record</button>
+      </div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
         <label style="display:grid;gap:4px;font-size:12.5px">Experiment to decide
           <select id="ls-dec-exp">${info.experiments.map(e => `<option value="${esc(e.id)}">${esc(expTitle[e.id])}</option>`).join('')}</select>
@@ -383,6 +428,27 @@ async function load(labId) {
     try { await request(`/api/faculty/lab-exams/${encodeURIComponent(b.dataset.id)}`, { method: 'DELETE' }); toast('Exam cancelled.', 'success'); load(labId); } catch (err) { toast(err.message, 'error'); }
   }; });
 
+  $('#ex-marks-csv').onclick = () => downloadMarksSheet(labId);
+  $('#rd-check').onclick = async () => {
+    $('#rd-box').innerHTML = '<small style="color:var(--muted)">Checking…</small>';
+    try {
+      const r = await request(`/api/faculty/labs/${encodeURIComponent(labId)}/readiness`);
+      const ICON = { ok: ['green', '✓'], warn: ['orange', '!'], fail: ['red', '✗'] };
+      $('#rd-box').innerHTML = `<div style="display:grid;gap:6px">
+        <strong style="font-size:13px">${r.ready ? 'Ready. Nothing will stop students working.' : 'Not ready yet. Fix the items marked ✗ first.'}</strong>
+        ${r.checks.map(c => `<div style="display:flex;gap:8px;align-items:flex-start;font-size:12.5px"><span class="pill ${ICON[c.level][0]}">${ICON[c.level][1]}</span>
+          <div><div>${esc(c.title)}</div>${c.detail ? `<small style="color:var(--muted)">${esc(c.detail)}</small>` : ''}${c.fix ? `<div><small><strong>Fix:</strong> ${esc(c.fix)}</small></div>` : ''}</div></div>`).join('')}
+      </div>`;
+    } catch (err) { toast(err.message, 'error'); $('#rd-box').innerHTML = ''; }
+  };
+  $('#lr-open').onclick = () => openLabRecord(labId, $('#lr-student').value);
+  $('#sim-check').onclick = async () => {
+    $('#sim-box').innerHTML = '<small style="color:var(--muted)">Comparing…</small>';
+    try {
+      const r = await request(`/api/faculty/labs/${encodeURIComponent(labId)}/similar`);
+      $('#sim-box').innerHTML = similarList(r);
+    } catch (err) { toast(err.message, 'error'); $('#sim-box').innerHTML = ''; }
+  };
   $('#vv-count-save').onclick = async () => {
     try { await request(`/api/faculty/labs/${encodeURIComponent(labId)}/viva-settings`, { method: 'PUT', body: JSON.stringify({ questions: Number($('#vv-count').value) }) }); toast('Saved. New vivas will use this.', 'success'); } catch (err) { toast(err.message, 'error'); }
   };
@@ -404,6 +470,15 @@ async function load(labId) {
   };
   $('#ls-mode').onchange = syncMode;
   syncMode();
+  $$('.ls-plan-makeup').forEach(b => { b.onclick = () => {
+    $('#ls-mode').value = 'MAKEUP';
+    syncMode();
+    $('#ls-exp').value = b.dataset.exp;
+    const ids = new Set(b.dataset.ids.split(','));
+    [...$('#ls-students').options].forEach(o => { o.selected = ids.has(o.value); });
+    $('#ls-start').focus();
+    toast('Students picked. Choose a start time, then Add to timetable.');
+  }; });
 
   $('#ls-add').onclick = async () => {
     const start = $('#ls-start').value;
