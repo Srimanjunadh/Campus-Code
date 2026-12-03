@@ -61,6 +61,7 @@ import { ownershipFor, rollNumberTaken, emailTaken } from './lib/ownership.mjs';
 import { syllabusFor } from './lib/curriculum.mjs';
 import { enforcePosture } from './lib/deployment-posture.mjs';
 import { createRateLimiter } from './lib/rate-limit.mjs';
+import { classesForStaff } from './lib/class-roster.mjs';
 import { substantiateAll } from './lib/certificate-check.mjs';
 import { cohortFor, courseCompletion, deriveEnrolments, classesTeachingCourse } from './lib/enrolment.mjs';
 import { studentSnapshot, isSolved, labsAssignedTo, testCasePassRate, codingStreak } from './lib/student-progress.mjs';
@@ -1153,7 +1154,11 @@ function generateStudentQuestionVariant(question, student) {
 // INTELLIGENT STUDENT ROSTER & OCR DOCUMENT PARSER
 // =========================================================================
 
-async function parseStudentDocumentOrRoster({ documentText, base64Data, ocrApiKey, ocrApiEndpoint, className = 'CS Section A', departmentId = 'dept-cs', tenantId = 'ten-1' }) {
+// `className = 'CS Section A', departmentId = 'dept-cs', tenantId = 'ten-1'` were the
+// defaults here. Every caller now resolves those through lib/ownership.mjs and passes them,
+// but a default naming one university's records is a trap for the next caller who does not,
+// so there is no default: a missing value is a programming error and should read as one.
+async function parseStudentDocumentOrRoster({ documentText, base64Data, ocrApiKey, ocrApiEndpoint, className = null, departmentId = null, tenantId = null }) {
   let rawText = documentText || '';
   const apiKey = ocrApiKey || process.env.OCR_API_KEY || process.env.GROQ_API_KEY;
 
@@ -1315,7 +1320,10 @@ ${promptText}`
 // FACULTY MODULE SCANNER & QUESTION/TEST-CASE EXTRACTOR
 // =========================================================================
 
-async function scanModuleAndExtractQuestions({ moduleText, moduleTitle = 'Curriculum Module', courseId = 'crs-1', topic = 'Algorithmic Problem Solving', difficulty = 'MODERATE' }) {
+// `courseId = 'crs-1'` and a topic of 'Algorithmic Problem Solving' were the defaults here.
+// Every caller resolves and checks the course now, so a missing one is a programming error
+// rather than a reason to pick an institution.
+async function scanModuleAndExtractQuestions({ moduleText, moduleTitle = null, courseId = null, topic = null, difficulty = 'MODERATE' }) {
   const extracted = [];
   const text = (moduleText || '').trim();
 
@@ -5703,8 +5711,13 @@ const routes = {
   'POST /api/documents/upload': async (req, res) => {
     const user = await profile(req);
     if (!user || !['SUPER_ADMIN', 'HOD', 'FACULTY'].includes(user.role)) return json(res, 403, { error: 'Access denied.' });
-    const { title, courseId = 'crs-1' } = await readBody(req);
+    // `courseId = 'crs-1'` was the default, so a document uploaded without one attached
+    // itself to CampusCode's demo course whoever uploaded it.
+    const { title, courseId = null } = await readBody(req);
     if (!title) return json(res, 400, { error: 'Document title is required.' });
+    if (!courseId) return json(res, 400, { error: 'Which subject this document belongs to is required.' });
+    const docCourse = coursesForStaff(user, dbStore.courses).find(c => c.id === courseId);
+    if (!docCourse) return json(res, 404, { error: 'That subject is not one of yours.' });
 
     const newDoc = {
       id: 'doc-' + Date.now(),
@@ -6488,7 +6501,10 @@ const routes = {
   'POST /api/certificates/generate': async (req, res) => {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });
-    const { courseId = 'crs-1' } = await readBody(req);
+    // Was `= 'crs-1'`. The checks just below are sound, but with a default they never ran
+    // on a request that simply omitted the course: it silently became the demo one.
+    const { courseId = null } = await readBody(req);
+    if (!courseId) return json(res, 400, { error: 'Which subject the certificate is for is required.' });
     const course = dbStore.courses.find(c => c.id === courseId);
     if (!course) return json(res, 404, { error: 'Course not found.' });
     if (user.role !== 'SUPER_ADMIN' && course.tenantId && course.tenantId !== user.tenant_id) {
@@ -6998,7 +7014,10 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
   'POST /api/compiler/check-step': async (req, res) => {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });
-    const { questionId = 'q-1', language = 'Python', code = '', currentStep = 1, mode = 'PRACTICE' } = await readBody(req);
+    // `questionId = 'q-1'` meant a request with no question got guidance on the demo
+    // question instead of an error, which reads as an answer to what was asked.
+    const { questionId = null, language = 'Python', code = '', currentStep = 1, mode = 'PRACTICE' } = await readBody(req);
+    if (!questionId) return json(res, 400, { error: 'Which question this is about is required.' });
 
     if (mode === 'ASSIGNMENT' || mode === 'EXAMINATION' || mode === 'EXAM' || mode === 'LAB_EXAM') {
       return json(res, 403, { error: 'AI step guidance is strictly forbidden during examinations.' });
@@ -7722,44 +7741,26 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    const classesList = [
-      {
-        id: 'cls-btech-cse-2',
-        name: 'B.Tech - Computer Science & Engineering',
-        degree: 'B.Tech',
-        department: 'Computer Science',
-        academicYear: '2025-2026',
-        year: 'Second Year',
-        semester: 'Semester 3',
-        totalStudents: 184,
-        assignedSectionsCount: 3,
-        assignedSubjects: ['CS101 Programming Fundamentals', 'CS201 Data Structures & Algorithms'],
-        status: 'ACTIVE',
-        sections: [
-          { id: 'sec-a', name: 'Section A', studentCount: 64, room: 'Lab 402', avgScore: 82.5, passRate: '93.5%', submissionRate: '96.0%', representative: 'Arjun Sharma' },
-          { id: 'sec-b', name: 'Section B', studentCount: 62, room: 'Lab 405', avgScore: 74.2, passRate: '88.8%', submissionRate: '91.5%', representative: 'Rohit Mehta' },
-          { id: 'sec-c', name: 'Section C', studentCount: 58, room: 'Lab 408', avgScore: 79.1, passRate: '90.2%', submissionRate: '94.0%', representative: 'Aditya Joshi' }
-        ]
-      },
-      {
-        id: 'cls-btech-aiml-2',
-        name: 'B.Tech - Artificial Intelligence & Machine Learning',
-        degree: 'B.Tech',
-        department: 'Computer Science',
-        academicYear: '2025-2026',
-        year: 'Second Year',
-        semester: 'Semester 3',
-        totalStudents: 60,
-        assignedSectionsCount: 1,
-        assignedSubjects: ['CS101 Programming Fundamentals'],
-        status: 'ACTIVE',
-        sections: [
-          { id: 'sec-aiml-a', name: 'Section A (AIML)', studentCount: 60, room: 'Lab 412', avgScore: 85.0, passRate: '95.0%', submissionRate: '97.0%', representative: 'Sneha Rao' }
-        ]
-      }
-    ];
+    // This route returned a literal: two B.Tech cohorts of 184 and 60, three sections in
+    // Lab 402, Lab 405 and Lab 408 with averages of 82.5, 74.2 and 79.1, pass rates of
+    // 93.5%, 88.8% and 90.2%, and a named class representative for each -- Arjun Sharma,
+    // Rohit Mehta, Aditya Joshi, Sneha Rao. Nothing in it read the store, so every member
+    // of staff at every university was shown the same two classes, the same three rooms
+    // and the same four people, none of whom exist.
+    //
+    // lib/class-roster.mjs builds it from the records instead, and names in `notRecorded`
+    // the four things this system genuinely does not hold: a degree, a year of study, a
+    // room, and a class representative. It also drops the sections array, because a class
+    // record IS the section level here -- that was a level of hierarchy this system does
+    // not have, not a field somebody had forgotten to fill in.
+    const classes = classesForStaff(dbStore, user, coursesForStaff(user, dbStore.courses));
 
-    return json(res, 200, { classes: classesList });
+    return json(res, 200, {
+      classes,
+      note: classes.length
+        ? null
+        : 'No class has an assessment set to it for any of your subjects yet, which is how this system records that a subject is taught to a class.'
+    });
   },
 
   // PAGE 3: My Subjects & Subject Workspace
@@ -8603,8 +8604,14 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const user = await profile(req);
     if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
 
-    const { moduleText, moduleTitle, courseId = 'crs-1', topic = 'Data Structures & Algorithms', difficulty = 'MODERATE', autoSaveToBank = true } = await readBody(req);
+    // Were `courseId = 'crs-1'` and `topic = 'Data Structures & Algorithms'`, so questions
+    // scanned out of any curriculum went into CampusCode's demo course under a topic
+    // nobody had chosen.
+    const { moduleText, moduleTitle = null, courseId = null, topic = null, difficulty = 'MODERATE', autoSaveToBank = true } = await readBody(req);
     if (!moduleText || !moduleText.trim()) return json(res, 400, { error: 'Module or curriculum text is required.' });
+    if (!courseId) return json(res, 400, { error: 'Which subject these questions belong to is required.' });
+    const scanCourse = coursesForStaff(user, dbStore.courses).find(c => c.id === courseId);
+    if (!scanCourse) return json(res, 404, { error: 'That subject is not one of yours.' });
 
     const extracted = await scanModuleAndExtractQuestions({ moduleText, moduleTitle, courseId, topic, difficulty });
 
@@ -8665,10 +8672,13 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const {
       title,
       description = '',
-      courseId = 'crs-1',
-      classId = 'cls-1',
-      experimentNumber = 1,
-      moduleName = 'Approved University Curriculum Module',
+      // Were `'crs-1'` and `'cls-1'`, so a lab assignment created without them was set
+      // for CampusCode's demo course and demo class whoever created it. moduleName was
+      // 'Approved University Curriculum Module', which asserts an approval nothing records.
+      courseId = null,
+      classId = null,
+      experimentNumber = null,
+      moduleName = null,
       deadline,
       durationMinutes = 90,
       attemptsAllowed = 3,
@@ -9086,9 +9096,11 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       const myLabSubs = studentSubs.filter(sub => expIds.has(sub.experimentId));
 
       const className = cls ? cls.name : (s.className || null);
-      const section = className
-        ? (className.includes('Section C') ? 'Section C' : className.includes('Section B') ? 'Section B' : className.includes('Section A') ? 'Section A' : null)
-        : null;
+      // `section` used to be derived by looking for 'Section A', 'Section B' or 'Section C'
+      // in the class name, so 'CS Section D (AI & Data Science)' came out as null and so
+      // did every class at any university that names its classes differently. A class is
+      // the section level in this system, so the section IS the class.
+      const section = className;
 
       const assessmentIds = new Set((dbStore.assessments || []).filter(a => a && a.kind === 'EXAM').map(a => a.id));
       const examScored = studentSubs.filter(sub => assessmentIds.has(sub.assessmentId)).map(submissionPct).filter(pct => pct !== null);
@@ -9097,6 +9109,10 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         id: s.id,
         name: s.fullName || s.name || null,
         rollNumber: s.rollNumber || null,
+        // Without this a screen could only group a roster by matching class names as
+        // text, which is how the per-class table on My Classes came to show every one of
+        // the lecturer's students under each of her classes.
+        classId: s.classId ?? s.class_id ?? null,
         className,
         section,
         email: s.email,

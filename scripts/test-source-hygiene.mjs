@@ -146,7 +146,7 @@ test('no route defaults a record to one particular university, department or cla
 
   // The ids of the demonstration campus. Harmless as data in lib/seed-data.mjs, which is
   // where they are supposed to live; a defect anywhere they are used as a fallback.
-  const FALLBACK = /(\|\||\?\?)\s*'(ten-1|dept-cs|cls-1|cls-2|usr-[a-z0-9-]+|crs-\d+|q-\d+|lab-\d+|asm-[a-z0-9-]+)'/;
+  const FALLBACK = /(\|\||\?\?|(?<![=!<>])=(?!=))\s*'(ten-1|dept-cs|cls-1|cls-2|usr-[a-z0-9-]+|crs-\d+|q-\d+|lab-\d+|asm-[a-z0-9-]+)'/;
   // The two-way class mapping, in any order.
   const MAPPING = /\?\s*'cls-\d+'\s*:\s*'cls-\d+'/;
 
@@ -172,7 +172,7 @@ test('no route defaults a record to one particular university, department or cla
 test('the fallback check above can actually fail', () => {
   // Same reason as the backtick check's self-test: a hygiene check that cannot fail reads as
   // a guarantee. Run the same two patterns over known-bad lines.
-  const FALLBACK = /(\|\||\?\?)\s*'(ten-1|dept-cs|cls-1|cls-2|usr-[a-z0-9-]+|crs-\d+|q-\d+|lab-\d+|asm-[a-z0-9-]+)'/;
+  const FALLBACK = /(\|\||\?\?|(?<![=!<>])=(?!=))\s*'(ten-1|dept-cs|cls-1|cls-2|usr-[a-z0-9-]+|crs-\d+|q-\d+|lab-\d+|asm-[a-z0-9-]+)'/;
   const MAPPING = /\?\s*'cls-\d+'\s*:\s*'cls-\d+'/;
 
   const bad = [

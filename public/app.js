@@ -5902,38 +5902,54 @@ async function renderFacultyClasses() {
           <article class="panel">
             <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
               <div>
-                <span class="pill blue" style="margin-bottom:4px">${esc(c.degree)} · ${esc(c.year)} · ${esc(c.semester)}</span>
-                <div class="panel-title" style="font-size:18px">${esc(c.name)}</div>
-                <small style="color:var(--muted)">Assigned Subjects: ${c.assignedSubjects.join(', ')}</small>
+                <span class="pill blue" style="margin-bottom:4px">${[c.academicYear, c.semester].filter(Boolean).map(esc).join(' · ') || 'No academic year recorded'}</span>
+                <div class="panel-title" style="font-size:18px">${nameText(c.name, 'Unnamed class')}</div>
+                <small style="color:var(--muted)">Subjects taught to this class: ${(c.subjects || []).length
+                  ? c.subjects.map(s => esc([s.code, s.title].filter(Boolean).join(' '))).join(', ')
+                  : 'none recorded'}</small>
               </div>
               <div style="text-align:right">
-                <strong style="font-size:20px;color:var(--teal-primary)">${allStudents.length}</strong>
-                <small style="display:block;color:var(--muted)">Total Students Enrolled</small>
+                <!-- Was allStudents.length -- the whole of this lecturer's cohort, printed
+                     the same on every card, so each class claimed all of her students. -->
+                <strong style="font-size:20px;color:var(--teal-primary)">${figure(c.studentCount)}</strong>
+                <small style="display:block;color:var(--muted)">${plural(c.studentCount, 'student')} in this class</small>
+                ${Number.isFinite(c.maxCapacity)
+                  ? `<small style="display:block;color:var(--muted)">Capacity ${c.maxCapacity}</small>`
+                  : ''}
               </div>
             </div>
 
-            <!-- Section Selector & Metrics Comparison -->
+            <!-- A class is the section level in this system: there is no class-to-section
+                 hierarchy, so the three sub-cards that used to sit here (Lab 402/405/408,
+                 averages 82.5/74.2/79.1, pass rates 93.5%/88.8%/90.2%) described a
+                 structure that does not exist. These are this class's own figures,
+                 counted from the submissions marked against its assessments. -->
             <div style="margin:16px 0;background:var(--paper-soft);padding:16px;border-radius:12px;border:1px solid var(--line)">
               <div style="font-size:12px;font-weight:700;color:var(--ink-secondary);margin-bottom:10px;text-transform:uppercase">
-                Section Overview &amp; Average Score:
+                How this class is doing
               </div>
-              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px">
-                ${c.sections.map(sec => `
-                  <div style="background:var(--white);padding:14px;border-radius:10px;border:2px solid var(--line)" class="section-card">
-                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-                      <strong style="font-size:15px;color:var(--ink)">${esc(sec.name)}</strong>
-                      <span class="pill green">${allStudents.filter(st => st.section === sec.name || (st.className || '').includes(sec.name)).length} Students</span>
-                    </div>
-                    <div style="font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px">
-                      <div>Lab Venue: <strong>${esc(sec.room)}</strong></div>
-                      <div>Average Score: <strong style="color:var(--teal-primary)">${sec.avgScore}%</strong></div>
-                      <div>Pass Rate: <strong>${sec.passRate}</strong> · Submissions: <strong>${sec.submissionRate}</strong></div>
-                    </div>
-                  </div>
-                `).join('')}
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:14px">
+                <div style="background:var(--white);padding:14px;border-radius:10px;border:1px solid var(--line)">
+                  <small style="color:var(--muted)">Average score</small>
+                  <strong style="display:block;font-size:18px;color:var(--teal-primary)">${figure(c.averagePct, { suffix: '%' })}</strong>
+                </div>
+                <div style="background:var(--white);padding:14px;border-radius:10px;border:1px solid var(--line)">
+                  <small style="color:var(--muted)">Pass rate</small>
+                  <strong style="display:block;font-size:18px;color:var(--ink)">${figure(c.passPct, { suffix: '%' })}</strong>
+                </div>
+                <div style="background:var(--white);padding:14px;border-radius:10px;border:1px solid var(--line)">
+                  <small style="color:var(--muted)">Marked submissions</small>
+                  <strong style="display:block;font-size:18px;color:var(--ink)">${figure(c.gradedSubmissions)}</strong>
+                </div>
               </div>
+              ${c.figuresNote
+                ? `<small style="display:block;margin-top:10px;color:var(--muted)">${esc(c.figuresNote)}</small>`
+                : ''}
+              <small style="display:block;margin-top:6px;color:var(--muted)">
+                Campus Code does not record a lab venue, a degree, a year of study or a class
+                representative, so none of those are shown.
+              </small>
             </div>
-
             <!-- MULTI-CRITERIA FILTER TOOLBAR FOR THIS COHORT -->
             <div style="background:#ffffff;border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-top:20px;margin-bottom:16px">
               <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
@@ -5942,22 +5958,12 @@ async function renderFacultyClasses() {
                   <input id="cohort-search-${esc(c.id)}" placeholder="Search roster by student name, roll number, or email…" style="width:100%;padding:8px 12px 8px 32px;border:1px solid var(--line);border-radius:7px;font-size:12px;outline:none">
                 </div>
                 <div style="display:flex;align-items:center;gap:8px">
-                  <span class="pill green" id="cohort-counter-${esc(c.id)}" style="font-weight:700">Showing ${allStudents.length} of ${allStudents.length} Students</span>
+                  <span class="pill green" id="cohort-counter-${esc(c.id)}" style="font-weight:700">Showing ${allStudents.filter(st => st.classId === c.id).length} of ${allStudents.filter(st => st.classId === c.id).length} Students</span>
                   <button class="btn btn-sm btn-light" id="cohort-reset-${esc(c.id)}" style="padding:6px 10px;font-size:11.5px">↺ Reset</button>
                 </div>
               </div>
 
               <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-                <div style="display:flex;align-items:center;gap:6px">
-                  <label style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
-                  <select id="cohort-sec-${esc(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
-                    <option value="ALL">All Sections</option>
-                    <option value="Section A">CS Section A</option>
-                    <option value="Section B">CS Section B</option>
-                    <option value="Section C">CS Section C</option>
-                  </select>
-                </div>
-
                 <div style="display:flex;align-items:center;gap:6px">
                   <label style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Practiced Labs:</label>
                   <select id="cohort-labs-${esc(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
@@ -6028,15 +6034,19 @@ async function renderFacultyClasses() {
     // Bind cohort filters for each class
     classes.forEach(c => {
       const cid = c.id;
+      // The students in THIS class. Every filter and counter below worked from
+      // `allStudents`, the lecturer's whole cohort, so each class card listed all of
+      // her students and its counter contradicted the count in its own header.
+      const cohort = allStudents.filter(s => s.classId === cid);
+
       function filterCohortTable() {
         const q = ($(`#cohort-search-${cid}`)?.value || '').toLowerCase().trim();
-        const sec = $(`#cohort-sec-${cid}`)?.value || 'ALL';
         const labs = $(`#cohort-labs-${cid}`)?.value || 'ALL';
         const streak = $(`#cohort-streak-${cid}`)?.value || 'ALL';
         const support = $(`#cohort-support-${cid}`)?.value || 'ALL';
         const sortBy = $(`#cohort-sort-${cid}`)?.value || 'SCORE_DESC';
 
-        let filtered = allStudents.filter(s => {
+        let filtered = cohort.filter(s => {
           if (q) {
             const mName = s.fullName.toLowerCase().includes(q);
             const mRoll = (s.rollNumber || '').toLowerCase().includes(q);
@@ -6044,9 +6054,6 @@ async function renderFacultyClasses() {
             if (!mName && !mRoll && !mEmail) return false;
           }
 
-          if (sec !== 'ALL') {
-            if (s.section !== sec && !s.className.includes(sec)) return false;
-          }
 
           if (labs === 'HIGH' && s.labsCompleted < 12) return false;
           if (labs === 'MED' && (s.labsCompleted < 6 || s.labsCompleted >= 12)) return false;
@@ -6074,7 +6081,7 @@ async function renderFacultyClasses() {
         });
 
         const counter = $(`#cohort-counter-${cid}`);
-        if (counter) counter.textContent = `Showing ${filtered.length} of ${allStudents.length} Students`;
+        if (counter) counter.textContent = `Showing ${filtered.length} of ${cohort.length} Students`;
 
         const tbody = $(`#student-tbody-${cid}`);
         if (!tbody) return;
@@ -10652,13 +10659,38 @@ async function renderDocumentsWorkflow() {
   }
 }
 
-function openUploadDocumentModal() {
+// The upload posted only a title and some text. The route defaulted the subject to
+// CampusCode's demo course crs-1, so a lab manual uploaded by a lecturer at any other
+// university attached itself to a subject at an institution she had nothing to do with,
+// and the syllabus screen then read its topics as that course's syllabus. The route now
+// requires a subject and refuses one that is not the uploader's, so the modal has to ask.
+async function openUploadDocumentModal() {
+  let subjects = [];
+  try {
+    const res = await request('/api/faculty/subjects');
+    subjects = res.subjects || [];
+  } catch (err) {
+    toast('Your subjects could not be loaded, so there is nothing to attach a document to.', 'error');
+    return;
+  }
+
+  if (!subjects.length) {
+    toast('No subjects are assigned to you, so there is nothing to attach a document to.', 'error');
+    return;
+  }
+
   showModal(
     'Upload Lab Manual or Syllabus',
     `
       <div class="form-group">
         <label>Document Title</label>
         <input id="doc-title" placeholder="e.g. CS101 Advanced Python Lab Manual 2026.pdf" required>
+      </div>
+      <div class="form-group">
+        <label>Subject this document belongs to</label>
+        <select id="doc-course" class="select" style="width:100%">
+          ${subjects.map(s => `<option value="${esc(s.id)}">${esc([s.code, s.name].filter(Boolean).join(' '))}</option>`).join('')}
+        </select>
       </div>
       <div class="form-group">
         <label>Paste Document Excerpt or Syllabus Text</label>
@@ -10674,11 +10706,13 @@ function openUploadDocumentModal() {
   $('#save-doc-btn').onclick = async () => {
     const title = $('#doc-title').value.trim();
     const textContent = $('#doc-text').value.trim();
+    const courseId = $('#doc-course') ? $('#doc-course').value : '';
     if (!title) return toast('Document title is required.', 'error');
+    if (!courseId) return toast('Choose the subject this document belongs to.', 'error');
     try {
       await request('/api/documents/upload', {
         method: 'POST',
-        body: JSON.stringify({ title, textContent })
+        body: JSON.stringify({ title, textContent, courseId })
       });
       toast('Document ingested and topics extracted.');
       closeModal();
@@ -13905,7 +13939,17 @@ async function renderStudentResults() {
 
 async function renderStudentCertificates() {
   try {
-    const { certificates } = await request('/api/certificates');
+    // The claim button used to post a hardcoded `courseId: 'crs-2'` with the course name
+    // 'Data Structures and Algorithms (C++)' written into the page. So a student could only
+    // ever claim a certificate for that one subject, and a student at any other university
+    // got 'That course belongs to another campus' for the only thing the button could ask
+    // for. The subjects are fetched so the student can say which one they mean.
+    const [{ certificates }, coursesRes] = await Promise.all([
+      request('/api/certificates'),
+      request('/api/courses').catch(() => null)
+    ]);
+    const held = new Set(certificates.map(c => c.courseId));
+    const claimable = ((coursesRes && coursesRes.courses) || []).filter(c => !held.has(c.id));
     $('#page').innerHTML = `
       <div class="welcome">
         <div>
@@ -13913,7 +13957,20 @@ async function renderStudentCertificates() {
           <h1 class="h1">Course Completion Certificates</h1>
           <p class="sub">Certificates issued for completed courses. Each one can be checked against the holder's recorded work at its verification link.</p>
         </div>
-        <button class="btn" id="claim-cert-btn">Claim New Certificate</button>
+        ${claimable.length ? `
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <select id="claim-cert-course" class="select" style="min-width:220px">
+              ${claimable.map(c => `<option value="${esc(c.id)}">${esc([c.code, c.title].filter(Boolean).join(' '))}</option>`).join('')}
+            </select>
+            <button class="btn" id="claim-cert-btn">Claim Certificate</button>
+          </div>
+        ` : `
+          <small style="color:var(--muted)">
+            ${coursesRes === null
+              ? 'Your subjects could not be loaded, so there is nothing to claim against right now.'
+              : 'A certificate has already been issued for every subject on your record.'}
+          </small>
+        `}
       </div>
 
       <div class="cards" style="grid-template-columns:repeat(auto-fit,minmax(280px,1fr))">
@@ -13960,18 +14017,25 @@ async function renderStudentCertificates() {
       </div>
     `;
 
-    $('#claim-cert-btn').onclick = async () => {
+    if ($('#claim-cert-btn')) $('#claim-cert-btn').onclick = async () => {
+      const courseId = $('#claim-cert-course') ? $('#claim-cert-course').value : '';
+      if (!courseId) {
+        toast('Choose the subject you are claiming for.', 'error');
+        return;
+      }
       try {
-        const res = await request('/api/certificates/generate', {
+        await request('/api/certificates/generate', {
           method: 'POST',
-          body: JSON.stringify({
-            courseId: 'crs-2',
-            courseName: 'Data Structures and Algorithms (C++)'
-          })
+          // `courseName` used to be sent alongside. The server takes the title from the
+          // course record and ignores it, which is right: a name supplied by the person
+          // claiming the certificate is not evidence of what they completed.
+          body: JSON.stringify({ courseId })
         });
-        toast('New certificate issued!');
+        toast('Certificate issued.');
         renderStudentCertificates();
       } catch (err) {
+        // The server refuses where there is no passing work and says why, which is the
+        // message worth showing rather than a generic failure.
         toast(err.message, 'error');
       }
     };
