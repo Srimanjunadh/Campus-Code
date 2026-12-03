@@ -834,7 +834,8 @@ async function profile(req) {
     if (u) {
       return normaliseActor(u, {
         // Null where the university is not recorded, rather than the product's own name.
-        tenantName: dbStore.tenants.find(t => t.id === u.tenantId)?.name ?? null
+        tenantName: dbStore.tenants.find(t => t.id === u.tenantId)?.name ?? null,
+        departmentName: dbStore.departments.find(d => d.id === u.departmentId)?.name ?? null
       });
     }
 
@@ -4067,8 +4068,23 @@ const routes = {
     const user = await profile(req);
     if (!user || (user.role !== 'SUPER_ADMIN' && user.role !== 'HOD')) return json(res, 403, { error: 'Access denied.' });
 
-    const { email, fullName, role, tenantId, departmentId, rollNumber, employeeId, password } = await readBody(req);
+    const { email, fullName, role, tenantId, departmentId, rollNumber, employeeId, password,
+            assignedSections } = await readBody(req);
     if (!email || !fullName || !role) return json(res, 400, { error: 'Email, full name, and role are required.' });
+
+    // A password of fewer than eight characters is refused rather than quietly shortened,
+    // and an account created without one is created without a way in -- which is said in the
+    // response instead of being left for the person to discover at the sign-in page.
+    // A password given explicitly is used as given. A blank one is generated, not defaulted:
+    // the interface used to fill the field with 'CampusCode2026!', the same string for every
+    // account at every university, written into the page source -- and one of the two literals
+    // the demo-login bypass accepts. Only an explicit `false` asks for an account with no way
+    // in at all, which is what a single sign-on account is.
+    const generated = password === undefined || password === null || password === '';
+    if (!generated && password !== false && String(password).length < 8) {
+      return json(res, 400, { error: 'An initial password must be at least 8 characters long.' });
+    }
+    const initialPassword = password === false ? null : (generated ? temporaryPassword_() : String(password));
 
     // SECURITY ENFORCEMENT: Only Super Admin can assign SUPER_ADMIN or HOD roles
     if (user.role !== 'SUPER_ADMIN' && ['SUPER_ADMIN', 'HOD'].includes(role)) {
@@ -4131,9 +4147,21 @@ const routes = {
       departmentId: role === 'SUPER_ADMIN' ? null : (departmentId || user.department_id || null),
       rollNumber: rollNumber ? rollNumber.trim() : null,
       employeeId: employeeId ? employeeId.trim() : null,
+      // Only the names the caller actually sent, de-duplicated. An empty choice is an empty
+      // list, not a section nobody picked.
+      assignedSections: Array.isArray(assignedSections)
+        ? [...new Set(assignedSections.map(x => String(x ?? '').trim()).filter(Boolean))]
+        : [],
       active: true,
       createdAt: new Date().toISOString()
     };
+
+    if (initialPassword !== null) {
+      newUser.passwordHash = await bcrypt.hash(initialPassword, 10);
+      // Issued by somebody else, so it is temporary by definition: the first sign-in has to
+      // replace it. POST /api/auth/change-password is what clears this.
+      newUser.mustChangePassword = true;
+    }
 
     dbStore.users.push(newUser);
 
@@ -4144,10 +4172,25 @@ const routes = {
       action: 'USER_CREATED',
       entityType: 'USER',
       entityId: `${role} (${newUser.email})`,
-      details: `Created new user account for ${newUser.fullName} with role ${role}.`
+      details: `Created new user account for ${newUser.fullName} with role ${role}`
+        + `${initialPassword === null ? ' and no initial password' : ''}.`
     });
 
-    return json(res, 201, { user: newUser });
+    // The department's name, so the interface can print the department this account is
+    // actually in rather than naming one. json() strips passwordHash on the way out.
+    return json(res, 201, {
+      // publicUser, not a spread: spreading the record I had just given a passwordHash to
+      // was caught by the response guard in lib/response-guard.mjs the first time this ran,
+      // which is the mistake that guard exists for.
+      // A generated password is returned once so the passcard can show it. It is stored only
+      // as a bcrypt hash, and nothing can read it back afterwards.
+      ...(generated && initialPassword !== null ? { temporaryPassword: initialPassword } : {}),
+      user: {
+        ...publicUser(newUser),
+        departmentName: dbStore.departments.find(d => d.id === newUser.departmentId)?.name ?? null
+      },
+      credentialsIssued: initialPassword !== null
+    });
   },
 
   // A signed-in user sets their own password. This is what clears mustChangePassword
@@ -4363,12 +4406,40 @@ const routes = {
   },
 
   'POST /api/users/reset-password': async (req, res) => {
-    const user = await requireSuperAdmin(req, res);
-    if (!user) return;
+    const user = await profile(req);
+    if (!user || !['SUPER_ADMIN', 'HOD'].includes(user.role)) {
+      return json(res, 403, { error: 'Access denied.' });
+    }
 
     const { userId } = await readBody(req);
     const target = dbStore.users.find(u => u.id === userId);
     if (!target) return json(res, 404, { error: 'User not found.' });
+
+    // A head of department reaches the lecturers and students of their own department at
+    // their own university, and nobody else. Refused rather than narrowed silently, so an
+    // attempt on somebody out of reach is recorded as one.
+    if (user.role === 'HOD') {
+      const inReach =
+        ['FACULTY', 'STUDENT'].includes(target.role) &&
+        !!actorTenantId(user) && target.tenantId === actorTenantId(user) &&
+        !!user.departmentId && target.departmentId === user.departmentId;
+
+      if (!inReach) {
+        recordAuditLog({
+          actorId: user.id,
+          actorEmail: user.email,
+          actorRole: user.role,
+          action: 'PASSWORD_RESET_BLOCKED',
+          entityType: 'SECURITY',
+          entityId: target.email,
+          details: `Head of department attempted to reset ${target.role} ${target.email}, who is outside their department.`,
+          status: 'BLOCKED'
+        });
+        return json(res, 403, {
+          error: 'You can only reset passwords for the lecturers and students of your own department.'
+        });
+      }
+    }
 
     // One-off random temporary password, shown once to the admin who reset it.
     //
@@ -4769,7 +4840,7 @@ const routes = {
     if (!user || !['SUPER_ADMIN', 'HOD', 'FACULTY'].includes(user.role)) return json(res, 403, { error: 'Access denied.' });
 
     const body = await readBody(req);
-    const { title, kind, courseId, tenantId, durationMinutes, startsAt, endsAt, attemptsAllowed, questionIds, aiPolicy } = body;
+    const { title, kind, courseId, classId, tenantId, durationMinutes, startsAt, endsAt, attemptsAllowed, questionIds, aiPolicy } = body;
     if (!title || !kind || !courseId) return json(res, 400, { error: 'Title, assessment kind, and course are required.' });
 
     // The course has to be one this person may set work on, and the assessment belongs to
@@ -4784,18 +4855,27 @@ const routes = {
     });
     if (!asmPlace.ok) return json(res, 400, { error: asmPlace.error });
 
+    // classId was never read out of the body: it was the literal 'cls-1' below, so an
+    // assessment set by a lecturer at any other university was filed against one of
+    // CampusCode's class sections, which that university cannot even see. The interface has
+    // had a cohort picker for this the whole time -- it just had nowhere to send the choice.
+    const asmClass = classId
+      ? scopeToTenant(user, dbStore.classes).find(c => c.id === classId)
+      : null;
+    if (classId && !asmClass) return json(res, 404, { error: 'That class was not found.' });
+
     const newAssessment = {
       id: 'asm-' + Date.now(),
       title: title.trim(),
       kind,
       tenantId: asmPlace.tenantId,
       courseId,
-      classId: 'cls-1',
+      classId: asmClass ? asmClass.id : null,
       startsAt: startsAt || new Date().toISOString(),
       endsAt: endsAt || new Date(Date.now() + 30 * 86400000).toISOString(),
       durationMinutes: Number(durationMinutes) || 90,
       attemptsAllowed: Number(attemptsAllowed) || 1,
-      questionIds: Array.isArray(questionIds) && questionIds.length ? questionIds : ['q-1'],
+      questionIds: Array.isArray(questionIds) ? questionIds.filter(Boolean) : [],
       aiPolicy: aiPolicy || { hints: false, mentor: false },
       published: true,
       createdBy: user.id,
@@ -8975,7 +9055,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       durationMinutes: Number(durationMinutes) || 60,
       attemptsAllowed: Number(attemptsAllowed) || 1,
       published: Boolean(published),
-      questionIds: Array.isArray(questionIds) && questionIds.length ? questionIds : ['q-1'],
+      questionIds: Array.isArray(questionIds) ? questionIds.filter(Boolean) : [],
       totalMarks: Number(totalMarks) || 100,
       aiMentorEnabled, // STRICTLY FALSE for Assignment & Exam
       integrityMonitoringEnabled: kind === 'EXAMINATION',

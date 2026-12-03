@@ -1364,6 +1364,24 @@ async function myClasses({ refresh = false } = {}) {
   }
   return classCache;
 }
+function classOptions(classes, { selected = "", empty: empty2 = "You have no classes assigned" } = {}) {
+  if (!classes.length) return `<option value="">${esc(empty2)}</option>`;
+  return classes.map((c) => {
+    const label = c.academicYear ? `${c.name} (${c.academicYear})` : c.name ?? c.id;
+    return `<option value="${esc(c.id)}"${c.id === selected ? " selected" : ""}>${esc(label)}</option>`;
+  }).join("");
+}
+var cohortCache = null;
+async function myCohorts({ refresh = false } = {}) {
+  if (cohortCache && !refresh) return cohortCache;
+  try {
+    const { classes } = await request2("/api/classes");
+    cohortCache = Array.isArray(classes) ? classes : [];
+  } catch {
+    cohortCache = [];
+  }
+  return cohortCache;
+}
 function subjectOptions(subjects, { selected = "", empty: empty2 = "You have no subjects assigned" } = {}) {
   if (!subjects.length) return `<option value="">${esc(empty2)}</option>`;
   return subjects.map((s) => {
@@ -4562,13 +4580,18 @@ async function renderSuperAdminQuestionBank() {
     toast2(err.message, "error");
   }
 }
-function openAddQuestionModal(courses) {
+async function openAddQuestionModal(courses) {
+  const subjects = Array.isArray(courses) && courses.length ? courses : await mySubjects();
   showModal(
     "Create Algorithmic Coding Problem",
     `
       <div class="form-group">
         <label>Problem Title</label>
         <input id="new-q-title" placeholder="e.g. Invert Binary Tree" required>
+      </div>
+      <div class="form-group">
+        <label>Subject</label>
+        <select id="new-q-course">${subjectOptions(subjects)}</select>
       </div>
       <div class="form-row">
         <div class="form-group">
@@ -4623,6 +4646,7 @@ function openAddQuestionModal(courses) {
   );
   $("#confirm-save-q").onclick = async () => {
     const title = $("#new-q-title").value.trim();
+    const courseId = $("#new-q-course").value;
     const language = $("#new-q-lang").value;
     const difficulty = $("#new-q-diff").value;
     const topic = $("#new-q-topic").value.trim();
@@ -4631,10 +4655,11 @@ function openAddQuestionModal(courses) {
     const sampleInput = $("#new-q-sample-in").value;
     const sampleOutput = $("#new-q-sample-out").value;
     if (!title || !statement) return toast2("Title and statement are required.", "error");
+    if (!courseId) return toast2("Choose the subject this question belongs to.", "error");
     try {
       await request2("/api/questions", {
         method: "POST",
-        body: JSON.stringify({ title, language, difficulty, topic, marks, statement, sampleInput, sampleOutput })
+        body: JSON.stringify({ title, courseId, language, difficulty, topic, marks, statement, sampleInput, sampleOutput })
       });
       toast2(`Question "${title}" added successfully.`);
       closeModal();
@@ -5643,7 +5668,7 @@ async function renderHodFaculty() {
           if (!matchName && !matchEmail && !matchEmp) return false;
         }
         if (sec !== "ALL") {
-          if (!f.assignedSectionsStr.includes(sec)) return false;
+          if (!(f.assignedSectionsStr || "").includes(sec)) return false;
         }
         return true;
       });
@@ -5665,23 +5690,39 @@ async function renderHodFaculty() {
         <tr>
           <td><strong>${esc(f.fullName)}</strong></td>
           <td><code>${esc(f.email)}</code></td>
-          <td>${esc(f.employeeId || "EMP-FAC-" + f.id.slice(-4))}</td>
-          <td><span class="pill blue">${esc(f.assignedSectionsStr)}</span></td>
+          <td>${f.employeeId ? esc(f.employeeId) : '<span style="color:var(--muted);font-size:11.5px">Not recorded</span>'}</td>
+          <td>${f.assignedSectionsStr ? `<span class="pill blue">${esc(f.assignedSectionsStr)}</span>` : '<span style="color:var(--muted);font-size:11.5px">None recorded</span>'}</td>
           <td><span class="pill green">Active</span></td>
           <td>
-            <button class="btn btn-sm btn-light inspect-fac-btn" data-name="${esc(f.fullName)}" data-email="${esc(f.email)}">Credentials</button>
+            <button class="btn btn-sm btn-light inspect-fac-btn" data-id="${esc(f.id)}" data-name="${esc(f.fullName)}" data-email="${esc(f.email)}" data-emp="${esc(f.employeeId || "")}" data-sections="${esc(f.assignedSectionsStr)}">Reissue password</button>
           </td>
         </tr>
       `).join("");
       $$(".inspect-fac-btn").forEach((b) => {
-        b.onclick = () => {
-          showFacultyPasscardModal({
-            fullName: b.dataset.name,
-            email: b.dataset.email,
-            employeeId: "EMP-FAC-01",
-            assignedSections: "CS Section A & B",
-            temporaryPassword: "CampusCode2026!"
-          });
+        b.onclick = async () => {
+          if (!confirm(`Issue a new temporary password for ${b.dataset.name}?
+
+Their current password will stop working immediately, and they will be asked to choose a new one when they next sign in.`)) return;
+          b.disabled = true;
+          try {
+            const res = await request2("/api/users/reset-password", {
+              method: "POST",
+              body: JSON.stringify({ userId: b.dataset.id })
+            });
+            showFacultyPasscardModal({
+              fullName: b.dataset.name,
+              email: b.dataset.email,
+              role: "Faculty Instructor",
+              department: state2.user?.departmentName ?? null,
+              sections: b.dataset.sections ? b.dataset.sections.split(", ") : [],
+              password: res.temporaryPassword,
+              loginUrl: location.origin
+            });
+          } catch (err) {
+            toast2(err.message, "error");
+          } finally {
+            b.disabled = false;
+          }
         };
       });
     };
@@ -5691,7 +5732,7 @@ async function renderHodFaculty() {
     ]);
     const faculty = users.filter((u) => u.role === "FACULTY").map((f) => ({
       ...f,
-      assignedSectionsStr: f.assignedSections ? f.assignedSections.join(", ") : "CS Section A & B"
+      assignedSectionsStr: Array.isArray(f.assignedSections) && f.assignedSections.length ? f.assignedSections.join(", ") : ""
     }));
     const stats = hodRes?.stats || {};
     const maxFac = Number.isFinite(stats.maxFaculty) ? stats.maxFaculty : null;
@@ -5768,10 +5809,11 @@ async function renderHodFaculty() {
     toast2(err.message, "error");
   }
 }
-function openHodProvisionFacultyModal(stats) {
+async function openHodProvisionFacultyModal(stats) {
   if (stats && stats.isFacultyQuotaFull) {
     return toast2(`University faculty quota reached (${stats.maxFaculty} seats). Contact Super Admin to increase limit.`, "error");
   }
+  const classes = await myCohorts();
   showModal(
     "Provision Faculty Instructor Account",
     `
@@ -5795,15 +5837,13 @@ function openHodProvisionFacultyModal(stats) {
       <div class="form-row">
         <div class="form-group">
           <label>Assigned Class Section(s)</label>
-          <select id="hod-fac-section">
-            <option value="CS Section A &amp; B">CS Section A &amp; B (Both)</option>
-            <option value="CS Section A">CS Section A only</option>
-            <option value="CS Section B">CS Section B only</option>
+          <select id="hod-fac-section" multiple size="4">
+            ${classes.length ? classes.map((c) => `<option value="${esc(c.name)}">${esc(c.name)}</option>`).join("") : '<option value="" disabled>No class sections recorded yet</option>'}
           </select>
         </div>
         <div class="form-group">
           <label>Initial Temporary Password</label>
-          <input id="hod-fac-pwd" value="CampusCode2026!" placeholder="\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022">
+          <input id="hod-fac-pwd" placeholder="Leave blank to generate a strong one">
         </div>
       </div>
     `,
@@ -5817,6 +5857,7 @@ function openHodProvisionFacultyModal(stats) {
     const email = $("#hod-fac-email").value.trim();
     const employeeId = $("#hod-fac-empid").value.trim();
     const password = $("#hod-fac-pwd").value.trim();
+    const assignedSections = [...$("#hod-fac-section").selectedOptions].map((o) => o.value).filter(Boolean);
     if (!fullName || !email) return toast2("Name and email are required.", "error");
     try {
       const res = await request2("/api/users", {
@@ -5826,7 +5867,10 @@ function openHodProvisionFacultyModal(stats) {
           email,
           role: "FACULTY",
           employeeId: employeeId || "EMP-FAC-" + Math.floor(100 + Math.random() * 900),
-          password: password || "CampusCode2026!"
+          // Blank asks the server to generate one. It used to default to a constant that
+          // every account on the platform shared.
+          password: password || void 0,
+          assignedSections
         })
       });
       toast2(`Faculty account created for ${fullName}!`);
@@ -5834,9 +5878,12 @@ function openHodProvisionFacultyModal(stats) {
         fullName,
         email,
         role: "Faculty Instructor",
-        department: "Computer Science & Engineering",
-        password: password || "CampusCode2026!",
-        loginUrl: "http://127.0.0.1:3101"
+        // The created account's own department, as the server recorded it, and this
+        // deployment's own address -- not one department's name and a developer's port.
+        department: res?.user?.departmentName ?? null,
+        sections: assignedSections,
+        password: res?.temporaryPassword ?? password,
+        loginUrl: location.origin
       });
       renderHodFaculty();
     } catch (err) {
@@ -5862,7 +5909,11 @@ function showFacultyPasscardModal(cred) {
           </div>
           <div class="passcard-field">
             <label>Department</label>
-            <div><strong>${esc(cred.department)}</strong></div>
+            <div><strong>${cred.department ? esc(cred.department) : '<span style="color:var(--muted);font-weight:600">Not recorded</span>'}</strong></div>
+          </div>
+          <div class="passcard-field">
+            <label>Assigned Sections</label>
+            <div><strong>${cred.sections && cred.sections.length ? esc(cred.sections.join(", ")) : '<span style="color:var(--muted);font-weight:600">None assigned yet</span>'}</strong></div>
           </div>
           <div class="passcard-field">
             <label>Sign-in Email</label>
@@ -5994,7 +6045,6 @@ async function renderHodClasses() {
             <select id="hod-cls-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
               <!-- Was Section A to E as literals. There is no Section E. -->
               ${filterOptions(classes.map((c) => c.name), { all: "All Sections" })}
-              <option value="Section F">Section F</option>
             </select>
           </div>
 
@@ -6120,7 +6170,7 @@ async function renderHodStudents() {
           if (!matchName && !matchRoll && !matchEmail) return false;
         }
         if (sec !== "ALL") {
-          if (s.section !== sec && !s.className.includes(sec)) return false;
+          if (s.section !== sec && !(s.className || "").includes(sec)) return false;
         }
         if (labs === "HIGH" && s.labsCompleted < 12) return false;
         if (labs === "MED" && (s.labsCompleted < 6 || s.labsCompleted >= 12)) return false;
@@ -8593,11 +8643,7 @@ async function renderFacultyLabAssignments() {
           <div style="display:flex;align-items:center;gap:6px">
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Course:</label>
             <select id="lab-asm-course-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              <option value="ALL">All Courses</option>
-              <option value="CS101">CS101 Programming</option>
-              <option value="CS201">CS201 Data Structures</option>
-              <option value="CS102">CS102 Systems in C</option>
-              <option value="CS301">CS301 Databases</option>
+              ${filterOptions(labAssignments.map((x) => x.courseCode), { all: "All Courses" })}
             </select>
           </div>
 
@@ -9967,7 +10013,7 @@ async function renderFacultyStudentPerformance() {
           if (!matchName && !matchRoll && !matchEmail) return false;
         }
         if (sec !== "ALL") {
-          if (s.section !== sec && !s.className.includes(sec)) return false;
+          if (s.section !== sec && !(s.className || "").includes(sec)) return false;
         }
         if (labs === "HIGH" && s.labsCompleted < 12) return false;
         if (labs === "MED" && (s.labsCompleted < 6 || s.labsCompleted >= 12)) return false;
@@ -10113,10 +10159,7 @@ async function renderFacultyStudentPerformance() {
           <div style="display:flex;align-items:center;gap:6px">
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
             <select id="fac-perf-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;font-weight:600">
-              <option value="ALL">All Assigned Sections</option>
-              <option value="Section A">CS Section A</option>
-              <option value="Section B">CS Section B</option>
-              <option value="Section C">CS Section C</option>
+              ${filterOptions(allStudents.map((s) => s.section || s.className), { all: "All Assigned Sections" })}
             </select>
           </div>
 
@@ -10437,7 +10480,8 @@ async function renderFacultyAnnouncements() {
     toast2(err.message, "error");
   }
 }
-function openCreateAnnouncementModal() {
+async function openCreateAnnouncementModal() {
+  const [subjects, classes] = await Promise.all([mySubjects(), myCohorts()]);
   showModal(
     "Broadcast Academic Announcement",
     `
@@ -10449,10 +10493,7 @@ function openCreateAnnouncementModal() {
         <div class="form-row">
           <div class="form-group">
             <label>Subject</label>
-            <select id="ann-sub">
-              <option>Programming Fundamentals (CS101)</option>
-              <option>Data Structures & Algorithms (CS201)</option>
-            </select>
+            <select id="ann-sub">${subjectOptions(subjects)}</select>
           </div>
           <div class="form-group">
             <label>Priority</label>
@@ -10464,12 +10505,11 @@ function openCreateAnnouncementModal() {
           </div>
         </div>
         <div class="form-group">
-          <label>Target Sections</label>
-          <div style="display:flex;gap:14px">
-            <label><input type="checkbox" id="ann-sec-a" checked> Section A</label>
-            <label><input type="checkbox" id="ann-sec-b" checked> Section B</label>
-            <label><input type="checkbox" id="ann-sec-c"> Section C</label>
-          </div>
+          <label>Target Class</label>
+          <select id="ann-class">
+            <option value="">Everyone taking the subject</option>
+            ${classOptions(classes, { empty: "No class sections recorded yet" })}
+          </select>
         </div>
         <div class="form-group">
           <label>Announcement Message</label>
@@ -10486,11 +10526,14 @@ function openCreateAnnouncementModal() {
     const title = $("#ann-title").value.trim();
     const message = $("#ann-msg").value.trim();
     const priority = $("#ann-prio").value;
+    const courseId = $("#ann-sub").value || null;
+    const classId = $("#ann-class").value || null;
     if (!title || !message) return toast2("Title and message are required.", "error");
+    if (!courseId && !classId) return toast2("Choose a subject or a class to announce this to.", "error");
     try {
       await request2("/api/faculty/announcements", {
         method: "POST",
-        body: JSON.stringify({ title, message, priority, targetSections: ["Section A", "Section B"] })
+        body: JSON.stringify({ title, message, priority, courseId, classId })
       });
       toast2("Announcement published and student notifications sent.");
       closeModal();
@@ -11177,13 +11220,18 @@ function showQuestionPreviewModal(q) {
     `<button class="btn" onclick="closeModal()">Close</button>`
   );
 }
-function openCreateQuestionModal() {
+async function openCreateQuestionModal() {
+  const subjects = await mySubjects();
   showModal(
     "Create Coding Question",
     `
       <div class="form-group">
         <label>Question Title</label>
         <input id="q-title" placeholder="e.g. Reverse Linked List" required>
+      </div>
+      <div class="form-group">
+        <label>Subject</label>
+        <select id="q-course">${subjectOptions(subjects)}</select>
       </div>
       <div class="form-row">
         <div class="form-group">
@@ -11236,6 +11284,7 @@ function openCreateQuestionModal() {
   );
   $("#save-q-btn").onclick = async () => {
     const title = $("#q-title").value.trim();
+    const courseId = $("#q-course").value;
     const topic = $("#q-topic").value.trim();
     const language = $("#q-lang").value;
     const difficulty = $("#q-diff").value;
@@ -11244,10 +11293,11 @@ function openCreateQuestionModal() {
     const sampleInput = $("#q-in").value.trim();
     const sampleOutput = $("#q-out").value.trim();
     if (!title || !statement) return toast2("Title and statement are required.", "error");
+    if (!courseId) return toast2("Choose the subject this question belongs to.", "error");
     try {
       await request2("/api/questions", {
         method: "POST",
-        body: JSON.stringify({ title, topic, language, difficulty, marks, statement, sampleInput, sampleOutput })
+        body: JSON.stringify({ title, courseId, topic, language, difficulty, marks, statement, sampleInput, sampleOutput })
       });
       toast2(`Question "${title}" drafted.`);
       closeModal();
@@ -11505,7 +11555,8 @@ async function renderGlobalAssessments() {
     toast2(err.message, "error");
   }
 }
-function openCreateAssessmentModal() {
+async function openCreateAssessmentModal() {
+  const [subjects, classes] = await Promise.all([mySubjects(), myCohorts()]);
   showModal(
     "Schedule New Assessment",
     `
@@ -11528,10 +11579,14 @@ function openCreateAssessmentModal() {
         </div>
       </div>
       <div class="form-group">
+        <label>Subject</label>
+        <select id="asm-course">${subjectOptions(subjects)}</select>
+      </div>
+      <div class="form-group">
         <label>Target Class Cohort</label>
         <select id="asm-class">
-          <option value="cls-1">CS Section A (2025-2026)</option>
-          <option value="cls-2">CS Section B (2025-2026)</option>
+          <option value="">Everyone taking the subject</option>
+          ${classOptions(classes, { empty: "No class sections recorded yet" })}
         </select>
       </div>
     `,
@@ -11543,12 +11598,15 @@ function openCreateAssessmentModal() {
   $("#save-asm-btn").onclick = async () => {
     const title = $("#asm-title").value.trim();
     const kind = $("#asm-kind").value;
+    const courseId = $("#asm-course").value;
+    const classId = $("#asm-class").value || null;
     const durationMinutes = Number($("#asm-dur").value) || 90;
     if (!title) return toast2("Title is required.", "error");
+    if (!courseId) return toast2("Choose the subject this assessment is for.", "error");
     try {
       await request2("/api/assessments", {
         method: "POST",
-        body: JSON.stringify({ title, kind, durationMinutes })
+        body: JSON.stringify({ title, kind, courseId, classId, durationMinutes })
       });
       toast2(`Assessment "${title}" published.`);
       closeModal();

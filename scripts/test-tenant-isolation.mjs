@@ -223,3 +223,67 @@ test('a route that stops checking who is asking is caught', async () => {
     try { unlinkSync(path); } catch { /* already gone */ }
   }
 });
+
+// An assessment belongs to the class and the questions that were chosen for it.
+//
+// POST /api/assessments wrote `classId: 'cls-1'` and, where no questions were named,
+// `questionIds: ['q-1']`. Neither was read from the request. Both name records at CampusCode,
+// so an assessment set by a lecturer at Apex was filed against a class section and a question
+// that university cannot see -- and the interface had a cohort picker the whole time whose
+// value had nowhere to go.
+//
+// This is a live test rather than a source check because the literal was indistinguishable
+// from a correct value for the one university whose records it named. Only asking as somebody
+// else shows it.
+test('an assessment is filed against the class and questions it was given', async () => {
+  const base = await startServer();
+
+  const token = await signIn(base, 'hod@apex.edu');
+  assert.ok(token, 'the Apex head of department signed in');
+
+  const own = await (await fetch(`${base}/api/classes`, {
+    headers: { Authorization: `Bearer ${token}` }
+  })).json();
+  const apexClass = own.classes.find(c => c.tenantId === 'ten-2');
+  assert.ok(apexClass, 'Apex has a class to set work for');
+
+  const subjects = await (await fetch(`${base}/api/faculty/subjects`, {
+    headers: { Authorization: `Bearer ${token}` }
+  })).json();
+  const apexSubject = subjects.subjects[0];
+  assert.ok(apexSubject, 'Apex has a subject to set work on');
+
+  const created = await fetch(`${base}/api/assessments`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      title: 'Apex coursework',
+      kind: 'ASSIGNMENT',
+      courseId: apexSubject.id,
+      classId: apexClass.id,
+      durationMinutes: 90
+    })
+  });
+  const { assessment } = await created.json();
+  assert.equal(created.status, 201);
+
+  assert.equal(assessment.classId, apexClass.id,
+    "the class that was chosen, not CampusCode's cls-1");
+  assert.equal(assessment.tenantId, 'ten-2');
+  assert.deepEqual(assessment.questionIds, [],
+    "no questions chosen means no questions, not CampusCode's q-1");
+
+  // And a class at another university is refused rather than accepted and filed.
+  const foreign = await fetch(`${base}/api/assessments`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      title: 'Cross-campus coursework',
+      kind: 'ASSIGNMENT',
+      courseId: apexSubject.id,
+      classId: 'cls-1',
+      durationMinutes: 90
+    })
+  });
+  assert.equal(foreign.status, 404, "CampusCode's class is not one Apex may set work for");
+});
