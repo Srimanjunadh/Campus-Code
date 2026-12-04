@@ -1517,8 +1517,8 @@ const codeRunner = createRunner({
     ...process.env,
     // With no runner of its own, the public service is still used, as it was before, so
     // nothing breaks on an existing install. /api/health says plainly that it is in use.
-    JUDGE0_PUBLIC_URL: (process.env.JUDGE0_URL || process.env.PISTON_URL || process.env.PISTON_BACKUP_URL
-      || process.env.ONECOMPILER_API_KEY) ? '' : 'https://ce.judge0.com'
+    JUDGE0_PUBLIC_URL: (process.env.JUDGE0_URL || process.env.JUDGE0_API_KEY || process.env.PISTON_URL
+      || process.env.PISTON_BACKUP_URL || process.env.ONECOMPILER_API_KEY) ? '' : 'https://ce.judge0.com'
   },
   runOnHost: (code, stdin) => runPythonOnHost(code, stdin)
 });
