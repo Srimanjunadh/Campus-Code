@@ -143,12 +143,20 @@ function vivaRow(v) {
   </details>`;
 }
 
-function keyRow(e) {
+function kindPick(e, kinds) {
+  if (!kinds.length) return '';
+  return `<select class="ak-kind" data-id="${esc(e.id)}" title="How this experiment is checked" style="font-size:12.5px">${kinds.map(x => `<option value="${esc(x.id)}" ${x.id === e.kind ? 'selected' : ''}>${esc(x.label)}</option>`).join('')}</select>`;
+}
+
+function keyRow(e, kinds = []) {
   const k = e.key;
+  if (e.kind === 'MANUAL') {
+    return `<div style="border-top:1px solid var(--line);padding-top:10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${esc(e.number)}. ${esc(e.title)}</strong>${kindPick(e, kinds)}<small style="color:var(--muted)">No test cases. Students submit their work and you mark it Completed or Re-practice.</small></div>`;
+  }
   const pill = { READY: 'green', NEEDS_FACULTY: 'orange', FAILED: 'red' }[k.status] || '';
   const build = ['NOT_STARTED', 'FAILED'].includes(k.status) ? `<button class="btn btn-sm btn-light ak-build" data-id="${esc(e.id)}">Prepare now</button>` : '';
   const ready = k.status === 'READY' ? `<small style="color:var(--muted)">${k.caseCount} test cases · ${k.studentsAssigned} student${k.studentsAssigned === 1 ? '' : 's'} ha${k.studentsAssigned === 1 ? 's' : 've'} theirs</small>` : '';
-  const head = `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${esc(e.number)}. ${esc(e.title)}</strong><span class="pill ${pill}">${esc(KEY_TEXT[k.status] || k.status)}</span>${ready}${build}</div>`;
+  const head = `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${esc(e.number)}. ${esc(e.title)}</strong>${kindPick(e, kinds)}<span class="pill ${pill}">${esc(KEY_TEXT[k.status] || k.status)}</span>${ready}${build}</div>`;
   if (k.status !== 'NEEDS_FACULTY') {
     return `<div style="border-top:1px solid var(--line);padding-top:10px">${head}${k.error ? `<small style="color:var(--muted)">${esc(k.error)}</small>` : ''}</div>`;
   }
@@ -296,8 +304,8 @@ async function load(labId) {
 
     <div class="panel" style="display:grid;gap:12px">
       <div class="panel-title">Test cases</div>
-      <p style="margin:0;font-size:12.5px;color:var(--muted)">The AI prepares each experiment's test cases by itself. It writes three separate answer programs and compares their outputs. You only step in when they disagree: pick the column of outputs that is right.</p>
-      ${keys.experiments.map(keyRow).join('')}
+      <p style="margin:0;font-size:12.5px;color:var(--muted)">The AI prepares each experiment's test cases by itself. It writes three separate answer programs and compares their outputs. You only step in when they disagree: pick the column of outputs that is right. SQL labs run on a small sample database, shell labs run as bash scripts, and labs like socket programs or Packet Tracer are checked by you.</p>
+      ${keys.experiments.map(e => keyRow(e, keys.kinds || [])).join('')}
     </div>
 
     ${challengePanel(challenge, info.experiments)}
@@ -380,6 +388,14 @@ async function load(labId) {
     </div>
   `;
 
+  $$('.ak-kind').forEach(sel => { sel.onchange = async () => {
+    sel.disabled = true;
+    try {
+      await request(`/api/faculty/experiments/${encodeURIComponent(sel.dataset.id)}/kind`, { method: 'PUT', body: JSON.stringify({ kind: sel.value }) });
+      toast(sel.value === 'MANUAL' ? 'Saved. You will check this experiment yourself.' : 'Saved. New test cases are being prepared.', 'success');
+      load(labId);
+    } catch (err) { toast(err.message, 'error'); load(labId); }
+  }; });
   $$('.ak-build').forEach(b => { b.onclick = async () => {
     b.disabled = true;
     b.textContent = 'Preparing… (a minute or two)';

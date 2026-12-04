@@ -90,7 +90,8 @@ import { parseTimetable, planFromTimetable, slotGroups, examSlots, collegeToday 
 import { addLoadTestStudents } from './lib/load-test-seed.mjs';
 import { checkPassword } from './lib/password-check.mjs';
 import { seatState, placeStudent, fillFromWaitlist, setCapacity, waitlistOf } from './lib/class-seats.mjs';
-import { generateAnswerKey, chooseVersion, testsFor, keySummary, PROGRAM_LANGUAGE } from './lib/answer-key.mjs';
+import { generateAnswerKey, chooseVersion, testsFor, keySummary, answerLanguage, matcherFor, PROGRAM_LANGUAGE } from './lib/answer-key.mjs';
+import { KINDS as EXPERIMENT_KINDS, kindOf } from './lib/lab-kinds.mjs';
 import { labRecord, marksRow, marksCsv } from './lib/lab-record.mjs';
 import { PRESETS, DEFAULT_REGULATION_ID, cleanRegulation, combineInternal } from './lib/regulations.mjs';
 import { PREFIX as GLOBAL_PREFIX, snapshotProblems, publicProblem, boardForViewer } from './lib/global-contests.mjs';
@@ -858,21 +859,29 @@ function syllabusTests(experiment, user) {
   return { visible: key.cases.map((c, i) => ({ id: `${experiment.id}-tc${i + 1}`, input: c.input, expected: c.expected, hidden: false })), hidden: [] };
 }
 
+/** How an experiment is checked: a program, SQL, a shell script, or by faculty (lib/lab-kinds.mjs). */
+function experimentKind(experiment) {
+  const lab = (dbStore.labs || []).find(l => l.id === experiment.labId);
+  return kindOf(experiment, lab ? labName(lab) : '');
+}
+
 const answerKeyJobs = new Set();
 /** Build the answer key for one experiment with the AI. Stores a FAILED key on error so it can be retried. */
 async function buildAnswerKey(experiment, user) {
+  const kind = experimentKind(experiment);
+  if (kind === 'MANUAL') return { status: 409, error: 'Faculty check this experiment themselves, so it has no test cases.' };
   const chat = createGroqChat();
   if (!chat) return { status: 503, error: 'The AI is not set up on this server (GROQ_API_KEY is missing), so answer keys cannot be built yet.' };
   if (answerKeyJobs.has(experiment.id)) return { status: 409, error: 'This answer key is already being built.' };
   answerKeyJobs.add(experiment.id);
   try {
     const run = async (code, stdin) => {
-      const r = await executeMultiLanguage(PROGRAM_LANGUAGE, code, stdin);
+      const r = await executeMultiLanguage(answerLanguage(kind), code, stdin);
       return { stdout: r.stdout, stderr: r.stderr, compileOutput: r.compile_output, status: r.status };
     };
     const previous = (dbStore.answerKeys || []).find(k => k.experimentId === experiment.id);
     let result;
-    try { result = await generateAnswerKey({ experiment, chat, run }); } catch (err) { result = { error: `The AI could not be reached: ${err.message}` }; }
+    try { result = await generateAnswerKey({ experiment: { ...experiment, kind }, chat, run }); } catch (err) { result = { error: `The AI could not be reached: ${err.message}` }; }
     const key = result.key || {
       id: `ak-${experiment.id}`, experimentId: experiment.id, labId: experiment.labId, status: 'FAILED', error: result.error,
       attempts: (previous?.attempts || 0) + 1, cases: [], assigned: {}, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
@@ -930,13 +939,13 @@ function examResultFor(lab, kind, student, reg, now = Date.now()) {
   return held.length ? held[held.length - 1] : null;
 }
 
-/** The regulations a university can use: the built-in presets and its own. */
 /** Whose regulations a person manages: their own university, or any for a platform admin. */
 function regulationTenant(user, requested) {
   if (user.role !== 'SUPER_ADMIN') return user.tenantId || null;
   return (dbStore.tenants || []).some(t => t.id === requested) ? requested : user.tenantId || null;
 }
 
+/** The regulations a university can use: the built-in presets and its own. */
 function regulationsFor(tenantId) {
   return [...PRESETS, ...(dbStore.regulations || []).filter(r => r.tenantId === tenantId)];
 }
@@ -1080,7 +1089,8 @@ async function prepareChallenge(lab, user, now = Date.now()) {
   let challenge = labChallenges(lab).find(c => c.weekKey === win.weekKey);
   if (!challenge) {
     if (Date.parse(win.endsAt) <= now) return { status: 409, error: "This week's challenge time is over. Next week's challenge is prepared on Monday." };
-    const picks = pickExperiments(coveredExperiments(labExperiments(lab), dbStore.labSessions || [], now));
+    // A challenge is a set of programs, so SQL, shell and faculty-checked experiments are left out.
+    const picks = pickExperiments(coveredExperiments(labExperiments(lab).filter(e => experimentKind(e) === 'PROGRAM'), dbStore.labSessions || [], now));
     if (!picks.length) return { status: 409, error: 'No lab sessions have happened yet, so there is nothing to base a challenge on.' };
     const id = `wch-${Date.now().toString(36)}-${randomBytes(4).toString('hex')}`;
     const problems = picks.map((p, i) => ({ id: `${id}-p${i + 1}`, experimentId: p.experiment.id, difficulty: p.difficulty, status: 'PENDING' }));
@@ -7718,7 +7728,8 @@ const routes = {
   'POST /api/compiler/evaluate': async (req, res) => {
     const user = await profile(req);
     if (!user) return json(res, 401, { error: 'Please sign in.' });
-    const { questionId, language = 'python', code = '', mode = 'PRACTICE', assessmentId = null, experimentId = null, labExamId = null } = await readBody(req);
+    const { questionId, code = '', mode = 'PRACTICE', assessmentId = null, experimentId = null, labExamId = null, ...body } = await readBody(req);
+    let language = body.language || 'python';
     if (!code || !code.trim()) return json(res, 400, { error: 'Code cannot be empty.' });
 
     // A syllabus experiment is checked against its AI answer key, not a question bank item.
@@ -7757,6 +7768,20 @@ const routes = {
         tests = syllabusTests(labExp, user);
       } else {
         tests = syllabusTests(labExp, user);
+      }
+      // SQL and shell experiments run in their own language, whatever the editor sent.
+      const kind = experimentKind(labExp);
+      language = EXPERIMENT_KINDS[kind].language || language;
+      if (kind === 'MANUAL') {
+        // Faculty check this one: the work is kept for them, with nothing to run it against.
+        const sub = {
+          id: `sub-${Date.now()}-${randomBytes(4).toString('hex')}`, userId: user.id, studentName: user.fullName || user.name || '', rollNumber: user.rollNumber || '',
+          questionId: `exp:${labExp.id}`, questionTitle: labExp.title, assessmentId: null, experimentId: labExp.id, challengeId: null, contestId: null,
+          stage: labStage, labExamId: null, mode, language, sourceCode: code, scorePct: null, totalPassed: 0, totalTests: 0,
+          status: 'Waiting for faculty', executionTime: 0, memory: 0, ranOn: null, sandboxed: null, submittedAt: new Date().toISOString()
+        };
+        dbStore.submissions.unshift(sub);
+        return json(res, 200, { success: true, submissionId: sub.id, status: sub.status, manual: true, scorePct: null, totalPassed: 0, totalTests: 0, visibleResults: [], hiddenSummary: { passed: 0, total: 0 }, compileError: '', message: 'Saved. Your faculty will check this experiment and mark it.' });
       }
       if (!tests) return json(res, 409, { error: 'The test cases for this experiment are still being prepared. Please try again in a few minutes.' });
       q = { id: `exp:${labExp.id}`, title: labExp.title, antiCheatEnabled: false, testCases: [...tests.visible, ...tests.hidden] };
@@ -7800,13 +7825,15 @@ const routes = {
 
     // Every case, visible and hidden, in one batch on one runner.
     const allRuns = await executeMultiLanguageBatch(language, code, [...visibleTests, ...hiddenTests].map(tc => tc.input));
+    // SQL rows may come back in any order unless the task asks for one.
+    const matchOutput = labExp?.source === 'SYLLABUS' ? matcherFor((dbStore.answerKeys || []).find(k => k.experimentId === labExp.id)) : outputMatches;
 
     // Execute visible test cases
     for (const [i, tc] of visibleTests.entries()) {
       const execResult = allRuns[i];
       if (execResult.compile_output && !compileError) compileError = execResult.compile_output;
       if (ranOn === null) { ranOn = execResult.backend; sandboxed = execResult.sandboxed; }
-      const passed = outputMatches(execResult.stdout, tc.expected) && !execResult.stderr && !execResult.compile_output;
+      const passed = matchOutput(execResult.stdout, tc.expected) && !execResult.stderr && !execResult.compile_output;
       if (passed) visiblePassed++;
       if (execResult.executionTime > maxTime) maxTime = execResult.executionTime;
       if (execResult.memory > maxMemory) maxMemory = execResult.memory;
@@ -7827,7 +7854,7 @@ const routes = {
     for (const [i, tc] of hiddenTests.entries()) {
       const execResult = allRuns[visibleTests.length + i];
       if (ranOn === null) { ranOn = execResult.backend; sandboxed = execResult.sandboxed; }
-      const passed = outputMatches(execResult.stdout, tc.expected) && !execResult.stderr && !execResult.compile_output;
+      const passed = matchOutput(execResult.stdout, tc.expected) && !execResult.stderr && !execResult.compile_output;
       if (passed) hiddenPassed++;
       if (execResult.executionTime > maxTime) maxTime = execResult.executionTime;
       if (execResult.memory > maxMemory) maxMemory = execResult.memory;
@@ -8526,7 +8553,9 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
           id: `exp:${exp.id}`, title: exp.title, statement: exp.aim, latex: exp.latex || '', parts: exp.parts || [],
           inputFormat: key?.spec?.inputFormat || '', outputFormat: key?.spec?.outputFormat || '',
           testCases: tests ? tests.visible : [], hiddenTestCount: tests ? tests.hidden.length : 0,
-          testsReady: Boolean(tests), antiCheatEnabled: false
+          // How it is checked, and the one language it is written in when that is fixed.
+          kind: experimentKind(exp), language: EXPERIMENT_KINDS[experimentKind(exp)].language,
+          testsReady: Boolean(tests) || experimentKind(exp) === 'MANUAL', antiCheatEnabled: false
         }
       });
     }
@@ -9361,7 +9390,32 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const lab = (dbStore.labs || []).find(l => l.id === params.id);
     if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
     const keys = dbStore.answerKeys || [];
-    return json(res, 200, { experiments: labExperiments(lab).map(e => ({ id: e.id, number: e.number, title: e.title, key: keySummary(keys.find(k => k.experimentId === e.id)) })) });
+    return json(res, 200, {
+      kinds: Object.entries(EXPERIMENT_KINDS).map(([id, k]) => ({ id, label: k.label })),
+      experiments: labExperiments(lab).map(e => ({ id: e.id, number: e.number, title: e.title, kind: experimentKind(e), key: keySummary(keys.find(k => k.experimentId === e.id)) }))
+    });
+  },
+
+  // How an experiment is checked: a program, SQL, a shell script, or by faculty.
+  'PUT /api/faculty/experiments/:id/kind': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const exp = (dbStore.experiments || []).find(e => e.id === params.id && e.source === 'SYLLABUS' && e.status !== 'ARCHIVED');
+    const lab = exp && (dbStore.labs || []).find(l => l.id === exp.labId);
+    if (!exp || !lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Experiment not found.' });
+    const { kind } = await readBody(req);
+    if (!EXPERIMENT_KINDS[kind]) return json(res, 400, { error: 'Choose how this experiment is checked.' });
+    if (kind === experimentKind(exp)) return json(res, 200, { kind });
+    const key = (dbStore.answerKeys || []).find(k => k.experimentId === exp.id);
+    if (key?.status === 'READY' && Object.keys(key.assigned || {}).length) {
+      return json(res, 409, { error: 'Students already have test cases for this experiment, so how it is checked cannot change now.' });
+    }
+    exp.kind = kind;
+    // The old test cases were made for the other kind; new ones are prepared for this one.
+    dbStore.answerKeys = (dbStore.answerKeys || []).filter(k => k.experimentId !== exp.id);
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'EXPERIMENT_KIND_SET', entityType: 'EXPERIMENT', entityId: exp.id, details: `"${exp.title}" is checked as ${EXPERIMENT_KINDS[kind].label}.` });
+    if (kind !== 'MANUAL') buildAnswerKey(exp, user).catch(() => {});
+    return json(res, 200, { kind });
   },
 
   'POST /api/faculty/experiments/:id/answer-key/generate': async (req, res, { params }) => {
@@ -9405,7 +9459,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     if (!user || user.role !== 'SUPER_ADMIN') return json(res, 403, { error: 'Forbidden.' });
     const keys = dbStore.answerKeys || [];
     const pending = (dbStore.experiments || [])
-      .filter(e => e.source === 'SYLLABUS' && e.status !== 'ARCHIVED')
+      .filter(e => e.source === 'SYLLABUS' && e.status !== 'ARCHIVED' && experimentKind(e) !== 'MANUAL')
       .filter(e => { const k = keys.find(x => x.experimentId === e.id); return !k || (k.status === 'FAILED' && (k.attempts || 0) < 3); })
       .map(e => ({ id: e.id, labId: e.labId, title: e.title }));
     const waiting = keys.filter(k => k.status === 'NEEDS_FACULTY').map(k => {
@@ -9508,7 +9562,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const next = (dbStore.labSessions || []).filter(x => x.labId === lab.id && Date.parse(x.endsAt) > now).sort((a, b) => a.startsAt.localeCompare(b.startsAt))[0];
     const result = readinessChecks({
       experiments: experiments.length,
-      keysReady: (dbStore.answerKeys || []).filter(k => expIds.has(k.experimentId) && k.status === 'READY').length,
+      keysReady: experiments.filter(e => experimentKind(e) === 'MANUAL' || (dbStore.answerKeys || []).some(k => k.experimentId === e.id && k.status === 'READY')).length,
       students: students.length,
       firstPassword: students.filter(s => s.mustChangePassword === true).length,
       runner, runnerCount: configured.length, runnerNames: configured,
@@ -10075,7 +10129,8 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const state = examState(exam, { attempt: existing });
     const messages = { UPCOMING: `This exam opens at ${exam.startsAt}.`, MISSED: 'This exam has closed.', SUBMITTED: 'You have already handed this exam in.' };
     if (messages[state]) return json(res, 403, { error: messages[state] });
-    const result = startLabExamAttempt({ exam, student: user, experiments: labExperiments(lab), attempts });
+    // Faculty-checked experiments have no test cases, so they are not drawn in an exam.
+    const result = startLabExamAttempt({ exam, student: user, experiments: labExperiments(lab).filter(e => experimentKind(e) !== 'MANUAL'), attempts });
     if (result.error) return json(res, 400, { error: result.error });
     const attempt = result.attempt;
     if (attempt.created) {
