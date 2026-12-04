@@ -84,6 +84,12 @@ import { temporaryPassword as temporaryPassword_ } from './lib/temporary-passwor
 import { submissionPct } from './lib/grading-scale.mjs';
 import { extractExperiments, OCR_PROMPT } from './lib/syllabus-extract.mjs';
 import { createGroqChat, ocrPage } from './lib/groq-chat.mjs';
+import { mainModel, fastModel, requestExtras, RETIRED_MODELS } from './lib/ai-models.mjs';
+
+/** The main Groq model in use: env override, else the Integrations screen choice, else the default. */
+function currentMainModel() {
+  return mainModel(dbStore?.integrations?.groq?.model);
+}
 import { buildSyllabusDraft, applyFacultyEdits, confirmSyllabus, syllabusSummary } from './lib/syllabus-store.mjs';
 import { makeSession, planWeekly, clashes, experimentStatus, decide, missedStudents } from './lib/lab-sessions.mjs';
 import { parseTimetable, planFromTimetable, slotGroups, examSlots, collegeToday } from './lib/timetable.mjs';
@@ -1693,8 +1699,9 @@ async function parseStudentDocumentOrRoster({ documentText, base64Data, ocrApiKe
           'Authorization': `Bearer ${apiKey}`
         },
         body: JSON.stringify({
-          model: 'openai/gpt-oss-120b',
+          model: mainModel(dbStore.integrations?.groq?.model),
           temperature: 0.1,
+          ...requestExtras(mainModel(dbStore.integrations?.groq?.model), { maxTokens: 8192 }),
           messages: [
             {
               role: 'system',
@@ -6197,7 +6204,7 @@ const routes = {
       groqStatus = 'STANDALONE_FALLBACK';
       groqDetails = 'Local intelligent tutor active (Set GROQ_API_KEY for live cloud LLM)';
     } else {
-      groqDetails = `Groq API model: ${process.env.GROQ_MODEL || 'llama-3.3-70b-versatile'}`;
+      groqDetails = `Groq API model: ${currentMainModel()} (hints: ${fastModel()})`;
     }
     services.push({
       id: 'groq-api',
@@ -6308,7 +6315,9 @@ const routes = {
     return json(res, 200, {
       groq: {
         provider: groq.provider,
-        model: groq.model,
+        // The model actually used, so a retired id saved earlier never shows as current.
+        model: mainModel(groq.model),
+        fastModel: fastModel(),
         temperature: groq.temperature,
         maxTokens: groq.maxTokens,
         monthlyQuotaTokens: groq.monthlyQuotaTokens,
@@ -6351,7 +6360,10 @@ const routes = {
 
     if (groq) {
       if (groq.apiKey && !groq.apiKey.includes('••••')) dbStore.integrations.groq.apiKey = groq.apiKey;
-      if (groq.model) dbStore.integrations.groq.model = groq.model;
+      if (groq.model && RETIRED_MODELS.has(String(groq.model).trim())) {
+        return json(res, 400, { error: `${groq.model} is no longer offered by Groq on a normal plan. Please pick GPT-OSS 120B or GPT-OSS 20B.` });
+      }
+      if (groq.model) dbStore.integrations.groq.model = String(groq.model).trim();
       if (groq.temperature !== undefined) dbStore.integrations.groq.temperature = Number(groq.temperature);
       if (groq.maxTokens !== undefined) dbStore.integrations.groq.maxTokens = Number(groq.maxTokens);
       if (groq.monthlyQuotaTokens !== undefined) dbStore.integrations.groq.monthlyQuotaTokens = Number(groq.monthlyQuotaTokens);
@@ -6391,16 +6403,16 @@ const routes = {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
           body: JSON.stringify({
-            model: dbStore.integrations.groq.model || 'llama-3.3-70b-versatile',
+            model: mainModel(dbStore.integrations.groq.model),
             messages: [{ role: 'user', content: 'Ping' }],
-            max_tokens: 5
+            ...requestExtras(mainModel(dbStore.integrations.groq.model), { maxTokens: 5, minTokens: 64 })
           })
         });
         const data = await resp.json();
         return json(res, 200, {
           success: resp.ok,
           latencyMs: Date.now() - start,
-          model: dbStore.integrations.groq.model,
+          model: mainModel(dbStore.integrations.groq.model),
           response: data.choices?.[0]?.message?.content || 'Pong'
         });
       } catch (err) {
@@ -7956,8 +7968,9 @@ const routes = {
             'Authorization': `Bearer ${apiKey}`
           },
           body: JSON.stringify({
-            model: 'openai/gpt-oss-120b',
+            model: fastModel(),
             temperature: 0.2,
+            ...requestExtras(fastModel(), { maxTokens: 300, minTokens: 800 }),
             messages: [
               {
                 role: 'system',
@@ -8130,12 +8143,12 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
           body: JSON.stringify({
-            model: process.env.GROQ_MODEL || dbStore.integrations.groq.model || 'llama-3.3-70b-versatile',
+            model: fastModel(),
             messages: [
               { role: 'system', content: sysPrompt },
               { role: 'user', content: userMsg }
             ],
-            max_tokens: 220,
+            ...requestExtras(fastModel(), { maxTokens: 220, minTokens: 800 }),
             temperature: 0.6
           })
         });
@@ -8616,7 +8629,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
           body: JSON.stringify({
-            model: process.env.GROQ_MODEL || dbStore.integrations.groq.model || 'llama-3.3-70b-versatile',
+            model: mainModel(dbStore.integrations.groq.model),
             messages: [
               {
                 role: 'system',
@@ -8625,7 +8638,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
               ...(context ? [{ role: 'system', content: `Current student editor code:\n${context}` }] : []),
               { role: 'user', content: prompt }
             ],
-            max_tokens: 600,
+            ...requestExtras(mainModel(dbStore.integrations.groq.model), { maxTokens: 600, minTokens: 1500 }),
             temperature: 0.6
           })
         });
