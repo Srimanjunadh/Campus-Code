@@ -40,9 +40,9 @@ test('the printed record has a cover page, an index and numbered experiment page
   assert.match(html, /bonafide record/);
   assert.match(html, />INDEX</);
   assert.match(html, /Fibonacci/, 'the index lists every experiment, done or not');
-  assert.match(html, /EXPERIMENT – 1/);
+  assert.match(html, /Experiment No\. : <span class="box">1</);
   assert.match(html, /1\. Write a program to print the largest of three numbers\./, 'the question is numbered');
-  assert.doesNotMatch(html, /EXPERIMENT – 2/, 'only experiments done get a page');
+  assert.doesNotMatch(html, /Experiment No\. : <span class="box">2</, 'only experiments done get a page');
   assert.match(html, /05-01-2027/);
   assert.match(html, /size:A4 portrait/);
 });
@@ -57,11 +57,12 @@ test('an experiment enters the record after its viva, with execution status, eva
   const after = labRecord({ ...base, vivas: [viva('e1', 4)], statuses: { e1: 'COMPLETED', e2: 'AWAITING_REVIEW' } });
   assert.equal(after.ready, true);
   assert.deepEqual(after.entries.map(e => e.inRecord), [true, false, false]);
-  assert.deepEqual([after.entries[0].evaluationMark, after.entries[0].evaluationOutOf, after.entries[0].vivaMark, after.entries[0].vivaOutOf], [10, 10, 4, 5]);
+  assert.deepEqual(after.entries[0].evaluation.map(x => [x.label, x.max, x.scored]), [['Preparedness', 5, null], ['Coding', 5, null], ['Testing', 5, 5], ['Viva', 5, 4]]);
   const html = recordHtml(after);
-  assert.match(html, /Execution status/);
-  assert.match(html, /Evaluation marks<\/th><td>10 \/ 10/);
-  assert.match(html, /Viva marks<\/th><td>4 \/ 5/);
+  assert.match(html, /LABORATORY CONTINUOUS EVALUATION/);
+  assert.match(html, /Testing<\/td><td class="n">5<\/td><td class="n">5<\/td>/);
+  assert.match(html, /Viva<\/td><td class="n">5<\/td><td class="n">4<\/td>/);
+  assert.match(html, /executed successfully/);
   assert.match(html, /code e1/);
   assert.doesNotMatch(html, /code e2/, 'no page until that experiment\'s viva');
   assert.match(html, /EMP-1/);

@@ -1069,7 +1069,7 @@ function recordFor(lab, student) {
   const teacher = (dbStore.users || []).find(u => u.id === lab.facultyId);
   const faculty = teacher ? { name: teacher.fullName || teacher.name, employeeId: teacher.employeeId, signature: (dbStore.facultySignatures || []).find(x => x.userId === teacher.id)?.image } : {};
   const cover = { college: brand.name, logo: brand.logo, department: department?.name, className: cls?.name, semester: cls?.semester, academicYear: cls?.academicYear, faculty };
-  return labRecord({ lab, student, experiments, submissions: dbStore.submissions || [], vivas: (dbStore.vivas || []).filter(v => v.labId === lab.id), statuses, cover, experimentMarks: labRegulation(lab).lab.dayToDay.experiments });
+  return labRecord({ lab, student, experiments, submissions: dbStore.submissions || [], vivas: (dbStore.vivas || []).filter(v => v.labId === lab.id), statuses, cover });
 }
 
 // The Description and Algorithm of a record page, written by the AI from the student's own
