@@ -12773,75 +12773,52 @@ function renderCompilerWorkspace(opts = {}) {
           <!-- LEFT PANEL: Problem Specification (Section 3 & 5) -->
           <div class="compiler-left">
             ${q.antiCheatWatermark ? `
-              <div class="anti-cheat-card" style="background:#0f172a;border:1px solid #0284c7;border-radius:8px;padding:12px;margin-bottom:14px;color:#f8fafc">
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-                  <span style="font-weight:700;color:#38bdf8;font-size:11.5px;letter-spacing:0.5px">🛡️ ACADEMIC ANTI-CHEATING INTEGRITY ENGINE</span>
-                  <span class="pill blue" style="font-size:9.5px;padding:2px 8px">${esc(q.antiCheatWatermark.variantId)}</span>
-                </div>
-                <div style="font-size:11.5px;color:#94a3b8;margin-top:6px;line-height:1.4">
-                  Unique variant generated for <strong>${esc(q.antiCheatWatermark.studentName)}</strong> (${esc(q.antiCheatWatermark.rollNumber)}).<br>
-                  Domain: <strong style="color:#e2e8f0">${esc(q.antiCheatWatermark.domainContext)}</strong>
-                </div>
-                <div style="font-size:11px;color:#cbd5e1;background:#1e293b;border-radius:6px;padding:6px 10px;margin-top:8px;font-family:monospace;line-height:1.5">
-                  <strong>Assigned Variable Names:</strong><br>
-                  ${Object.entries(q.antiCheatWatermark.activeVariables).slice(0, 5).map(([k,v]) => `<span style="display:inline-block;margin-right:8px"><code style="color:#38bdf8">${k}</code> → <code style="color:#f59e0b">${v}</code></span>`).join('')}
-                </div>
-                <div style="font-size:10px;color:#94a3b8;margin-top:6px;font-style:italic">
-                  * Note: No two students receive identical formulations or variables. Copying code will fail hidden test cases.
-                </div>
+              <div class="variant-note" title="Every student gets their own test values">
+                <span class="variant-note-dot"></span>
+                <span>Your own version <code>${esc(q.antiCheatWatermark.variantId)}</code>. Your test values differ from your classmates', so copied code will not pass.</span>
               </div>
             ` : ''}
 
             <div class="spec-section">
-              <span class="spec-title">Problem Description</span>
-              <p style="margin:0;color:var(--ink)">${esc(q.problemDescription || q.statement)}</p>
+              <span class="spec-title">Problem</span>
+              <p class="spec-statement">${esc(q.problemDescription || q.statement)}</p>
             </div>
 
+            ${q.inputFormat ? `
             <div class="spec-section">
-              <span class="spec-title">Input Format</span>
-              <p style="margin:0;color:var(--ink-secondary)">${esc(q.inputFormat || 'Read inputs from standard input (stdin).')}</p>
-            </div>
+              <span class="spec-title">Input format</span>
+              <p class="spec-text">${esc(q.inputFormat)}</p>
+            </div>` : ''}
 
+            ${q.outputFormat ? `
             <div class="spec-section">
-              <span class="spec-title">Output Format</span>
-              <p style="margin:0;color:var(--ink-secondary)">${esc(q.outputFormat || 'Print results to standard output (stdout).')}</p>
-            </div>
+              <span class="spec-title">Output format</span>
+              <p class="spec-text">${esc(q.outputFormat)}</p>
+            </div>` : ''}
 
+            ${q.constraints ? `
             <div class="spec-section">
               <span class="spec-title">Constraints</span>
-              <div class="example-box" style="font-family:monospace;background:#f8fafc">${esc(q.constraints || 'Standard memory and time limits apply.')}</div>
-            </div>
+              <div class="example-box spec-constraints">${esc(q.constraints)}</div>
+            </div>` : ''}
 
+            ${[q.example1 || (q.sampleInput != null ? { input: q.sampleInput, output: q.sampleOutput } : null), q.example2].filter(Boolean).map((ex, i) => `
             <div class="spec-section">
-              <span class="spec-title">Example 1</span>
+              <span class="spec-title">Example ${i + 1}</span>
               <div class="example-box">
-                <div><strong>Input:</strong></div>
-                <pre>${esc(q.example1?.input || q.sampleInput || '10 20')}</pre>
-                <div style="margin-top:6px"><strong>Expected Output:</strong></div>
-                <pre>${esc(q.example1?.output || q.sampleOutput || '30')}</pre>
-                ${q.example1?.explanation ? `<div style="margin-top:6px;font-size:11px;color:#64748b"><em>Explanation: ${esc(q.example1.explanation)}</em></div>` : ''}
+                <div class="example-label">Input</div>
+                <pre>${esc(ex.input ?? '')}</pre>
+                <div class="example-label">Expected output</div>
+                <pre>${esc(ex.output ?? '')}</pre>
+                ${ex.explanation ? `<div class="example-explain">${esc(ex.explanation)}</div>` : ''}
               </div>
-            </div>
+            </div>`).join('')}
 
+            ${(q.testCases || []).length ? `
             <div class="spec-section">
-              <span class="spec-title">Example 2</span>
-              <div class="example-box">
-                <div><strong>Input:</strong></div>
-                <pre>${esc(q.example2?.input || '-5 15')}</pre>
-                <div style="margin-top:6px"><strong>Expected Output:</strong></div>
-                <pre>${esc(q.example2?.output || '10')}</pre>
-                ${q.example2?.explanation ? `<div style="margin-top:6px;font-size:11px;color:#64748b"><em>Explanation: ${esc(q.example2.explanation)}</em></div>` : ''}
-              </div>
-            </div>
-
-            <div class="spec-section">
-              <span class="spec-title">Evaluation Architecture</span>
-              <div style="font-size:11.5px;color:var(--muted);line-height:1.5">
-                • <strong>2 Visible Test Cases</strong> for instant verification<br>
-                • <strong>5 Hidden Test Cases</strong> verified securely on university server<br>
-                • Total: <strong>7 Isolated Evaluation Units</strong>
-              </div>
-            </div>
+              <span class="spec-title">How it is checked</span>
+              <div class="spec-text">${(q.testCases || []).filter(tc => !tc.hidden).length} test cases you can see, ${(q.testCases || []).filter(tc => tc.hidden).length} hidden test cases.</div>
+            </div>` : ''}
           </div>
 
           <!-- CENTER PANEL: Code Editor & Controls (Section 4 & 6) -->
