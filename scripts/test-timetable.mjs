@@ -76,3 +76,30 @@ test('slot-wise exams: each batch at its own slot, and its order checked against
   assert.ok(!examIsFor(b1, { classId: 'cls-2' }));
   assert.ok(examIsFor({ classId: null }, { classId: 'cls-2' }), 'a lab-wide exam is for everyone');
 });
+
+test('the college week is Monday to Saturday: a Sunday row is refused', () => {
+  const r = parseTimetable('CSE-A Batch 1,Sun,09:00,12:00\nCSE-A Batch 2,Sunday,09:00,12:00', CLASSES);
+  assert.equal(r.errors.length, 2);
+  assert.match(r.errors[0], /Row 1: "Sun" is not a day \(Mon to Sat\)/);
+  assert.equal(parseTimetable('CSE-A Batch 1,Sat,09:00,12:00', CLASSES).slots[0].day, 6);
+});
+
+test('the 8-period example uploads as it is, one 3-period lab per batch, Monday to Saturday', async () => {
+  const { exampleTimetable, PERIODS } = await import('../public/timetable-example.mjs');
+  assert.equal(PERIODS.length, 8);
+  const sections = ['A', 'B', 'C'].flatMap(s => [1, 2].map(b => ({ id: `cls-${s}${b}`, name: `CSE-${s} Batch ${b}` })));
+  const csv = exampleTimetable(sections.map(c => c.name));
+  assert.match(csv, /P1 09:00-09:50/);
+  assert.match(csv, /P8 15:50-16:40/);
+  const { slots, errors } = parseTimetable(csv, sections);
+  assert.equal(errors, undefined);
+  assert.equal(slots.length, 6, 'one row per batch');
+  assert.ok(slots.every(s => s.day >= 1 && s.day <= 6), 'no Sundays');
+  // Each lab is three periods: 09:00-11:40 (P1-P3) or 13:20-15:50 (P5-P7).
+  assert.deepEqual([...new Set(slots.map(s => `${s.startMinute}+${s.minutes}`))].sort(), ['540+160', '800+150']);
+  // More batches than the week has blocks still parses (they share blocks, which is allowed).
+  const many = Array.from({ length: 14 }, (_, i) => ({ id: `c${i}`, name: `Batch ${i + 1}` }));
+  assert.equal(parseTimetable(exampleTimetable(many.map(c => c.name)), many).slots.length, 14);
+  // With no batches yet it still shows a readable example.
+  assert.match(exampleTimetable([]), /CSE-A Batch 1,Mon,09:00,11:40/);
+});

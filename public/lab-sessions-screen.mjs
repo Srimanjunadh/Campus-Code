@@ -2,6 +2,7 @@
 // Completed / Re-practice decisions. Passing the tests never completes an experiment;
 // only a faculty decision here does.
 import { esc } from './view-helpers.mjs';
+import { exampleTimetable, periodStrip } from './timetable-example.mjs';
 import { openLabRecord, downloadMarksSheet } from './lab-record-screen.mjs';
 import { splitLine } from './regulations-screen.mjs';
 
@@ -242,6 +243,19 @@ async function load(labId) {
       <div class="panel-title">Lab timetable</div>
       <p style="margin:0;font-size:12.5px;color:var(--muted)">Paste the lab timetable, one row per batch and weekly slot: <code>batch, day, start, end</code>. Each batch gets one session per experiment at its own slots, so the lab opens only for the batches timetabled at that time. Batches: ${info.classes.map(c => esc(c.name)).join(', ') || 'none enrolled yet'}.</p>
       ${slotRows ? `<table class="table" style="width:100%"><thead><tr><th>Day</th><th>Time</th><th>Batches</th></tr></thead><tbody>${slotRows}</tbody></table>` : ''}
+      <details style="font-size:12.5px">
+        <summary style="cursor:pointer;font-weight:600">How to fill it in: an example week of 8 periods</summary>
+        <div style="display:grid;gap:8px;margin-top:8px">
+          <p style="margin:0;color:var(--muted)">Write one row for each batch and each lab it has in the week. A lab is usually 3 periods back to back: its start is the first period's start, its end is the last period's end (for periods 1 to 3, <code>09:00</code> to <code>11:40</code>). A batch with two labs a week has two rows. Days are Mon to Sat, no Sundays. Times can be <code>13:20</code> or <code>1:20 PM</code>. Lines starting with <code>#</code> are notes and are skipped.</p>
+          ${periodStrip(esc)}
+          <small style="color:var(--muted)">Break 10:40 to 10:50, lunch 12:30 to 13:20. Use your college's own period times if they differ.</small>
+          <pre id="tt-example" style="margin:0;padding:8px;border:1px solid rgba(127,127,127,.35);border-radius:6px;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere">${esc(exampleTimetable(info.classes.map(c => c.name)))}</pre>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-sm btn-light" id="tt-use-example" type="button">Use this example</button>
+            <button class="btn btn-sm btn-light" id="tt-download-example" type="button">Download example CSV</button>
+          </div>
+        </div>
+      </details>
       <textarea id="tt-csv" rows="5" style="width:100%;font-family:monospace;font-size:12.5px" placeholder="batch,day,start,end&#10;${esc(info.classes[0]?.name || 'Batch 1')},Mon,09:00,12:00&#10;${esc(info.classes[1]?.name || 'Batch 2')},Mon,13:00,16:00"></textarea>
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
         <label style="display:grid;gap:4px;font-size:12.5px">Sessions start from <input id="tt-from" type="date"></label>
@@ -537,6 +551,12 @@ async function load(labId) {
     toast('Students picked. Choose a start time, then Add to timetable.');
   }; });
 
+  $('#tt-use-example').onclick = () => { $('#tt-csv').value = exampleTimetable(info.classes.map(c => c.name)); toast('Example filled in. Change the days and periods to your own before you upload.'); };
+  $('#tt-download-example').onclick = () => {
+    const url = URL.createObjectURL(new Blob([exampleTimetable(info.classes.map(c => c.name))], { type: 'text/csv' }));
+    const a = Object.assign(document.createElement('a'), { href: url, download: 'lab-timetable-example.csv' });
+    document.body.append(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+  };
   $('#tt-file').onchange = async e => { const f = e.target.files[0]; if (f) $('#tt-csv').value = await f.text(); };
   $('#tt-upload').onclick = async () => {
     if (!$('#tt-csv').value.trim()) return toast('Paste the timetable or load the CSV file first.', 'error');

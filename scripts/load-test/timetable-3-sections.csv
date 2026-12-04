@@ -1,0 +1,15 @@
+batch,day,start,end
+# Fake timetable: 3 sections (CSE-A, CSE-B, CSE-C) of 60 students, each split into 2 lab batches of 30.
+# The load test names its batches "LT Batch 1".."LT Batch 6":
+#   CSE-A = LT Batch 1, 2   CSE-B = LT Batch 3, 4   CSE-C = LT Batch 5, 6
+# CSE-A: two lab slots a week per batch, batches in different slots.
+LT Batch 1,Mon,09:00,12:00
+LT Batch 1,Thu,13:00,16:00
+LT Batch 2,Mon,13:00,16:00
+LT Batch 2,Thu,09:00,12:00
+# CSE-B: the whole section together in one slot.
+LT Batch 3,Tue,09:00,12:00
+LT Batch 4,Tue,09:00,12:00
+# CSE-C: times written as AM/PM, shares Wednesday afternoon with nobody else.
+LT Batch 5,Wed,10:00 AM,1:00 PM
+LT Batch 6,Wed,2:00 PM,5:00 PM

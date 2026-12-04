@@ -258,7 +258,14 @@ async function main() {
   if (up.status !== 201) throw new Error(`Timetable upload failed: ${JSON.stringify(up.data)}`);
   const classes = (await call(base, 'setup', '/api/faculty/labs/lab-1/sessions', { token: fac })).data.students;
   const studentsOf = classId => classes.filter(s => s.classId === classId).map(s => Number(s.id.replace('usr-lt-', ''))).filter(Number.isFinite);
-  const slots = up.data.slots.map(s => ({ ...s, label: `${s.day} ${s.start}-${s.end}`, students: s.classIds.flatMap(studentsOf) }));
+  // A batch with more than one weekly slot is tested once, at its first slot (where its
+  // slot-wise exam goes too): a second internal exam or an overlapping session for the same
+  // batch would rightly be refused.
+  const seen = new Set();
+  const slots = up.data.slots
+    .map(s => ({ ...s, classIds: s.classIds.filter(c => !seen.has(c) && seen.add(c)) }))
+    .filter(s => s.classIds.length)
+    .map(s => ({ ...s, label: `${s.day} ${s.start}-${s.end}`, students: s.classIds.flatMap(studentsOf) }));
   console.log(`Timetable: ${up.data.sessions} lab sessions made for ${slots.length} slots: ${slots.map(s => `${s.label} (${s.students.length} students)`).join(', ')}.`);
   samples = [];
 

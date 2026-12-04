@@ -699,15 +699,15 @@ function averageScore(submissions = []) {
 }
 var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 var DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-function submissionSeries(submissions = [], { period = "monthly", now = Date.now() } = {}) {
+function submissionSeries(submissions = [], { period: period2 = "monthly", now = Date.now() } = {}) {
   const end = new Date(now);
   const buckets = [];
-  if (period === "monthly") {
+  if (period2 === "monthly") {
     for (let i = 11; i >= 0; i--) {
       const d = new Date(end.getFullYear(), end.getMonth() - i, 1);
       buckets.push({ label: MONTHS[d.getMonth()], from: d.getTime(), to: new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime() });
     }
-  } else if (period === "weekly") {
+  } else if (period2 === "weekly") {
     for (let i = 6; i >= 0; i--) {
       const d = new Date(end.getFullYear(), end.getMonth(), end.getDate() - i);
       buckets.push({ label: DAYS[d.getDay()], from: d.getTime(), to: new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime() });
@@ -1746,6 +1746,50 @@ function wire(s, labId) {
   };
 }
 
+// public/timetable-example.mjs
+var PERIODS = [
+  { n: 1, start: "09:00", end: "09:50" },
+  { n: 2, start: "09:50", end: "10:40" },
+  // Short break 10:40 to 10:50.
+  { n: 3, start: "10:50", end: "11:40" },
+  { n: 4, start: "11:40", end: "12:30" },
+  // Lunch 12:30 to 13:20.
+  { n: 5, start: "13:20", end: "14:10" },
+  { n: 6, start: "14:10", end: "15:00" },
+  { n: 7, start: "15:00", end: "15:50" },
+  { n: 8, start: "15:50", end: "16:40" }
+];
+var DAYS2 = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+var LAB_BLOCKS = [
+  { periods: [1, 2, 3], label: "periods 1 to 3" },
+  { periods: [5, 6, 7], label: "periods 5 to 7" },
+  { periods: [2, 3, 4], label: "periods 2 to 4" },
+  { periods: [6, 7, 8], label: "periods 6 to 8" }
+];
+var period = (n) => PERIODS.find((p) => p.n === n);
+var blockTimes = (b) => ({ start: period(b.periods[0]).start, end: period(b.periods.at(-1)).end });
+function exampleTimetable(batchNames) {
+  const names = batchNames?.length ? batchNames : ["CSE-A Batch 1", "CSE-A Batch 2", "CSE-B Batch 1", "CSE-B Batch 2"];
+  const lines = [
+    "# Example: a week of 8 periods, Monday to Saturday. Change the days and periods to your own.",
+    `# Periods: ${PERIODS.map((p) => `P${p.n} ${p.start}-${p.end}`).join(", ")}.`,
+    "# Break 10:40-10:50, lunch 12:30-13:20. A lab is 3 periods back to back: start of the first, end of the last.",
+    "# One row per batch and weekly lab slot. A batch with two labs a week has two rows. No Sundays.",
+    "batch,day,start,end"
+  ];
+  const week = DAYS2.flatMap((day) => LAB_BLOCKS.slice(0, 2).map((block) => ({ day, block })));
+  names.forEach((name, i) => {
+    const { day, block } = week[i % week.length];
+    const t = blockTimes(block);
+    lines.push(`${name},${day},${t.start},${t.end}`);
+  });
+  return lines.join("\n") + "\n";
+}
+function periodStrip(esc2 = (s) => s) {
+  const box = "display:grid;gap:2px;padding:4px 8px;border:1px solid rgba(127,127,127,.35);border-radius:6px;text-align:center";
+  return `<div style="display:flex;gap:6px;flex-wrap:wrap">${PERIODS.map((p) => `<div style="${box}"><b>P${p.n}</b><span>${esc2(p.start)}-${esc2(p.end)}</span></div>`).join("")}</div>`;
+}
+
 // public/lab-record-screen.mjs
 var w3 = () => typeof window !== "undefined" ? window : {};
 var request3 = (...a) => w3().request(...a);
@@ -1993,7 +2037,7 @@ var REASON_TEXT = {
 var pre = (t) => `<pre style="margin:0;white-space:pre-wrap;font-size:12px">${esc(t ?? "(no output)")}</pre>`;
 var EVENT_TEXT = { TAB_SWITCH: "left the exam tab", PASTE_ATTEMPT: "tried to paste", FULLSCREEN_EXIT: "left full screen", COPY_ATTEMPT: "tried to copy" };
 var LEVEL_NAMES = { EASY: "Easy", MEDIUM: "Intermediate", HARD: "Expert" };
-var DAYS2 = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+var DAYS3 = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 var STATE_TEXT = { DRAFT: ["orange", "Being prepared"], UPCOMING: ["blue", "Ready, starts soon"], RUNNING: ["green", "Running now"], FROZEN: ["green", "Running (leaderboard frozen)"], ENDED: ["", "Finished"] };
 function boardTable(board) {
   if (!board.rows.length) return '<p style="margin:0;color:var(--muted)">Nobody has entered yet.</p>';
@@ -2026,7 +2070,7 @@ function challengePanel(c, experiments) {
     <div class="panel-title">Weekly coding challenge</div>
     <p style="margin:0;font-size:12.5px;color:var(--muted)">Once a week, like CodeChef: the AI writes three problems from experiments the class has already done, with hidden test cases. Easy is like the lab exercises, Intermediate is like HackerRank, HackerEarth or LeetCode, and Expert is placement preparation, like company written tests. Students enter, solve, and see a live leaderboard (frozen for the last 15 minutes). It builds skill and is not part of marks. It is prepared by itself every Monday.</p>
     <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
-      <label style="display:grid;gap:4px;font-size:12.5px">Day <select id="wc-day">${DAYS2.map((d, i) => `<option value="${i}" ${c.slot.day === i ? "selected" : ""}>${d}</option>`).join("")}</select></label>
+      <label style="display:grid;gap:4px;font-size:12.5px">Day <select id="wc-day">${DAYS3.map((d, i) => `<option value="${i}" ${c.slot.day === i ? "selected" : ""}>${d}</option>`).join("")}</select></label>
       <label style="display:grid;gap:4px;font-size:12.5px">Starts (India time) <input id="wc-time" type="time" value="${esc(c.slot.time)}"></label>
       <label style="display:grid;gap:4px;font-size:12.5px">Length <select id="wc-len">${[60, 90, 120, 180].map((m) => `<option value="${m}" ${c.slot.minutes === m ? "selected" : ""}>${m} minutes</option>`).join("")}</select></label>
       <button class="btn btn-sm btn-light" id="wc-slot-save">Save time</button>
@@ -2189,6 +2233,19 @@ async function load2(labId) {
       <div class="panel-title">Lab timetable</div>
       <p style="margin:0;font-size:12.5px;color:var(--muted)">Paste the lab timetable, one row per batch and weekly slot: <code>batch, day, start, end</code>. Each batch gets one session per experiment at its own slots, so the lab opens only for the batches timetabled at that time. Batches: ${info.classes.map((c) => esc(c.name)).join(", ") || "none enrolled yet"}.</p>
       ${slotRows ? `<table class="table" style="width:100%"><thead><tr><th>Day</th><th>Time</th><th>Batches</th></tr></thead><tbody>${slotRows}</tbody></table>` : ""}
+      <details style="font-size:12.5px">
+        <summary style="cursor:pointer;font-weight:600">How to fill it in: an example week of 8 periods</summary>
+        <div style="display:grid;gap:8px;margin-top:8px">
+          <p style="margin:0;color:var(--muted)">Write one row for each batch and each lab it has in the week. A lab is usually 3 periods back to back: its start is the first period's start, its end is the last period's end (for periods 1 to 3, <code>09:00</code> to <code>11:40</code>). A batch with two labs a week has two rows. Days are Mon to Sat, no Sundays. Times can be <code>13:20</code> or <code>1:20 PM</code>. Lines starting with <code>#</code> are notes and are skipped.</p>
+          ${periodStrip(esc)}
+          <small style="color:var(--muted)">Break 10:40 to 10:50, lunch 12:30 to 13:20. Use your college's own period times if they differ.</small>
+          <pre id="tt-example" style="margin:0;padding:8px;border:1px solid rgba(127,127,127,.35);border-radius:6px;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere">${esc(exampleTimetable(info.classes.map((c) => c.name)))}</pre>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-sm btn-light" id="tt-use-example" type="button">Use this example</button>
+            <button class="btn btn-sm btn-light" id="tt-download-example" type="button">Download example CSV</button>
+          </div>
+        </div>
+      </details>
       <textarea id="tt-csv" rows="5" style="width:100%;font-family:monospace;font-size:12.5px" placeholder="batch,day,start,end&#10;${esc(info.classes[0]?.name || "Batch 1")},Mon,09:00,12:00&#10;${esc(info.classes[1]?.name || "Batch 2")},Mon,13:00,16:00"></textarea>
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
         <label style="display:grid;gap:4px;font-size:12.5px">Sessions start from <input id="tt-from" type="date"></label>
@@ -2559,6 +2616,18 @@ async function load2(labId) {
       toast5("Students picked. Choose a start time, then Add to timetable.");
     };
   });
+  $3("#tt-use-example").onclick = () => {
+    $3("#tt-csv").value = exampleTimetable(info.classes.map((c) => c.name));
+    toast5("Example filled in. Change the days and periods to your own before you upload.");
+  };
+  $3("#tt-download-example").onclick = () => {
+    const url = URL.createObjectURL(new Blob([exampleTimetable(info.classes.map((c) => c.name))], { type: "text/csv" }));
+    const a = Object.assign(document.createElement("a"), { href: url, download: "lab-timetable-example.csv" });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
   $3("#tt-file").onchange = async (e) => {
     const f = e.target.files[0];
     if (f) $3("#tt-csv").value = await f.text();
@@ -14234,20 +14303,20 @@ async function renderStudentOverview() {
         </section>
       </div>
     `;
-    let period = "monthly";
+    let period2 = "monthly";
     let series = "total";
     const drawChart = () => {
-      const data = submissionSeries(submissions, { period });
+      const data = submissionSeries(submissions, { period: period2 });
       const name = series === "total" ? "Submissions" : "Problems solved";
       $12("#lv-chart").innerHTML = data.some((d) => d.total) ? lineChartMarkup(data.map((d) => ({ label: d.label, value: d[series] })), {
-        label: `${name} per ${period === "monthly" ? "month" : "day"}, peaking at ${Math.max(...data.map((d) => d[series]))}`
-      }) : `<div class="empty" style="margin:14px 0 0">You have not submitted anything in the last ${period === "monthly" ? "year" : "seven days"}.${snap.streak.lastActive ? esc(" Your last submission was on " + snap.streak.lastActive + ".") : ""}</div>`;
-      $12("#lv-period").textContent = period === "monthly" ? "Monthly" : "Weekly";
-      $12("#lv-period-note").textContent = period === "monthly" ? "Records of the last year" : "Records of the last seven days";
+        label: `${name} per ${period2 === "monthly" ? "month" : "day"}, peaking at ${Math.max(...data.map((d) => d[series]))}`
+      }) : `<div class="empty" style="margin:14px 0 0">You have not submitted anything in the last ${period2 === "monthly" ? "year" : "seven days"}.${snap.streak.lastActive ? esc(" Your last submission was on " + snap.streak.lastActive + ".") : ""}</div>`;
+      $12("#lv-period").textContent = period2 === "monthly" ? "Monthly" : "Weekly";
+      $12("#lv-period-note").textContent = period2 === "monthly" ? "Records of the last year" : "Records of the last seven days";
     };
     drawChart();
     $12("#lv-period").onclick = () => {
-      period = period === "monthly" ? "weekly" : "monthly";
+      period2 = period2 === "monthly" ? "weekly" : "monthly";
       drawChart();
     };
     $$7('input[name="lv-series"]').forEach((r) => {
