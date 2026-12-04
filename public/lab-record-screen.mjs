@@ -92,7 +92,7 @@ export function recordHtml(r) {
   const cover = `
     <section class="sheet certsheet">
       <div class="cframe">${corner('tl')}${corner('tr')}${corner('bl')}${corner('br')}<div class="cinner">
-        <div class="chead">${img(c.logo, 'coverlogo')}<div class="ctitle">${esc(c.college || '')}</div></div>
+        <div class="chead">${img(c.logo, 'coverlogo')}<div class="ctitle">${esc(c.college || '')}</div>${img(c.badges, 'badges')}</div>
         ${dept ? `<div class="cdept">Department of<br><b>${esc(dept.toUpperCase())}</b></div>` : ''}
         <div class="cert">CERTIFICATE</div>
         <p class="certtext">This is to certify that Mr./Ms. ${fill(r.student.name, 60)} bearing Regd. No. ${fill(r.student.rollNumber, 45)}
@@ -186,6 +186,7 @@ export function recordHtml(r) {
   .orn.bl{bottom:-1.5mm;left:-1.5mm;border-width:0 0 2px 2px}.orn.br{bottom:-1.5mm;right:-1.5mm;border-width:0 2px 2px 0}
   .chead{display:flex;flex-direction:column;align-items:center;gap:3mm}
   .coverlogo{max-height:30mm;max-width:60mm;object-fit:contain}
+  .badges{max-height:16mm;max-width:150mm;object-fit:contain}
   .ctitle{font-size:24px;font-weight:700;text-transform:uppercase;letter-spacing:.02em}
   .cdept{margin-top:14mm;font-size:16px;line-height:1.5}.cdept b{font-size:19px}
   .cert{font-family:Georgia,'Times New Roman',serif;font-size:40px;font-weight:700;letter-spacing:.12em;margin-top:16mm}

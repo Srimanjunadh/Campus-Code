@@ -1068,7 +1068,7 @@ function recordFor(lab, student) {
   const brand = brandingOf(tenant);
   const teacher = (dbStore.users || []).find(u => u.id === lab.facultyId);
   const faculty = teacher ? { name: teacher.fullName || teacher.name, employeeId: teacher.employeeId, signature: (dbStore.facultySignatures || []).find(x => x.userId === teacher.id)?.image } : {};
-  const cover = { college: brand.name, logo: brand.logo, department: department?.name, className: cls?.name, semester: cls?.semester, academicYear: cls?.academicYear, faculty };
+  const cover = { college: brand.name, logo: brand.logo, badges: brand.badges, department: department?.name, className: cls?.name, semester: cls?.semester, academicYear: cls?.academicYear, faculty };
   return labRecord({ lab, student, experiments, submissions: dbStore.submissions || [], vivas: (dbStore.vivas || []).filter(v => v.labId === lab.id), statuses, cover, sessions: (dbStore.labSessions || []).filter(x => x.labId === lab.id), overrides: (dbStore.recordMarks || []).filter(m => m.labId === lab.id && m.studentId === student.id) });
 }
 
@@ -9946,7 +9946,8 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     if (error) return json(res, 400, { error });
     tenant.recordName = branding.name;
     if (branding.logo !== undefined) tenant.logo = branding.logo;
-    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'COLLEGE_BRANDING_SET', entityType: 'TENANT', entityId: tenant.id, details: `College name on documents set to ${branding.name}${branding.logo === null ? ', logo removed' : branding.logo ? ', logo changed' : ''}.` });
+    if (branding.badges !== undefined) tenant.badges = branding.badges;
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'COLLEGE_BRANDING_SET', entityType: 'TENANT', entityId: tenant.id, details: `College name on documents set to ${branding.name}${branding.logo === null ? ', logo removed' : branding.logo ? ', logo changed' : ''}${branding.badges === null ? ', badges removed' : branding.badges ? ', badges changed' : ''}.` });
     return json(res, 200, brandingOf(tenant));
   },
 

@@ -20,9 +20,16 @@ test('a name and a PNG or JPG logo are accepted; anything else is refused', () =
   assert.match(cleanBranding({ name: 'ABC', logo: big }).error, /300 KB/);
 });
 
+test('accreditation badges are optional: added, kept, removed, and checked like the logo', () => {
+  assert.equal(cleanBranding({ name: 'ABC College', badges: PNG }).branding.badges, PNG);
+  assert.equal('badges' in cleanBranding({ name: 'ABC College' }).branding, false, 'no badges sent keeps the old ones');
+  assert.equal(cleanBranding({ name: 'ABC College', badges: null }).branding.badges, null, 'null removes them');
+  assert.match(cleanBranding({ name: 'ABC', badges: 'data:image/svg+xml;base64,PHN2Zz4=' }).error, /accreditation badges must be a PNG or JPG/);
+});
+
 test('the printed name falls back to the university\'s own name', () => {
-  assert.deepEqual(brandingOf({ name: 'Uni' }), { name: 'Uni', logo: null });
-  assert.deepEqual(brandingOf({ name: 'Uni', recordName: 'Uni College of Engineering', logo: PNG }), { name: 'Uni College of Engineering', logo: PNG });
+  assert.deepEqual(brandingOf({ name: 'Uni' }), { name: 'Uni', logo: null, badges: null });
+  assert.deepEqual(brandingOf({ name: 'Uni', recordName: 'Uni College of Engineering', logo: PNG }), { name: 'Uni College of Engineering', logo: PNG, badges: null });
 });
 
 const servers = [];
@@ -60,6 +67,11 @@ test('faculty set their own university\'s name and logo, and the lab record cove
   assert.equal(rec.status, 200, JSON.stringify(rec.data));
   assert.equal(rec.data.record.cover.college, 'Sample College of Engineering');
   assert.equal(rec.data.record.cover.logo, PNG);
+  assert.equal(rec.data.record.cover.badges, null, 'no badges until someone uploads them');
+  assert.equal((await call(base, '/api/college-branding', { method: 'PUT', token: fac, body: { name: 'Sample College of Engineering', badges: PNG } })).status, 200);
+  const withBadges = (await call(base, '/api/labs/lab-1/record?studentId=usr-student', { token: fac })).data.record.cover;
+  assert.equal(withBadges.badges, PNG);
+  assert.equal(withBadges.logo, PNG, 'saving badges keeps the logo');
 
   // The signature: only the faculty member's own, and nobody else can set it.
   const hod = await token('hod@gmail.com');
