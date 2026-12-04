@@ -42,6 +42,7 @@ export function recordHtml(r) {
   for (const e of done) {
     pageOf.set(e, page);
     const lines = 16 + String(e.question || '').split('\n').length + String(e.program.code || '').split('\n').length
+      + (e.program.outputs || []).reduce((t, o) => t + 3 + String(o.input || '').split('\n').length + String(o.output || '').split('\n').length, 0)
       + (e.writeup ? 4 + Math.ceil(e.writeup.description.length / 90) + e.writeup.algorithm.length : 0);
     page += Math.max(1, Math.ceil(lines / LINES_PER_PAGE));
   }
@@ -125,7 +126,12 @@ export function recordHtml(r) {
     <pre>${esc(e.program.code)}</pre>
     <p class="h">Result:</p>
     <p class="indent">${Number(e.program.scorePct) === 100 ? 'The program was executed successfully and all test cases passed.' : `The program was executed and ${esc(e.program.scorePct)}% of test cases passed.`}
-      Status: <b>${esc(STATUS[e.status] || e.status)}</b>.</p>` })).join('');
+      Status: <b>${esc(STATUS[e.status] || e.status)}</b>.</p>
+    <p class="h">Output:</p>
+    ${(e.program.outputs || []).length ? e.program.outputs.map((o, i) => `<div class="out">
+      ${e.program.outputs.length > 1 ? `<div class="outh">Test case ${i + 1}</div>` : ''}
+      ${String(o.input || '').trim() ? `<div class="outl">Input:</div><pre>${esc(o.input)}</pre>` : ''}
+      <div class="outl">Output:</div><pre>${esc(o.output)}</pre></div>`).join('') : '<p class="indent"><i>The output was not saved for this run.</i></p>'}` })).join('');
 
   return `<!doctype html><html><head><meta charset="utf-8"><title>Lab record ${esc(r.student.rollNumber)}</title>
 <style>
@@ -152,6 +158,7 @@ export function recordHtml(r) {
   .sig{max-height:11mm;max-width:40mm;object-fit:contain;display:block;margin-left:auto}.sig.small{max-height:7mm;max-width:22mm;margin:0 auto}
   .question{font-size:13.5px;white-space:pre-line}
   .h{font-weight:700;margin-top:3mm!important}.clear{clear:both}
+  .out{margin:0 0 2mm 5mm}.outh{font-weight:600;margin-top:1mm}.outl{font-size:12px;color:#333}.out pre{margin-left:3mm}
   .indent{margin-left:5mm!important}.algo{margin:0 0 2mm 5mm;padding-left:6mm}.algo li{margin:1px 0}
   pre{font-family:Consolas,'Courier New',monospace;font-size:11.5px;line-height:1.45;margin:0 0 2mm 5mm;white-space:pre-wrap}
   .cover{display:flex;flex-direction:column;align-items:center;text-align:center;gap:3.5mm;height:100%}

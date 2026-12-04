@@ -49,7 +49,7 @@ test('the printed record has a cover page, an index and numbered experiment page
 
 test('an experiment enters the record after its viva, with execution status, evaluation and viva marks and the signature', () => {
   const exps = [{ id: 'e1', number: 1, title: 'A' }, { id: 'e2', number: 2, title: 'B' }, { id: 'e3', number: 3, title: 'C' }];
-  const run = (experimentId, scorePct) => ({ userId: 's1', experimentId, stage: 'LAB', sourceCode: `code ${experimentId}`, language: 'c', scorePct, submittedAt: '2027-01-05T10:00:00Z' });
+  const run = (experimentId, scorePct) => ({ userId: 's1', experimentId, stage: 'LAB', sourceCode: `code ${experimentId}`, language: 'c', scorePct, submittedAt: '2027-01-05T10:00:00Z', outputs: [{ input: '4 12 9', output: 'OUT_<12>' }] });
   const SIG = 'data:image/png;base64,iVBORw0KGgo=';
   const base = { lab: { id: 'l', name: 'C Lab' }, student, experiments: exps, submissions: [run('e1', 100), run('e2', 100)], experimentMarks: 10, cover: { faculty: { name: 'Prof. X', employeeId: 'EMP-1', signature: SIG } } };
   const before = labRecord({ ...base, vivas: [], statuses: { e1: 'AWAITING_REVIEW', e2: 'AWAITING_REVIEW' } });
@@ -77,6 +77,8 @@ test('an experiment enters the record after its viva, with execution status, eva
   assert.match(html, /Testing<\/td><td class="n">5<\/td><td class="n">5<\/td>/);
   assert.match(html, /Viva<\/td><td class="n">5<\/td><td class="n">4<\/td>/);
   assert.match(html, /executed successfully/);
+  assert.ok(html.indexOf('Result:') < html.indexOf('OUT_&lt;12&gt;'), 'the program\'s output is printed under the result, escaped');
+  assert.match(html, /4 12 9/);
   assert.match(html, /code e1/);
   assert.doesNotMatch(html, /code e2/, 'no page until that experiment\'s viva');
   assert.match(html, /EMP-1/);

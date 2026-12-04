@@ -7974,6 +7974,9 @@ const routes = {
       totalPassed,
       totalTests,
       status,
+      // What the program printed for the student's own (visible) test cases, for the lab
+      // record's Output section. Hidden cases are never kept here: their inputs are secret.
+      outputs: visibleResults.slice(0, 5).map(r => ({ input: String(r.input ?? '').slice(0, 2000), output: String(r.actual ?? '').slice(0, 4000) })),
       executionTime: maxTime,
       memory: maxMemory,
       ranOn,
