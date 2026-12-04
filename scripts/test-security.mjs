@@ -273,7 +273,9 @@ test('the integrations screen is never sent a secret, only a mask of one', async
   // DATABASE_URL is set here on purpose: this is the one test that wants a connection string
   // present, to prove it does not come back out. The pool will fail to reach that host, which
   // is fine -- the route reports STANDALONE_FALLBACK and still must not leak the string.
-  const base = await startServer(3204, { ...DEMO, ...SECRETS });
+  // ALLOW_START_WITHOUT_DATABASE: a server with DATABASE_URL set refuses to start when the
+  // database is out of reach, and this one is meant to be out of reach.
+  const base = await startServer(3204, { ...DEMO, ...SECRETS, ALLOW_START_WITHOUT_DATABASE: 'true' });
   const token = (await login(base, 'smn@gmail.com', '1122')).data.token;
   assert.ok(token, 'super admin signed in');
 
