@@ -5928,3 +5928,79 @@ body.compiler-fullpage-mode .layout.ui-lavender .main { border-radius: 0 !import
 .layout.ui-lavender .compiler-left .spec-title { color: #7c5ce0; letter-spacing: .6px; font-weight: 700; }
 .layout.ui-lavender .compiler-left .example-box { background: #f7f6fc; border-color: #e6e4ef; border-radius: 12px; }
 .layout.ui-lavender .compiler-left .example-box pre { background: #efedf7; color: #2b2252; border-radius: 8px; }
+/* ==========================================================================
+   LANDING PAGE (sign-in) — dark coder look with a Run test cases demo
+   ========================================================================== */
+.auth-wrap.auth-dark {
+  background: #17132e;
+  color: #f2efff;
+  font-family: 'Inter', system-ui, sans-serif;
+  grid-template-columns: minmax(0, 1.35fr) minmax(340px, 0.65fr);
+  align-items: center;
+  gap: 40px;
+  padding: 0 max(32px, calc((100vw - 1200px) / 2));
+}
+.auth-dark .auth-art {
+  background: none;
+  color: #f2efff;
+  padding: 32px 0 56px;
+  justify-content: flex-start;
+  gap: 40px;
+  overflow: visible;
+  align-self: stretch;
+}
+.auth-dark .auth-art::after { display: none; }
+.auth-dark .brand,
+.auth-dark .auth-mobile-brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-family: 'Inter', sans-serif; font-weight: 700; font-size: 18px; margin: 0; color: #f2efff; }
+.auth-dark .brand-mark { width: 34px; height: 34px; border-radius: 9px; background: #7c5ce0; color: #ffffff; display: grid; place-items: center; }
+.auth-dark .brand-mark svg { width: 18px; height: 18px; }
+.auth-tagline { font-size: 14px; font-weight: 400; color: #b3acd6; margin-left: 12px; }
+.auth-dark .auth-art-body { display: flex; flex-direction: column; gap: 22px; margin: auto 0; }
+.auth-dark .auth-art h1 { font-family: 'Inter', sans-serif !important; font-size: 46px; line-height: 1.08; font-weight: 800; letter-spacing: -0.025em; margin: 0; max-width: 640px; color: #f2efff; }
+.auth-dark .auth-art h1 span { color: #c9b9ff; }
+.auth-dark .auth-art p { margin: 0; color: #c9c3e6; font-size: 16px; line-height: 1.6; max-width: 520px; }
+.auth-demo { background: #0f0c22; border: 1px solid #2f2856; border-radius: 14px; overflow: hidden; max-width: 640px; }
+.auth-demo-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px 10px 16px; border-bottom: 1px solid #2f2856; flex-wrap: wrap; font-size: 13px; color: #b3acd6; }
+.auth-demo code, .auth-demo pre { font-family: 'JetBrains Mono', Consolas, monospace; }
+.auth-demo-head code { background: none; color: inherit; padding: 0; }
+.auth-demo-head button { min-height: 36px; padding: 0 16px; border: none; border-radius: 8px; background: #7c5ce0; color: #ffffff; font: 700 13px 'Inter', sans-serif; display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.auth-demo-head button:hover { background: #6a4bd0; }
+.auth-demo pre { margin: 0; padding: 16px 18px; font-size: 13px; line-height: 1.7; color: #e6e1fa; background: none; overflow-x: auto; }
+.auth-demo pre .k { color: #c4a5ff; }
+.auth-demo pre .s { color: #9be3c4; }
+.auth-demo-cases { border-top: 1px solid #2f2856; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+.auth-case { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; font-size: 13px; color: #b3acd6; }
+.auth-case code { background: none; padding: 0; color: #ffffff; }
+.auth-case .got { color: #8ee2b4; }
+.auth-badge { min-width: 72px; text-align: center; font-size: 12px; font-weight: 700; padding: 4px 8px; border-radius: 6px; background: #2f2856; color: #d8ccff; }
+.auth-case.passed .auth-badge { background: #163b2a; color: #8ee2b4; }
+.auth-demo-done { font-size: 13px; font-weight: 700; color: #d8ccff; }
+.auth-dark .auth-form { background: #221d42; border: 1px solid #352d63; border-radius: 16px; max-width: 400px; padding: 28px; margin: 48px 0; box-sizing: border-box; color: #f2efff; }
+.auth-mobile-brand { display: none !important; margin-bottom: 20px !important; }
+.auth-tabs { display: flex; background: #17132e; border-radius: 10px; padding: 4px; gap: 4px; margin-bottom: 20px; }
+.auth-tabs button { flex: 1; min-height: 40px; border: none; border-radius: 8px; background: transparent; color: #b3acd6; font: 600 14px 'Inter', sans-serif; cursor: pointer; }
+.auth-tabs button.active { background: #352d63; color: #ffffff; }
+.auth-dark .auth-form h2 { font-family: 'Inter', sans-serif !important; font-weight: 800; color: #f2efff; font-size: 24px; }
+.auth-dark .auth-form p { color: #b3acd6; }
+.auth-dark .field label { color: #e6e1fa; font-size: 13px; font-weight: 600; }
+.auth-dark .field input,
+.auth-dark .field select { border: 1px solid #3d3570; border-radius: 10px; background: #17132e; color: #ffffff; min-height: 44px; }
+.auth-dark .field input::placeholder { color: #8c86ab; }
+.auth-dark .field input:focus,
+.auth-dark .field select:focus { border-color: #b9a6ff; box-shadow: 0 0 0 3px rgba(185, 166, 255, 0.25); background: #17132e; }
+.auth-dark .auth-form .btn { background: #7c5ce0; color: #ffffff; border: none; border-radius: 10px; min-height: 48px; font-size: 15px; font-weight: 700; width: 100%; }
+.auth-dark .auth-form .btn:hover { background: #6a4bd0; }
+.auth-switch { text-align: center; margin-top: 16px; font-size: 14px; color: #c9c3e6; }
+.auth-switch a { color: #c9b9ff; font-weight: 700; }
+.auth-switch a:hover { color: #ffffff; }
+.auth-dark .demo-note { background: none; border: none; border-top: 1px solid #352d63; border-radius: 0; padding: 14px 0 0; font-size: 13px; line-height: 1.55; color: #a39cc9; margin-top: 18px; }
+.auth-dark .demo-note strong { color: #e6e1fa; }
+.auth-dark .error { background: #3a1a2a; color: #ffc9d6; border-color: #6b2a43; }
+.auth-dark button:focus-visible, .auth-dark a:focus-visible, .auth-dark input:focus-visible { outline: 3px solid #b9a6ff; outline-offset: 2px; }
+@media (max-width: 860px) {
+  .auth-wrap.auth-dark { padding: 0 16px; gap: 0; grid-template-columns: 1fr; }
+  .auth-dark .auth-form { margin: 24px auto; width: 100%; padding: 24px; }
+  .auth-mobile-brand { display: flex !important; }
+}
+.auth-dark .field select { background: #17132e !important; color: #ffffff !important; border: 1px solid #3d3570 !important; border-radius: 10px !important; min-height: 44px; }
+.auth-dark .field select:disabled { color: #8c86ab !important; }
