@@ -99,7 +99,7 @@ import { checkPassword } from './lib/password-check.mjs';
 import { seatState, placeStudent, fillFromWaitlist, setCapacity, waitlistOf } from './lib/class-seats.mjs';
 import { generateAnswerKey, chooseVersion, testsFor, keySummary, answerLanguage, matcherFor, PROGRAM_LANGUAGE } from './lib/answer-key.mjs';
 import { KINDS as EXPERIMENT_KINDS, kindOf } from './lib/lab-kinds.mjs';
-import { labRecord, marksRow, marksCsv } from './lib/lab-record.mjs';
+import { labRecord, marksRow, marksCsv, setCodingMark, cleanRecordMarks } from './lib/lab-record.mjs';
 import { cleanBranding, brandingOf, cleanImage, MAX_SIGNATURE_BYTES } from './lib/college-branding.mjs';
 import { writeupPrompt, parseWriteup } from './lib/record-writeup.mjs';
 import { PRESETS, DEFAULT_REGULATION_ID, cleanRegulation, combineInternal } from './lib/regulations.mjs';
@@ -1069,7 +1069,7 @@ function recordFor(lab, student) {
   const teacher = (dbStore.users || []).find(u => u.id === lab.facultyId);
   const faculty = teacher ? { name: teacher.fullName || teacher.name, employeeId: teacher.employeeId, signature: (dbStore.facultySignatures || []).find(x => x.userId === teacher.id)?.image } : {};
   const cover = { college: brand.name, logo: brand.logo, department: department?.name, className: cls?.name, semester: cls?.semester, academicYear: cls?.academicYear, faculty };
-  return labRecord({ lab, student, experiments, submissions: dbStore.submissions || [], vivas: (dbStore.vivas || []).filter(v => v.labId === lab.id), statuses, cover });
+  return labRecord({ lab, student, experiments, submissions: dbStore.submissions || [], vivas: (dbStore.vivas || []).filter(v => v.labId === lab.id), statuses, cover, sessions: (dbStore.labSessions || []).filter(x => x.labId === lab.id), overrides: (dbStore.recordMarks || []).filter(m => m.labId === lab.id && m.studentId === student.id) });
 }
 
 // The Description and Algorithm of a record page, written by the AI from the student's own
@@ -1109,6 +1109,7 @@ async function withWriteups(record, lab) {
     const experiment = experiments.find(x => x.number === e.number);
     const w = writeupFor(e.program.id) || (submission && experiment ? await Promise.race([ensureWriteup(submission, experiment), new Promise(r => setTimeout(() => r(null), 25000))]) : null);
     e.writeup = w ? { description: w.description, algorithm: w.algorithm } : null;
+    if (w) setCodingMark(e, w.coding);
   });
   await Promise.all(pending);
   return record;
@@ -9690,6 +9691,29 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     // Students get their record once their first experiment's viva is over.
     if (user.role === 'STUDENT' && !record.ready) return json(res, 403, { error: 'Your lab record opens after you pass your first experiment and finish its viva.' });
     return json(res, 200, { record });
+  },
+
+  // Faculty change the Preparedness or Coding mark on a student's record page. null goes
+  // back to the automatic mark.
+  'PUT /api/faculty/labs/:id/record-marks': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || !['FACULTY', 'HOD', 'SUPER_ADMIN'].includes(user.role)) return json(res, 403, { error: 'Forbidden.' });
+    const lab = (dbStore.labs || []).find(l => l.id === params.id);
+    if (!lab || !canManageLab(user, lab)) return json(res, 404, { error: 'Lab not found.' });
+    const body = await readBody(req);
+    const student = labStudents(lab).find(u => u.id === body.studentId);
+    const experiment = labExperiments(lab).find(e => e.id === body.experimentId);
+    if (!student || !experiment) return json(res, 404, { error: 'Student or experiment not found in this lab.' });
+    const { marks, error } = cleanRecordMarks(body);
+    if (error) return json(res, 400, { error });
+    const list = (dbStore.recordMarks ||= []);
+    const id = `rm-${experiment.id}-${student.id}`;
+    const row = { id, labId: lab.id, experimentId: experiment.id, studentId: student.id, ...marks, by: user.id, at: new Date().toISOString() };
+    const at = list.findIndex(m => m.id === id);
+    if (at >= 0) list[at] = row; else list.push(row);
+    recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'RECORD_MARKS_SET', entityType: 'EXPERIMENT', entityId: experiment.id, details: `Record marks for ${student.rollNumber || student.id}, experiment ${experiment.number}: preparedness ${marks.preparedness ?? 'automatic'}, coding ${marks.coding ?? 'automatic'}.` });
+    const record = await withWriteups(recordFor(lab, student), lab);
+    return json(res, 200, { entry: record.entries.find(e => e.number === experiment.number) });
   },
 
   // A lab's marks sheet under its regulation, as rows and as a CSV file.

@@ -15,7 +15,9 @@ test('the prompt carries the experiment and the student\'s own program', () => {
 
 test('a usable reply becomes a description and numbered steps; anything else is refused', () => {
   const w = parseWriteup(JSON.stringify({ description: '  Reverses   a string. ', algorithm: ['Step 1: Start', '2. Read s', '3) Swap ends', 'Stop'] }));
-  assert.deepEqual(w, { description: 'Reverses a string.', algorithm: ['Start', 'Read s', 'Swap ends', 'Stop'] });
+  assert.deepEqual(w, { description: 'Reverses a string.', algorithm: ['Start', 'Read s', 'Swap ends', 'Stop'], coding: null, codingReason: null });
+  const marked = parseWriteup(JSON.stringify({ description: 'd', algorithm: ['Start', 'Stop'], coding: 9, codingReason: ' Clear names. ' }));
+  assert.deepEqual([marked.coding, marked.codingReason], [5, 'Clear names.'], 'the coding mark is kept between 0 and 5');
   assert.equal(parseWriteup('not json'), null);
   assert.equal(parseWriteup(JSON.stringify({ description: 'x', algorithm: ['only one'] })), null);
   assert.equal(parseWriteup(JSON.stringify({ description: '', algorithm: ['a', 'b'] })), null);
