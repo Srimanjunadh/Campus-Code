@@ -4290,54 +4290,68 @@ async function login(error = "", mode = "signin") {
       regOptionsError = "The list of universities could not be loaded. Please try again.";
     }
   }
+  const codeIcon = `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="8 6 2 12 8 18"></polyline><polyline points="16 6 22 12 16 18"></polyline></svg>`;
   $13("#app").innerHTML = `
-    <div class="auth-wrap">
+    <div class="auth-wrap auth-dark">
       <section class="auth-art">
-        <div class="brand"><span class="brand-mark">\u2756</span> CodeLab Campus</div>
-        <div class="eyebrow" style="color:#73d2c3">ENTERPRISE UNIVERSITY PLATFORM</div>
-        <h1>Elevate university coding education and assessment.</h1>
-        <p>A unified, multi-tenant learning workspace designed for students, faculty, department heads, and platform administrators.</p>
-        <div style="margin-top:24px;display:flex;gap:12px;flex-wrap:wrap">
-          <span class="pill green">Python 3.12</span>
-          <span class="pill blue">C & C++</span>
-          <span class="pill green">Groq AI Mentor</span>
-          <span class="pill blue">Automated Testing</span>
+        <div class="brand"><span class="brand-mark">${codeIcon}</span> Campus Code <span class="auth-tagline">Coding labs and exams for your college</span></div>
+        <div class="auth-art-body">
+          <h1>Write code. Pass your test cases. <span>Your marks are done.</span></h1>
+          <p>Everyone gets the same experiment, but your test cases are your own. Try it: press Run.</p>
+          <div class="auth-demo">
+            <div class="auth-demo-head">
+              <span>Exp 1 \xB7 Largest of three numbers \xB7 <code>largest.c</code></span>
+              <button type="button" id="auth-demo-run"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20"></polygon></svg><span>Run</span></button>
+            </div>
+<pre><span class="k">int</span> main(<span class="k">void</span>) {
+    <span class="k">int</span> a, b, c;
+    scanf(<span class="s">"%d %d %d"</span>, &amp;a, &amp;b, &amp;c);
+    <span class="k">int</span> max = a &gt; b ? a : b;
+    printf(<span class="s">"%d\\n"</span>, max &gt; c ? max : c);
+}</pre>
+            <div class="auth-demo-cases" aria-live="polite">
+              ${[["4 12 9", "12"], ["-3 -8 -1", "-1"]].map(([input, out], i) => `<div class="auth-case" data-case="${i}">
+                <span class="auth-badge">Not run</span>
+                <span>Your test case ${i + 1}</span>
+                <span>Input <code>${input}</code></span>
+                <span>Expected <code>${out}</code></span>
+                <span>Got <code class="got" data-out="${out}">\u2026</code></span>
+              </div>`).join("")}
+              <div class="auth-demo-done" hidden>Both passed. Marks saved, and your viva is ready.</div>
+            </div>
+          </div>
         </div>
       </section>
 
       <section class="auth-form">
-        <!-- MODE SELECTOR TABS -->
-        <div style="display:flex;background:#eef4f3;padding:4px;border-radius:10px;margin-bottom:20px;gap:4px">
-          <button id="auth-tab-signin" type="button" style="flex:1;padding:9px;border:none;border-radius:7px;font-size:12.5px;font-weight:700;cursor:pointer;transition:all 0.2s;background:${mode === "signin" ? "#ffffff" : "transparent"};color:${mode === "signin" ? "#051d1a" : "#64748b"};box-shadow:${mode === "signin" ? "0 2px 6px rgba(0,0,0,0.06)" : "none"}">
-            Sign In
-          </button>
-          <button id="auth-tab-register" type="button" style="flex:1;padding:9px;border:none;border-radius:7px;font-size:12.5px;font-weight:700;cursor:pointer;transition:all 0.2s;background:${mode === "register" ? "#ffffff" : "transparent"};color:${mode === "register" ? "#0a5c4d" : "#64748b"};box-shadow:${mode === "register" ? "0 2px 6px rgba(0,0,0,0.06)" : "none"}">
-            \u{1F393} Student Registration
-          </button>
+        <div class="auth-mobile-brand"><span class="brand-mark">${codeIcon}</span> Campus Code</div>
+        <div class="auth-tabs" role="tablist">
+          <button id="auth-tab-signin" type="button" role="tab" aria-selected="${mode === "signin"}" class="${mode === "signin" ? "active" : ""}">Sign in</button>
+          <button id="auth-tab-register" type="button" role="tab" aria-selected="${mode === "register"}" class="${mode === "register" ? "active" : ""}">New student</button>
         </div>
 
         ${mode === "signin" ? `
           <h2>Welcome back</h2>
-          <p>Sign in to your university workspace.</p>
+          <p>Sign in with the account your college gave you.</p>
           ${error ? `<div class="error">${esc(error)}</div>` : ""}
           <form id="login">
             <div class="field">
-              <label for="email">University Email or Roll Number</label>
-              <input id="email" name="email" type="text" autocomplete="username" placeholder="name@university.edu or Roll Number" required>
+              <label for="email">Email or roll number</label>
+              <input id="email" name="email" type="text" autocomplete="username" placeholder="name@college.edu or roll number" required>
             </div>
             <div class="field">
-              <label for="password">Password / Passcard Code</label>
-              <input id="password" name="password" type="password" autocomplete="current-password" placeholder="Enter password or passcard code" required>
+              <label for="password">Password or passcard code</label>
+              <input id="password" name="password" type="password" autocomplete="current-password" placeholder="Your password" required>
             </div>
-            <button class="btn" type="submit" style="width:100%;padding:12px;margin-top:10px">Sign in securely</button>
+            <button class="btn" type="submit">Sign in</button>
           </form>
 
-          <div style="text-align:center;margin-top:16px;font-size:12.5px;color:var(--muted)">
-            New student joining your university lab? <a href="#" id="switch-to-register" style="color:var(--teal-primary);font-weight:700">Register as Student \u2192</a>
+          <div class="auth-switch">
+            New student? <a href="#" id="switch-to-register">Register for your class</a>
           </div>
 
-          <div class="demo-note" style="background:#f4f8f8;padding:14px;border-radius:10px;margin-top:20px;border:1px solid #e1ebed;font-size:12px;line-height:1.6">
-            <strong style="color:var(--teal-dark)">Can't sign in?</strong><br>
+          <div class="demo-note">
+            <strong>Can't sign in?</strong><br>
             Your college issues your account. Ask your department office or your lecturer \u2014
             they can look up your email and reset your password.
           </div>
@@ -4399,8 +4413,8 @@ async function login(error = "", mode = "signin") {
             <button class="btn" type="submit" style="width:100%;padding:12px;margin-top:12px">Register Student Account &amp; Start Coding</button>
           </form>
 
-          <div style="text-align:center;margin-top:16px;font-size:12.5px;color:var(--muted)">
-            Already have an account or passcard? <a href="#" id="switch-to-signin" style="color:var(--teal-primary);font-weight:700">Sign in securely \u2192</a>
+          <div class="auth-switch">
+            Already have an account? <a href="#" id="switch-to-signin">Sign in</a>
           </div>
         `}
       </section>
@@ -4418,6 +4432,36 @@ async function login(error = "", mode = "signin") {
     e.preventDefault();
     login("", "signin");
   };
+  const demoRun = $13("#auth-demo-run");
+  if (demoRun) {
+    const timers = [];
+    demoRun.onclick = () => {
+      timers.splice(0).forEach(clearTimeout);
+      const cases = [...document.querySelectorAll(".auth-case")];
+      const done = $13(".auth-demo-done");
+      done.hidden = true;
+      cases.forEach((c) => {
+        c.className = "auth-case";
+        c.querySelector(".auth-badge").textContent = "Not run";
+        c.querySelector(".got").textContent = "\u2026";
+      });
+      cases.forEach((c, i) => {
+        timers.push(setTimeout(() => {
+          c.classList.add("running");
+          c.querySelector(".auth-badge").textContent = "Running";
+        }, i * 700));
+        timers.push(setTimeout(() => {
+          c.className = "auth-case passed";
+          c.querySelector(".auth-badge").textContent = "Passed";
+          c.querySelector(".got").textContent = c.querySelector(".got").dataset.out;
+        }, (i + 1) * 700));
+      });
+      timers.push(setTimeout(() => {
+        done.hidden = false;
+        demoRun.querySelector("span").textContent = "Run again";
+      }, cases.length * 700 + 50));
+    };
+  }
   const loginForm = $13("#login");
   if (loginForm) {
     loginForm.onsubmit = async (e) => {
@@ -4497,7 +4541,7 @@ async function login(error = "", mode = "signin") {
         state2.authToken = result.token;
         state2.user = normaliseUser(result.user);
         localStorage.setItem("auth_token", result.token);
-        toast14(result.seat?.status === "WAITLISTED" ? `\u23F3 ${result.message}` : "\u{1F389} Welcome to CodeLab Campus! Registration successful.");
+        toast14(result.seat?.status === "WAITLISTED" ? `\u23F3 ${result.message}` : "\u{1F389} Welcome to Campus Code! Registration successful.");
         render2();
       } catch (err) {
         login(err.message, "register");
