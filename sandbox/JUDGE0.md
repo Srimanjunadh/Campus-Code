@@ -77,6 +77,35 @@ Restart Campus Code. "Ready for lab day?" on each lab now checks that Judge0 ans
 workers free, and `/api/sandbox/status` (HOD and platform admin) shows its version, queue and
 how many submissions this app has in flight.
 
+## No server: hosted Judge0 on RapidAPI
+
+Until a college has its own Judge0 server, Campus Code can use the hosted Judge0 CE that its
+makers sell on RapidAPI (https://rapidapi.com/judge0-official/api/judge0-ce). Nothing to install:
+
+1. Subscribe to a Judge0 CE plan on RapidAPI and copy the application key
+   (RapidAPI, Judge0 CE, "Authorization" or "Headers" tab, `X-RapidAPI-Key`).
+2. On the Campus Code server set `JUDGE0_API_KEY=<that key>`. Leave `JUDGE0_URL` empty: the
+   key alone means `https://judge0-ce.p.rapidapi.com`, and the `X-RapidAPI-Host` header follows
+   from the address. Never commit the key or paste it into chat.
+3. Restart Campus Code. Code runs show `judge0-rapidapi` as the runner, and "Ready for lab day?"
+   says whether the hosted Judge0 answers.
+
+What changes for a hosted Judge0, because every call counts against the plan:
+
+| Variable | Default on RapidAPI | Meaning |
+| --- | --- | --- |
+| `JUDGE0_MAX_CONCURRENT` | `10` | Submissions in flight at once (40 for your own server) |
+| `JUDGE0_PAUSE_MS` | `300000` | After RapidAPI answers 429 (plan limit reached), the backup runners take over for this long |
+
+Results are asked for once a second rather than every 0.3 s, and the health check asks only
+`/about`, at most every 10 minutes. Each test case is one Judge0 submission, so a run with 6
+test cases uses 6 of the plan's daily submissions. Keep `PISTON_URL` / `ONECOMPILER_API_KEY` set
+so a used-up plan does not stop a lab. Moving to your own server later is just setting
+`JUDGE0_URL` and `JUDGE0_AUTH_TOKEN` (and removing `JUDGE0_API_KEY`).
+
+Using the hosted service is not distributing Judge0, so the licence steps below apply only to a
+server you install.
+
 ## Licence (GPL-3.0): what to do when installing on a college's cloud
 
 Judge0 is licensed under the GNU General Public License v3.0. Campus Code stays private because

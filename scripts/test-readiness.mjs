@@ -100,3 +100,12 @@ test('the readiness route asks the Judge0 server whether it is up and how many w
   assert.ok(seen.every(s => s.token === 'judge0-token-for-tests-0123'), 'every call carries the token');
   assert.ok(!JSON.stringify(r).includes('judge0-token-for-tests-0123'), 'the token is never returned');
 });
+
+test('a hosted Judge0 on RapidAPI is reported as such, not as "not set up"', () => {
+  const up = readinessChecks({ ...good, judge0: { configured: true, hosted: 'rapidapi', reachable: true, version: '1.13.1' } });
+  assert.ok(up.checks.some(c => c.level === 'ok' && /Hosted Judge0 \(RapidAPI\) is answering/.test(c.title)));
+  const down = readinessChecks({ ...good, judge0: { configured: true, hosted: 'rapidapi', reachable: false, error: 'refused' } });
+  const c = down.checks.find(c => /RapidAPI/.test(c.title));
+  assert.equal(c.level, 'warn');
+  assert.match(c.fix, /JUDGE0_API_KEY/);
+});

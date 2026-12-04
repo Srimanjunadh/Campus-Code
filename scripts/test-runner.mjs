@@ -349,3 +349,61 @@ test('a second Piston server takes over when the first is down', async () => {
   assert.equal(calls.length, 2);
   assert.deepEqual(runner.posture.configured, ['piston', 'piston-backup']);
 });
+
+test('a RapidAPI key alone means the hosted Judge0 on RapidAPI, with its host header', async () => {
+  const { fetchJson, calls } = fakeHttp([fakeJudge0()]);
+  const runner = createRunner({ env: { JUDGE0_API_KEY: 'rk', PISTON_URL: 'http://sandbox:2000' }, fetchJson, log: quiet, pollMs: 1 });
+  const result = await runner.run({ language: 'python', code: 'print(1)' });
+  assert.equal(result.backend, 'judge0-rapidapi');
+  assert.equal(result.sandboxed, true);
+  assert.ok(calls[0].url.startsWith('https://judge0-ce.p.rapidapi.com/submissions/batch'));
+  assert.equal(calls[0].headers['X-RapidAPI-Key'], 'rk');
+  assert.equal(calls[0].headers['X-RapidAPI-Host'], 'judge0-ce.p.rapidapi.com');
+  assert.deepEqual(runner.posture.configured, ['judge0-rapidapi', 'piston']);
+});
+
+test('the RapidAPI key never goes to the free public Judge0', async () => {
+  const { fetchJson, calls } = fakeHttp([fakeJudge0()]);
+  const runner = createRunner({ env: { JUDGE0_PUBLIC_URL: 'https://ce.judge0.com', ONECOMPILER_API_KEY: '' }, fetchJson, log: quiet, pollMs: 1 });
+  await runner.run({ language: 'python', code: 'print(1)' });
+  assert.equal(calls[0].headers['X-RapidAPI-Key'], undefined);
+});
+
+test("when RapidAPI says the plan's limit is reached, the backup runs it and Judge0 rests for a while", async () => {
+  let judge0Calls = 0;
+  const { fetchJson } = fakeHttp([
+    ['rapidapi.com', () => { judge0Calls++; return { status: 429, ok: false, text: 'You have exceeded the DAILY quota' }; }],
+    ['/api/v2/execute', pistonOk]
+  ]);
+  const runner = createRunner({ env: { JUDGE0_API_KEY: 'rk', PISTON_URL: 'http://sandbox:2000' }, fetchJson, log: quiet, pollMs: 1 });
+  const first = await runner.run({ language: 'python', code: 'print(1)' });
+  assert.equal(first.backend, 'piston');
+  assert.match(first.tried[0].error, /limit is reached \(429\)/);
+  const second = await runner.run({ language: 'python', code: 'print(1)' });
+  assert.equal(second.backend, 'piston');
+  assert.match(second.tried[0].error, /paused/);
+  assert.equal(judge0Calls, 1, 'no second call to RapidAPI while it rests');
+});
+
+test('a refused RapidAPI key says to check the key, and the backup runs the code', async () => {
+  const { fetchJson } = fakeHttp([
+    ['rapidapi.com', { status: 403, ok: false, text: 'You are not subscribed to this API.' }],
+    ['/api/v2/execute', pistonOk]
+  ]);
+  const runner = createRunner({ env: { JUDGE0_API_KEY: 'bad', PISTON_URL: 'http://sandbox:2000' }, fetchJson, log: quiet, pollMs: 1 });
+  const result = await runner.run({ language: 'python', code: 'print(1)' });
+  assert.equal(result.backend, 'piston');
+  assert.match(result.tried[0].error, /check JUDGE0_API_KEY/);
+});
+
+test('the RapidAPI health check asks only /about, and at most every 10 minutes', async () => {
+  const { fetchJson, calls } = fakeHttp([['/about', { status: 200, ok: true, json: { version: '1.13.1' } }]]);
+  const env = { JUDGE0_API_KEY: 'health-key' };
+  const first = await judge0Health(env, fetchJson, { now: 1_000_000 });
+  assert.deepEqual(first, { configured: true, hosted: 'rapidapi', reachable: true, version: '1.13.1' });
+  await judge0Health(env, fetchJson, { now: 1_000_000 + 60_000 });
+  assert.equal(calls.length, 1, 'kept answer reused');
+  assert.equal(calls[0].headers['X-RapidAPI-Host'], 'judge0-ce.p.rapidapi.com');
+  await judge0Health(env, fetchJson, { now: 1_000_000 + 11 * 60_000 });
+  assert.equal(calls.length, 2);
+});
