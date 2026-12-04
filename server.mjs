@@ -1659,7 +1659,9 @@ function generateStudentQuestionVariant(question, student) {
   const seed = hashString(studentKey);
 
   const domainIdx = seed % DOMAIN_CONTEXTS.length;
-  const varIdx = (seed + 3) % VARIABLE_BUNDLES.length;
+  // The first bundles are written for the domains in the same order, so the names a student
+  // sees match their scenario (a satellite story gets spectral_bands, not order_values).
+  const varIdx = domainIdx % VARIABLE_BUNDLES.length;
   const domain = DOMAIN_CONTEXTS[domainIdx];
   const vars = VARIABLE_BUNDLES[varIdx];
 
@@ -1679,20 +1681,16 @@ function generateStudentQuestionVariant(question, student) {
     variantId: variantCode,
     activeVariables: vars,
     domainContext: domain.domain,
+    scenario: domain.scenario,
     integrityNotice: `🛡️ ACADEMIC INTEGRITY ENGINE ACTIVE: Problem variables (${Object.values(vars).join(', ')}) and test vectors are dynamically parameterized for ${student.fullName || 'Student'} (${student.rollNumber || 'ID'}). No two students receive identical formulations.`
   };
 
   mutated.title = `${question.title} (Variant #${variantCode})`;
 
-  // Variable & Domain customized problem statement
-  mutated.problemDescription = `[Domain: ${domain.domain}]\n${domain.scenario}\n\n` +
-    `📌 Assigned Identifiers for Your Unique Variant:\n` +
-    `• Data Stream: \`${vars.arr}\` (${domain.itemsNoun})\n` +
-    `• Count/Size: \`${vars.n}\`\n` +
-    `• Target/Threshold: \`${vars.target}\` (${domain.targetNoun})\n` +
-    `• Output: \`${vars.res}\`\n` +
-    `• Required Function Name: \`${vars.func}\`\n\n` +
-    (question.problemDescription || question.statement);
+  // The problem text stays exactly as the faculty wrote it. The scenario and the assigned
+  // names travel in antiCheatWatermark and are shown in their own card above it, instead of
+  // being glued onto the start of the description as one long run-on paragraph.
+  mutated.problemDescription = question.problemDescription || question.statement;
 
   mutated.statement = mutated.problemDescription;
 

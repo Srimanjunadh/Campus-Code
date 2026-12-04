@@ -2150,6 +2150,87 @@ td[data-sno="true"] {
   overflow-x: auto;
 }
 
+/* "Your version of this question" card (per-student variant) */
+.compiler-left .variant-card {
+  background: var(--teal-surface);
+  border: 1px solid var(--line-strong);
+  border-left: 3px solid var(--teal-accent);
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.compiler-left .variant-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.compiler-left .variant-card-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.compiler-left .variant-card-code {
+  font-family: monospace;
+  font-size: 11px;
+  color: var(--teal-accent);
+  background: var(--white);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-full);
+  padding: 2px 8px;
+  white-space: nowrap;
+}
+
+.compiler-left .variant-card-meta {
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.compiler-left .variant-card-scenario {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+  font-style: italic;
+}
+
+.compiler-left .variant-card-names {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 12px;
+  margin: 0;
+  font-size: 12px;
+}
+
+.compiler-left .variant-card-names dt {
+  color: var(--muted);
+}
+
+.compiler-left .variant-card-names dd {
+  margin: 0;
+  min-width: 0;
+}
+
+.compiler-left .variant-card-names code {
+  font-size: 12px;
+  color: var(--ink);
+  background: var(--white);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 1px 6px;
+  overflow-wrap: anywhere;
+}
+
+.compiler-left .variant-card-note {
+  font-size: 11px;
+  color: var(--muted);
+}
+
 /* Center Panel - Editor & Controls */
 .compiler-center {
   display: flex;

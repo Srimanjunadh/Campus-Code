@@ -15280,28 +15280,35 @@ function renderCompilerWorkspace(opts = {}) {
           <!-- LEFT PANEL: Problem Specification (Section 3 & 5) -->
           <div class="compiler-left">
             ${q.antiCheatWatermark ? `
-              <div class="anti-cheat-card" style="background:#0f172a;border:1px solid #0284c7;border-radius:8px;padding:12px;margin-bottom:14px;color:#f8fafc">
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-                  <span style="font-weight:700;color:#38bdf8;font-size:11.5px;letter-spacing:0.5px">\u{1F6E1}\uFE0F ACADEMIC ANTI-CHEATING INTEGRITY ENGINE</span>
-                  <span class="pill blue" style="font-size:9.5px;padding:2px 8px">${esc(q.antiCheatWatermark.variantId)}</span>
+              <div class="variant-card">
+                <div class="variant-card-head">
+                  <span class="variant-card-title">Your version of this question</span>
+                  <span class="variant-card-code" title="Variant code">${esc(q.antiCheatWatermark.variantId)}</span>
                 </div>
-                <div style="font-size:11.5px;color:#94a3b8;margin-top:6px;line-height:1.4">
-                  Unique variant generated for <strong>${esc(q.antiCheatWatermark.studentName)}</strong> (${esc(q.antiCheatWatermark.rollNumber)}).<br>
-                  Domain: <strong style="color:#e2e8f0">${esc(q.antiCheatWatermark.domainContext)}</strong>
+                <div class="variant-card-meta">
+                  For <strong>${esc(q.antiCheatWatermark.studentName)}</strong> \xB7 ${esc(q.antiCheatWatermark.rollNumber)} \xB7 ${esc(q.antiCheatWatermark.domainContext)}
                 </div>
-                <div style="font-size:11px;color:#cbd5e1;background:#1e293b;border-radius:6px;padding:6px 10px;margin-top:8px;font-family:monospace;line-height:1.5">
-                  <strong>Assigned Variable Names:</strong><br>
-                  ${Object.entries(q.antiCheatWatermark.activeVariables).slice(0, 5).map(([k, v]) => `<span style="display:inline-block;margin-right:8px"><code style="color:#38bdf8">${k}</code> \u2192 <code style="color:#f59e0b">${v}</code></span>`).join("")}
-                </div>
-                <div style="font-size:10px;color:#94a3b8;margin-top:6px;font-style:italic">
-                  * Note: No two students receive identical formulations or variables. Copying code will fail hidden test cases.
-                </div>
+                ${q.antiCheatWatermark.scenario ? `<p class="variant-card-scenario">${esc(q.antiCheatWatermark.scenario)}</p>` : ""}
+                ${(() => {
+      const v = q.antiCheatWatermark.activeVariables || {};
+      const rows = [
+        ["Function", v.func],
+        ["First input", v.a || v.arr],
+        ["Second input", v.b || v.target],
+        ["Result", v.res]
+      ].filter(([, name]) => name);
+      return rows.length ? `
+                    <dl class="variant-card-names">
+                      ${rows.map(([label, name]) => `<dt>${label}</dt><dd><code>${esc(name)}</code></dd>`).join("")}
+                    </dl>` : "";
+    })()}
+                <div class="variant-card-note">Use these names in your code. Each student's inputs are different, so copied code fails the hidden tests.</div>
               </div>
             ` : ""}
 
             <div class="spec-section">
               <span class="spec-title">Problem Description</span>
-              <p style="margin:0;color:var(--ink)">${esc(q.problemDescription || q.statement)}</p>
+              <p style="margin:0;color:var(--ink);white-space:pre-line">${esc(q.problemDescription || q.statement)}</p>
             </div>
 
             <div class="spec-section">
