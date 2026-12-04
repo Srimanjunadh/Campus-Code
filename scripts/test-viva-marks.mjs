@@ -42,6 +42,8 @@ test('the viva is due after a passing run, then waits for faculty, then shows th
   const due = vivaStateFor({ ...base, submissions: [{ id: 'sub', userId: 's1', experimentId: 'e1', scorePct: 100 }], vivas: [] });
   assert.deepEqual(due, { status: 'DUE', submissionId: 'sub' });
   const v = { id: 'v', experimentId: 'e1', studentId: 's1', startedAt: '1' };
+  assert.equal(vivaStateFor({ ...base, submissions: [], vivas: [v] }).status, 'READY', 'questions written, nothing answered yet');
+  v.answers = [{ questionId: 'q1' }];
   assert.equal(vivaStateFor({ ...base, submissions: [], vivas: [v] }).status, 'IN_PROGRESS');
   v.summary = {}; v.marking = { suggestedMark: 4, feedback: 'Nice work.' };
   const waiting = vivaStateFor({ ...base, submissions: [], vivas: [v] });
