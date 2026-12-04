@@ -37,7 +37,8 @@ function itself.
 - Courses, classes, departments, tenants, explicit per-course enrolment, labs and experiments.
 - Assessments and assignments with server-owned timers, proctored exam mode, submissions and
   marking.
-- Code execution through an external sandbox (OneCompiler, with Judge0 and Piston supported).
+- Code execution on the institution's own Judge0 server (see `sandbox/JUDGE0.md`), with
+  Piston and OneCompiler as automatic fallbacks.
   Student code is never run in this process unless `ALLOW_LOCAL_CODE_EXECUTION=true` outside
   production, which exists for local debugging and should stay off.
 - An AI tutor via Groq. When the model is unreachable the route returns 503: it does not
@@ -82,7 +83,8 @@ after editing `public/app.js`.
 | `JWT_SECRET` | Signing key for session tokens. Generated per process if unset, which invalidates every session on restart. |
 | `PORT`, `HOST` | Defaults are 3101 and 127.0.0.1. |
 | `PUBLIC_BASE_URL` | Used in certificate verification links. |
-| `ONECOMPILER_API_KEY`, `JUDGE0_URL`, `PISTON_URL` | Code execution backends. |
+| `JUDGE0_URL`, `JUDGE0_AUTH_TOKEN` | The main code runner, a self-hosted Judge0 (`sandbox/JUDGE0.md`). |
+| `PISTON_URL`, `PISTON_BACKUP_URL`, `ONECOMPILER_API_KEY` | Fallback code runners, tried in that order. |
 | `GROQ_API_KEY`, `GROQ_MODEL` | AI tutor. |
 | `OCR_API_KEY`, `SARVAM_API_KEY` | Document extraction and speech. |
 | `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_ID` | Guardian notifications. |
