@@ -62,21 +62,21 @@ async function runStudentTests() {
   assert('Modules & topics loaded', Array.isArray(courseDetails.data.modules) && courseDetails.data.modules.length >= 1);
 
   // 4. Practice Coding in Browser Editor (C, C++, Java, Python) + AI Voice Mentor
-  console.log('\n4. Practice Coding Sandbox (OneCompiler Sandbox) & AI Companion...');
+  console.log('\n4. Practice Coding Sandbox (code runner) & AI Companion...');
   
   // Test Python execution
   const pyRun = await req('/api/execute', 'POST', {
     language: 'python',
     code: 'def add(a, b):\n    return a + b\nprint(add(15, 27))'
   }, token);
-  assert('Python execution (OneCompiler)', pyRun.status === 200 && pyRun.data.stdout.trim() === '42', JSON.stringify(pyRun.data));
+  assert('Python execution', pyRun.status === 200 && pyRun.data.stdout.trim() === '42', JSON.stringify(pyRun.data));
 
   // Test C execution
   const cRun = await req('/api/execute', 'POST', {
     language: 'c',
     code: '#include <stdio.h>\nint main() { printf("CampusCode C Sandbox"); return 0; }'
   }, token);
-  assert('C execution (OneCompiler)', cRun.status === 200 && cRun.data.stdout.includes('CampusCode C Sandbox'), JSON.stringify(cRun.data));
+  assert('C execution', cRun.status === 200 && cRun.data.stdout.includes('CampusCode C Sandbox'), JSON.stringify(cRun.data));
 
   // Test AI learning companion
   const aiChat = await req('/api/ai/chat', 'POST', {
@@ -130,7 +130,7 @@ async function runStudentTests() {
   assert('Anti-cheat: Log copy/paste block violation', logCopyPaste.status === 200 && logCopyPaste.data.logged);
 
   // 7. Submit Code & Automatic Test-Case Evaluation
-  console.log('\n7. Submit Code & Automated Evaluation (OneCompiler)...');
+  console.log('\n7. Submit Code & Automated Evaluation...');
   
   // Create a solution that solves the problem
   let solutionCode = '';

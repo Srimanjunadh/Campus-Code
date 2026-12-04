@@ -190,31 +190,20 @@ test('a hosted Judge0 says so, so a report can show where marks were computed', 
   assert.equal(calls[0].headers['X-RapidAPI-Host'], 'h');
 });
 
-test('the public Judge0 is the last resort, after OneCompiler', async () => {
+test('the public Judge0 is the last resort, after Piston', async () => {
   const { fetchJson } = fakeHttp([
-    ['onecompiler', () => { throw new Error('quota'); }],
+    ['/api/v2/execute', () => { throw new Error('down'); }],
     fakeJudge0()
   ]);
-  const runner = createRunner({ env: { ONECOMPILER_API_KEY: 'oc', JUDGE0_PUBLIC_URL: 'https://ce.judge0.com' }, fetchJson, log: quiet, pollMs: 1 });
+  const runner = createRunner({ env: { PISTON_URL: 'http://sandbox:2000', JUDGE0_PUBLIC_URL: 'https://ce.judge0.com' }, fetchJson, log: quiet, pollMs: 1 });
   const result = await runner.run({ language: 'python', code: 'print(1)' });
   assert.equal(result.backend, 'judge0-hosted');
-  assert.deepEqual(runner.posture.configured, ['onecompiler', 'judge0-hosted']);
+  assert.deepEqual(runner.posture.configured, ['piston', 'judge0-hosted']);
 });
 
-test('OneCompiler runs the code when it is the runner left, and a timeout fails the case', async () => {
-  const { fetchJson, calls } = fakeHttp([['onecompiler', body => body.stdin === 'slow'
-    ? { status: 200, ok: true, json: { status: 'success', error: 'E001: Timed out', stdout: '' } }
-    : { status: 200, ok: true, json: { status: 'success', stdout: '5\n', stderr: null, exception: null, executionTime: 12 } }]]);
-  const runner = createRunner({ env: { ONECOMPILER_API_KEY: 'oc-key' }, fetchJson, log: quiet });
-  const [fast, slow] = await runner.runBatch({ language: 'cpp', code: 'int main(){}', inputs: ['5', 'slow'] });
-  assert.equal(fast.backend, 'onecompiler');
-  assert.equal(fast.stdout, '5\n');
-  assert.equal(fast.ok, true);
-  assert.equal(slow.status, 'Timed out');
-  assert.equal(slow.ok, false);
-  assert.equal(calls[0].headers['X-API-Key'], 'oc-key');
-  assert.equal(calls[0].body.language, 'cpp');
-  assert.equal(calls[0].body.files[0].name, 'main.cpp');
+test('OneCompiler is gone: its key no longer makes a runner', () => {
+  const runner = createRunner({ env: { ONECOMPILER_API_KEY: 'oc-key' }, fetchJson: async () => { throw new Error('no'); }, log: quiet });
+  assert.deepEqual(runner.posture.configured, []);
 });
 
 test('a server with other compilers can map its own Judge0 language ids', () => {
@@ -364,7 +353,7 @@ test('a RapidAPI key alone means the hosted Judge0 on RapidAPI, with its host he
 
 test('the RapidAPI key never goes to the free public Judge0', async () => {
   const { fetchJson, calls } = fakeHttp([fakeJudge0()]);
-  const runner = createRunner({ env: { JUDGE0_PUBLIC_URL: 'https://ce.judge0.com', ONECOMPILER_API_KEY: '' }, fetchJson, log: quiet, pollMs: 1 });
+  const runner = createRunner({ env: { JUDGE0_PUBLIC_URL: 'https://ce.judge0.com' }, fetchJson, log: quiet, pollMs: 1 });
   await runner.run({ language: 'python', code: 'print(1)' });
   assert.equal(calls[0].headers['X-RapidAPI-Key'], undefined);
 });

@@ -3928,7 +3928,7 @@ async function renderSuperAdminIntegrations() {
         <div>
           <div class="eyebrow">INTELLIGENCE & THIRD-PARTY SERVICES</div>
           <h1 class="h1">AI & Integrations</h1>
-          <p class="sub">Manage Groq LLM connectivity, OneCompiler API execution keys, and system throughput limits.</p>
+          <p class="sub">Manage Groq LLM connectivity, the code runner, and system throughput limits.</p>
         </div>
         <button class="btn" id="save-integrations-btn">💾 &nbsp;Save All Configurations</button>
       </div>
@@ -3976,10 +3976,7 @@ async function renderSuperAdminIntegrations() {
             <h3 class="panel-title">⚡ &nbsp;Code Execution Service</h3>
             <span class="pill green">Python 3.12 Sandboxed</span>
           </div>
-          <div class="form-group">
-            <label>OneCompiler API Key (For Cloud C/C++/Java)</label>
-            <input id="cfg-comp-key" value="${esc(compiler.apiKeyMasked)}" placeholder="Enter API key for cloud compilation">
-          </div>
+          <p style="margin:0 0 10px;font-size:12.5px;color:var(--muted)">Runs on ${esc((compiler.runners || []).join(', ') || 'no runner of your own yet')}. Set JUDGE0_API_KEY (hosted Judge0) or JUDGE0_URL, and PISTON_URL for a backup, on the server.</p>
           <div class="form-row">
             <div class="form-group">
               <label>Default Timeout (Seconds)</label>
@@ -4098,7 +4095,6 @@ async function renderSuperAdminIntegrations() {
               maxTokens: $('#cfg-groq-tokens').value
             },
             compiler: {
-              apiKey: $('#cfg-comp-key').value,
               defaultTimeoutSec: $('#cfg-comp-timeout').value,
               memoryLimitMb: $('#cfg-comp-mem').value
             },

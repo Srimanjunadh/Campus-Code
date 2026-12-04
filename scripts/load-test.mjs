@@ -5,7 +5,7 @@
 //
 // It starts its OWN copy of the app on this computer with the in-memory store (DATABASE_URL is
 // forced empty, so no database is touched, production or otherwise), with fake code runner and
-// fake AI services in this process, so no paid quota (OneCompiler, Judge0, Groq) is used.
+// fake AI services in this process, so no paid quota (Judge0, Groq) is used.
 //
 // What it does:
 //   1. As faculty: confirms a two-experiment syllabus, lets the (fake) AI prepare the test
