@@ -11,7 +11,9 @@ var LANGUAGE_IDS = {
   javascript: "javascript",
   js: "javascript",
   typescript: "typescript",
-  ts: "typescript"
+  ts: "typescript",
+  sql: "sql",
+  bash: "shell"
 };
 function monacoLanguage(name) {
   return LANGUAGE_IDS[String(name || "").trim().toLowerCase()] || "plaintext";
@@ -2091,12 +2093,19 @@ function vivaRow(v) {
     </div>
   </details>`;
 }
-function keyRow(e) {
+function kindPick(e, kinds) {
+  if (!kinds.length) return "";
+  return `<select class="ak-kind" data-id="${esc(e.id)}" title="How this experiment is checked" style="font-size:12.5px">${kinds.map((x) => `<option value="${esc(x.id)}" ${x.id === e.kind ? "selected" : ""}>${esc(x.label)}</option>`).join("")}</select>`;
+}
+function keyRow(e, kinds = []) {
   const k = e.key;
+  if (e.kind === "MANUAL") {
+    return `<div style="border-top:1px solid var(--line);padding-top:10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${esc(e.number)}. ${esc(e.title)}</strong>${kindPick(e, kinds)}<small style="color:var(--muted)">No test cases. Students submit their work and you mark it Completed or Re-practice.</small></div>`;
+  }
   const pill = { READY: "green", NEEDS_FACULTY: "orange", FAILED: "red" }[k.status] || "";
   const build = ["NOT_STARTED", "FAILED"].includes(k.status) ? `<button class="btn btn-sm btn-light ak-build" data-id="${esc(e.id)}">Prepare now</button>` : "";
   const ready = k.status === "READY" ? `<small style="color:var(--muted)">${k.caseCount} test cases \xB7 ${k.studentsAssigned} student${k.studentsAssigned === 1 ? "" : "s"} ha${k.studentsAssigned === 1 ? "s" : "ve"} theirs</small>` : "";
-  const head = `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${esc(e.number)}. ${esc(e.title)}</strong><span class="pill ${pill}">${esc(KEY_TEXT[k.status] || k.status)}</span>${ready}${build}</div>`;
+  const head = `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${esc(e.number)}. ${esc(e.title)}</strong>${kindPick(e, kinds)}<span class="pill ${pill}">${esc(KEY_TEXT[k.status] || k.status)}</span>${ready}${build}</div>`;
   if (k.status !== "NEEDS_FACULTY") {
     return `<div style="border-top:1px solid var(--line);padding-top:10px">${head}${k.error ? `<small style="color:var(--muted)">${esc(k.error)}</small>` : ""}</div>`;
   }
@@ -2240,8 +2249,8 @@ async function load2(labId) {
 
     <div class="panel" style="display:grid;gap:12px">
       <div class="panel-title">Test cases</div>
-      <p style="margin:0;font-size:12.5px;color:var(--muted)">The AI prepares each experiment's test cases by itself. It writes three separate answer programs and compares their outputs. You only step in when they disagree: pick the column of outputs that is right.</p>
-      ${keys.experiments.map(keyRow).join("")}
+      <p style="margin:0;font-size:12.5px;color:var(--muted)">The AI prepares each experiment's test cases by itself. It writes three separate answer programs and compares their outputs. You only step in when they disagree: pick the column of outputs that is right. SQL labs run on a small sample database, shell labs run as bash scripts, and labs like socket programs or Packet Tracer are checked by you.</p>
+      ${keys.experiments.map((e) => keyRow(e, keys.kinds || [])).join("")}
     </div>
 
     ${challengePanel(challenge, info.experiments)}
@@ -2326,6 +2335,19 @@ async function load2(labId) {
       </div>
     </div>
   `;
+  $$2(".ak-kind").forEach((sel) => {
+    sel.onchange = async () => {
+      sel.disabled = true;
+      try {
+        await request5(`/api/faculty/experiments/${encodeURIComponent(sel.dataset.id)}/kind`, { method: "PUT", body: JSON.stringify({ kind: sel.value }) });
+        toast5(sel.value === "MANUAL" ? "Saved. You will check this experiment yourself." : "Saved. New test cases are being prepared.", "success");
+        load2(labId);
+      } catch (err) {
+        toast5(err.message, "error");
+        load2(labId);
+      }
+    };
+  });
   $$2(".ak-build").forEach((b) => {
     b.onclick = async () => {
       b.disabled = true;
@@ -14982,14 +15004,19 @@ function renderCompilerWorkspace(opts = {}) {
     "Python": "# Write your Python 3 code here\n",
     "C": "#include <stdio.h>\n\nint main() {\n    // Write your C code here\n    return 0;\n}",
     "C++": "#include <iostream>\nusing namespace std;\n\nint main() {\n    // Write your C++ code here\n    return 0;\n}",
-    "Java": "import java.util.Scanner;\n\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        // Write your Java code here\n    }\n}"
+    "Java": "import java.util.Scanner;\n\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        // Write your Java code here\n    }\n}",
+    "SQL": "-- Write your SQL here. The tables are already made for you.\n",
+    "Bash": "#!/bin/bash\n# Write your shell script here\n"
   };
   const initialStepHints = {
     "Python": "Read two space-separated integers from stdin into variables (hint: use input().split() and map)",
     "C": 'Declare two integer variables and read them from stdin using scanf("%d %d", &a, &b)',
     "C++": "Declare two integer variables and read them from stdin using cin >> a >> b",
-    "Java": "Read two integers from stdin using Scanner (e.g. sc.nextInt())"
+    "Java": "Read two integers from stdin using Scanner (e.g. sc.nextInt())",
+    "SQL": "Look at the tables you are given, then write the query the task asks for",
+    "Bash": "Read the input with read, then print the answer with echo"
   };
+  const FIXED_LANG = { sql: "SQL", bash: "Bash" };
   let currentLang = state2.language || "Python";
   const fetchPromises = [
     request14("/api/questions"),
@@ -15011,6 +15038,7 @@ function renderCompilerWorkspace(opts = {}) {
       example2: labDetail.question.testCases?.[1] ? { input: labDetail.question.testCases[1].input, output: labDetail.question.testCases[1].expected } : void 0
     } : null;
     if (labQ) {
+      if (FIXED_LANG[labQ.language]) currentLang = FIXED_LANG[labQ.language];
       questions.unshift(labQ);
       questionId = labQ.id;
       if (!labQ.testsReady) toast13("Your test cases for this experiment are still being prepared. Please check back in a few minutes.");
@@ -15110,10 +15138,12 @@ function renderCompilerWorkspace(opts = {}) {
               </div>
 
               <select class="ide-select" id="compiler-lang-select" style="background:#0f172a;border-color:#334155;color:#e2e8f0;font-weight:600">
+                ${FIXED_LANG[labQ?.language] ? `<option value="${currentLang}" selected>${currentLang}</option>` : `
                 <option value="Python" ${currentLang === "Python" ? "selected" : ""}>Python 3.12</option>
                 <option value="C" ${currentLang === "C" ? "selected" : ""}>C (GCC 13)</option>
                 <option value="C++" ${currentLang === "C++" ? "selected" : ""}>C++ (G++ 13)</option>
                 <option value="Java" ${currentLang === "Java" ? "selected" : ""}>Java (OpenJDK 17)</option>
+              `}
               </select>
 
               <button class="btn btn-sm btn-light" id="ide-prev-q" ${!prevQ ? "disabled" : ""} style="background:#1e293b;color:#cbd5e1;border-color:#334155" title="Previous Question">\u25C0 Prev</button>
@@ -15149,10 +15179,12 @@ function renderCompilerWorkspace(opts = {}) {
             <!-- Center Group: Language & Continuous Monitoring Toggle -->
             <div class="ide-header-center">
               <select class="ide-select ide-lang-select" id="compiler-lang-select" title="Programming Language">
+                ${FIXED_LANG[labQ?.language] ? `<option value="${currentLang}" selected>${currentLang}</option>` : `
                 <option value="Python" ${currentLang === "Python" ? "selected" : ""}>Python 3.12</option>
                 <option value="C" ${currentLang === "C" ? "selected" : ""}>C (GCC 13)</option>
                 <option value="C++" ${currentLang === "C++" ? "selected" : ""}>C++ (G++ 13)</option>
                 <option value="Java" ${currentLang === "Java" ? "selected" : ""}>Java (OpenJDK 17)</option>
+              `}
               </select>
 
               <label class="ide-toggle-pill" title="Live syntax and bracket error monitor">
@@ -16332,6 +16364,13 @@ function renderCompilerWorkspace(opts = {}) {
             assessmentId
           })
         });
+        if (evalRes.manual) {
+          $12("#eval-status-pill").textContent = "Saved for faculty";
+          $12("#eval-status-pill").className = "pill green";
+          $12("#raw-console-output").textContent = evalRes.message;
+          toast13(evalRes.message, "success");
+          return;
+        }
         (evalRes.visibleResults || []).forEach((vr) => {
           const card2 = $12(`#tc-card-${vr.id}`);
           const pill = $12(`#tc-status-${vr.id}`);

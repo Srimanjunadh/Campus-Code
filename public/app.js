@@ -12547,15 +12547,21 @@ function renderCompilerWorkspace(opts = {}) {
     'Python': '# Write your Python 3 code here\n',
     'C': '#include <stdio.h>\n\nint main() {\n    // Write your C code here\n    return 0;\n}',
     'C++': '#include <iostream>\nusing namespace std;\n\nint main() {\n    // Write your C++ code here\n    return 0;\n}',
-    'Java': 'import java.util.Scanner;\n\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        // Write your Java code here\n    }\n}'
+    'Java': 'import java.util.Scanner;\n\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        // Write your Java code here\n    }\n}',
+    'SQL': '-- Write your SQL here. The tables are already made for you.\n',
+    'Bash': '#!/bin/bash\n# Write your shell script here\n'
   };
 
   const initialStepHints = {
     'Python': 'Read two space-separated integers from stdin into variables (hint: use input().split() and map)',
     'C': 'Declare two integer variables and read them from stdin using scanf("%d %d", &a, &b)',
     'C++': 'Declare two integer variables and read them from stdin using cin >> a >> b',
-    'Java': 'Read two integers from stdin using Scanner (e.g. sc.nextInt())'
+    'Java': 'Read two integers from stdin using Scanner (e.g. sc.nextInt())',
+    'SQL': 'Look at the tables you are given, then write the query the task asks for',
+    'Bash': 'Read the input with read, then print the answer with echo'
   };
+  // SQL and shell experiments are written in one language only.
+  const FIXED_LANG = { sql: 'SQL', bash: 'Bash' };
 
   let currentLang = state.language || 'Python';
 
@@ -12581,6 +12587,7 @@ function renderCompilerWorkspace(opts = {}) {
       example2: labDetail.question.testCases?.[1] ? { input: labDetail.question.testCases[1].input, output: labDetail.question.testCases[1].expected } : undefined
     } : null;
     if (labQ) {
+      if (FIXED_LANG[labQ.language]) currentLang = FIXED_LANG[labQ.language];
       questions.unshift(labQ);
       questionId = labQ.id;
       if (!labQ.testsReady) toast('Your test cases for this experiment are still being prepared. Please check back in a few minutes.');
@@ -12693,10 +12700,12 @@ function renderCompilerWorkspace(opts = {}) {
               </div>
 
               <select class="ide-select" id="compiler-lang-select" style="background:#0f172a;border-color:#334155;color:#e2e8f0;font-weight:600">
+                ${FIXED_LANG[labQ?.language] ? `<option value="${currentLang}" selected>${currentLang}</option>` : `
                 <option value="Python" ${currentLang === 'Python' ? 'selected' : ''}>Python 3.12</option>
                 <option value="C" ${currentLang === 'C' ? 'selected' : ''}>C (GCC 13)</option>
                 <option value="C++" ${currentLang === 'C++' ? 'selected' : ''}>C++ (G++ 13)</option>
                 <option value="Java" ${currentLang === 'Java' ? 'selected' : ''}>Java (OpenJDK 17)</option>
+              `}
               </select>
 
               <button class="btn btn-sm btn-light" id="ide-prev-q" ${!prevQ ? 'disabled' : ''} style="background:#1e293b;color:#cbd5e1;border-color:#334155" title="Previous Question">◀ Prev</button>
@@ -12732,10 +12741,12 @@ function renderCompilerWorkspace(opts = {}) {
             <!-- Center Group: Language & Continuous Monitoring Toggle -->
             <div class="ide-header-center">
               <select class="ide-select ide-lang-select" id="compiler-lang-select" title="Programming Language">
+                ${FIXED_LANG[labQ?.language] ? `<option value="${currentLang}" selected>${currentLang}</option>` : `
                 <option value="Python" ${currentLang === 'Python' ? 'selected' : ''}>Python 3.12</option>
                 <option value="C" ${currentLang === 'C' ? 'selected' : ''}>C (GCC 13)</option>
                 <option value="C++" ${currentLang === 'C++' ? 'selected' : ''}>C++ (G++ 13)</option>
                 <option value="Java" ${currentLang === 'Java' ? 'selected' : ''}>Java (OpenJDK 17)</option>
+              `}
               </select>
 
               <label class="ide-toggle-pill" title="Live syntax and bracket error monitor">
@@ -14026,6 +14037,15 @@ function renderCompilerWorkspace(opts = {}) {
             assessmentId
           })
         });
+
+        if (evalRes.manual) {
+          // Faculty check this experiment: nothing runs, the work is saved for them.
+          $('#eval-status-pill').textContent = 'Saved for faculty';
+          $('#eval-status-pill').className = 'pill green';
+          $('#raw-console-output').textContent = evalRes.message;
+          toast(evalRes.message, 'success');
+          return;
+        }
 
         // Update Visible Test Cases UI
         (evalRes.visibleResults || []).forEach(vr => {

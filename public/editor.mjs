@@ -25,7 +25,9 @@ const LANGUAGE_IDS = {
   c: 'c',
   'c++': 'cpp', cpp: 'cpp',
   javascript: 'javascript', js: 'javascript',
-  typescript: 'typescript', ts: 'typescript'
+  typescript: 'typescript', ts: 'typescript',
+  sql: 'sql',
+  bash: 'shell'
 };
 
 export function monacoLanguage(name) {
