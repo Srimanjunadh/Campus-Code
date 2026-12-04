@@ -23,6 +23,20 @@ const dmy = iso => {
 };
 
 /**
+ * The Aim line: the syllabus's own aim when it has one, else the one the AI wrote with the
+ * write-up, else one made from the question ("Write a C program to reverse..." becomes
+ * "To reverse...").
+ */
+function aimOf(e) {
+  const own = String(e.aim || '').trim();
+  if (own && own !== e.title && own !== e.question) return own;
+  if (e.writeup?.aim) return e.writeup.aim;
+  const q = String(e.question || e.title || '').split('\n')[0].trim().replace(/\.$/, '');
+  const m = /^(?:write|develop|implement|design|create)\b.*?\bto\s+(.+)$/i.exec(q);
+  return m ? `To ${m[1]}.` : `To ${q.charAt(0).toLowerCase()}${q.slice(1)}.`;
+}
+
+/**
  * The record as a complete, self-contained HTML page laid out like the college's own record
  * book: every A4 portrait page has Register No., Experiment No. and Date boxes at the top,
  * a double-ruled frame, and the college logo and name, the department and the page number at
@@ -41,7 +55,7 @@ export function recordHtml(r) {
   const pageOf = new Map();
   for (const e of done) {
     pageOf.set(e, page);
-    const lines = 16 + String(e.question || '').split('\n').length + String(e.program.code || '').split('\n').length
+    const lines = 18 + String(e.question || '').split('\n').length + String(e.program.code || '').split('\n').length
       + (e.program.outputs || []).reduce((t, o) => t + 3 + String(o.input || '').split('\n').length + String(o.output || '').split('\n').length, 0)
       + (e.writeup ? 4 + Math.ceil(e.writeup.description.length / 90) + e.writeup.algorithm.length : 0);
     page += Math.max(1, Math.ceil(lines / LINES_PER_PAGE));
@@ -118,6 +132,8 @@ export function recordHtml(r) {
   const sheets = done.map(e => sheet({ expNo: e.number, date: e.program.submittedAt, pageNo: pageOf.get(e), body: `
     ${evalBox(e)}
     <p class="question"><b>${esc(e.number)}. ${esc(e.question)}</b></p>
+    <p class="h">Aim:</p>
+    <p class="indent">${esc(aimOf(e))}</p>
     <p class="h">Description:</p>
     <p class="indent">${e.writeup ? esc(e.writeup.description) : '<i>Being written. Open the record again in a minute.</i>'}</p>
     <p class="h">Algorithm:</p>

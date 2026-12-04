@@ -15,7 +15,7 @@ test('the prompt carries the experiment and the student\'s own program', () => {
 
 test('a usable reply becomes a description and numbered steps; anything else is refused', () => {
   const w = parseWriteup(JSON.stringify({ description: '  Reverses   a string. ', algorithm: ['Step 1: Start', '2. Read s', '3) Swap ends', 'Stop'] }));
-  assert.deepEqual(w, { description: 'Reverses a string.', algorithm: ['Start', 'Read s', 'Swap ends', 'Stop'], coding: null, codingReason: null });
+  assert.deepEqual(w, { aim: null, description: 'Reverses a string.', algorithm: ['Start', 'Read s', 'Swap ends', 'Stop'], coding: null, codingReason: null });
   const marked = parseWriteup(JSON.stringify({ description: 'd', algorithm: ['Start', 'Stop'], coding: 9, codingReason: ' Clear names. ' }));
   assert.deepEqual([marked.coding, marked.codingReason], [5, 'Clear names.'], 'the coding mark is kept between 0 and 5');
   assert.equal(parseWriteup('not json'), null);
@@ -35,7 +35,8 @@ test('the page shows Description and Algorithm before the program, escaped', () 
   assert.match(waiting, /Being written/);
   r.entries[0].writeup = { description: 'Swaps <ends>.', algorithm: ['Start', 'Read <s>', 'Stop'] };
   const html = recordHtml(r);
-  assert.ok(html.indexOf('Description:') < html.indexOf('Algorithm:') && html.indexOf('Algorithm:') < html.indexOf('PROGRAM_TEXT'));
+  assert.match(waiting, /Aim:<\/p>\s*<p class="indent">To rev\.<\/p>/, 'without a written aim, one is made from the question');
+  assert.ok(html.indexOf('Aim:') < html.indexOf('Description:') && html.indexOf('Description:') < html.indexOf('Algorithm:') && html.indexOf('Algorithm:') < html.indexOf('PROGRAM_TEXT'));
   assert.match(html, /<li>Read &lt;s&gt;<\/li>/);
   assert.match(html, /Swaps &lt;ends&gt;\./);
 });

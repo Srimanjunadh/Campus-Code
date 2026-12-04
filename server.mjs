@@ -1108,7 +1108,7 @@ async function withWriteups(record, lab) {
     const submission = (dbStore.submissions || []).find(s => s.id === e.program.id);
     const experiment = experiments.find(x => x.number === e.number);
     const w = writeupFor(e.program.id) || (submission && experiment ? await Promise.race([ensureWriteup(submission, experiment), new Promise(r => setTimeout(() => r(null), 25000))]) : null);
-    e.writeup = w ? { description: w.description, algorithm: w.algorithm } : null;
+    e.writeup = w ? { aim: w.aim || null, description: w.description, algorithm: w.algorithm } : null;
     if (w) setCodingMark(e, w.coding);
   });
   await Promise.all(pending);
