@@ -35,9 +35,12 @@ test('the printed record has a cover page, an index and numbered experiment page
   const r = labRecord({ lab: { id: 'l', code: 'CS101L', name: 'Python Lab' }, student, experiments: exps, submissions, vivas: [viva('e1', 5)], statuses: { e1: 'COMPLETED' }, cover });
   assert.equal(r.entries[0].question, 'Write a program to print the largest of three numbers.');
   const html = recordHtml(r);
-  assert.match(html, /LABORATORY RECORD/);
+  assert.match(html, />CERTIFICATE</);
   assert.match(html, /Test College/);
-  assert.match(html, /bonafide record/);
+  assert.match(html, /This is to certify that Mr\.\/Ms\./);
+  assert.match(html, /student of <span class="fill"[^>]*>I<\/span> B\.Tech\.\/M\.Tech\. <span class="fill"[^>]*>II<\/span> Semester/, 'semester 2 is I B.Tech. II Semester');
+  assert.match(html, /completed <span class="fill"[^>]*>1<\/span> experiments in <span class="fill"[^>]*>Python<\/span> Lab/);
+  assert.match(html, /academic Year <span class="fill"[^>]*>2026<\/span> - <span class="fill"[^>]*>2027<\/span>/);
   assert.match(html, />INDEX</);
   assert.match(html, /Fibonacci/, 'the index lists every experiment, done or not');
   assert.match(html, /Experiment No\. : <span class="box">1</);

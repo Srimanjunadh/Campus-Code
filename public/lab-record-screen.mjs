@@ -76,35 +76,33 @@ export function recordHtml(r) {
       </div>
     </section>`;
 
-  const line = (label, value) => `<div class="line"><span>${label}</span><b>${esc(value || '')}</b></div>`;
-  const cover = sheet({ body: `
-    <div class="cover">
-      ${img(c.logo, 'coverlogo')}
-      <div class="ctitle">${esc(c.college || '')}</div>
-      ${dept ? `<div>Department of ${esc(dept)}</div>` : ''}
-      <div class="rtitle">LABORATORY RECORD</div>
-      <div class="lab">${esc([r.lab.code, r.lab.name].filter(Boolean).join(' '))}</div>
-      <div class="lines">
-        ${line('Name', r.student.name)}
-        ${line('Register No.', r.student.rollNumber)}
-        ${line('Class / Section', c.className)}
-        ${line('Semester', c.semester)}
-        ${line('Academic year', c.academicYear)}
-        ${line('Faculty in charge', fac.name)}
-        ${line('Faculty ID', fac.employeeId)}
-      </div>
-      <div class="cert">CERTIFICATE</div>
-      <p class="certtext">Certified that this is the bonafide record of practical work done by
-        <b>${esc(r.student.name)}</b>${r.student.rollNumber ? `, Register No. <b>${esc(r.student.rollNumber)}</b>,` : ''}
-        in the <b>${esc(r.lab.name)}</b>${c.academicYear ? ` during the academic year <b>${esc(c.academicYear)}</b>` : ''}.
-        Number of experiments done: <b>${done.length}</b> of ${r.entries.length}.</p>
-      <div class="signs">
-        <span class="signed">${img(fac.signature, 'sig')}<span class="sigline">Faculty in charge</span></span>
-        <span class="signed"><span class="sigline">Head of the Department</span></span>
-        <span class="signed"><span class="sigline">Internal examiner</span></span>
-        <span class="signed"><span class="sigline">External examiner</span></span>
-      </div>
-    </div>` });
+  // The cover is the record book's certificate page: an ornamented double border, the college
+  // at the top and a fill-in sentence whose blanks are filled from the student's details.
+  const ROMAN = ['', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X'];
+  const semNo = (() => {
+    const t = String(c.semester || '');
+    const n = t.match(/\d+/);
+    if (n) return Number(n[0]);
+    const rm = t.toUpperCase().match(/\b(VIII|VII|VI|IV|V|III|II|I|IX|X)\b/);
+    return rm ? ROMAN.indexOf(rm[1]) : 0;
+  })();
+  const fill = (v, w = 30) => `<span class="fill" style="min-width:${w}mm">${esc(v || '')}</span>`;
+  const [fromYear, toYear] = String(c.academicYear || '').split(/\s*[-–/]\s*/);
+  const corner = pos => `<span class="orn ${pos}"></span>`;
+  const cover = `
+    <section class="sheet certsheet">
+      <div class="cframe">${corner('tl')}${corner('tr')}${corner('bl')}${corner('br')}<div class="cinner">
+        <div class="chead">${img(c.logo, 'coverlogo')}<div class="ctitle">${esc(c.college || '')}</div></div>
+        ${dept ? `<div class="cdept">Department of<br><b>${esc(dept.toUpperCase())}</b></div>` : ''}
+        <div class="cert">CERTIFICATE</div>
+        <p class="certtext">This is to certify that Mr./Ms. ${fill(r.student.name, 60)} bearing Regd. No. ${fill(r.student.rollNumber, 45)}
+          is a student of ${fill(semNo ? ROMAN[Math.ceil(semNo / 2)] : '', 12)} B.Tech./M.Tech. ${fill(semNo ? ROMAN[2 - (semNo % 2)] : '', 12)} Semester
+          has successfully completed ${fill(String(done.length), 12)} experiments in ${fill(String(r.lab.name || '').replace(/\s*(lab|laboratory)\s*$/i, ''), 55)} Lab
+          during the academic Year ${fill(fromYear, 14)} - ${fill(toYear, 14)}.</p>
+        <div class="csign">${img(fac.signature, 'sig')}<span class="sigline">Faculty Incharge</span>
+          ${fac.name ? `<small>${esc(fac.name)}${fac.employeeId ? ` (${esc(fac.employeeId)})` : ''}</small>` : ''}</div>
+      </div></div>
+    </section>`;
 
   const total = e => (e.evaluation.every(x => x.scored !== null) ? e.evaluation.reduce((t, x) => t + x.scored, 0) : '');
   const index = sheet({ body: `
@@ -179,22 +177,27 @@ export function recordHtml(r) {
   .out{margin:0 0 2mm 5mm}.outh{font-weight:600;margin-top:1mm}.outl{font-size:12px;color:#333}.out pre{margin-left:3mm}
   .indent{margin-left:5mm!important}.algo{margin:0 0 2mm 5mm;padding-left:6mm}.algo li{margin:1px 0}
   pre{font-family:Consolas,'Courier New',monospace;font-size:11.5px;line-height:1.45;margin:0 0 2mm 5mm;white-space:pre-wrap}
-  .cover{display:flex;flex-direction:column;align-items:center;text-align:center;gap:3.5mm;height:100%}
-  .coverlogo{max-height:28mm;max-width:50mm;object-fit:contain;margin-top:4mm}
-  .ctitle{font-size:20px;font-weight:700;text-transform:uppercase}
-  .rtitle{font-size:24px;font-weight:700;letter-spacing:.08em;margin-top:6mm}
-  .lab{font-size:16px;font-weight:600}
-  .lines{width:100%;display:flex;flex-direction:column;gap:3mm;text-align:left;margin-top:5mm}
-  .line{display:flex;gap:2mm}.line span{width:42mm}.line b{flex:1;border-bottom:1px dotted #111}
-  .cert{font-size:16px;font-weight:700;text-decoration:underline;margin-top:6mm}
-  .certtext{text-align:justify;width:100%}
-  .signs{margin-top:auto;width:100%;display:grid;grid-template-columns:1fr 1fr;gap:12mm 12mm;padding-top:10mm;font-size:12px}
-  .signed{display:flex;flex-direction:column;justify-content:flex-end}.signed .sig{margin:0 auto 1mm}
-  .sigline{display:block;border-top:1px solid #111;padding-top:1mm}
+  .certsheet{justify-content:center}
+  .cframe{flex:1;position:relative;border:3px double #222;padding:3mm;display:flex}
+  .cinner{flex:1;border:1px solid #222;padding:12mm 14mm;display:flex;flex-direction:column;align-items:center;text-align:center}
+  .orn{position:absolute;z-index:1;width:12mm;height:12mm;border:2px solid #222}
+  .orn::after{content:'';position:absolute;inset:2mm;border:1px solid #222;transform:rotate(45deg)}
+  .orn.tl{top:-1.5mm;left:-1.5mm;border-width:2px 0 0 2px}.orn.tr{top:-1.5mm;right:-1.5mm;border-width:2px 2px 0 0}
+  .orn.bl{bottom:-1.5mm;left:-1.5mm;border-width:0 0 2px 2px}.orn.br{bottom:-1.5mm;right:-1.5mm;border-width:0 2px 2px 0}
+  .chead{display:flex;flex-direction:column;align-items:center;gap:3mm}
+  .coverlogo{max-height:30mm;max-width:60mm;object-fit:contain}
+  .ctitle{font-size:24px;font-weight:700;text-transform:uppercase;letter-spacing:.02em}
+  .cdept{margin-top:14mm;font-size:16px;line-height:1.5}.cdept b{font-size:19px}
+  .cert{font-family:Georgia,'Times New Roman',serif;font-size:40px;font-weight:700;letter-spacing:.12em;margin-top:16mm}
+  .certtext{text-align:left;font-size:16px;line-height:2.6;margin-top:12mm!important;width:100%}
+  .fill{display:inline-block;border-bottom:1px dotted #111;text-align:center;font-weight:700;line-height:1.3;padding:0 1mm}
+  .csign{margin-top:auto;align-self:flex-end;display:flex;flex-direction:column;align-items:center;min-width:55mm;font-size:14px;font-weight:700}
+  .csign .sig{margin:0 auto 1mm}.csign small{font-weight:400;font-size:12px;margin-top:1mm}
+  .sigline{display:block;border-top:1px solid #111;padding-top:1mm;width:100%;text-align:center}
   .ititle{text-align:center;font-size:18px;font-weight:700;letter-spacing:.1em;margin-bottom:4mm}
   table.index{width:100%;border-collapse:collapse;font-size:12px}
   table.index th,table.index td{border:1px solid #222;padding:2mm;text-align:left;vertical-align:middle}
-  @media print{body{background:#fff}.noprint{display:none}.sheet{margin:0;box-shadow:none;width:auto;min-height:calc(297mm - 16mm);padding:0;page-break-after:always}}
+  @media print{body{background:#fff}.noprint{display:none}.sheet{margin:0;box-shadow:none;width:auto;min-height:calc(297mm - 16mm);padding:0;page-break-after:always}.certsheet{height:calc(297mm - 16mm);min-height:0;overflow:hidden;padding:2mm}}
 </style></head><body>
 <div class="noprint"><button onclick="window.print()">Print or save as PDF</button></div>
 ${cover}
