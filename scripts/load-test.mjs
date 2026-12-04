@@ -24,6 +24,14 @@
 //   --ramp 30  (seconds over which a slot's students arrive)   --think 1  (average pause, s)
 //   --runner-ms 200  (time the fake code runner takes per test case)
 //   --port 3190  --no-peak  --only-peak  --out load-test-report.md
+//
+// Several copies behind a load balancer (MULTI_INSTANCE):
+//   --instances 2 --database-url postgres://postgres@localhost:5432/campus_load
+// starts that many copies sharing a THROWAWAY database on this computer (it refuses any other
+// host) and a small load balancer in front of them on --port. By default it sends each request
+// to the next copy in turn ("Round Robin" on E2E), the hardest case: a student's next step
+// usually lands on a different copy from the last. --balance sticky keeps each signed-in user
+// on one copy instead. At the end it checks that every copy shows the same data.
 import { spawn } from 'node:child_process';
 import http from 'node:http';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -48,6 +56,16 @@ const PORT = Number(opt('port', 3190));
 const PEAK = !args.includes('--no-peak');
 const ONLY_PEAK = args.includes('--only-peak');
 const OUT = opt('out', 'load-test-report.md');
+const INSTANCES = Number(opt('instances', 1));
+const DATABASE_URL = opt('database-url', '');
+const BALANCE = opt('balance', 'round-robin');
+if (INSTANCES > 1) {
+  const host = DATABASE_URL ? new URL(DATABASE_URL).hostname : '';
+  if (!['localhost', '127.0.0.1', '::1'].includes(host)) {
+    console.error('--instances needs --database-url pointing at a throwaway database on this computer (localhost).');
+    process.exit(1);
+  }
+}
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const think = () => sleep(THINK_S * 1000 * (0.5 + Math.random()));
@@ -94,49 +112,117 @@ const fakeRunner = () => listen(async body => {
 });
 
 // ---------------------------------------------------------------- the app under test
-let server;
-async function startApp(env) {
-  server = spawn(process.execPath, ['server.mjs'], {
+const copies = [];
+async function startCopy(env, port) {
+  const child = spawn(process.execPath, ['server.mjs'], {
     cwd: ROOT,
     env: {
       ...process.env,
       ...env,
-      PORT: String(PORT), HOST: '127.0.0.1', NODE_ENV: 'development',
-      // Never a database: the load-test students exist only in this process's memory.
-      DATABASE_URL: '',
-      JWT_SECRET: randomBytes(32).toString('hex'),
-      ALLOW_DEMO_LOGIN: 'true', ALLOW_LOCAL_CODE_EXECUTION: 'false', JUDGE0_URL: '', OCR_API_KEY: '',
+      PORT: String(port), HOST: '127.0.0.1', NODE_ENV: 'development',
+      ALLOW_DEMO_LOGIN: 'true', ALLOW_LOCAL_CODE_EXECUTION: 'false', JUDGE0_URL: '', JUDGE0_API_KEY: '', OCR_API_KEY: '',
       LOAD_TEST_STUDENTS: String(STUDENTS), LOAD_TEST_BATCHES: String(BATCHES)
     },
     stdio: ['ignore', 'pipe', 'pipe']
   });
+  copies.push(child);
   let log = '';
-  server.stdout.on('data', d => { log += d; });
-  server.stderr.on('data', d => { log += d; });
-  const base = `http://127.0.0.1:${PORT}`;
-  for (let i = 0; i < 150; i++) {
+  child.stdout.on('data', d => { log += d; });
+  child.stderr.on('data', d => { log += d; });
+  child.log = () => log;
+  const base = `http://127.0.0.1:${port}`;
+  for (let i = 0; i < 300; i++) {
+    if (child.exitCode !== null) break;
     try { await fetch(`${base}/api/health`); return base; } catch { await sleep(200); }
   }
-  throw new Error(`The app did not start on port ${PORT}:\n${log.slice(-2000)}`);
+  throw new Error(`The app did not start on port ${port}:\n${log.slice(-2000)}`);
+}
+
+// The load balancer: each request to the next copy in turn, or with --balance sticky, the
+// same signed-in user always to the same copy.
+let turn = 0;
+function startBalancer(bases) {
+  return new Promise(resolve => {
+    const srv = http.createServer(async (req, res) => {
+      const auth = req.headers.authorization || '';
+      let i = turn++ % bases.length;
+      if (auth && BALANCE === 'sticky') { let h = 0; for (const c of auth) h = (h * 31 + c.charCodeAt(0)) >>> 0; i = h % bases.length; }
+      const target = new URL(req.url, bases[i]);
+      const out = http.request(target, { method: req.method, headers: { ...req.headers, host: target.host } }, up => {
+        res.writeHead(up.statusCode, up.headers);
+        up.pipe(res);
+      });
+      out.on('error', () => { res.statusCode = 502; res.end('{}'); });
+      req.pipe(out);
+    });
+    srv.keepAliveTimeout = 30_000;
+    fakes.push(srv);
+    srv.listen(PORT, '127.0.0.1', () => resolve(`http://127.0.0.1:${PORT}`));
+  });
+}
+
+let copyBases = [];
+async function startApp(env) {
+  const shared = { ...env, JWT_SECRET: randomBytes(32).toString('hex') };
+  if (INSTANCES <= 1) {
+    // Never a database: the load-test students exist only in this process's memory.
+    copyBases = [await startCopy({ ...shared, DATABASE_URL: '' }, PORT)];
+    return copyBases[0];
+  }
+  const db = { ...shared, DATABASE_URL, DATABASE_SSL: 'false', MULTI_INSTANCE: 'true', LOAD_TEST_LOCAL_DATABASE: 'true', DB_POOL_MAX: '10' };
+  // The first copy fills the empty database; the others then load it, as on a real cluster.
+  copyBases = [await startCopy({ ...db, INSTANCE_ID: 'copy-1' }, PORT + 1)];
+  for (let i = 2; i <= INSTANCES; i++) copyBases.push(await startCopy({ ...db, INSTANCE_ID: `copy-${i}` }, PORT + i));
+  return startBalancer(copyBases);
 }
 function serverMemoryMb() {
   try {
-    const m = /VmRSS:\s+(\d+)/.exec(readFileSync(`/proc/${server.pid}/status`, 'utf8'));
-    return m ? Math.round(Number(m[1]) / 1024) : null;
+    let total = 0;
+    for (const c of copies) {
+      const m = /VmRSS:\s+(\d+)/.exec(readFileSync(`/proc/${c.pid}/status`, 'utf8'));
+      if (m) total += Number(m[1]);
+    }
+    return total ? Math.round(total / 1024) : null;
   } catch { return null; }
+}
+
+// With several copies: after a short pause every copy must show the same lab, sessions and
+// marks. Returns a line for the report.
+async function sameOnEveryCopy(fac) {
+  if (copyBases.length < 2) return null;
+  await sleep(3000);
+  const views = [];
+  for (const base of copyBases) {
+    const sessions = await call(base, 'check', '/api/faculty/labs/lab-1/sessions', { token: fac });
+    const sheet = await call(base, 'check', '/api/faculty/labs/lab-1/marks-sheet', { token: fac });
+    views.push(JSON.stringify([sessions.data, sheet.data], null, 1));
+  }
+  const same = views.every(v => v === views[0]);
+  if (!same) {
+    const [a, b] = [views[0].split('\n'), views.find(v => v !== views[0]).split('\n')];
+    const at = a.findIndex((line, i) => line !== b[i]);
+    console.log(`First difference, line ${at}:\n  ${a.slice(Math.max(0, at - 3), at + 2).join('\n  ')}\n  ---\n  ${b.slice(Math.max(0, at - 3), at + 2).join('\n  ')}`);
+  }
+  return `${copyBases.length} copies; after the test every copy showed ${same ? 'the same' : 'DIFFERENT'} sessions and marks sheet.`;
 }
 
 // ---------------------------------------------------------------- measuring
 let samples = [];
+// Each signed-in user's cookies, as their browser would keep them (the copies use one to say
+// which saved change the user has seen).
+const jars = new Map();
 async function call(base, step, path, { method = 'GET', body, token } = {}) {
   const headers = { 'Content-Type': 'application/json' };
   if (token) headers.Authorization = `Bearer ${token}`;
+  if (token && jars.get(token)) headers.Cookie = jars.get(token);
   const t0 = performance.now();
   let status = 0;
   let data = {};
   try {
     const res = await fetch(base + path, { method, headers, body: body ? JSON.stringify(body) : undefined });
     status = res.status;
+    const set = res.headers.getSetCookie?.() || [];
+    if (token && set.length) jars.set(token, set.map(c => c.split(';')[0]).join('; '));
     data = await res.json().catch(() => ({}));
   } catch (err) {
     data = { error: err.message };
@@ -238,7 +324,9 @@ const fmt = x => (typeof x === 'number' ? (Number.isInteger(x) ? String(x) : x.t
 async function main() {
   const groq = await fakeGroq();
   const piston = await fakeRunner();
-  console.log(`Starting an in-memory copy of the app on port ${PORT} with ${STUDENTS} test students in ${BATCHES} batches...`);
+  console.log(INSTANCES > 1
+    ? `Starting ${INSTANCES} copies of the app sharing ${DATABASE_URL}, behind a ${BALANCE} load balancer on port ${PORT}, with ${STUDENTS} test students in ${BATCHES} batches...`
+    : `Starting an in-memory copy of the app on port ${PORT} with ${STUDENTS} test students in ${BATCHES} batches...`);
   const base = await startApp({ GROQ_API_KEY: 'load-test-fake', GROQ_API_URL: `${groq}/chat`, PISTON_URL: piston });
   const fac = (await call(base, 'setup', '/api/auth/login', { method: 'POST', body: { email: 'faculty@gmail.com', password: '1122' } })).data.token;
   if (!fac) throw new Error('Faculty could not sign in to the test copy.');
@@ -307,6 +395,8 @@ async function main() {
     results.peak = { slot: 'All slots together', ...r };
   }
 
+  results.cluster = await sameOnEveryCopy(fac);
+  if (results.cluster) console.log(results.cluster);
   writeFileSync(OUT, report(results, slots));
   writeFileSync(OUT.replace(/\.md$/, '') + '.json', JSON.stringify({ settings: { STUDENTS, BATCHES, RAMP_S, THINK_S, RUNNER_MS }, results }, null, 2));
   console.log(`\nReport written to ${OUT}`);
@@ -326,7 +416,7 @@ function report(results, slots) {
   };
   return `# Slot-wise load test
 
-Run ${new Date().toISOString()} on an in-memory copy of the app (no database), with fake code runner and AI.
+Run ${new Date().toISOString()} on ${INSTANCES > 1 ? `${INSTANCES} copies of the app sharing one PostgreSQL database behind a ${BALANCE} load balancer` : 'an in-memory copy of the app (no database)'}, with fake code runner and AI.${results.cluster ? `\n${results.cluster}` : ''}
 ${STUDENTS} students in ${BATCHES} batches; timetable slots: ${slots.map(s => `${s.label} (${s.students.length})`).join(', ')}.
 Students arrive over ${RAMP_S} s and pause about ${THINK_S} s between steps. The fake runner takes ${RUNNER_MS} ms per test case.
 "Runner peak" is the most code runs the runner had to handle at the same moment.
@@ -353,4 +443,4 @@ ${steps([results.peak])}
 
 main()
   .catch(err => { console.error(err.message); process.exitCode = 1; })
-  .finally(() => { server?.kill(); fakes.forEach(s => s.close()); });
+  .finally(() => { copies.forEach(c => c.kill()); fakes.forEach(s => s.close()); });
