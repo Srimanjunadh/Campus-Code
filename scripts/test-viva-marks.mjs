@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { questionCountFor, setQuestionCount, parseQuestions, parseMarking, confirmMark, vivaStateFor } from '../lib/viva-marks.mjs';
 
@@ -51,4 +52,13 @@ test('the viva is due after a passing run, then waits for faculty, then shows th
   assert.equal(waiting.mark, null, 'no mark shown before faculty confirm');
   v.mark = { value: 4 };
   assert.equal(vivaStateFor({ ...base, submissions: [], vivas: [v] }).mark, 4);
+});
+
+test('a viva written in the background is saved straight away, not left to the timer', () => {
+  const server = readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
+  const body = server.slice(server.indexOf('function prepareLabViva('), server.indexOf('/** An exam uses its own pair of test cases'));
+  const pushed = body.indexOf('dbStore.vivas.push(viva)');
+  assert.ok(pushed > 0, 'prepareLabViva stores the viva');
+  assert.ok(body.indexOf('stateStore.scheduleSave()', pushed) > pushed, 'and schedules a save after storing it');
+  assert.ok(body.indexOf('scheduleCollectionSync()', pushed) > pushed, 'and syncs the collections after storing it');
 });
