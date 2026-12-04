@@ -134,6 +134,12 @@ const connectionString = process.env.DATABASE_URL;
 const pool = connectionString
   ? new Pool({ connectionString: connectionString.replace('sslmode=require', 'sslmode=verify-full'), max: 10, idleTimeoutMillis: 30_000, connectionTimeoutMillis: 10_000, ssl: { rejectUnauthorized: false } })
   : null;
+// A pooled connection the database drops while it sits idle (a restart, maintenance, a
+// network blip) is reported as an 'error' event on the pool. With no listener, Node treats
+// that as an uncaught error and the whole server exits, mid-exam. Log it instead: the pool
+// opens a fresh connection for the next query, saves that fail meanwhile are recorded and
+// shown by /api/health as failing, and the next save after the database is back succeeds.
+pool?.on('error', err => console.error('Database connection lost:', err.message));
 
 const mime = {
   '.html': 'text/html; charset=utf-8',

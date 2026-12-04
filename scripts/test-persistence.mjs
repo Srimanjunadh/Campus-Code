@@ -204,3 +204,11 @@ test('ALLOW_START_WITHOUT_DATABASE works for development and tests, never on a l
   assert.match(bootPersistenceProblem({ ...down, nodeEnv: 'production' }), /refusing to start/);
   assert.match(bootPersistenceProblem({ ...down, nodeEnv: undefined }), /refusing to start/, 'unset NODE_ENV is not development');
 });
+
+test('a connection the database drops is logged, not left to crash the server', async () => {
+  // pg reports an idle connection the database closed as an 'error' event on the pool. With
+  // no listener, Node exits the process: a database restart took the whole server down.
+  const { readFileSync } = await import('node:fs');
+  const source = readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
+  assert.match(source, /pool\?\.on\('error',/);
+});
