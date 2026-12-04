@@ -75,14 +75,14 @@ async function runTests() {
   const courses = await req('/api/courses', 'GET', null, facultyToken);
   assert('Get courses list', courses.status === 200 && Array.isArray(courses.data.courses));
 
-  // 6. OneCompiler Execution
-  console.log('\n6. Testing OneCompiler Code Execution (/api/execute)...');
+  // 6. Code Execution
+  console.log('\n6. Testing Code Execution (/api/execute)...');
   const codeTest = await req('/api/execute', 'POST', {
     language: 'python',
     code: 'def add(a, b): return a + b\nprint("RESULT:", add(5, 7))'
   }, studentToken);
-  assert('OneCompiler HTTP status 200', codeTest.status === 200);
-  assert('OneCompiler returns stdout', (codeTest.data.stdout || '').includes('RESULT: 12'), codeTest.data.stdout || codeTest.data.stderr || codeTest.data.error);
+  assert('Code execution HTTP status 200', codeTest.status === 200);
+  assert('Code execution returns stdout', (codeTest.data.stdout || '').includes('RESULT: 12'), codeTest.data.stdout || codeTest.data.stderr || codeTest.data.error);
 
   // 7. Groq AI Companion
   console.log('\n7. Testing Groq AI Learning Tutor (/api/ai/chat)...');

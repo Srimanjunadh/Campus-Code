@@ -1518,7 +1518,7 @@ const codeRunner = createRunner({
     // With no runner of its own, the public service is still used, as it was before, so
     // nothing breaks on an existing install. /api/health says plainly that it is in use.
     JUDGE0_PUBLIC_URL: (process.env.JUDGE0_URL || process.env.JUDGE0_API_KEY || process.env.PISTON_URL
-      || process.env.PISTON_BACKUP_URL || process.env.ONECOMPILER_API_KEY) ? '' : 'https://ce.judge0.com'
+      || process.env.PISTON_BACKUP_URL) ? '' : 'https://ce.judge0.com'
   },
   runOnHost: (code, stdin) => runPythonOnHost(code, stdin)
 });
@@ -6324,6 +6324,7 @@ const routes = {
     // was decorative. Nothing here spreads a stored object any more: every field is named,
     // and a secret is never one of them.
     const { groq, compiler, database, limits } = dbStore.integrations;
+    const ownRunners = codeRunner.posture.configured.filter(name => name !== 'judge0-hosted' && name !== 'host-process');
 
     return json(res, 200, {
       groq: {
@@ -6342,15 +6343,15 @@ const routes = {
         status: serviceStatus(groq.apiKey)
       },
       compiler: {
-        provider: compiler.provider,
+        provider: 'Judge0 (own server or hosted on RapidAPI), Piston as backup',
         defaultTimeoutSec: compiler.defaultTimeoutSec,
         memoryLimitMb: compiler.memoryLimitMb,
         supportedLanguages: compiler.supportedLanguages,
-        apiKeyMasked: maskSecret(compiler.apiKey),
-        configured: Boolean(compiler.apiKey),
-        // The local Python runner answers whether or not OneCompiler has a key, so a
-        // missing key is DEGRADED here rather than NOT_CONFIGURED.
-        status: compiler.apiKey ? 'CONFIGURED' : (LOCAL_EXEC_ENABLED ? 'DEGRADED' : 'NOT_CONFIGURED')
+        runners: ownRunners,
+        configured: ownRunners.length > 0,
+        // Configured means a runner this institution set up (Judge0 or Piston), not the free
+        // public one. The local Python runner still answers without one, so that is DEGRADED.
+        status: ownRunners.length ? 'CONFIGURED' : (LOCAL_EXEC_ENABLED ? 'DEGRADED' : 'NOT_CONFIGURED')
       },
       database: {
         provider: database.provider,
@@ -6383,7 +6384,8 @@ const routes = {
     }
 
     if (compiler) {
-      if (compiler.apiKey && !compiler.apiKey.includes('••••')) dbStore.integrations.compiler.apiKey = compiler.apiKey;
+      // OneCompiler was removed; drop any key an older version saved.
+      delete dbStore.integrations.compiler.apiKey;
       if (compiler.defaultTimeoutSec !== undefined) dbStore.integrations.compiler.defaultTimeoutSec = Number(compiler.defaultTimeoutSec);
       if (compiler.memoryLimitMb !== undefined) dbStore.integrations.compiler.memoryLimitMb = Number(compiler.memoryLimitMb);
     }
@@ -6398,7 +6400,7 @@ const routes = {
       actorRole: user.role,
       action: 'INTEGRATIONS_CONFIG_SAVED',
       entityType: 'SETTINGS',
-      details: 'Updated integration parameters for Groq AI, OneCompiler, and usage quotas.'
+      details: 'Updated integration parameters for Groq AI, the code runner, and usage quotas.'
     });
 
     return json(res, 200, { success: true, message: 'Integration configurations saved securely.' });

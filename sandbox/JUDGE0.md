@@ -3,7 +3,7 @@
 Judge0 is Campus Code's main code runner. It runs every student program in its own isolated
 box with CPU, memory and time limits, on a server the institution controls. Campus Code calls
 it over HTTP; when it is down or its queue is full, the next runner takes over (Piston if
-`PISTON_URL` / `PISTON_BACKUP_URL` are set, then OneCompiler if `ONECOMPILER_API_KEY` is set).
+`PISTON_URL` / `PISTON_BACKUP_URL` are set).
 
 ## The server
 
@@ -71,7 +71,6 @@ Optional:
 | `JUDGE0_QUEUE_TIMEOUT_MS` | `20000` | How long a submission waits for a place before the backup runner is used |
 | `JUDGE0_LANGUAGE_IDS` | CE 1.13.1 ids | e.g. `python=92,cpp=76` if the server has other compiler versions (see `/languages` on the server) |
 | `PISTON_URL`, `PISTON_BACKUP_URL` | | Backup runners if Judge0 is down |
-| `ONECOMPILER_API_KEY` | | Paid backup, charged per run |
 
 Restart Campus Code. "Ready for lab day?" on each lab now checks that Judge0 answers and has
 workers free, and `/api/sandbox/status` (HOD and platform admin) shows its version, queue and
@@ -99,7 +98,7 @@ What changes for a hosted Judge0, because every call counts against the plan:
 
 Results are asked for once a second rather than every 0.3 s, and the health check asks only
 `/about`, at most every 10 minutes. Each test case is one Judge0 submission, so a run with 6
-test cases uses 6 of the plan's daily submissions. Keep `PISTON_URL` / `ONECOMPILER_API_KEY` set
+test cases uses 6 of the plan's daily submissions. Keep `PISTON_URL` set
 so a used-up plan does not stop a lab. Moving to your own server later is just setting
 `JUDGE0_URL` and `JUDGE0_AUTH_TOKEN` (and removing `JUDGE0_API_KEY`).
 

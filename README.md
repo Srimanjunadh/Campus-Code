@@ -38,7 +38,7 @@ function itself.
 - Assessments and assignments with server-owned timers, proctored exam mode, submissions and
   marking.
 - Code execution on the institution's own Judge0 server (see `sandbox/JUDGE0.md`), with
-  Piston and OneCompiler as automatic fallbacks.
+  Piston as the automatic fallback.
   Student code is never run in this process unless `ALLOW_LOCAL_CODE_EXECUTION=true` outside
   production, which exists for local debugging and should stay off.
 - An AI tutor via Groq. When the model is unreachable the route returns 503: it does not
@@ -85,7 +85,7 @@ after editing `public/app.js`.
 | `PUBLIC_BASE_URL` | Used in certificate verification links. |
 | `JUDGE0_URL`, `JUDGE0_AUTH_TOKEN` | The main code runner, a self-hosted Judge0 (`sandbox/JUDGE0.md`). |
 | `JUDGE0_API_KEY` | Instead of a server of your own: the hosted Judge0 CE on RapidAPI. The key alone is enough (`sandbox/JUDGE0.md`, "No server: hosted Judge0 on RapidAPI"). |
-| `PISTON_URL`, `PISTON_BACKUP_URL`, `ONECOMPILER_API_KEY` | Fallback code runners, tried in that order. |
+| `PISTON_URL`, `PISTON_BACKUP_URL` | Fallback code runners, tried in that order. |
 | `GROQ_API_KEY` | All AI features (Groq). |
 | `GROQ_MODEL`, `GROQ_FAST_MODEL`, `GROQ_VISION_MODEL` | Optional model overrides. Defaults: `openai/gpt-oss-120b` (main work), `openai/gpt-oss-20b` (student hints), `qwen/qwen3.8-27b` (scanned-page OCR). See `lib/ai-models.mjs`. |
 | `OCR_API_KEY`, `SARVAM_API_KEY` | Document extraction and speech. |
