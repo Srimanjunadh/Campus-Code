@@ -25,6 +25,51 @@ test('the record shows the student\'s passing lab program, the outcome and the v
   assert.match(html, /window\.print\(\)/);
 });
 
+test('the printed record has a cover page, an index and numbered experiment pages', () => {
+  const exps = [
+    { id: 'e1', number: 1, title: 'Largest', statement: 'Write a program to print the largest of three numbers.' },
+    { id: 'e2', number: 2, title: 'Fibonacci', statement: 'Write a program to print the Fibonacci series.' }
+  ];
+  const submissions = [{ userId: 's1', experimentId: 'e1', stage: 'LAB', sourceCode: 'print(max(a, b, c))', language: 'python', scorePct: 100, submittedAt: '2027-01-05T10:00:00Z' }];
+  const cover = { college: 'Test College', department: 'CSE', className: 'CS Section A', semester: 'Semester 2', academicYear: '2026-2027' };
+  const r = labRecord({ lab: { id: 'l', code: 'CS101L', name: 'Python Lab' }, student, experiments: exps, submissions, vivas: [viva('e1', 5)], statuses: { e1: 'COMPLETED' }, cover });
+  assert.equal(r.entries[0].question, 'Write a program to print the largest of three numbers.');
+  const html = recordHtml(r);
+  assert.match(html, /LABORATORY RECORD/);
+  assert.match(html, /Test College/);
+  assert.match(html, /bonafide record/);
+  assert.match(html, />INDEX</);
+  assert.match(html, /Fibonacci/, 'the index lists every experiment, done or not');
+  assert.match(html, /EXPERIMENT – 1/);
+  assert.match(html, /1\. Write a program to print the largest of three numbers\./, 'the question is numbered');
+  assert.doesNotMatch(html, /EXPERIMENT – 2/, 'only experiments done get a page');
+  assert.match(html, /05-01-2027/);
+  assert.match(html, /size:A4 portrait/);
+});
+
+test('an experiment enters the record after its viva, with execution status, evaluation and viva marks and the signature', () => {
+  const exps = [{ id: 'e1', number: 1, title: 'A' }, { id: 'e2', number: 2, title: 'B' }, { id: 'e3', number: 3, title: 'C' }];
+  const run = (experimentId, scorePct) => ({ userId: 's1', experimentId, stage: 'LAB', sourceCode: `code ${experimentId}`, language: 'c', scorePct, submittedAt: '2027-01-05T10:00:00Z' });
+  const SIG = 'data:image/png;base64,iVBORw0KGgo=';
+  const base = { lab: { id: 'l', name: 'C Lab' }, student, experiments: exps, submissions: [run('e1', 100), run('e2', 100)], experimentMarks: 10, cover: { faculty: { name: 'Prof. X', employeeId: 'EMP-1', signature: SIG } } };
+  const before = labRecord({ ...base, vivas: [], statuses: { e1: 'AWAITING_REVIEW', e2: 'AWAITING_REVIEW' } });
+  assert.equal(before.ready, false, 'passing alone does not open the record: the viva comes first');
+  const after = labRecord({ ...base, vivas: [viva('e1', 4)], statuses: { e1: 'COMPLETED', e2: 'AWAITING_REVIEW' } });
+  assert.equal(after.ready, true);
+  assert.deepEqual(after.entries.map(e => e.inRecord), [true, false, false]);
+  assert.deepEqual([after.entries[0].evaluationMark, after.entries[0].evaluationOutOf, after.entries[0].vivaMark, after.entries[0].vivaOutOf], [10, 10, 4, 5]);
+  const html = recordHtml(after);
+  assert.match(html, /Execution status/);
+  assert.match(html, /Evaluation marks<\/th><td>10 \/ 10/);
+  assert.match(html, /Viva marks<\/th><td>4 \/ 5/);
+  assert.match(html, /code e1/);
+  assert.doesNotMatch(html, /code e2/, 'no page until that experiment\'s viva');
+  assert.match(html, /EMP-1/);
+  assert.ok(html.includes(`src="${SIG}"`), 'the faculty signature is printed');
+  const forged = recordHtml(labRecord({ ...base, cover: { faculty: { signature: 'javascript:alert(1)' } }, vivas: [viva('e1', 4)], statuses: { e1: 'COMPLETED' } }));
+  assert.doesNotMatch(forged, /javascript:/);
+});
+
 test('marks follow the R23 split, rounded halves up, with absent and not-yet-held exams told apart', () => {
   const statuses = { e1: 'COMPLETED', e2: 'COMPLETED', e3: 'COMPLETED', e4: 'REPRACTICE' };
   const row = marksRow({ student, experiments, statuses, vivas: [viva('e1', 5), viva('e2', 4), viva('e3', 3)], internal: { mark: 17, outOf: 20 }, external: { mark: 40, outOf: 50 } });
@@ -65,9 +110,12 @@ test('students get their own record; faculty get any student\'s record and the m
   const other = await token('faculty.raj@gmail.com');
 
   const mine = await call(base, '/api/labs/lab-1/record', { token: student });
-  assert.equal(mine.status, 200, JSON.stringify(mine.data));
-  assert.equal(mine.data.record.student.id, 'usr-student');
-  assert.equal((await call(base, '/api/labs/lab-1/record?studentId=usr-student', { token: fac })).data.record.student.id, 'usr-student');
+  assert.equal(mine.status, 403, 'the record opens only after the first experiment\'s viva');
+  assert.match(mine.data.error, /first experiment/);
+  const theirs = await call(base, '/api/labs/lab-1/record?studentId=usr-student', { token: fac });
+  assert.equal(theirs.data.record.student.id, 'usr-student');
+  assert.equal(theirs.data.record.ready, false);
+  assert.equal(theirs.data.record.cover.faculty.employeeId, 'EMP-FAC-01', 'the cover names the lab\'s faculty member');
   assert.equal((await call(base, '/api/labs/lab-1/record?studentId=usr-student', { token: other })).status, 404, 'not another faculty member\'s lab');
   assert.equal((await call(base, '/api/faculty/labs/lab-1/marks-sheet', { token: student })).status, 403);
   const sheet = await call(base, '/api/faculty/labs/lab-1/marks-sheet', { token: fac });
