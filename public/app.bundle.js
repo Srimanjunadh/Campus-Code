@@ -15101,6 +15101,8 @@ function renderCompilerWorkspace(opts = {}) {
     const labQ = labDetail?.question?.id?.startsWith("exp:") ? {
       ...labDetail.question,
       problemDescription: labDetail.question.statement,
+      // A syllabus experiment has no difficulty; the workspace header expects one.
+      difficulty: labDetail.question.difficulty || "EASY",
       // The examples are the student's own visible test cases, not made-up ones.
       example1: labDetail.question.testCases?.[0] ? { input: labDetail.question.testCases[0].input, output: labDetail.question.testCases[0].expected } : void 0,
       example2: labDetail.question.testCases?.[1] ? { input: labDetail.question.testCases[1].input, output: labDetail.question.testCases[1].expected } : void 0
@@ -15241,7 +15243,7 @@ function renderCompilerWorkspace(opts = {}) {
               </div>
 
               <span class="pill green ide-badge-pill">PRACTICE</span>
-              <span class="badge ${q.difficulty.toLowerCase()} ide-badge-pill">${esc(q.difficulty)}</span>
+              <span class="badge ${String(q.difficulty || "EASY").toLowerCase()} ide-badge-pill">${esc(q.difficulty || "EASY")}</span>
             </div>
 
             <!-- Center Group: Language & Continuous Monitoring Toggle -->
