@@ -70,6 +70,7 @@ import { audienceFor, notificationsFor } from './lib/audience.mjs';
 import { ownershipFor, rollNumberTaken, emailTaken } from './lib/ownership.mjs';
 import { syllabusFor } from './lib/curriculum.mjs';
 import { enforcePosture } from './lib/deployment-posture.mjs';
+import { bootPersistenceProblem, databaseHealth } from './lib/persistence-check.mjs';
 import { licenceStatus, licenceRefusal, licenceSeatsLeft, fewerSeats, installLicence } from './lib/licence.mjs';
 import { LICENCE_PUBLIC_KEY } from './lib/licence-public-key.mjs';
 import { createRateLimiter } from './lib/rate-limit.mjs';
@@ -133,6 +134,12 @@ const connectionString = process.env.DATABASE_URL;
 const pool = connectionString
   ? new Pool({ connectionString: connectionString.replace('sslmode=require', 'sslmode=verify-full'), max: 10, idleTimeoutMillis: 30_000, connectionTimeoutMillis: 10_000, ssl: { rejectUnauthorized: false } })
   : null;
+// A pooled connection the database drops while it sits idle (a restart, maintenance, a
+// network blip) is reported as an 'error' event on the pool. With no listener, Node treats
+// that as an uncaught error and the whole server exits, mid-exam. Log it instead: the pool
+// opens a fresh connection for the next query, saves that fail meanwhile are recorded and
+// shown by /api/health as failing, and the next save after the database is back succeeds.
+pool?.on('error', err => console.error('Database connection lost:', err.message));
 
 const mime = {
   '.html': 'text/html; charset=utf-8',
@@ -2033,21 +2040,9 @@ async function scanModuleAndExtractQuestions({ moduleText, moduleTitle = null, c
 }
 
 const routes = {
-  // 1. Health check
-  'GET /api/health': async (_req, res) => {
-    return json(res, 200, {
-      status: 'ok',
-      service: 'CodeLab Campus Learning Portal',
-      database: 'connected',
-      engine: pool ? 'postgresql' : 'in-memory-relational',
-      nodeVersion: process.version,
-      // Where student code runs, and whether that place is actually a sandbox. An
-      // institution should not have to find this out during an exam.
-      sandbox: codeRunner.posture,
-      languages: LANGUAGES,
-      timestamp: new Date().toISOString()
-    });
-  },
+  // (A second 'GET /api/health' used to sit here. A later key with the same name replaced it,
+  // so it never ran, and its database: 'connected' was never true or false. The one route is
+  // further down. The sandbox details are at /api/sandbox/status.)
 
   // What the sandbox can really do: which runners are configured, and which languages the
   // self-hosted one has installed. Administrators only, because it describes the plumbing.
@@ -3336,7 +3331,14 @@ const routes = {
   // using it. The page asks this on start-up so it can tell a student "Campus Code cannot be
   // reached" instead of showing a sign-in form that fails for no stated reason, and it is
   // the obvious thing for a load balancer or an uptime check to point at.
-  'GET /api/health': async (req, res) => json(res, 200, { ok: true, time: new Date().toISOString() }),
+  //
+  // It also says whether saving works (database: not-configured, saving or failing), and
+  // answers 503 while saving fails, so an uptime check notices and the page stops sending
+  // answers to a server that cannot keep them (offline.mjs queues them until it can).
+  'GET /api/health': async (req, res) => {
+    const health = databaseHealth({ databaseConfigured: Boolean(pool), stores: [stateStore, ...collectionStores] });
+    return json(res, health.ok ? 200 : 503, { ...health, time: new Date().toISOString() });
+  },
 
   'POST /api/auth/login': async (req, res) => {
     const { email, password } = await readBody(req);
@@ -12110,6 +12112,26 @@ const persisted = await stateStore.init();
 const collectionStores = COLLECTIONS.map(spec => createCollectionStore(pool, dbStore, spec));
 const collectionStatus = [];
 for (const cs of collectionStores) collectionStatus.push([cs, await cs.init()]);
+
+// With a database configured, refuse to run without it rather than serve from memory and
+// lose everything at the next restart. Without DATABASE_URL, memory is the intended mode.
+const persistenceProblem = bootPersistenceProblem({
+  databaseConfigured: Boolean(pool),
+  stateLoaded: persisted,
+  collections: collectionStatus.map(([cs, state]) => ({ table: cs.table, state })),
+  allowWithoutDatabase: process.env.ALLOW_START_WITHOUT_DATABASE === 'true',
+  nodeEnv: process.env.NODE_ENV
+});
+if (pool && !persisted && !persistenceProblem) {
+  console.error('ALLOW_START_WITHOUT_DATABASE is on: the database is not working and NOTHING is being saved.');
+}
+if (persistenceProblem) {
+  console.error('\n' + persistenceProblem + '\n');
+  process.exit(1);
+}
+
+// The collections with working tables are saved there, not again in the app_state document.
+stateStore.setOmitKeys(() => collectionStores.filter(cs => cs.ready).map(cs => cs.key));
 
 // A certificate with no number cannot be verified by anybody, so every certificate gets one.
 const numbered = backfillNumbers(dbStore, () => randomBytes(4).toString('hex').toUpperCase());
