@@ -58,7 +58,7 @@ export function recordHtml(r) {
       <div class="bottom">
         <span class="college">${img(c.logo, 'logo')}<b>${esc(c.college || '')}</b></span>
         <span class="dept">Department of<br><b>${esc(dept.toUpperCase())}</b></span>
-        <span>Page No. <span class="box">${esc(pageNo)}</span></span>
+        <span class="pageno">Page No. <span class="box">${esc(pageNo)}</span></span>
       </div>
     </section>`;
 
@@ -141,15 +141,17 @@ export function recordHtml(r) {
   .noprint{text-align:center;padding:16px}
   .noprint button{font:600 14px system-ui,sans-serif;padding:10px 18px;border:0;border-radius:8px;background:#7c5ce0;color:#fff;cursor:pointer}
   .sheet{width:210mm;min-height:297mm;margin:0 auto 16px;background:#fff;padding:8mm 9mm;display:flex;flex-direction:column;gap:3mm;box-shadow:0 4px 18px rgba(0,0,0,.12)}
-  .top{display:flex;justify-content:space-between;align-items:center;gap:4mm;font-size:13px;color:#333}
-  .box{display:inline-block;min-width:16mm;height:7mm;line-height:7mm;border:1px solid #555;padding:0 2mm;vertical-align:middle;text-align:center;font-weight:600}
-  .box.wide{min-width:46mm}.box.sm{min-width:7mm;padding:0 1mm}.boxes{display:inline-flex;gap:1px}
+  .top{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:4mm;font-size:13px;color:#222;padding:0 0.5mm}
+  .top>span{display:flex;align-items:center;gap:2mm;white-space:nowrap}.top>span:nth-child(2){justify-content:center}.top>span:last-child{justify-content:flex-end}
+  .box{display:inline-flex;align-items:center;justify-content:center;width:22mm;height:8mm;border:1px solid #333;font-size:13px;font-weight:600;box-sizing:border-box}
+  .box.wide{width:52mm}.boxes{display:inline-flex}.box.sm{width:9mm}.boxes .box.sm+.box.sm{border-left:0}
   .frame{flex:1;border:2px solid #222;padding:2px;display:flex;-webkit-box-decoration-break:clone;box-decoration-break:clone}
   .inner{flex:1;border:1px solid #222;padding:5mm 6mm;line-height:1.5;-webkit-box-decoration-break:clone;box-decoration-break:clone}
   .inner p{margin:0 0 2mm}
-  .bottom{display:grid;grid-template-columns:1.2fr 1.6fr auto;align-items:center;gap:4mm;font-size:12px;color:#222}
-  .college{display:flex;align-items:center;gap:2mm;font-size:13px}.logo{max-height:10mm;max-width:16mm;object-fit:contain}
-  .dept b{font-size:13px}
+  .bottom{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:6mm;font-size:12px;color:#222;padding:0 0.5mm}
+  .college{display:flex;align-items:center;gap:3mm;font-size:15px;min-height:13mm}.logo{height:13mm;max-width:30mm;object-fit:contain}
+  .dept{line-height:1.35;font-size:12.5px}.dept b{font-size:14px;letter-spacing:.01em}
+  .pageno{display:flex;align-items:center;justify-content:flex-end;gap:2mm;font-size:13px}
   .eval{float:right;width:78mm;margin:0 0 4mm 5mm;border-collapse:collapse;font-size:11.5px}
   .eval th,.eval td{border:1px solid #222;padding:1.2mm 1.5mm;text-align:left}
   .eval .evhead{text-align:center;font-size:12px;letter-spacing:.02em}.eval .n{text-align:center;width:17mm}
