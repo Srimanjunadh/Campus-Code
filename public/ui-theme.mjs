@@ -61,7 +61,7 @@ const NAV_ICON = {
   'Assessments': 'clipboard', 'Question Bank': 'brain', 'Platform Health': 'radio',
   'AI & Integrations': 'bulb', 'Audit Logs': 'receipt', 'Settings': 'gear',
   'Faculty': 'users', 'Classes': 'users', 'Students': 'users', 'Department reports': 'chart',
-  'Lab dashboard': 'chart', 'External exams': 'timer', 'Regulations': 'file'
+  'Lab dashboard': 'chart', 'External exams': 'timer', 'Regulations': 'file', 'Lab record settings': 'home'
 };
 
 /** An inline stroke icon for a nav entry, or a plain dot for one with no icon of its own. */

@@ -383,7 +383,9 @@ async function load(labId) {
           <select id="lr-student">${info.students.map(s => `<option value="${esc(s.id)}">${esc(s.rollNumber)} ${esc(s.name)}</option>`).join('')}</select>
         </label>
         <button class="btn btn-sm btn-light" id="lr-open">Open lab record</button>
+        <button class="btn btn-sm btn-light" id="lr-marks">Change record marks</button>
       </div>
+      <div id="lr-marks-box"></div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
         <label style="display:grid;gap:4px;font-size:12.5px">Experiment to decide
           <select id="ls-dec-exp">${info.experiments.map(e => `<option value="${esc(e.id)}">${esc(expTitle[e.id])}</option>`).join('')}</select>
@@ -513,6 +515,8 @@ async function load(labId) {
     } catch (err) { toast(err.message, 'error'); $('#rd-box').innerHTML = ''; }
   };
   $('#lr-open').onclick = () => openLabRecord(labId, $('#lr-student').value);
+  $('#lr-marks').onclick = () => recordMarksEditor(labId, $('#lr-student').value);
+  $('#lr-student').onchange = () => { $('#lr-marks-box').innerHTML = ''; };
   $('#sim-check').onclick = async () => {
     $('#sim-box').innerHTML = '<small style="color:var(--muted)">Comparing…</small>';
     try {
@@ -611,4 +615,39 @@ async function load(labId) {
   };
   $('#ls-complete').onclick = decideFor('COMPLETED');
   $('#ls-repractice').onclick = decideFor('REPRACTICE');
+}
+
+/**
+ * Preparedness and Coding on a student's record pages are filled in automatically; faculty
+ * can change them here. An empty box goes back to the automatic mark.
+ */
+async function recordMarksEditor(labId, studentId) {
+  const box = $('#lr-marks-box');
+  box.innerHTML = '<small style="color:var(--muted)">Loading…</small>';
+  let record;
+  try {
+    ({ record } = await request(`/api/labs/${encodeURIComponent(labId)}/record?studentId=${encodeURIComponent(studentId)}`));
+  } catch (err) { box.innerHTML = ''; return toast(err.message, 'error'); }
+  const entries = record.entries.filter(e => e.inRecord);
+  if (!entries.length) { box.innerHTML = '<small style="color:var(--muted)">No experiments in this student\'s record yet. An experiment is added after its viva.</small>'; return; }
+  const mark = (e, key) => e.evaluation.find(x => x.key === key);
+  const input = (e, key) => {
+    const m = mark(e, key);
+    return `<input type="number" min="0" max="5" step="0.5" style="width:70px" data-exp="${esc(e.experimentId)}" data-key="${key}" value="${m.byFaculty ? esc(m.scored) : ''}" placeholder="${m.auto === null ? '' : esc(m.auto)}" title="Automatic mark: ${m.auto === null ? 'not ready yet' : esc(m.auto)}. Leave empty to use it.">`;
+  };
+  box.innerHTML = `<div style="margin-top:10px;display:grid;gap:8px">
+    <small style="color:var(--muted)">Grey numbers are the automatic marks. Type a mark from 0 to 5 to change it, or leave the box empty to keep the automatic one.</small>
+    <table class="table"><thead><tr><th>Exp.</th><th>Preparedness</th><th>Coding</th><th>Testing</th><th>Viva</th><th></th></tr></thead>
+    <tbody>${entries.map(e => `<tr>
+      <td>${esc(e.number)}</td><td>${input(e, 'preparedness')}</td><td>${input(e, 'coding')}</td>
+      <td>${mark(e, 'testing').scored ?? ''}</td><td>${mark(e, 'viva').scored ?? ''}</td>
+      <td><button class="btn btn-sm" data-save="${esc(e.experimentId)}">Save</button></td></tr>`).join('')}</tbody></table>
+  </div>`;
+  box.querySelectorAll('[data-save]').forEach(b => { b.onclick = async () => {
+    const value = key => box.querySelector(`input[data-exp="${CSS.escape(b.dataset.save)}"][data-key="${key}"]`).value;
+    try {
+      await request(`/api/faculty/labs/${encodeURIComponent(labId)}/record-marks`, { method: 'PUT', body: JSON.stringify({ studentId, experimentId: b.dataset.save, preparedness: value('preparedness'), coding: value('coding') }) });
+      toast('Marks saved. The lab record shows them now.', 'success');
+    } catch (err) { toast(err.message, 'error'); }
+  }; });
 }

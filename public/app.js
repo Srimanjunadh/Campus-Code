@@ -19,6 +19,7 @@ import { renderVivaTake } from './viva-take-screen.mjs';
 import { stagesPanel, wireStages } from './lab-stages.mjs';
 import { renderStudentChallenges } from './challenges-screen.mjs';
 import { renderRegulations } from './regulations-screen.mjs';
+import { renderCollegeBranding } from './college-branding-screen.mjs';
 import { renderGlobalContests, renderAdminGlobalContests } from './global-contests-screen.mjs';
 import { startAutosave } from './autosave.mjs';
 import { openLabRecord } from './lab-record-screen.mjs';
@@ -153,13 +154,14 @@ const state = {
       'Reports & Analytics',
       'Global Contests',
       'Regulations',
+      'Lab record settings',
       'Settings',
       'Licence',
       'Account security'
     ],
     HOD: ['Overview', 'Faculty', 'Courses', 'Classes', 'Students', 'Assessments',
       'Live Lab', 'Vivas', 'Family Updates', 'Department reports', 'Lab dashboard',
-      'Lab audit log', 'Regulations', 'Account security'],
+      'Lab audit log', 'Regulations', 'Lab record settings', 'Account security'],
     EXTERNAL_EXAMINER: ['External exams', 'Account security'],
     MANAGEMENT: ['Lab dashboard', 'Account security'],
     FACULTY: [
@@ -177,6 +179,7 @@ const state = {
       'Certificates',
       'Calendar & Schedule',
       'Notifications',
+      'Lab record settings',
       'Profile & Settings',
       'Account security'
     ],
@@ -913,6 +916,7 @@ function shell() {
         { name: 'Certificates', icon: '🏅' },
         { name: 'Calendar & Schedule', icon: '📅' },
         { name: 'Notifications', icon: '🔔', badge: '2', badgeClass: 'teal' },
+        { name: 'Lab record settings', icon: '🏫' },
         { name: 'Profile & Settings', icon: '⚙' }
       ]
     }
@@ -1166,6 +1170,7 @@ function loadCurrentView() {
     if (view === 'Audit Logs') return renderSuperAdminAuditLogs();
     if (view === 'Reports & Analytics') return renderSuperAdminReports();
     if (view === 'Regulations') return renderRegulations();
+    if (view === 'Lab record settings') return renderCollegeBranding();
     if (view === 'Global Contests') return renderAdminGlobalContests();
     if (view === 'Settings') return renderSuperAdminSettings();
     if (view === 'Licence') return renderLicence();
@@ -1190,6 +1195,7 @@ function loadCurrentView() {
     if (view === 'Lab audit log') return renderLabAuditLog();
     if (view === 'Lab dashboard') return renderLabDashboard();
     if (view === 'Regulations') return renderRegulations();
+    if (view === 'Lab record settings') return renderCollegeBranding();
   }
 
   // Management: the college lab dashboard.
@@ -1225,6 +1231,7 @@ function loadCurrentView() {
     if (view === 'Certificates') return renderFacultyCertificates();
     if (view === 'Calendar & Schedule') return renderFacultyCalendar();
     if (view === 'Notifications') return renderFacultyNotifications();
+    if (view === 'Lab record settings') return renderCollegeBranding();
     if (view === 'Profile & Settings') return renderFacultyProfileSettings();
   }
 
