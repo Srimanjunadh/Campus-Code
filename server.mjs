@@ -1679,79 +1679,42 @@ function generateStudentQuestionVariant(question, student) {
     variantId: variantCode,
     activeVariables: vars,
     domainContext: domain.domain,
-    integrityNotice: `🛡️ ACADEMIC INTEGRITY ENGINE ACTIVE: Problem variables (${Object.values(vars).join(', ')}) and test vectors are dynamically parameterized for ${student.fullName || 'Student'} (${student.rollNumber || 'ID'}). No two students receive identical formulations.`
+    integrityNotice: 'Your test values are your own, so copied code will not pass.'
   };
 
-  mutated.title = `${question.title} (Variant #${variantCode})`;
+  // The question reads exactly as written (verbatim from the syllabus or the question bank).
+  // What is personal to the student is quiet: a short variant code and, where the right
+  // answer can be worked out again, their own example numbers.
+  const isSumQuestion = String(question.title || '').toLowerCase().includes('sum') || question.id === 'q-1';
 
-  // Variable & Domain customized problem statement
-  mutated.problemDescription = `[Domain: ${domain.domain}]\n${domain.scenario}\n\n` +
-    `📌 Assigned Identifiers for Your Unique Variant:\n` +
-    `• Data Stream: \`${vars.arr}\` (${domain.itemsNoun})\n` +
-    `• Count/Size: \`${vars.n}\`\n` +
-    `• Target/Threshold: \`${vars.target}\` (${domain.targetNoun})\n` +
-    `• Output: \`${vars.res}\`\n` +
-    `• Required Function Name: \`${vars.func}\`\n\n` +
-    (question.problemDescription || question.statement);
-
-  mutated.statement = mutated.problemDescription;
-
-  // Mutate test cases dynamically so expected inputs and outputs are unique to this student
   if (Array.isArray(question.testCases) && question.testCases.length > 0) {
     mutated.testCases = question.testCases.map((tc, idx) => {
-      const parts = tc.input.trim().split(/\s+/);
+      const parts = String(tc.input || '').trim().split(/\s+/);
       let mutatedInput = tc.input;
       let mutatedExpected = tc.expected;
 
-      if (parts.length === 2 && !isNaN(parts[0]) && !isNaN(parts[1])) {
+      // Only change the numbers when the expected output can be recomputed for them.
+      // Changing the input of any other question left the old expected output in place,
+      // so a correct program failed.
+      if (isSumQuestion && parts.length === 2 && !isNaN(parts[0]) && !isNaN(parts[1])) {
         const v1 = Number(parts[0]) + positiveOffset * (idx + 1);
         const v2 = Number(parts[1]) + positiveOffset * 2;
         mutatedInput = `${v1} ${v2}`;
-        if (question.title.toLowerCase().includes('sum') || question.id === 'q-1') {
-          mutatedExpected = String(v1 + v2);
-        }
-      } else if (parts.length >= 3 && !isNaN(parts[0])) {
-        const vals = parts.slice(1).map(x => isNaN(x) ? x : Number(x) + positiveOffset);
-        mutatedInput = `${vals.length}\n${vals.join(' ')}`;
-        if (tc.expected && !isNaN(tc.expected)) {
-          mutatedExpected = String(Number(tc.expected) + positiveOffset);
-        }
+        mutatedExpected = String(v1 + v2);
       }
 
-      return {
-        ...tc,
-        id: `tc-${variantCode}-${idx + 1}`,
-        input: mutatedInput,
-        expected: mutatedExpected,
-        explanation: tc.explanation ? `${tc.explanation} (Adjusted for Variant #${variantCode})` : undefined
-      };
+      return { ...tc, id: `tc-${variantCode}-${idx + 1}`, input: mutatedInput, expected: mutatedExpected };
     });
 
     if (mutated.testCases[0]) {
       mutated.sampleInput = mutated.testCases[0].input;
       mutated.sampleOutput = mutated.testCases[0].expected;
-      mutated.example1 = {
-        input: mutated.testCases[0].input,
-        output: mutated.testCases[0].expected,
-        explanation: `Variant #${variantCode} calculation for variables ${vars.a || vars.arr} and ${vars.b || vars.target}.`
-      };
+      mutated.example1 = { input: mutated.testCases[0].input, output: mutated.testCases[0].expected, explanation: mutated.testCases[0].explanation };
     }
     if (mutated.testCases[1]) {
-      mutated.example2 = {
-        input: mutated.testCases[1].input,
-        output: mutated.testCases[1].expected,
-        explanation: `Secondary verification vector for ${domain.domain}.`
-      };
+      mutated.example2 = { input: mutated.testCases[1].input, output: mutated.testCases[1].expected, explanation: mutated.testCases[1].explanation };
     }
   }
-
-  // Generate student-customized starter code with their unique function & variable names
-  mutated.starterCode = {
-    python: `# Variant #${variantCode} for ${student.fullName || 'Student'} (${student.rollNumber || 'ID'})\n# Domain: ${domain.domain}\n\ndef ${vars.func}(${vars.a || vars.arr}, ${vars.b || vars.target}):\n    # Implement your solution using assigned variables\n    # Output should represent '${vars.res}'\n    pass\n\nif __name__ == '__main__':\n    import sys\n    input_data = sys.stdin.read().split()\n    if len(input_data) >= 2:\n        ${vars.a || vars.arr} = int(input_data[0])\n        ${vars.b || vars.target} = int(input_data[1])\n        print(${vars.a || vars.arr} + ${vars.b || vars.target})\n`,
-    cpp: `// Variant #${variantCode} for ${student.fullName || 'Student'}\n#include <iostream>\nusing namespace std;\n\nint main() {\n    long long ${vars.a || vars.arr}, ${vars.b || vars.target};\n    if (cin >> ${vars.a || vars.arr} >> ${vars.b || vars.target}) {\n        cout << (${vars.a || vars.arr} + ${vars.b || vars.target}) << endl;\n    }\n    return 0;\n}\n`,
-    java: `// Variant #${variantCode} for ${student.fullName || 'Student'}\nimport java.util.Scanner;\n\npublic class Solution {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        if (sc.hasNextLong()) {\n            long ${vars.a || vars.arr} = sc.nextLong();\n            long ${vars.b || vars.target} = sc.nextLong();\n            System.out.println(${vars.a || vars.arr} + ${vars.b || vars.target});\n        }\n    }\n}\n`,
-    c: `// Variant #${variantCode}\n#include <stdio.h>\n\nint main() {\n    long long ${vars.a || vars.arr}, ${vars.b || vars.target};\n    if (scanf("%lld %lld", &${vars.a || vars.arr}, &${vars.b || vars.target}) == 2) {\n        printf("%lld\\n", ${vars.a || vars.arr} + ${vars.b || vars.target});\n    }\n    return 0;\n}\n`
-  };
 
   return mutated;
 }
