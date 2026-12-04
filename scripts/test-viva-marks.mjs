@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { questionCountFor, setQuestionCount, parseQuestions, parseMarking, confirmMark, vivaStateFor } from '../lib/viva-marks.mjs';
 
@@ -42,6 +43,8 @@ test('the viva is due after a passing run, then waits for faculty, then shows th
   const due = vivaStateFor({ ...base, submissions: [{ id: 'sub', userId: 's1', experimentId: 'e1', scorePct: 100 }], vivas: [] });
   assert.deepEqual(due, { status: 'DUE', submissionId: 'sub' });
   const v = { id: 'v', experimentId: 'e1', studentId: 's1', startedAt: '1' };
+  assert.equal(vivaStateFor({ ...base, submissions: [], vivas: [v] }).status, 'READY', 'questions written, nothing answered yet');
+  v.answers = [{ questionId: 'q1' }];
   assert.equal(vivaStateFor({ ...base, submissions: [], vivas: [v] }).status, 'IN_PROGRESS');
   v.summary = {}; v.marking = { suggestedMark: 4, feedback: 'Nice work.' };
   const waiting = vivaStateFor({ ...base, submissions: [], vivas: [v] });
@@ -49,4 +52,13 @@ test('the viva is due after a passing run, then waits for faculty, then shows th
   assert.equal(waiting.mark, null, 'no mark shown before faculty confirm');
   v.mark = { value: 4 };
   assert.equal(vivaStateFor({ ...base, submissions: [], vivas: [v] }).mark, 4);
+});
+
+test('a viva written in the background is saved straight away, not left to the timer', () => {
+  const server = readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
+  const body = server.slice(server.indexOf('function prepareLabViva('), server.indexOf('/** An exam uses its own pair of test cases'));
+  const pushed = body.indexOf('dbStore.vivas.push(viva)');
+  assert.ok(pushed > 0, 'prepareLabViva stores the viva');
+  assert.ok(body.indexOf('stateStore.scheduleSave()', pushed) > pushed, 'and schedules a save after storing it');
+  assert.ok(body.indexOf('scheduleCollectionSync()', pushed) > pushed, 'and syncs the collections after storing it');
 });

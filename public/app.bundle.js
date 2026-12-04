@@ -14523,9 +14523,9 @@ async function openLabWorkspace(labId) {
                 </div>
 
                 <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-                  ${["DUE", "IN_PROGRESS"].includes(exp.viva?.status) ? `
+                  ${["DUE", "READY", "IN_PROGRESS"].includes(exp.viva?.status) ? `
                     <button class="btn btn-sm run-viva" data-sub-id="${esc(exp.viva.submissionId || "")}" data-viva-id="${esc(exp.viva.vivaId || "")}">
-                      \u{1F3A4} ${exp.viva.status === "DUE" ? "Take your viva" : "Continue your viva"}
+                      \u{1F3A4} ${exp.viva.status === "IN_PROGRESS" ? "Continue your viva" : "Take your viva"}
                     </button>
                   ` : ""}
                   <!-- Practice Session Button -->
@@ -15740,6 +15740,22 @@ function renderCompilerWorkspace(opts = {}) {
       });
     }
     function cleanupAndExitAssessment() {
+      teardownWorkspace();
+      const targetView = opts.returnView || (opts.labId ? "University Lab" : mode === "EXAMINATION" ? "Examinations" : mode === "ASSIGNMENT" ? "Assignments" : "Weekly challenges");
+      state2.view = targetView;
+      shell();
+    }
+    function openVivaFromWorkspace(viva) {
+      teardownWorkspace();
+      state2.view = opts.returnView || "University Lab";
+      $12("#page").innerHTML = '<div class="panel" style="text-align:center;padding:32px">\u{1F3A4} Getting your viva questions ready\u2026</div>';
+      renderVivaTake({
+        submissionId: viva.submissionId || null,
+        vivaId: viva.vivaId || null,
+        onDone: () => labId ? openLabWorkspace(labId) : shell()
+      });
+    }
+    function teardownWorkspace() {
       isCurrentlyInPracticeSession = false;
       activePracticeSessionId++;
       stopAllVoice();
@@ -15761,9 +15777,6 @@ function renderCompilerWorkspace(opts = {}) {
       autosave.flush().finally(() => autosave.stop());
       if (typingInterval) clearInterval(typingInterval);
       if (examTimerInterval) clearInterval(examTimerInterval);
-      const targetView = opts.returnView || (opts.labId ? "University Lab" : mode === "EXAMINATION" ? "Examinations" : mode === "ASSIGNMENT" ? "Assignments" : "Weekly challenges");
-      state2.view = targetView;
-      shell();
     }
     const exitBtn = $12("#ide-exit-btn");
     if (exitBtn) {
@@ -16532,6 +16545,7 @@ Verdict: ${evalRes.status}`;
                    a student on 71% downloaded a distinction. Certificates are issued by the
                    server, per course, from the holder's graded work, and are downloaded from
                    the certificates screen. -->
+              ${evalRes.viva ? '<button class="btn" id="modal-viva-btn">\u{1F3A4} Take your viva now</button>' : ""}
               <button class="btn btn-sm btn-light" onclick="closeModal()">Close & Review Code</button>
             `
           );
@@ -16553,8 +16567,30 @@ Verdict: ${evalRes.status}`;
               toast13("Assessment submitted successfully! Final results recorded.");
             };
           }
+        } else if (evalRes.viva) {
+          showModal(
+            "Experiment complete \u{1F389}",
+            `
+              <div style="text-align:center;padding:12px">
+                <div style="font-size:42px;margin-bottom:8px">\u{1F3A4}</div>
+                <h2 style="margin:0;color:var(--teal-dark)">All ${evalRes.totalTests} test cases passed</h2>
+                <p style="color:var(--muted);margin:6px 0 0">Your viva questions are written from your own program. Take it now while your code is fresh in your mind, or later from the lab page.</p>
+              </div>
+            `,
+            `
+              <button class="btn" id="modal-viva-btn">\u{1F3A4} Take your viva now</button>
+              <button class="btn btn-sm btn-light" onclick="closeModal()">Later</button>
+            `
+          );
         } else {
           toast13(`Run complete: ${evalRes.totalPassed}/${evalRes.totalTests} passed.`);
+        }
+        const modalVivaBtn = $12("#modal-viva-btn");
+        if (modalVivaBtn && evalRes.viva) {
+          modalVivaBtn.onclick = () => {
+            closeModal();
+            openVivaFromWorkspace(evalRes.viva);
+          };
         }
       } catch (err) {
         if (err.offline) {
