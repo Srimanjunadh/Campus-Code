@@ -14910,7 +14910,7 @@ function gradeFor(pct, { passMark = PASS_MARK } = {}) {
 
 // public/view-helpers.mjs
 var gradeBand = (pct) => gradeFor(pct);
-var SEGMENT_COLOURS = ["#0f3e37", "#dfb76c", "#148376", "#cad8d4", "#6ee7b7", "#9a6b4f", "#8ba09d"];
+var SEGMENT_COLOURS = ["#5b3fc4", "#c9bcf5", "#16a085", "#e8842f", "#7c5ce0", "#e2dafc", "#9a97ad"];
 var ENTITIES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 var esc2 = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ENTITIES[c]);
 var roleLabel = (r) => ({ SUPER_ADMIN: "Super Admin", HOD: "Department Head (HoD)", FACULTY: "Faculty", STUDENT: "Student", EXTERNAL_EXAMINER: "External Examiner", MANAGEMENT: "Management" })[r] || r;
@@ -14955,10 +14955,6 @@ function trendPill(trend) {
   return `<span class="trend-pill" title="${esc2(trend.explain || "")}"
     style="background:#f1f5f9;color:#475569;font-weight:600">${esc2(trend.text)}</span>`;
 }
-function trendLine(trend) {
-  if (!trend || !trend.explain) return "";
-  return `<div style="font-size:11px;color:var(--muted);margin-top:8px;line-height:1.45">${esc2(trend.explain)}</div>`;
-}
 function donutMarkup(outcomes) {
   if (!outcomes || !outcomes.hasData || !outcomes.arcs || !outcomes.arcs.length) {
     return '<div class="empty" style="margin:0">No submissions yet, so there are no outcomes to break down.</div>';
@@ -14967,7 +14963,7 @@ function donutMarkup(outcomes) {
     <div class="donut-wrap">
       <div style="width:140px;height:140px;position:relative;flex:0 0 auto">
         <svg viewBox="0 0 100 100" style="width:100%;height:100%;transform:rotate(-90deg)">
-          <circle cx="50" cy="50" r="38" fill="none" stroke="#eef4f2" stroke-width="12"/>
+          <circle cx="50" cy="50" r="38" fill="none" stroke="#f3f1fa" stroke-width="12"/>
           ${outcomes.arcs.map((a, i2) => `<circle cx="50" cy="50" r="38" fill="none" stroke="${SEGMENT_COLOURS[i2 % SEGMENT_COLOURS.length]}" stroke-width="12" stroke-dasharray="${a.dash}" stroke-dashoffset="${a.offset}"/>`).join("")}
         </svg>
         <div class="donut-center-text">
@@ -14982,6 +14978,30 @@ function donutMarkup(outcomes) {
             <span class="legend-val">${a.count} &middot; ${a.pct}%</span>
           </div>
         `).join("")}
+      </div>
+    </div>`;
+}
+function trendLineMarkup(points) {
+  const pts = (points || []).filter((p) => p && Number.isFinite(p.value));
+  if (!pts.length) return "";
+  const W = 600, H = 150, PAD = 22;
+  const peak = Math.max(...pts.map((p) => p.value), 1);
+  const x = (i2) => pts.length === 1 ? W / 2 : PAD + i2 * (W - 2 * PAD) / (pts.length - 1);
+  const y = (v) => H - PAD - v / peak * (H - 2 * PAD);
+  const line = pts.map((p, i2) => `${x(i2).toFixed(1)},${y(p.value).toFixed(1)}`).join(" ");
+  const area = `${x(0).toFixed(1)},${H - PAD} ${line} ${x(pts.length - 1).toFixed(1)},${H - PAD}`;
+  return `
+    <div class="trend-line">
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${esc2(pts.map((p) => `${p.label}: ${p.value}`).join(", "))}">
+        <line x1="${PAD}" x2="${W - PAD}" y1="${H - PAD}" y2="${H - PAD}" stroke="#e6e4ef"/>
+        <polygon points="${area}" fill="rgba(124, 92, 224, 0.10)"/>
+        <polyline points="${line}" fill="none" stroke="#7c5ce0" stroke-width="2.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+      </svg>
+      <div class="trend-line-points">
+        ${pts.map((p, i2) => `<span style="left:${(x(i2) / W * 100).toFixed(2)}%;bottom:${((H - y(p.value)) / H * 100).toFixed(2)}%">${esc2(String(p.value))}</span>`).join("")}
+      </div>
+      <div class="trend-line-labels">
+        ${pts.map((p, i2) => `<span style="left:${(x(i2) / W * 100).toFixed(2)}%">${esc2(p.label)}</span>`).join("")}
       </div>
     </div>`;
 }
@@ -19545,206 +19565,106 @@ async function renderSuperAdminOverview() {
   try {
     const data = await request15("/api/superadmin/overview");
     const { stats, trends, outcomes, performance, services, recentActivity } = data;
+    const uptimeNote = "Server up" + (performance.uptime.restarts === null ? "" : performance.uptime.restarts === 0 ? ", no restarts in " + performance.uptime.restartsOver + " days" : ", " + performance.uptime.restarts + " restart" + (performance.uptime.restarts === 1 ? "" : "s") + " in " + performance.uptime.restartsOver + " days");
+    const kpis = [
+      ["INSTITUTIONS", (stats.totalUniversities ?? 0).toLocaleString(), trends.universities],
+      ["USERS", ((stats.totalStudents || 0) + (stats.totalFaculty || 0)).toLocaleString(), trends.users],
+      ["ASSESSMENTS SET", (stats.totalAssessments ?? 0).toLocaleString(), trends.assessments],
+      ["SUBMISSIONS", (stats.totalSubmissions ?? 0).toLocaleString(), trends.submissions]
+    ];
+    const perfRows = [
+      ["Uptime", esc2(performance.uptime.for || performance.uptime.text), esc2(uptimeNote)],
+      ["Median response", performance.response.hasData ? performance.response.medianMs + " ms" : "\u2014", performance.response.hasData ? esc2(performance.response.p95Ms + " ms at the 95th" + (performance.response.excluded ? ", health checks excluded" : "")) : "Not measured yet"],
+      ["Students who submitted", performance.studentsWhoSubmitted.comparable ? performance.studentsWhoSubmitted.pct + "%" : "\u2014", esc2(performance.studentsWhoSubmitted.text)]
+    ];
     $13("#page").innerHTML = `
-      <!-- HERO COMMAND CENTER CARD -->
-      <section class="hero-card">
-        <div class="hero-left">
-          <div class="hero-greeting">Welcome back, ${esc2(state2.user.name)} \u{1F44B}</div>
-          <h1 class="hero-title">AI Command Center</h1>
-          <p class="hero-sub">
-            Manage your entire university ecosystem with AI-powered insights, automation, and real-time intelligence.
-          </p>
-          <div class="hero-actions">
-            <button class="btn" id="hero-insights-btn">View Platform Insights \u2192</button>
-            <button class="btn btn-light" id="hero-onboard-btn">\u25B6 &nbsp;Onboard University</button>
+      <div class="lv-home">
+        <div class="lv-home-head">
+          <div>
+            <h1 class="lv-title">Platform overview</h1>
+            <p class="lv-sub">Every institution on SmartCompile: people, assessments, submissions and service health.</p>
+          </div>
+          <div class="lv-actions">
+            <button class="btn btn-sm btn-light" id="hero-insights-btn">${icon("chart", 13)} Reports</button>
+            <button class="btn btn-sm btn-light" id="qa-add-user">${icon("users", 13)} Add users</button>
+            <button class="btn btn-sm" id="hero-onboard-btn">${icon("home", 13)} Onboard university</button>
           </div>
         </div>
 
-        <div class="hero-right">
-          <div class="hero-right-badge">
-            <span style="color:var(--gold);font-size:18px">\u2756</span> Enterprise Platform
-          </div>
-          <div class="hero-features">
-            <div class="hero-feat-item"><span class="feat-check">\u2713</span> Multi-University Tenancy</div>
-            <div class="hero-feat-item"><span class="feat-check">\u2713</span> Automated Assessment Engine</div>
-            <div class="hero-feat-item"><span class="feat-check">\u2713</span> Question Bank Intelligence</div>
-            <div class="hero-feat-item"><span class="feat-check">\u2713</span> Placement & Skill Analytics</div>
-          </div>
+        <section class="lv-fkpis">
+          ${kpis.map(([label, value, trend]) => `
+            <div class="lv-card lv-fkpi">
+              <div class="lv-figure-top"><p class="lv-flabel">${esc2(label)}</p>${trendPill(trend)}</div>
+              <p class="lv-fvalue">${esc2(value)}</p>
+              <p class="lv-fnote">${esc2(trend && trend.explain || "Compared with the 30 days before")}</p>
+            </div>
+          `).join("")}
+        </section>
+
+        <div class="lv-row">
+          <article class="lv-card lv-grow" style="flex-basis:520px">
+            <div class="lv-card-head">
+              <h2 class="lv-h2">Submissions per day</h2>
+              <span class="pill blue">Last 30 days</span>
+            </div>
+            <div class="chart-container" style="padding-top:10px">
+              ${activityChartMarkup(data.activityChart)}
+            </div>
+          </article>
+
+          <article class="lv-card lv-grow" style="flex-basis:300px">
+            <h2 class="lv-h2">Submission outcomes</h2>
+            <div style="margin-top:12px">${donutMarkup(outcomes)}</div>
+          </article>
         </div>
-      </section>
 
-      <!-- 4 TOP STAT CARDS WITH SPARKLINE -->
-      <section class="cards">
-        <article class="stat">
-          <div class="stat-head">
-            <span class="stat-icon">\u{1F3DB}</span>
-            <span>Total Institutions</span>
-          </div>
-          <div class="stat-number-wrap">
-            <div class="stat-number">${stats.totalUniversities ?? 0}</div>
-            ${trendPill(trends.universities)}
-          </div>
-          ${trendLine(trends.universities)}
-        </article>
-
-        <article class="stat">
-          <div class="stat-head">
-            <span class="stat-icon gold">\u{1F465}</span>
-            <span>Total Users</span>
-          </div>
-          <div class="stat-number-wrap">
-            <div class="stat-number">${(stats.totalStudents + stats.totalFaculty).toLocaleString()}</div>
-            ${trendPill(trends.users)}
-          </div>
-          ${trendLine(trends.users)}
-        </article>
-
-        <article class="stat">
-          <div class="stat-head">
-            <span class="stat-icon blue">\u{1F4DD}</span>
-            <span>Assessments Set</span>
-          </div>
-          <div class="stat-number-wrap">
-            <div class="stat-number">${(stats.totalAssessments ?? 0).toLocaleString()}</div>
-            ${trendPill(trends.assessments)}
-          </div>
-          ${trendLine(trends.assessments)}
-        </article>
-
-        <article class="stat">
-          <div class="stat-head">
-            <span class="stat-icon">\u{1F4E5}</span>
-            <span>Submissions</span>
-          </div>
-          <div class="stat-number-wrap">
-            <div class="stat-number">${(stats.totalSubmissions ?? 0).toLocaleString()}</div>
-            ${trendPill(trends.submissions)}
-          </div>
-          ${trendLine(trends.submissions)}
-        </article>
-      </section>
-
-      <!-- MIDDLE 3-COLUMN SECTION: ACTIVITY CHART, OUTCOMES DONUT, QUICK ACTIONS -->
-      <section class="grid-middle">
-        <!-- Area Chart: Activity -->
-        <article class="panel">
-          <div class="panel-head">
-            <h3 class="panel-title">\u{1F4C8} &nbsp;Submissions per day</h3>
-            <span class="pill blue">Last 30 days</span>
-          </div>
-          <div class="chart-container" style="padding-top:10px">
-            ${activityChartMarkup(data.activityChart)}
-          </div>
-        </article>
-
-        <!-- Donut Chart: Outcomes -->
-        <article class="panel">
-          <div class="panel-head">
-            <h3 class="panel-title">\u{1F3AF} &nbsp;Submission outcomes</h3>
-          </div>
-          ${donutMarkup(outcomes)}
-        </article>
-
-        <!-- Quick Actions 2x2 Grid -->
-        <article class="panel">
-          <div class="panel-head">
-            <h3 class="panel-title">\u26A1 &nbsp;Quick Actions</h3>
-          </div>
-          <div class="quick-grid">
-            <div class="quick-action-card" id="qa-add-uni">
-              <div class="quick-action-icon">\u{1F3DB}</div>
-              <strong>Add Institution</strong>
+        <div class="lv-row">
+          <article class="lv-card lv-grow">
+            <div class="lv-card-head">
+              <h2 class="lv-h2">Recent activity</h2>
+              <button class="text-link" id="view-all-audit-btn">View all</button>
             </div>
-            <div class="quick-action-card" id="qa-create-asm">
-              <div class="quick-action-icon">\u{1F4C5}</div>
-              <strong>Create Assessment</strong>
-            </div>
-            <div class="quick-action-card" id="qa-add-user">
-              <div class="quick-action-icon">\u{1F464}+</div>
-              <strong>Add Users</strong>
-            </div>
-            <div class="quick-action-card" id="qa-upload-q">
-              <div class="quick-action-icon">\u{1F4DA}</div>
-              <strong>Upload Questions</strong>
-            </div>
-          </div>
-        </article>
-      </section>
+            ${recentActivity.length ? `
+              <ul class="lv-people">
+                ${recentActivity.slice(0, 4).map((a) => `
+                  <li>
+                    <span class="lv-initials">${icon(a.action.includes("UNIVERSITY") ? "home" : a.action.includes("USER") ? "users" : "key", 13)}</span>
+                    <span class="lv-todo-text"><strong>${esc2(a.title)}</strong><small>${esc2(a.description)}</small></span>
+                    <span class="lv-muted" style="white-space:nowrap">${formatTimeAgo(a.timestamp)}</span>
+                  </li>
+                `).join("")}
+              </ul>
+            ` : '<div class="empty" style="margin-top:10px">Nothing has been recorded yet.</div>'}
+          </article>
 
-      <!-- BOTTOM 3-COLUMN SECTION: RECENT ACTIVITY, PLATFORM PERFORMANCE, SYSTEM HEALTH -->
-      <section class="grid-bottom">
-        <!-- Recent Activity Feed -->
-        <article class="panel">
-          <div class="panel-head">
-            <h3 class="panel-title">\u23F1 &nbsp;Recent Activity</h3>
-            <button class="text-link" id="view-all-audit-btn">View All \u2192</button>
-          </div>
-          <div class="activity-feed">
-            ${recentActivity.slice(0, 3).map((a) => `
-              <div class="activity-item">
-                <div class="activity-icon-box">${a.action.includes("UNIVERSITY") ? "\u{1F3DB}" : a.action.includes("USER") ? "\u{1F465}" : "\u{1F3A5}"}</div>
-                <div class="activity-content">
-                  <strong>${esc2(a.title)}</strong>
-                  <small>${esc2(a.description)}</small>
-                </div>
-                <span class="activity-time">${formatTimeAgo(a.timestamp)}</span>
-              </div>
-            `).join("")}
-          </div>
-        </article>
+          <article class="lv-card lv-grow">
+            <div class="lv-card-head">
+              <h2 class="lv-h2">Platform performance</h2>
+              <button class="btn btn-sm btn-light" id="system-health-pill">Run health probe</button>
+            </div>
+            <ul class="lv-todo">
+              ${perfRows.map(([label, value, note2]) => `
+                <li>
+                  <span class="lv-todo-text"><strong>${esc2(label)}</strong><small>${note2}</small></span>
+                  <strong class="lv-perf-val">${value}</strong>
+                </li>
+              `).join("")}
+            </ul>
+            ${(performance.response.slowest || []).length ? `
+              <p class="lv-note">Slowest: ${performance.response.slowest.slice(0, 3).map((r) => `${esc2(r.route)} <strong>${r.medianMs} ms</strong>`).join(" \xB7 ")}</p>` : ""}
+            <p class="lv-note">${esc2(services.note || "Service health is checked live.")} The probe reaches the database, the code runner, file storage and the API gateway.</p>
+          </article>
+        </div>
 
-        <!-- Platform Performance -->
-        <article class="panel">
-          <div class="panel-head">
-            <h3 class="panel-title">\u{1F4CA} &nbsp;Platform Performance</h3>
-          </div>
-          <div class="perf-grid">
-            <div class="perf-tile">
-              <div class="perf-icon">\u2197</div>
-              <div class="perf-val" style="font-size:19px">${esc2(performance.uptime.for || performance.uptime.text)}</div>
-              <!-- "Up 6 minutes" cannot tell a server just deployed from one crash-looping.
-                   The restarts behind it can, and unlike an uptime percentage it is
-                   something this system genuinely records. -->
-              <div class="perf-lbl">This server has been up${performance.uptime.restarts === null ? "" : performance.uptime.restarts === 0 ? ", with no restarts in " + performance.uptime.restartsOver + " days" : ", after " + performance.uptime.restarts + " restart" + (performance.uptime.restarts === 1 ? "" : "s") + " in " + performance.uptime.restartsOver + " days"}</div>
-            </div>
-            <div class="perf-tile">
-              <div class="perf-icon">\u26A1</div>
-              <div class="perf-val" style="font-size:19px">${performance.response.hasData ? performance.response.medianMs + " ms" : "\u2014"}</div>
-              <!-- This was a median over every routed request, and health polling dominated
-                   it: a fixed object, no data touched, answered in under a millisecond. The
-                   2 ms it reported was how fast the process answers a question about itself. -->
-              <div class="perf-lbl">${performance.response.hasData ? "Median response (" + performance.response.p95Ms + " ms at the 95th)" + (performance.response.excluded ? ", health checks excluded" : "") : "Response time not measured yet"}</div>
-              ${(performance.response.slowest || []).length ? `
-                <p style="font-size:11px;color:var(--muted);margin:6px 0 0;text-align:left">
-                  Slowest: ${performance.response.slowest.slice(0, 3).map((r) => `${esc2(r.route)} <strong>${r.medianMs} ms</strong>`).join(" \xB7 ")}
-                </p>` : ""}
-            </div>
-            <div class="perf-tile">
-              <div class="perf-icon">\u{1F4E5}</div>
-              <div class="perf-val" style="font-size:19px">${performance.studentsWhoSubmitted.comparable ? performance.studentsWhoSubmitted.pct + "%" : "\u2014"}</div>
-              <div class="perf-lbl">Students who have submitted (${esc2(performance.studentsWhoSubmitted.text)})</div>
-            </div>
+        <article class="lv-card">
+          <h2 class="lv-h2">Quick actions</h2>
+          <div class="lv-quick">
+            <button class="btn btn-sm btn-light" id="qa-add-uni">${icon("home", 13)} Add institution</button>
+            <button class="btn btn-sm btn-light" id="qa-create-asm">${icon("clipboard", 13)} Create assessment</button>
+            <button class="btn btn-sm btn-light" id="qa-upload-q">${icon("book", 13)} Upload questions</button>
           </div>
         </article>
-
-        <!-- System Health Live -->
-        <article class="panel">
-          <div class="panel-head">
-            <h3 class="panel-title">\u{1F6E1} &nbsp;System Health</h3>
-            <button class="btn btn-sm btn-light" id="system-health-pill">Run the probe \u2192</button>
-          </div>
-          <div class="health-list">
-            <p style="font-size:13px;color:var(--muted);margin:0 0 10px">
-              ${esc2(services.note || "Service health is checked live.")}
-            </p>
-            <p style="font-size:12px;color:var(--muted);margin:0">
-              The probe reaches the database, the code runner, static file storage and the API
-              gateway, and reports what each one actually answered. Nothing here is a stored
-              figure, so it stays blank until you run it.
-            </p>
-          </div>
-        </article>
-      </section>
+      </div>
     `;
     $13("#hero-insights-btn").onclick = () => {
       state2.view = "Reports & Analytics";
@@ -22764,149 +22684,115 @@ async function renderHodOverview() {
     const maxStu = Number.isFinite(stats.maxStudents) ? stats.maxStudents : null;
     const usedStuCount = Number.isFinite(stats.tenantStudentCount) ? stats.tenantStudentCount : students.length;
     const stuQuotaPct = maxStu ? Math.round(usedStuCount / maxStu * 100) : null;
+    const deptName = hodRes?.department?.name || report?.department?.name || "Your department";
+    const withWork = (report?.courses || []).filter((c) => c.hasData);
+    const seatNote = (used, max, noun) => max ? `${used} of ${max} campus ${noun} seats (${Math.round(used / max * 100)}%)` : `${used} on campus, no seat limit recorded`;
+    const kpis = [
+      ["FACULTY", String(faculty.length), seatNote(usedFacCount, maxFac, "faculty")],
+      ["STUDENTS", String(students.length), seatNote(usedStuCount, maxStu, "student")],
+      ["COURSES", String(coursesRes.courses.length), "Degree programmes and lab courses"],
+      ["CLASS SECTIONS", String(classesRes.classes.length), classesRes.classes.length ? plural(classesRes.classes.reduce((n, c) => n + (Number(c.studentCount) || 0), 0), "student") + " enrolled" : "None set up yet"],
+      ["AVERAGE SCORE", report && report.overall.hasData ? report.overall.averagePct + "%" : "\u2014", report && report.overall.hasData ? "Across graded work in the department" : "Nothing graded yet"]
+    ];
     $13("#page").innerHTML = `
-      <div class="welcome">
-        <div>
-          <div class="eyebrow">${esc2((hodRes?.department?.name || report?.department?.name || "Your department").toUpperCase())}</div>
-          <h1 class="h1">Department Executive Overview</h1>
-          <p class="sub">Academic governance, faculty license utilization, student performance, and class sections.</p>
-        </div>
-        <div style="display:flex;gap:10px">
-          <button class="btn btn-light" id="hod-refresh-btn">\u27F3 Refresh</button>
-          <button class="btn" id="hod-report-btn">Generate Department Report</button>
-        </div>
-      </div>
-
-      ${stats.isFacultyQuotaFull ? `
-        <div class="identity-lock-banner" style="background:#fffbeb;border-color:#fde68a;border-left-color:#f59e0b;color:#92400e;margin-bottom:18px">
-          <span style="font-size:18px">\u26A0\uFE0F</span>
+      <div class="lv-home">
+        <div class="lv-home-head">
           <div>
-            <strong>Campus Faculty License Quota Reached (${maxFac} of ${maxFac} Seats Used)</strong>
-            <div>Your university has reached its licensed maximum faculty allocation. The HOD cannot provision additional faculty members until your platform Super Administrator increases the university quota.</div>
+            <h1 class="lv-title">Department overview</h1>
+            <p class="lv-sub">${esc2(deptName)} \xB7 faculty, students, courses and class sections</p>
+          </div>
+          <div class="lv-actions">
+            <button class="btn btn-sm btn-light" id="hod-refresh-btn">Refresh</button>
+            <button class="btn btn-sm" id="hod-report-btn">${icon("chart", 13)} Department report</button>
           </div>
         </div>
-      ` : ""}
 
-      <div class="cards">
-        <article class="stat">
-          <div class="stat-head">Department Faculty<span class="stat-icon">\u{1F468}\u200D\u{1F3EB}</span></div>
-          <div class="stat-number">${faculty.length} <span style="font-size:13px;color:var(--muted)">Active</span></div>
-          <div class="stat-foot">
-            <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:4px">
-              <span>Campus Seats: <strong>${stats.tenantFacultyCount || faculty.length} / ${maxFac}</strong></span>
-              <span>${facQuotaPct}%</span>
-            </div>
-            <div class="quota-bar-track">
-              <div class="quota-bar-fill ${facQuotaPct > 90 ? "danger" : facQuotaPct > 70 ? "warning" : "normal"}" style="width:${Math.min(100, facQuotaPct)}%"></div>
-            </div>
+        ${stats.isFacultyQuotaFull ? `
+          <div class="lv-card lv-alert">
+            <strong>Faculty seat limit reached (${maxFac} of ${maxFac} used).</strong>
+            No more faculty can be added until the platform administrator raises the university's limit.
           </div>
-        </article>
+        ` : ""}
 
-        <article class="stat">
-          <div class="stat-head">Enrolled Students<span class="stat-icon">\u{1F393}</span></div>
-          <div class="stat-number">${students.length} <span style="font-size:13px;color:var(--muted)">in Dept</span></div>
-          <div class="stat-foot">
-            <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:4px">
-              <span>Campus Students: <strong>${stats.tenantStudentCount || students.length} / ${maxStu}</strong></span>
-              <span>${stuQuotaPct}%</span>
+        <section class="lv-fkpis">
+          ${kpis.map(([label, value, note2]) => `
+            <div class="lv-card lv-fkpi">
+              <p class="lv-flabel">${esc2(label)}</p>
+              <p class="lv-fvalue">${esc2(value)}</p>
+              <p class="lv-fnote">${esc2(note2)}</p>
             </div>
-            <div class="quota-bar-track">
-              <div class="quota-bar-fill ${stuQuotaPct > 90 ? "danger" : stuQuotaPct > 70 ? "warning" : "normal"}" style="width:${Math.min(100, stuQuotaPct)}%"></div>
-            </div>
-          </div>
-        </article>
+          `).join("")}
+        </section>
 
-        <article class="stat">
-          <div class="stat-head">Department Courses<span class="stat-icon">\u{1F4DA}</span></div>
-          <div class="stat-number">${coursesRes.courses.length}</div>
-          <div class="stat-foot"><span>Degree programs &amp; lab courses</span></div>
-        </article>
-
-        <article class="stat">
-          <div class="stat-head">Academic Sections<span class="stat-icon">\u{1F3EB}</span></div>
-          <div class="stat-number">${classesRes.classes.length}</div>
-          <div class="stat-foot"><span>${classesRes.classes.length ? esc2(classesRes.classes.slice(0, 3).map((c) => c.name).join(", ")) : "None set up yet"}</span></div>
-        </article>
-      </div>
-
-      <div class="grid-main">
-        <div>
-          <article class="panel">
-            <!-- This was seven bars of fixed heights -- 78, 85, 92, 70, 88, 94, 82 -- labelled
-                 W1 to W7, with a legend reading "Section A (Average: 81.2%)" and "Section B
-                 (Average: 75.6%)". There are no weekly figures recorded anywhere, and the two
-                 averages were written here, so a head of department comparing their sections
-                 was comparing two numbers somebody typed. It is now the department's courses
-                 and what was actually graded on each. -->
-            <div class="panel-head">
-              <div class="panel-title">Average by course</div>
+        <div class="lv-row">
+          <article class="lv-card lv-grow" style="flex-basis:460px">
+            <div class="lv-card-head">
+              <h2 class="lv-h2">Average score by course</h2>
               ${report && report.overall.hasData ? `<span class="pill green">${report.overall.averagePct}% overall</span>` : ""}
             </div>
-            ${(() => {
-      const withWork = (report?.courses || []).filter((c) => c.hasData);
-      if (!withWork.length) {
-        return `<div class="empty" style="margin:0">
-                  Nothing in this department has been graded yet, so there is nothing to compare.
-                </div>`;
-      }
-      return `
-                <div class="chart">
-                  ${withWork.map((c) => `
-                    <div class="bar-group" title="${esc2(c.code + " " + c.title)}: ${c.averagePct}% from ${c.graded} graded submission${c.graded === 1 ? "" : "s"}">
-                      <i class="bar dark" style="height:${Math.round(c.averagePct)}%"></i>
-                      <span class="bar-label">${esc2(c.code || "")}</span>
-                    </div>
-                  `).join("")}
-                </div>
-                <p style="font-size:12px;color:var(--muted);margin:10px 0 0">
-                  ${withWork.length} of ${report.courses.length} courses have graded work.
-                  Weakest: ${esc2(withWork[0].code || withWork[0].title)} at ${withWork[0].averagePct}%.
-                </p>`;
-    })()}
+            ${withWork.length ? `
+              <div class="lv-bars">
+                ${withWork.map((c) => `
+                  <div class="lv-bar" title="${esc2(c.code + " " + c.title)}: ${c.averagePct}% from ${plural(c.graded, "graded submission")}"><span class="lv-bar-v">${c.averagePct}%</span><span class="lv-bar-c" style="height:${Math.max(4, Math.round(c.averagePct))}%;background:${c.averagePct < PASS_MARK ? "#c9bcf5" : "var(--lv-accent)"}"></span></div>
+                `).join("")}
+              </div>
+              <div class="lv-bar-labels">
+                ${withWork.map((c) => `<span><strong>${esc2(c.code || c.title)}</strong>${esc2(plural(c.graded, "graded submission"))}</span>`).join("")}
+              </div>
+              <p class="lv-note">${withWork.length} of ${report.courses.length} courses have graded work. Weakest: <strong>${esc2(withWork[0].code || withWork[0].title)}</strong> at ${withWork[0].averagePct}%.</p>
+            ` : '<div class="empty" style="margin-top:12px">Nothing in this department has been graded yet, so there is nothing to compare.</div>'}
           </article>
 
-          <article class="panel">
-            <div class="panel-head">
-              <div class="panel-title">Department Courses &amp; Syllabus</div>
-              <button class="text-link" id="hod-view-courses">Manage All \u2192</button>
+          <article class="lv-card lv-grow" style="flex-basis:320px">
+            <div class="lv-card-head">
+              <h2 class="lv-h2">Class sections</h2>
+              <button class="text-link" id="hod-view-classes">Manage</button>
             </div>
-            ${coursesRes.courses.map((c) => `
-              <div class="course">
-                <div class="course-icon teal">${esc2(c.code.slice(0, 2))}</div>
-                <div class="course-meta">
-                  <strong>${esc2(c.title)} (${esc2(c.code)})</strong>
-                  <small>${esc2(c.description || "Core curriculum course")}</small>
-                  <div class="progress"><i style="width:${Number.isFinite(c.completionRate) ? c.completionRate : 0}%"></i></div>
-                </div>
-                <span class="percent">${Number.isFinite(c.completionRate) ? c.completionRate + "%" : "\u2014"}</span>
-              </div>
-            `).join("")}
+            ${classesRes.classes.length ? `
+              <ul class="lv-people">
+                ${classesRes.classes.map((cl) => `
+                  <li>
+                    <span class="lv-initials">${icon("chair", 13)}</span>
+                    <span class="lv-todo-text"><strong>${esc2(cl.name)}</strong><small>${esc2(cl.semester || "No semester set")}</small></span>
+                    <span class="lv-muted" style="white-space:nowrap">${esc2(plural(Number(cl.studentCount) || 0, "student"))}</span>
+                  </li>
+                `).join("")}
+              </ul>
+            ` : '<div class="empty" style="margin-top:10px">No class sections yet.</div>'}
           </article>
         </div>
 
-        <div>
-          <article class="panel">
-            <div class="panel-head"><div class="panel-title">Department Class Sections</div></div>
-            ${classesRes.classes.map((cl) => `
-              <div class="task">
-                <div class="task-icon">\u25A6</div>
-                <div style="flex:1">
-                  <strong>${esc2(cl.name)}</strong>
-                  <small>${esc2(cl.semester)} \xB7 ${esc2(cl.studentCount)} students enrolled</small>
-                </div>
-              </div>
-            `).join("")}
-          </article>
+        <article class="lv-card lv-flush">
+          <div class="lv-card-head lv-flush-head">
+            <h2 class="lv-h2">Courses and syllabus progress</h2>
+            <button class="btn btn-sm btn-light" id="hod-view-courses">Manage courses</button>
+          </div>
+          <div class="table-wrap lv-table-wrap" style="margin:0">
+            <table class="table">
+              <thead><tr><th>Course</th><th>Code</th><th style="width:34%">Syllabus covered</th></tr></thead>
+              <tbody>
+                ${coursesRes.courses.map((c) => `
+                  <tr>
+                    <td><strong>${esc2(c.title)}</strong><br><small class="lv-muted">${esc2(c.description || "Core curriculum course")}</small></td>
+                    <td>${esc2(c.code)}</td>
+                    <td>${Number.isFinite(c.completionRate) ? `
+                      <div class="lv-inline-progress"><div class="progress"><i style="width:${c.completionRate}%"></i></div><span>${c.completionRate}%</span></div>
+                    ` : '<span class="lv-muted">Not tracked</span>'}</td>
+                  </tr>
+                `).join("")}
+              </tbody>
+            </table>
+          </div>
+        </article>
 
-          <article class="panel">
-            <div class="panel-head"><div class="panel-title">Department Quick Actions</div></div>
-            <div style="display:flex;flex-direction:column;gap:8px">
-              <button class="btn btn-light" id="hod-invite-faculty">\u{1F468}\u200D\u{1F3EB} &nbsp;Provision Faculty Member</button>
-              <button class="btn btn-light" id="hod-add-class">\u{1F3EB} &nbsp;Create Class Section</button>
-              <button class="btn btn-light" id="hod-view-scoreboard">\u{1F4CA} &nbsp;View Department Scoreboard</button>
-            </div>
-          </article>
-        </div>
+        <article class="lv-card">
+          <h2 class="lv-h2">Quick actions</h2>
+          <div class="lv-quick">
+            <button class="btn btn-sm btn-light" id="hod-invite-faculty">${icon("users", 13)} Add faculty member</button>
+            <button class="btn btn-sm btn-light" id="hod-add-class">${icon("chair", 13)} Create class section</button>
+            <button class="btn btn-sm btn-light" id="hod-view-scoreboard">${icon("target", 13)} Student scoreboard</button>
+          </div>
+        </article>
       </div>
     `;
     $13("#hod-refresh-btn").onclick = () => renderHodOverview();
@@ -22916,6 +22802,10 @@ async function renderHodOverview() {
     };
     $13("#hod-view-courses").onclick = () => {
       state2.view = "Courses";
+      shell();
+    };
+    $13("#hod-view-classes").onclick = () => {
+      state2.view = "Classes";
       shell();
     };
     $13("#hod-invite-faculty").onclick = () => openHodProvisionFacultyModal(stats);
@@ -23694,96 +23584,84 @@ async function renderDepartmentReports() {
     const { department, counts, overall, courses, topics, passMark, caveat } = report;
     const pct = (value) => typeof value === "number" ? value + "%" : "\u2014";
     $13("#page").innerHTML = `
-      <div class="welcome">
-        <div>
-          <div class="eyebrow">DEPARTMENT REPORT</div>
-          <h1 class="h1">${esc2(department.name)}</h1>
-          <p class="sub">
-            ${esc2(department.code || "")}${department.tenantName ? " \xB7 " + esc2(department.tenantName) : ""}
-            \xB7 ${esc2(caveat)}
-          </p>
+      <div class="lv-home">
+        <div class="lv-home-head">
+          <div>
+            <h1 class="lv-title">${esc2(department.name)} report</h1>
+            <p class="lv-sub">${esc2(department.code || "")}${department.tenantName ? " \xB7 " + esc2(department.tenantName) : ""} \xB7 ${esc2(caveat)}</p>
+          </div>
+          <div class="lv-actions">
+            <button class="btn btn-sm btn-light" id="export-csv">${icon("file", 13)} Export CSV</button>
+            <button class="btn btn-sm" onclick="window.print()">Print</button>
+          </div>
         </div>
-        <div style="display:flex;gap:10px">
-          <button class="btn btn-light" id="export-csv">Export CSV</button>
-          <button class="btn" onclick="window.print()">Print</button>
-        </div>
-      </div>
 
-      ${!overall.hasData ? `
-        <div class="empty">
-          No work in this department has been graded yet, so there is nothing to average.
-          ${counts.submissions ? esc2(counts.submissions + " submission(s) are waiting to be marked.") : ""}
-        </div>
-      ` : ""}
+        ${!overall.hasData ? `
+          <div class="empty">
+            No work in this department has been graded yet, so there is nothing to average.
+            ${counts.submissions ? esc2(counts.submissions + " submission(s) are waiting to be marked.") : ""}
+          </div>
+        ` : ""}
 
-      <div class="cards">
-        <article class="stat">
-          <div class="stat-head">Average score<span class="stat-icon">\u2726</span></div>
-          <div class="stat-number">${pct(overall.averagePct)}</div>
-          <div class="stat-foot"><span>${esc2(overall.text)}</span></div>
-        </article>
-        <article class="stat">
-          <div class="stat-head">Pass rate<span class="stat-icon">\u2713</span></div>
-          <div class="stat-number">${pct(overall.passRatePct)}</div>
-          <div class="stat-foot"><span>${overall.hasData ? esc2(overall.passed + " of " + overall.graded + " graded submissions reached " + passMark + "%") : "Nothing graded yet"}</span></div>
-        </article>
-        <article class="stat">
-          <div class="stat-head">Students enrolled<span class="stat-icon">\u25CE</span></div>
-          <div class="stat-number">${counts.students}</div>
-          <div class="stat-foot"><span>${counts.studentsWhoSubmitted} have submitted work on this department\u2019s courses</span></div>
-        </article>
-        <article class="stat">
-          <div class="stat-head">Courses<span class="stat-icon">\u25A4</span></div>
-          <div class="stat-number">${counts.courses}</div>
-          <div class="stat-foot"><span>${counts.assessments} assessment${counts.assessments === 1 ? "" : "s"}, ${counts.questions} question${counts.questions === 1 ? "" : "s"}</span></div>
-        </article>
-        <article class="stat">
-          <div class="stat-head">Teaching staff<span class="stat-icon">\u2691</span></div>
-          <div class="stat-number">${counts.lecturers}</div>
-          <div class="stat-foot"><span>${counts.heads ? esc2(counts.heads + " head" + (counts.heads === 1 ? "" : "s") + " of department as well") : "No head of department assigned"}</span></div>
-        </article>
-      </div>
+        <section class="lv-fkpis">
+          ${[
+      ["AVERAGE SCORE", pct(overall.averagePct), overall.text],
+      ["PASS RATE", pct(overall.passRatePct), overall.hasData ? overall.passed + " of " + overall.graded + " reached " + passMark + "%" : "Nothing graded yet"],
+      ["STUDENTS", String(counts.students), counts.studentsWhoSubmitted + " have submitted work"],
+      ["COURSES", String(counts.courses), plural(counts.assessments, "assessment") + ", " + plural(counts.questions, "question")],
+      ["TEACHING STAFF", String(counts.lecturers), counts.heads ? plural(counts.heads, "head") + " of department as well" : "No head of department assigned"]
+    ].map(([label, value, note2]) => `
+            <div class="lv-card lv-fkpi">
+              <p class="lv-flabel">${esc2(label)}</p>
+              <p class="lv-fvalue">${esc2(value)}</p>
+              <p class="lv-fnote">${esc2(note2)}</p>
+            </div>
+          `).join("")}
+        </section>
 
-      <div class="grid-main">
-        <article class="panel">
-          <div class="panel-head"><div class="panel-title">By course</div></div>
+        <article class="lv-card lv-flush">
+          <div class="lv-card-head lv-flush-head"><h2 class="lv-h2">By course</h2></div>
           ${courses.length ? `
-            <table class="table">
-              <thead>
-                <tr><th>Course</th><th>Enrolled</th><th>Graded</th><th>Average</th><th>Pass rate</th><th>Students who submitted</th></tr>
-              </thead>
-              <tbody>
-                ${courses.map((c) => `
-                  <tr>
-                    <td><strong>${esc2(c.code || "")}</strong> ${esc2(c.title || "")}</td>
-                    <td>${Number.isFinite(c.enrolled) ? c.enrolled + (c.cohortBasis === "class" ? '<span style="color:var(--muted)" title="Inferred from the classes this course is set to">*</span>' : "") : '<span style="color:var(--muted)">\u2014</span>'}</td>
-                    <td>${c.graded}${c.ungraded ? ` <span style="color:var(--muted)">(+${c.ungraded} unmarked)</span>` : ""}</td>
-                    <td>${c.hasData ? `<span class="pill ${c.averagePct >= passMark ? "green" : "orange"}">${c.averagePct}%</span>` : '<span style="color:var(--muted)">No graded work</span>'}</td>
-                    <td>${c.hasData ? c.passRatePct + "%" : "\u2014"}</td>
-                    <td>${c.studentsWhoSubmitted}</td>
-                  </tr>
-                `).join("")}
-              </tbody>
-            </table>
-            ${courses.some((c) => c.cohortBasis === "class") ? `<p style="font-size:12px;color:var(--muted);margin:10px 0 0">
+            <div class="table-wrap lv-table-wrap" style="margin:0">
+              <table class="table">
+                <thead>
+                  <tr><th>Course</th><th>Code</th><th>Enrolled</th><th>Graded</th><th>Average</th><th>Pass rate</th><th>Students who submitted</th></tr>
+                </thead>
+                <tbody>
+                  ${courses.map((c) => `
+                    <tr>
+                      <td><strong>${esc2(c.title || "")}</strong></td>
+                      <td>${esc2(c.code || "")}</td>
+                      <td>${Number.isFinite(c.enrolled) ? c.enrolled + (c.cohortBasis === "class" ? '<span class="lv-muted" title="Inferred from the classes this course is set to">*</span>' : "") : '<span class="lv-muted">\u2014</span>'}</td>
+                      <td>${c.graded}${c.ungraded ? ` <span class="lv-muted">(+${c.ungraded} unmarked)</span>` : ""}</td>
+                      <td>${c.hasData ? `<span class="pill ${c.averagePct >= passMark ? "green" : "orange"}">${c.averagePct}%</span>` : '<span class="lv-muted">No graded work</span>'}</td>
+                      <td>${c.hasData ? c.passRatePct + "%" : "\u2014"}</td>
+                      <td>${c.studentsWhoSubmitted}</td>
+                    </tr>
+                  `).join("")}
+                </tbody>
+              </table>
+            </div>
+            ${courses.some((c) => c.cohortBasis === "class") ? `<p class="lv-note" style="padding:0 14px 12px">
                    * Nobody has been enrolled on this course, so the figure is the students in
                    the classes its assessments are set to. Enrol them to make it exact.
                  </p>` : ""}
-          ` : '<div class="empty">This department has no courses yet.</div>'}
+          ` : '<div class="empty" style="margin:14px">This department has no courses yet.</div>'}
         </article>
 
-        <article class="panel">
-          <div class="panel-head"><div class="panel-title">By topic, weakest first</div></div>
-          ${topics.length ? topics.map((t) => `
-            <div class="course" style="border-top:1px solid var(--line);padding:10px 0">
-              <div class="course-meta">
-                <strong>${esc2(t.topic)}</strong>
-                <div class="progress"><i style="width:${t.averagePct}%"></i></div>
-                <small style="color:var(--muted)">${t.graded} graded submission${t.graded === 1 ? "" : "s"}</small>
-              </div>
-              <span class="percent">${t.averagePct}%</span>
+        <article class="lv-card">
+          <h2 class="lv-h2">By topic, weakest first</h2>
+          ${topics.length ? `
+            <div class="lv-growth">
+              ${topics.map((t) => `
+                <div class="lv-growth-row lv-topic-row">
+                  <span title="${esc2(t.topic)}"><strong style="display:block;text-align:left">${esc2(t.topic)}</strong>${esc2(plural(t.graded, "graded submission"))}</span>
+                  <div class="lv-diff-track"><span style="width:${t.averagePct}%;background:${t.averagePct < passMark ? "#c9bcf5" : "var(--lv-accent)"}"></span></div>
+                  <strong>${t.averagePct}%</strong>
+                </div>
+              `).join("")}
             </div>
-          `).join("") : '<div class="empty">No graded work yet, so no topic can be scored.</div>'}
+          ` : '<div class="empty" style="margin-top:10px">No graded work yet, so no topic can be scored.</div>'}
         </article>
       </div>
     `;
@@ -27341,8 +27219,6 @@ async function renderFacultyReportsAnalytics() {
   try {
     const { analytics } = await request15("/api/faculty/analytics");
     const trends = analytics.submissionTrends || [];
-    const peak = trends.reduce((m, t) => Math.max(m, t.submissions), 0);
-    const barHeight = (n) => peak > 0 ? Math.max(4, Math.round(n / peak * 100)) : 0;
     const sections = analytics.sectionPerformance || [];
     const bars = sectionBars(sections.map((s) => ({ section: s.section, avgScore: s.avgScore, students: s.count })));
     const topics = analytics.topicPerformance || [];
@@ -27422,14 +27298,7 @@ async function renderFacultyReportsAnalytics() {
                78, 32, 40: a shape with a midweek hump that nobody had observed. These are
                the days that have submissions, so a gap shows as a gap. -->
           <h2 class="lv-h2">Submissions by day${trends.length ? ` <span class="lv-muted">(${plural(trends.length, "day")} with activity)</span>` : ""}</h2>
-          ${trends.length ? `
-            <div class="lv-bars" style="overflow-x:auto">
-              ${trends.map((tr) => `<div class="lv-bar" style="min-width:42px"><span class="lv-bar-v">${tr.submissions}</span><span class="lv-bar-c" style="height:${barHeight(tr.submissions)}%;max-width:28px;background:var(--lv-accent)"></span></div>`).join("")}
-            </div>
-            <div class="lv-bar-labels" style="overflow-x:auto">
-              ${trends.map((tr) => `<span style="min-width:42px">${esc2(dateText(tr.date))}</span>`).join("")}
-            </div>
-          ` : '<div class="empty" style="margin-top:12px">No submission carries a date yet.</div>'}
+          ${trends.length ? trendLineMarkup(trends.map((tr) => ({ label: dateText(tr.date), value: tr.submissions }))) : '<div class="empty" style="margin-top:12px">No submission carries a date yet.</div>'}
         </article>
       </div>
     `;
@@ -28991,8 +28860,6 @@ async function renderStudentOverview() {
     const submissions = subsRes.submissions || [];
     const questions = questionsRes.questions || [];
     const avg = averageScore(submissions);
-    const weeks = submissionSeries(submissions, { period: "weeks" });
-    const weekPeak = Math.max(1, ...weeks.map((w15) => w15.solved));
     const byCourse = resultsByCourseDifficulty(submissions, questions);
     const recent = [...submissions].sort((a, b) => String(b.submittedAt || "").localeCompare(String(a.submittedAt || ""))).slice(0, 8);
     const upcoming = assessments.filter((a) => a.startsAt && new Date(a.startsAt).getTime() > Date.now()).sort((a, b) => String(a.startsAt).localeCompare(String(b.startsAt)))[0];
@@ -29013,53 +28880,24 @@ async function renderStudentOverview() {
           </div>
         </div>
 
-        <section class="lv-figures">
-          <article class="lv-card lv-figure">
-            <div style="flex:1;min-width:0">
-              <p class="lv-label">Average score</p>
-              <p class="lv-value">${avg.pct === null ? "\u2014" : avg.pct + "%"}</p>
-              <p class="lv-note">${avg.marked ? esc2(`Across ${avg.marked} marked submission${avg.marked === 1 ? "" : "s"}`) : "No marked work yet"}</p>
+        <section class="lv-fkpis">
+          ${[
+      ["AVERAGE SCORE", avg.pct === null ? "\u2014" : avg.pct + "%", avg.marked ? `Across ${plural(avg.marked, "marked submission")}` : "No marked work yet"],
+      [
+        "PROBLEMS SOLVED",
+        snap.problems.available ? `${snap.problems.solved} / ${snap.problems.available}` : String(snap.problems.solved),
+        snap.problems.text + (snap.problems.attempted > snap.problems.solved ? `. ${snap.problems.attempted} attempted in all.` : "")
+      ],
+      ["LAB EXPERIMENTS", snap.labs.totalExperiments ? `${snap.labs.experimentsPassed} / ${snap.labs.totalExperiments}` : "\u2014", snap.labs.text],
+      ["TEST CASE PASS RATE", snap.testCases.hasData ? snap.testCases.pct + "%" : "\u2014", snap.testCases.text],
+      ["STREAK", snap.streak.hasData ? plural(snap.streak.days, "day") : "\u2014", snap.streak.text]
+    ].map(([label, value, note2]) => `
+            <div class="lv-card lv-fkpi">
+              <p class="lv-flabel">${esc2(label)}</p>
+              <p class="lv-fvalue">${esc2(value)}</p>
+              <p class="lv-fnote">${esc2(note2)}</p>
             </div>
-            ${ringMarkup(avg.pct, { label: avg.pct === null ? "No marked work yet" : "Average score " + avg.pct + "%" })}
-          </article>
-
-          <article class="lv-card">
-            <div class="lv-figure-top">
-              <div>
-                <p class="lv-label">Problems solved</p>
-                <p class="lv-value">${snap.problems.solved}${snap.problems.available ? `<span class="lv-of"> / ${snap.problems.available}</span>` : ""}</p>
-              </div>
-              <span class="lv-chip orange">${icon("target", 14)}</span>
-            </div>
-            <div class="lv-minibars" role="img" aria-label="${esc2("Problems solved per week over the last fourteen weeks: " + weeks.map((w15) => w15.solved).join(", "))}">
-              ${weeks.map((w15) => `<span style="height:${w15.solved ? Math.max(8, Math.round(w15.solved / weekPeak * 100)) : 6}%;background:${w15.solved ? "#7c5ce0" : "#ece7fb"}"></span>`).join("")}
-            </div>
-            <p class="lv-note">${esc2(snap.problems.text)}${snap.problems.attempted > snap.problems.solved ? esc2(`. ${snap.problems.attempted} attempted in all.`) : ""}</p>
-          </article>
-
-          <article class="lv-card">
-            <div class="lv-figure-top">
-              <div>
-                <p class="lv-label">Lab experiments complete</p>
-                <p class="lv-value">${snap.labs.totalExperiments ? `${snap.labs.experimentsPassed}<span class="lv-of"> / ${snap.labs.totalExperiments}</span>` : "\u2014"}</p>
-              </div>
-              <span class="lv-chip teal">${icon("flask", 14)}</span>
-            </div>
-            ${snap.labs.totalExperiments ? `<div class="progress lv-progress"><i style="width:${Math.max(snap.labs.pct, 1.5)}%"></i></div>` : ""}
-            <p class="lv-note">${esc2(snap.labs.text)}</p>
-          </article>
-
-          <article class="lv-card">
-            <div class="lv-figure-top">
-              <div>
-                <p class="lv-label">Test case pass rate</p>
-                <p class="lv-value">${snap.testCases.hasData ? snap.testCases.pct + "%" : "\u2014"}</p>
-              </div>
-              <span class="lv-chip purple">${icon("chart", 14)}</span>
-            </div>
-            <p class="lv-note">${esc2(snap.testCases.text)}</p>
-            <p class="lv-note">Streak: ${esc2(snap.streak.text)}</p>
-          </article>
+          `).join("")}
         </section>
 
         <div class="lv-row">
@@ -31577,9 +31415,7 @@ async function renderStudentAssessments(kindFilter) {
           <div class="lv-cards" id="asm-cards">
             ${rows.map(({ a, status, courseName, tile: tile2, best }) => `
               <article class="lv-tile-card" data-status="${status}" data-search="${esc2((a.title + " " + (courseName || "")).toLowerCase())}">
-                <div class="lv-tile" style="background:${tile2}">
-                  <svg width="120" height="84" viewBox="0 0 120 84" aria-hidden="true"><rect x="18" y="8" width="84" height="54" rx="6" fill="#ffffff" opacity="0.92"></rect><rect x="26" y="16" width="68" height="38" rx="3" fill="${tile2}" opacity="0.35"></rect><rect x="8" y="64" width="104" height="8" rx="4" fill="#ffffff" opacity="0.92"></rect><rect x="34" y="24" width="30" height="5" rx="2" fill="#ffffff"></rect><rect x="34" y="34" width="46" height="5" rx="2" fill="#ffffff"></rect><rect x="34" y="44" width="22" height="5" rx="2" fill="#ffffff"></rect></svg>
-                </div>
+                <div class="lv-tile lv-tile-strip" style="background:${tile2}" aria-hidden="true"></div>
                 <div class="lv-tile-head"><h2>${esc2(a.title)}</h2><span class="pill ${STATUS2[status].cls}">${STATUS2[status].label}</span></div>
                 <p class="lv-tile-meta"><span>${courseName ? esc2(courseName) : "No subject recorded"}</span><i></i><span>${esc2(plural((a.questionIds || []).length, "question"))}</span>${Number.isFinite(a.durationMinutes) ? `<i></i><span>${esc2(plural(a.durationMinutes, "min"))}</span>` : ""}</p>
                 <p class="lv-tile-meta">${icon("calendar", 12)} ${status === "upcoming" && a.startsAt ? esc2("Opens " + fmt(a.startsAt)) : status === "completed" ? best === null ? "Submitted, not marked yet" : esc2("Best score " + best + "%") : a.endsAt ? esc2((status === "closed" ? "Closed " : "Closes ") + fmt(a.endsAt)) : "No closing date set"}</p>
