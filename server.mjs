@@ -109,6 +109,7 @@ import { labRecord, marksRow, marksCsv, setCodingMark, cleanRecordMarks } from '
 import { cleanBranding, brandingOf, cleanImage, MAX_SIGNATURE_BYTES } from './lib/college-branding.mjs';
 import { writeupPrompt, parseWriteup } from './lib/record-writeup.mjs';
 import { PRESETS, DEFAULT_REGULATION_ID, cleanRegulation, combineInternal } from './lib/regulations.mjs';
+import { cleanDemoRequest, newDemoRequest, demoRequestList, DEMO_STATUSES } from './lib/demo-requests.mjs';
 import { PREFIX as GLOBAL_PREFIX, snapshotProblems, publicProblem, boardForViewer } from './lib/global-contests.mjs';
 import { readinessChecks } from './lib/readiness.mjs';
 import { slotOf, slotText, setSlot as setChallengeSlot, windowFor, coveredExperiments, pickExperiments, buildProblem, challengeTests, challengeReady, problemView, FREEZE_MINUTES } from './lib/weekly-challenges.mjs';
@@ -189,6 +190,7 @@ const mime = {
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
+  '.webp': 'image/webp',
   '.woff2': 'font/woff2'
 };
 
@@ -10008,6 +10010,44 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     if (at >= 0) list[at] = row; else list.push(row);
     recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'FACULTY_SIGNATURE_SET', entityType: 'USER', entityId: user.id, details: 'Signature uploaded.' });
     return json(res, 200, { signature: image });
+  },
+
+  // "Book a demo" from the landing page. No sign-in; platform admins read the requests.
+  // DEMO_REQUEST_WEBHOOK_URL (optional, https) also gets each new request, for example an
+  // n8n workflow that emails the sales team.
+  'POST /api/demo-requests': async (req, res) => {
+    if (rateLimited(`demo-request:${req.socket.remoteAddress}`, 20, 60 * 60_000)) {
+      return json(res, 429, { error: 'Too many requests just now. Please try again in a little while, or call or email us.' });
+    }
+    const { request, error, spam } = cleanDemoRequest(await readBody(req));
+    if (spam) return json(res, 201, { ok: true });
+    if (error) return json(res, 400, { error });
+    const entry = newDemoRequest(request, { id: `demo-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`, ip: req.socket.remoteAddress });
+    (dbStore.demoRequests ||= []).push(entry);
+    const hook = process.env.DEMO_REQUEST_WEBHOOK_URL;
+    if (hook && /^https:\/\//.test(hook)) {
+      const { ip, ...payload } = entry;
+      fetch(hook, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(8000) })
+        .catch(err => console.warn('Demo request webhook failed:', err.message));
+    }
+    return json(res, 201, { ok: true });
+  },
+
+  'GET /api/demo-requests': async (req, res) => {
+    const user = await profile(req);
+    if (!user || user.role !== 'SUPER_ADMIN') return json(res, 403, { error: 'Forbidden.' });
+    return json(res, 200, { requests: demoRequestList(dbStore.demoRequests || []), statuses: DEMO_STATUSES });
+  },
+
+  'PUT /api/demo-requests/:id': async (req, res, { params }) => {
+    const user = await profile(req);
+    if (!user || user.role !== 'SUPER_ADMIN') return json(res, 403, { error: 'Forbidden.' });
+    const entry = (dbStore.demoRequests || []).find(r => r.id === params.id);
+    if (!entry) return json(res, 404, { error: 'Request not found.' });
+    const { status } = await readBody(req);
+    if (!DEMO_STATUSES.includes(status)) return json(res, 400, { error: 'Unknown status.' });
+    Object.assign(entry, { status, updatedBy: user.id, updatedAt: new Date().toISOString() });
+    return json(res, 200, { request: demoRequestList([entry])[0] });
   },
 
   // A university's regulations: the built-in presets and its own. Heads of department and
