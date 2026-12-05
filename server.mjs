@@ -10532,8 +10532,19 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     if (!Array.isArray(studentIds) || studentIds.some(id => !allowed.has(id))) return json(res, 400, { error: 'Choose students from this lab.' });
     const result = decide({ approvals: (dbStore.labApprovals ||= []), experimentId, studentIds, decision, by: user.id, note });
     if (result.error) return json(res, 400, { error: result.error });
+    // A faculty-checked experiment has no test cases to pass, so its viva starts when faculty
+    // mark it Completed, written from the work the student handed in (in the background).
+    const labExp = labExperiments(lab).find(e => e.id === experimentId);
+    let vivas = 0;
+    if (decision === 'COMPLETED' && labExp.source === 'SYLLABUS' && experimentKind(labExp) === 'MANUAL') {
+      for (const { studentId } of result.made) {
+        const student = dbStore.users.find(u => u.id === studentId);
+        const work = (dbStore.submissions || []).find(s => s.userId === studentId && s.experimentId === experimentId && String(s.sourceCode || '').trim().length >= 20);
+        if (student && work && !labVivaFor(experimentId, studentId)) { prepareLabViva({ submission: work, student, labExp }); vivas++; }
+      }
+    }
     recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: decision === 'COMPLETED' ? 'LAB_MARKED_COMPLETED' : 'LAB_MARKED_REPRACTICE', entityType: 'EXPERIMENT', entityId: experimentId, details: `${result.made.length} student(s) marked ${decision === 'COMPLETED' ? 'Completed' : 'Re-practice'}.`, metadata: { studentIds: result.made.map(a => a.studentId) } });
-    return json(res, 201, { made: result.made.length });
+    return json(res, 201, { made: result.made.length, vivasStarted: vivas });
   },
 
   // PAGE 6: AI Question Bank & Generation
