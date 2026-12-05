@@ -6,10 +6,13 @@ import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { hostname } from 'node:os';
 import pg from 'pg';
 import { SignJWT, jwtVerify } from 'jose';
 import bcrypt from 'bcryptjs';
 import { createStateStore } from './lib/state-store.mjs';
+import { createClusterSync } from './lib/cluster-sync.mjs';
+import { createShortLived } from './lib/short-lived.mjs';
 import { seedData } from './lib/seed-data.mjs';
 import { scrubSecrets } from './lib/response-guard.mjs';
 import { scopeToTenant, scopeByParent, coursesForStaff, actorTenantId, sameTenant } from './lib/tenant-scope.mjs';
@@ -69,7 +72,7 @@ import { isActive, isDeactivated, normaliseActor } from './lib/people.mjs';
 import { audienceFor, notificationsFor } from './lib/audience.mjs';
 import { ownershipFor, rollNumberTaken, emailTaken } from './lib/ownership.mjs';
 import { syllabusFor } from './lib/curriculum.mjs';
-import { enforcePosture } from './lib/deployment-posture.mjs';
+import { enforcePosture, databaseIsLocal } from './lib/deployment-posture.mjs';
 import { bootPersistenceProblem, databaseHealth } from './lib/persistence-check.mjs';
 import { licenceStatus, licenceRefusal, licenceSeatsLeft, fewerSeats, installLicence } from './lib/licence.mjs';
 import { LICENCE_PUBLIC_KEY } from './lib/licence-public-key.mjs';
@@ -133,9 +136,39 @@ import QRCode from 'qrcode';
 
 const { Pool } = pg;
 const connectionString = process.env.DATABASE_URL;
+// DB_POOL_MAX: connections per copy of the server. With several copies behind a load balancer,
+// copies x DB_POOL_MAX must stay under the database's connection limit (see docs/DEPLOY-E2E.md).
+// DATABASE_SSL=false for a database on a private network that does not speak SSL.
+const DB_POOL_MAX = Number(process.env.DB_POOL_MAX) > 0 ? Number(process.env.DB_POOL_MAX) : 10;
 const pool = connectionString
-  ? new Pool({ connectionString: connectionString.replace('sslmode=require', 'sslmode=verify-full'), max: 10, idleTimeoutMillis: 30_000, connectionTimeoutMillis: 10_000, ssl: { rejectUnauthorized: false } })
+  ? new Pool({
+    connectionString: process.env.DATABASE_SSL === 'false' ? connectionString : connectionString.replace('sslmode=require', 'sslmode=verify-full'),
+    max: DB_POOL_MAX, idleTimeoutMillis: 30_000, connectionTimeoutMillis: 10_000,
+    ...(process.env.DATABASE_SSL === 'false' ? {} : { ssl: { rejectUnauthorized: false } })
+  })
   : null;
+
+// MULTI_INSTANCE=true: several copies of this server share one database behind a load
+// balancer. They share every change through it (lib/cluster-sync.mjs) and only one of them
+// runs the timed jobs. Off by default, so a single server (Railway) works exactly as before.
+const MULTI_INSTANCE = process.env.MULTI_INSTANCE === 'true';
+if (MULTI_INSTANCE && !pool) {
+  console.error('MULTI_INSTANCE=true needs DATABASE_URL: copies of the server can only share data through a database.');
+  process.exit(1);
+}
+// Every copy must sign and check sign-ins with the same secret, or a student signed in on one
+// copy is signed out by the next.
+if (MULTI_INSTANCE && !process.env.JWT_SECRET) {
+  console.error('MULTI_INSTANCE=true needs JWT_SECRET, the same on every copy.');
+  process.exit(1);
+}
+if (MULTI_INSTANCE && !process.env.LTI_PRIVATE_KEY) {
+  console.warn('MULTI_INSTANCE=true without LTI_PRIVATE_KEY: each copy makes its own LTI key, so Moodle/Canvas grade passback will not work. Set the same LTI_PRIVATE_KEY on every copy if a college uses LTI.');
+}
+const INSTANCE_ID = process.env.INSTANCE_ID || `${hostname()}-${process.pid}-${randomBytes(3).toString('hex')}`;
+let cluster = null;     // set at boot when MULTI_INSTANCE is on
+// Whether this copy runs the timed jobs: always with one server, the lease holder with several.
+const runsTimedJobs = () => !cluster || cluster.isLeader;
 // A pooled connection the database drops while it sits idle (a restart, maintenance, a
 // network blip) is reported as an 'error' event on the pool. With no listener, Node treats
 // that as an uncaught error and the whole server exits, mid-exam. Log it instead: the pool
@@ -202,7 +235,9 @@ const dbStore = seedData;
 
 // Load testing only: LOAD_TEST_STUDENTS=500 adds that many synthetic students in timetable
 // batches to the in-memory demo store. Never with a database, never in production.
-if (process.env.LOAD_TEST_STUDENTS && !process.env.DATABASE_URL && process.env.NODE_ENV !== 'production') {
+// The multi-copy load test (--instances) uses a throwaway database on this computer.
+if (process.env.LOAD_TEST_STUDENTS && process.env.NODE_ENV !== 'production'
+  && (!process.env.DATABASE_URL || (process.env.LOAD_TEST_LOCAL_DATABASE === 'true' && databaseIsLocal(process.env.DATABASE_URL)))) {
   const added = addLoadTestStudents(dbStore, { students: Number(process.env.LOAD_TEST_STUDENTS), batches: Number(process.env.LOAD_TEST_BATCHES) || 8 });
   console.log(`Load test: added ${added.students} students in ${added.batches} batches to lab ${added.labId} (in memory only).`);
 }
@@ -215,23 +250,18 @@ if (process.env.LOAD_TEST_STUDENTS && !process.env.DATABASE_URL && process.env.N
 // accepted launch into a Campus Code session.
 // ===========================================================================
 
-// Logins we have started and not yet finished. In memory on purpose: they live for ten
-// minutes, and a restart losing them means a student clicks the activity again, which is a
-// far better failure than a table of half-finished logins accumulating for ever.
-const ltiPendingLogins = new Map();     // state -> pending
-const ltiUsedNonces = new Map();        // nonce -> when it may be forgotten
-
-function ltiSweep(now = Date.now()) {
-  for (const [state, pending] of ltiPendingLogins) {
-    if (Date.parse(pending.expiresAt) <= now) ltiPendingLogins.delete(state);
-  }
-  for (const [nonce, until] of ltiUsedNonces) {
-    // A nonce only needs remembering for as long as a token carrying it could still be
-    // accepted; after that its own expiry check does the work.
-    if (until <= now) ltiUsedNonces.delete(nonce);
-  }
-}
-setInterval(() => ltiSweep(), 60_000).unref?.();
+// Logins we have started and not yet finished. In memory with one server: they live for ten
+// minutes, and a restart losing them means a student clicks the activity again. With several
+// copies (MULTI_INSTANCE) the launch can come back to another copy, so they go in a table
+// every copy reads (lib/short-lived.mjs), swept once expired.
+const ltiPendingLogins = createShortLived('lti-login', { pool: MULTI_INSTANCE ? pool : null });   // state -> pending
+// A nonce only needs remembering for as long as a token carrying it could still be accepted;
+// after that its own expiry check does the work.
+const ltiUsedNonces = createShortLived('lti-nonce', { pool: MULTI_INSTANCE ? pool : null });
+setInterval(() => {
+  if (!runsTimedJobs()) return;
+  Promise.all([ltiPendingLogins.sweep(), ltiUsedNonces.sweep()]).catch(err => console.error('LTI sweep failed:', err.message));
+}, 60_000).unref?.();
 
 // The platforms' key sets, cached by jose, which handles the refresh and the rate limiting.
 const ltiKeySets = new Map();
@@ -577,14 +607,11 @@ function mayActForStudent(actor, student) {
 // authorization code for an identity, and turning that identity into a Campus Code session.
 // ===========================================================================
 
-const ssoPending = new Map();          // state -> pending
-
-function ssoSweep(now = Date.now()) {
-  for (const [state, pending] of ssoPending) {
-    if (Date.parse(pending.expiresAt) <= now) ssoPending.delete(state);
-  }
-}
-setInterval(() => ssoSweep(), 60_000).unref?.();
+// state -> pending; shared between copies like the LTI logins above.
+const ssoPending = createShortLived('sso-login', { pool: MULTI_INSTANCE ? pool : null });
+setInterval(() => {
+  if (runsTimedJobs()) ssoPending.sweep()?.catch?.(err => console.error('SSO sweep failed:', err.message));
+}, 60_000).unref?.();
 
 const ssoKeySets = new Map();
 function ssoKeysFor(provider) {
@@ -640,7 +667,6 @@ a{color:#0d3832}</style></head>
 }
 
 async function ltiLogin(req, res, params) {
-  ltiSweep();
   const registration = findRegistration(dbStore.ltiRegistrations, params.iss, params.client_id);
   const started = beginLogin(params, registration);
   if (started.error) {
@@ -650,9 +676,10 @@ async function ltiLogin(req, res, params) {
     });
     return ltiRefusal(res, started.error);
   }
-  // A college with a lot of students clicking at once should not be able to fill memory.
-  if (ltiPendingLogins.size > 5000) ltiSweep(Date.now());
-  ltiPendingLogins.set(started.pending.state, started.pending);
+  // A college with a lot of students clicking at once cannot fill memory: the in-memory
+  // store sweeps itself past 5,000 entries.
+  // Kept ten minutes past its expiry, so a late return is told it took too long.
+  await ltiPendingLogins.put(started.pending.state, started.pending, Date.parse(started.pending.expiresAt) + 600_000);
   return redirect(res, started.redirectTo);
 }
 
@@ -1409,6 +1436,7 @@ function runRetentionSweep({ trigger = 'Scheduled' } = {}) {
   }
 
   stateStore.scheduleSave();
+  scheduleCollectionSync();
   return report;
 }
 
@@ -2921,7 +2949,6 @@ const routes = {
   // Someone pressed the button. Two ways in: a university chosen on the screen, or an email
   // address typed, which finds the right university by its domain.
   'GET /api/sso/start': async (req, res, { query }) => {
-    ssoSweep();
     const tenantId = query?.get('tenantId');
     const email = query?.get('email');
 
@@ -2941,15 +2968,13 @@ const routes = {
       return ssoRefusal(res, started.error);
     }
 
-    if (ssoPending.size > 5000) ssoSweep(Date.now());
-    ssoPending.set(started.pending.state, started.pending);
+    await ssoPending.put(started.pending.state, started.pending, Date.parse(started.pending.expiresAt) + 600_000);
     res.setHeader('Set-Cookie', ssoCookie(started.pending.state));
     return redirect(res, started.redirectTo);
   },
 
   // The provider sends them back here with a code.
   'GET /api/sso/callback': async (req, res, { query }) => {
-    ssoSweep();
 
     if (query?.get('error')) {
       return ssoRefusal(res, 'Your college\'s sign-in did not complete. Please try again.');
@@ -2969,8 +2994,7 @@ const routes = {
       return ssoRefusal(res, 'That sign-in did not start in this browser. Please try again.');
     }
 
-    const pending = ssoPending.get(state) || null;
-    ssoPending.delete(state);           // one state, one sign-in
+    const pending = await ssoPending.take(state);   // one state, one sign-in
     if (!pending) return ssoRefusal(res, 'That sign-in did not start here, or it has already been used.');
 
     const provider = dbStore.ssoProviders.find(p => p.id === pending.providerId) || null;
@@ -3171,7 +3195,6 @@ const routes = {
   // an accepted launch into a session.
   'POST /api/lti/launch': async (req, res) => {
     const form = await readForm(req);
-    ltiSweep();
 
     if (form.error) {
       return ltiRefusal(res, `Your college's system refused the launch (${form.error}).`);
@@ -3180,9 +3203,8 @@ const routes = {
       return ltiRefusal(res, 'The launch arrived incomplete. Please click the activity again.');
     }
 
-    const pending = ltiPendingLogins.get(form.state) || null;
     // One state, one launch: taken out now so a replay of the same post finds nothing.
-    ltiPendingLogins.delete(form.state);
+    const pending = await ltiPendingLogins.take(form.state);
 
     if (!pending) {
       return ltiRefusal(res, 'This launch did not start here, or it has already been used. Please click the activity again.');
@@ -3214,7 +3236,7 @@ const routes = {
       registration,
       pending,
       state: form.state,
-      seenNonce: ltiUsedNonces.has(payload.nonce)
+      seenNonce: await ltiUsedNonces.has(payload.nonce)
     });
     if (!checked.ok) {
       recordAuditLog({
@@ -3225,7 +3247,7 @@ const routes = {
     }
 
     const launch = checked.launch;
-    ltiUsedNonces.set(payload.nonce, Date.now() + (LTI_LOGIN_TTL + 600) * 1000);
+    await ltiUsedNonces.put(payload.nonce, true, Date.now() + (LTI_LOGIN_TTL + 600) * 1000);
 
     const found = await ltiUserFor(launch, registration);
     if (found.error) return ltiRefusal(res, found.error);
@@ -3353,8 +3375,16 @@ const routes = {
   // answers 503 while saving fails, so an uptime check notices and the page stops sending
   // answers to a server that cannot keep them (offline.mjs queues them until it can).
   'GET /api/health': async (req, res) => {
-    const health = databaseHealth({ databaseConfigured: Boolean(pool), stores: [stateStore, ...collectionStores] });
-    return json(res, health.ok ? 200 : 503, { ...health, time: new Date().toISOString() });
+    // In MULTI_INSTANCE mode the collections are written by cluster-sync, so its errors count;
+    // a copy that cannot write or read the shared changes answers 503 and the load balancer
+    // stops sending it students.
+    const stores = cluster ? [cluster] : [stateStore, ...collectionStores];
+    const health = databaseHealth({ databaseConfigured: Boolean(pool), stores });
+    return json(res, health.ok ? 200 : 503, {
+      ...health,
+      ...(cluster ? { instance: INSTANCE_ID, runsTimedJobs: cluster.isLeader } : {}),
+      time: new Date().toISOString()
+    });
   },
 
   'POST /api/auth/login': async (req, res) => {
@@ -12118,10 +12148,55 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
   }
 };
 
+// MULTI_INSTANCE: the newest change a browser has saved, carried in a cookie so whichever copy
+// the load balancer picks next can catch up to it first (lib/cluster-sync.mjs).
+const SEQ_COOKIE = 'cc_seq';
+function savedSeqOf(req) {
+  const m = /(?:^|;\s*)cc_seq=(\d{1,15})(?:;|$)/.exec(req.headers.cookie || '');
+  return m ? Number(m[1]) : 0;
+}
+
+// Holds a request's answer until its changes are written, then adds the cookie. Needed
+// because the person's very next request may reach a different copy.
+function answerOnceSaved(req, res) {
+  const writeHead = res.writeHead.bind(res);
+  const end = res.end.bind(res);
+  let head = null;
+  res.writeHead = (...args) => { head = args; return res; };
+  res.end = (...args) => {
+    cluster.flush().then(seq => {
+      const newest = Math.max(seq || 0, savedSeqOf(req));
+      if (newest && !res.headersSent) {
+        const prior = res.getHeader('Set-Cookie');
+        const cookie = `${SEQ_COOKIE}=${newest}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600${IS_PRODUCTION ? '; Secure' : ''}`;
+        res.setHeader('Set-Cookie', [...(prior ? [].concat(prior) : []), cookie]);
+      }
+    }).catch(() => {}).finally(() => {
+      if (head && !res.headersSent) writeHead(...head);
+      end(...args);
+    });
+    return res;
+  };
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const parsedUrl = new URL(req.url, 'http://localhost');
     const pathname = parsedUrl.pathname;
+
+    // E2E's load balancer checks each copy with "HEAD /". Answer it from the same test as
+    // /api/health, so a copy that cannot reach the database is taken out of rotation.
+    if (req.method === 'HEAD' && pathname === '/') {
+      const stores = cluster ? [cluster] : [stateStore, ...collectionStores];
+      res.writeHead(databaseHealth({ databaseConfigured: Boolean(pool), stores }).ok ? 200 : 503);
+      return res.end();
+    }
+
+    if (cluster) {
+      const wanted = savedSeqOf(req);
+      if (wanted && !cluster.has(wanted)) await cluster.catchUp(wanted);
+      if (req.method !== 'GET') answerOnceSaved(req, res);
+    }
 
     // Route Dispatcher with dynamic parameter resolution
     let routeHandler = routes[`${req.method} ${pathname}`];
@@ -12205,7 +12280,7 @@ const PORT = (() => {
 })();
 const HOST = process.env.HOST || '0.0.0.0';
 
-const stateStore = createStateStore(pool, dbStore);
+const stateStore = createStateStore(pool, dbStore, { canSave: runsTimedJobs });
 const persisted = await stateStore.init();
 
 // These collections have tables of their own, and the tables are the source of truth for
@@ -12234,8 +12309,30 @@ if (persistenceProblem) {
 // The collections with working tables are saved there, not again in the app_state document.
 stateStore.setOmitKeys(() => collectionStores.filter(cs => cs.ready).map(cs => cs.key));
 
+// Several copies behind a load balancer: load the latest shared state, then keep in step
+// with the other copies. A copy that falls too far behind exits so it is restarted afresh.
+if (MULTI_INSTANCE) {
+  cluster = createClusterSync(pool, dbStore, {
+    instanceId: INSTANCE_ID,
+    collectionStores,
+    onStale: () => { console.error('Cluster: this copy fell behind the others; restarting.'); process.exit(1); }
+  });
+  try {
+    const state = await cluster.init();
+    console.log(`Cluster: copy ${INSTANCE_ID} ${state === 'seeded' ? 'copied the saved state into app_records' : 'loaded the shared state'}${cluster.isLeader ? ', and runs the timed jobs' : ''}.`);
+  } catch (err) {
+    console.error('Cluster: could not load the shared state:', err.message);
+    process.exit(1);
+  }
+}
+
+// Corrections made once at boot. With several copies only the one that runs the timed jobs
+// makes those that invent something (a random number, a new record, a password hash), or
+// two copies starting together would each invent their own.
+const bootCorrections = runsTimedJobs();
+
 // A certificate with no number cannot be verified by anybody, so every certificate gets one.
-const numbered = backfillNumbers(dbStore, () => randomBytes(4).toString('hex').toUpperCase());
+const numbered = bootCorrections ? backfillNumbers(dbStore, () => randomBytes(4).toString('hex').toUpperCase()) : 0;
 
 // Nothing recorded who was on which course, so every screen used the whole department and
 // course completion was measured against it. The first time this runs it writes an explicit
@@ -12248,13 +12345,20 @@ dbStore.serverStarts = [...(dbStore.serverStarts || []), new Date(SERVER_STARTED
 
 // The retention policy, applied at boot and then daily. unref() so the timer does not hold
 // the process open: a sweep is not a reason to refuse to shut down.
-const bootSweep = runRetentionSweep({ trigger: 'Boot' });
-if (sweepDidSomething(bootSweep)) console.log(`Boot: ${describeSweep(bootSweep)}`);
-setInterval(() => runRetentionSweep({ trigger: 'Daily' }), 24 * 60 * 60 * 1000).unref();
+// Checked hourly rather than set for 24 hours ahead, because with auto-scaling a copy may not
+// live a whole day; whichever copy runs the timed jobs does it once a day is up.
+if (bootCorrections) {
+  const bootSweep = runRetentionSweep({ trigger: 'Boot' });
+  if (sweepDidSomething(bootSweep)) console.log(`Boot: ${describeSweep(bootSweep)}`);
+}
+setInterval(() => {
+  const last = Date.parse(dbStore.lastRetentionSweep?.at || '') || 0;
+  if (runsTimedJobs() && Date.now() - last >= 24 * 60 * 60 * 1000) runRetentionSweep({ trigger: 'Daily' });
+}, 60 * 60 * 1000).unref();
 
 // Accounts that only ever had a plaintext password are hashed here, once, and the plaintext
 // column is dropped. Until this runs those credentials sit in the clear in the database.
-const rehashed = await migratePlaintextPasswords(dbStore);
+const rehashed = bootCorrections ? await migratePlaintextPasswords(dbStore) : 0;
 if (rehashed) console.log(`Boot: ${rehashed} plaintext password${rehashed === 1 ? '' : 's'} hashed and removed.`);
 
 // The stored experimentsCount is dropped from the in-memory records, so nothing can read it
@@ -12266,7 +12370,7 @@ for (const lab of dbStore.labs || []) {
 }
 if (staleCounts) console.log(`Boot: dropped ${staleCounts} stored experiment count${staleCounts === 1 ? '' : 's'} that nothing maintained.`);
 
-const derivedEnrolments = deriveEnrolments(dbStore);
+const derivedEnrolments = bootCorrections ? deriveEnrolments(dbStore) : [];
 if (derivedEnrolments.length) {
   dbStore.enrolments.push(...derivedEnrolments);
   console.log(`Enrolment: derived ${derivedEnrolments.length} enrolments from the classes `
@@ -12289,6 +12393,8 @@ function runCollectionSync() {
 }
 
 function scheduleCollectionSync() {
+  // With several copies every change goes through cluster-sync, tables and all.
+  if (cluster) { stateStore.scheduleSave(); return cluster.scheduleFlush(); }
   if (!collectionStores.some(cs => cs.ready)) return;
   if (collectionSyncOldestPending === null) collectionSyncOldestPending = Date.now();
   clearTimeout(collectionSyncTimer);
@@ -12312,7 +12418,11 @@ setInterval(() => { stateStore.scheduleSave(); scheduleCollectionSync(); }, 60_0
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, async () => {
     clearTimeout(collectionSyncTimer);
-    await Promise.all([stateStore.flush(), ...collectionStores.map(cs => cs.sync())]);
+    // A copy being stopped by auto-scaling finishes the requests it has, writes what is
+    // waiting, and gives up the timed jobs so another copy takes them at once.
+    server.close();
+    if (cluster) await Promise.all([stateStore.flush(), cluster.stop()]);
+    else await Promise.all([stateStore.flush(), ...collectionStores.map(cs => cs.sync())]);
     process.exit(0);
   });
 }
@@ -12326,6 +12436,7 @@ server.listen(PORT, HOST, () => {
   console.log(`LISTENING_ON ${bound}`);
   console.log(`🚀 CodeLab Campus Server running on http://${HOST}:${bound}`);
   console.log(`✨ Environment: ${process.env.NODE_ENV || 'development'}`);
+  if (cluster) { cluster.start(); console.log(`🧩 Cluster: copy ${INSTANCE_ID}, sharing changes with the other copies.`); }
   console.log(`🔐 Database: ${persisted ? 'PostgreSQL (data is saved)' : 'NOT connected - data is in memory only and is lost on restart'}`);
   for (const [cs, state] of collectionStatus) {
     const what = state === 'loaded' ? 'loaded from the table' : state === 'seeded' ? 'written into the new table' : 'in the app_state document only';

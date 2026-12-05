@@ -1,0 +1,10 @@
+node_modules
+.git
+.env
+.env.*
+n8n.env
+temp-passwords-*.csv
+load-test-report.*
+automations
+docs
+*.log
