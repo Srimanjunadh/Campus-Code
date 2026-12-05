@@ -14,6 +14,7 @@ import { createStateStore } from './lib/state-store.mjs';
 import { createClusterSync } from './lib/cluster-sync.mjs';
 import { createShortLived } from './lib/short-lived.mjs';
 import { seedData } from './lib/seed-data.mjs';
+import { applyAdminBootstrap } from './lib/admin-bootstrap.mjs';
 import { scrubSecrets } from './lib/response-guard.mjs';
 import { scopeToTenant, scopeByParent, coursesForStaff, actorTenantId, sameTenant } from './lib/tenant-scope.mjs';
 // The Settings screen's controls, which until now were stored and never read. See
@@ -12379,6 +12380,11 @@ if (derivedEnrolments.length) {
 
 // The counts the dashboards show are worked out from the records, not trusted as stored.
 const counted = recount(dbStore);
+
+// ADMIN_EMAIL + ADMIN_PASSWORD: the super administrator's sign-in on a new site (lib/admin-bootstrap.mjs).
+const adminBootstrap = applyAdminBootstrap(dbStore);
+if (adminBootstrap.applied) console.log(`Boot: super administrator sign-in set to ${adminBootstrap.email}. Remove ADMIN_PASSWORD after signing in.`);
+if (adminBootstrap.error) console.error(`Boot: ADMIN_EMAIL/ADMIN_PASSWORD not applied. ${adminBootstrap.error}`);
 
 let collectionSyncTimer = null;
 // The same unbounded debounce the state store had: every write cleared the timer and set a
