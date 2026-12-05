@@ -1,5 +1,6 @@
 // SmartCompile — Multi-Tenant University Learning & Assessment Platform
 // Shared State & Configuration
+import { mathText, mathBlock } from './math.mjs';
 import { mountEditor } from './editor.mjs';
 import { initOffline, queueAnswer, noteReachability } from './offline.mjs';
 import {
@@ -3835,7 +3836,7 @@ function viewQuestionDetails(q) {
       </div>
       <div style="background:#f8faf9;border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px">
         <h4 style="margin:0 0 8px;font-size:13px;text-transform:uppercase;color:var(--muted)">Problem Statement</h4>
-        <div style="line-height:1.6;font-size:13.5px;white-space:pre-wrap">${esc(q.statement)}</div>
+        <div style="line-height:1.6;font-size:13.5px;white-space:pre-wrap">${mathText(q.statement)}</div>
       </div>
       <div class="form-row">
         <div style="background:#f8faf9;border:1px solid var(--line);border-radius:10px;padding:12px">
@@ -10980,7 +10981,7 @@ function showQuestionPreviewModal(q) {
     `
       <div style="font-size:12px;display:flex;flex-direction:column;gap:12px">
         <div><span class="badge ${q.difficulty.toLowerCase()}">${esc(q.difficulty)}</span> · <span class="pill blue">${esc(q.language)}</span> · <strong>${q.marks} Marks</strong></div>
-        <div style="white-space:pre-wrap;line-height:1.6;color:var(--ink)">${esc(q.statement)}</div>
+        <div style="white-space:pre-wrap;line-height:1.6;color:var(--ink)">${mathText(q.statement)}</div>
         ${q.constraints ? `<div class="hint"><strong>Constraints:</strong><pre style="margin:0">${esc(q.constraints)}</pre></div>` : ''}
         <div class="form-row">
           <div>
@@ -12820,19 +12821,20 @@ function renderCompilerWorkspace(opts = {}) {
 
             <div class="spec-section">
               <span class="spec-title">Problem</span>
-              <p class="spec-statement">${esc(q.problemDescription || q.statement)}</p>
+              <p class="spec-statement">${mathText(q.problemDescription || q.statement)}</p>
+              ${q.latex ? `<div class="spec-math">${mathBlock(q.latex)}</div>` : ''}
             </div>
 
             ${q.inputFormat ? `
             <div class="spec-section">
               <span class="spec-title">Input format</span>
-              <p class="spec-text">${esc(q.inputFormat)}</p>
+              <p class="spec-text">${mathText(q.inputFormat)}</p>
             </div>` : ''}
 
             ${q.outputFormat ? `
             <div class="spec-section">
               <span class="spec-title">Output format</span>
-              <p class="spec-text">${esc(q.outputFormat)}</p>
+              <p class="spec-text">${mathText(q.outputFormat)}</p>
             </div>` : ''}
 
             ${q.constraints ? `
