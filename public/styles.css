@@ -6004,3 +6004,57 @@ body.compiler-fullpage-mode .layout.ui-lavender .main { border-radius: 0 !import
 }
 .auth-dark .field select { background: #17132e !important; color: #ffffff !important; border: 1px solid #3d3570 !important; border-radius: 10px !important; min-height: 44px; }
 .auth-dark .field select:disabled { color: #8c86ab !important; }
+
+/* ==========================================================================
+   ONE CORPORATE LOOK FOR EVERY ROLE
+   Super Admin, HOD, faculty and student screens share the lavender card system above.
+   These rules fix the grids and headers the older admin and HOD screens still use, and
+   style the pieces the rebuilt overview pages share.
+   ========================================================================== */
+
+/* Page header: title on the left, actions on the right, wrapping on narrow screens.
+   .welcome had no layout of its own, so its buttons sat under the subtitle. */
+.layout.ui-lavender .welcome { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
+.layout.ui-lavender .welcome > div:last-child:not(:first-child) { display: flex; flex-wrap: wrap; gap: 8px; }
+.layout.ui-lavender .page-head { flex-wrap: wrap; }
+
+/* Figure rows fill the width whatever their count, so five cards never leave one alone
+   on a second row, and the label row never overflows. */
+.layout.ui-lavender .cards { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
+.layout.ui-lavender .stat-head { display: flex; align-items: center; justify-content: space-between; }
+
+/* Emoji icons left on older screens: one quiet monochrome treatment instead of colour. */
+.layout.ui-lavender .stat-icon,
+.layout.ui-lavender .quick-action-icon,
+.layout.ui-lavender .activity-icon-box,
+.layout.ui-lavender .task-icon { filter: grayscale(1); opacity: 0.75; }
+
+/* Panels in a two-column grid start at the top instead of stretching into empty space. */
+.layout.ui-lavender .grid-main { gap: 14px; margin-bottom: 14px; }
+
+/* Shared overview pieces */
+.lv-perf-val { font-size: 15px; font-weight: 700; color: var(--lv-ink); white-space: nowrap; }
+.lv-initials svg { display: block; }
+.lv-card.lv-alert { background: #fffbeb; border-color: #fde68a; color: #92400e; font-size: 12px; line-height: 1.5; }
+.lv-inline-progress { display: flex; align-items: center; gap: 10px; }
+.lv-inline-progress .progress { flex: 1; margin: 0; }
+.lv-inline-progress span { width: 40px; text-align: right; font-size: 11.5px; font-weight: 600; color: var(--lv-ink-2); }
+.lv-growth-row.lv-topic-row { grid-template-columns: minmax(140px, 240px) 1fr 48px; }
+.lv-growth-row.lv-topic-row span { font-size: 11px; color: var(--lv-muted); }
+.lv-growth-row.lv-topic-row span strong { font-size: 12px; color: var(--lv-ink); font-weight: 600; }
+.lv-fkpi .lv-figure-top { align-items: center; }
+.lv-tile.lv-tile-strip { height: 6px; border-radius: 999px; }
+
+/* The donut's centre figure sits in the middle of the ring, and its legend reads as rows. */
+.layout.ui-lavender .donut-center-text { top: 50%; }
+.layout.ui-lavender .donut-center-text strong { color: var(--lv-ink); font-family: var(--lv-font); font-weight: 700; }
+.layout.ui-lavender .donut-legend { grid-template-columns: 1fr; gap: 8px; margin-top: 14px; }
+.layout.ui-lavender .legend-val { color: var(--lv-ink); font-weight: 600; }
+
+/* Line chart (trendLineMarkup): used where a screen already has a bar chart. */
+.trend-line { position: relative; margin-top: 14px; height: 180px; }
+.trend-line svg { display: block; width: 100%; height: 150px; }
+.trend-line-points { position: absolute; left: 0; right: 0; top: 0; height: 150px; pointer-events: none; }
+.trend-line-points span { position: absolute; transform: translate(-50%, -4px); font-size: 10.5px; font-weight: 600; color: var(--lv-ink-2); }
+.trend-line-labels { position: absolute; left: 0; right: 0; top: 156px; height: 18px; }
+.trend-line-labels span { position: absolute; transform: translateX(-50%); font-size: 10.5px; color: var(--lv-muted); white-space: nowrap; }

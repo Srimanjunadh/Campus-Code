@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   esc, roleLabel, normaliseUser, formatTimeAgo, gradeBand, PASS_MARK,
-  scoreCell, passCell, trendPill, trendLine, donutMarkup, activityChartMarkup,
+  scoreCell, passCell, trendPill, trendLine, donutMarkup, activityChartMarkup, trendLineMarkup,
   figure, ratioPct, plural, dateText
 } from '../public/view-helpers.mjs';
 
@@ -316,4 +316,28 @@ test('dateText renders a real timestamp as a date a person reads', () => {
   const withTime = dateText('2026-06-15T12:00:00Z', { withTime: true });
   assert.ok(withTime.length > out.length, 'withTime adds a clock time');
   assert.ok(withTime.startsWith(out), 'and keeps the date in front of it');
+});
+
+// --- line chart -------------------------------------------------------------------------
+
+test("trendLineMarkup draws nothing when there is nothing measured", () => {
+  assert.equal(trendLineMarkup([]), "");
+  assert.equal(trendLineMarkup(null), "");
+  assert.equal(trendLineMarkup([{ label: "Mar 5", value: null }]), "", "a missing count is not drawn as zero");
+});
+
+test("trendLineMarkup puts every recorded value and label on the chart, escaped", () => {
+  const out = trendLineMarkup([{ label: "Mar 5", value: 3 }, { label: "<b>Mar 6</b>", value: 1 }]);
+  assert.match(out, /<polyline /);
+  assert.match(out, />3</);
+  assert.match(out, />1</);
+  assert.ok(out.includes("&lt;b&gt;Mar 6&lt;/b&gt;"), "labels are escaped");
+  assert.ok(!out.includes("<b>Mar 6"), "no raw markup from a label");
+});
+
+test("trendLineMarkup scales to the tallest point and handles a single point", () => {
+  const one = trendLineMarkup([{ label: "Only", value: 4 }]);
+  assert.match(one, /left:50.00%/, "a single point sits in the middle");
+  const two = trendLineMarkup([{ label: "a", value: 0 }, { label: "b", value: 10 }]);
+  assert.ok(!/NaN/.test(two), "no NaN coordinates");
 });

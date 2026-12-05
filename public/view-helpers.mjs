@@ -21,7 +21,8 @@ export { PASS_MARK };
 // pass on one screen and a second class on another.
 export const gradeBand = pct => gradeFor(pct);
 
-export const SEGMENT_COLOURS = ['#0f3e37', '#dfb76c', '#148376', '#cad8d4', '#6ee7b7', '#9a6b4f', '#8ba09d'];
+// The lavender palette every role's screens use (public/styles.css, --lv-*).
+export const SEGMENT_COLOURS = ['#5b3fc4', '#c9bcf5', '#16a085', '#e8842f', '#7c5ce0', '#e2dafc', '#9a97ad'];
 
 const ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 
@@ -117,7 +118,7 @@ export function donutMarkup(outcomes) {
     <div class="donut-wrap">
       <div style="width:140px;height:140px;position:relative;flex:0 0 auto">
         <svg viewBox="0 0 100 100" style="width:100%;height:100%;transform:rotate(-90deg)">
-          <circle cx="50" cy="50" r="38" fill="none" stroke="#eef4f2" stroke-width="12"/>
+          <circle cx="50" cy="50" r="38" fill="none" stroke="#f3f1fa" stroke-width="12"/>
           ${outcomes.arcs.map((a, i) => `<circle cx="50" cy="50" r="38" fill="none" stroke="${SEGMENT_COLOURS[i % SEGMENT_COLOURS.length]}" stroke-width="12" stroke-dasharray="${a.dash}" stroke-dashoffset="${a.offset}"/>`).join('')}
         </svg>
         <div class="donut-center-text">
@@ -132,6 +133,36 @@ export function donutMarkup(outcomes) {
             <span class="legend-val">${a.count} &middot; ${a.pct}%</span>
           </div>
         `).join('')}
+      </div>
+    </div>`;
+}
+
+/**
+ * A line through counts by label (days, weeks), for screens that already show a bar chart:
+ * one kind of chart per screen. Points are the recorded values only; the tallest sets the
+ * scale and every point carries its value, so nothing is read off an axis.
+ */
+export function trendLineMarkup(points) {
+  const pts = (points || []).filter(p => p && Number.isFinite(p.value));
+  if (!pts.length) return '';
+  const W = 600, H = 150, PAD = 22;
+  const peak = Math.max(...pts.map(p => p.value), 1);
+  const x = i => (pts.length === 1 ? W / 2 : PAD + (i * (W - 2 * PAD)) / (pts.length - 1));
+  const y = v => H - PAD - (v / peak) * (H - 2 * PAD);
+  const line = pts.map((p, i) => `${x(i).toFixed(1)},${y(p.value).toFixed(1)}`).join(' ');
+  const area = `${x(0).toFixed(1)},${H - PAD} ${line} ${x(pts.length - 1).toFixed(1)},${H - PAD}`;
+  return `
+    <div class="trend-line">
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${esc(pts.map(p => `${p.label}: ${p.value}`).join(', '))}">
+        <line x1="${PAD}" x2="${W - PAD}" y1="${H - PAD}" y2="${H - PAD}" stroke="#e6e4ef"/>
+        <polygon points="${area}" fill="rgba(124, 92, 224, 0.10)"/>
+        <polyline points="${line}" fill="none" stroke="#7c5ce0" stroke-width="2.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+      </svg>
+      <div class="trend-line-points">
+        ${pts.map((p, i) => `<span style="left:${((x(i) / W) * 100).toFixed(2)}%;bottom:${(((H - y(p.value)) / H) * 100).toFixed(2)}%">${esc(String(p.value))}</span>`).join('')}
+      </div>
+      <div class="trend-line-labels">
+        ${pts.map((p, i) => `<span style="left:${((x(i) / W) * 100).toFixed(2)}%">${esc(p.label)}</span>`).join('')}
       </div>
     </div>`;
 }
