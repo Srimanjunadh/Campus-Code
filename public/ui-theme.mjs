@@ -56,7 +56,7 @@ const NAV_ICON = {
   'Lab insights': 'bulb', 'Lab audit log': 'receipt', 'Student Performance': 'target',
   'Reports & Analytics': 'chart', 'Announcements': 'megaphone',
   'Calendar & Schedule': 'calendar', 'Notifications': 'bell',
-  'Account security': 'key', 'Licence': 'award',
+  'Account security': 'key', 'Licence': 'award', 'Demo requests': 'inbox',
   'Universities': 'home', 'Departments': 'folder', 'Users': 'users', 'Courses': 'book',
   'Assessments': 'clipboard', 'Question Bank': 'brain', 'Platform Health': 'radio',
   'AI & Integrations': 'bulb', 'Audit Logs': 'receipt', 'Settings': 'gear',

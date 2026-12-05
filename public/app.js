@@ -15,6 +15,7 @@ import { renderFacultyLabSessions } from './lab-sessions-screen.mjs';
 import { renderExaminerExams } from './examiner-screen.mjs';
 import { renderLabAuditLog } from './lab-audit-screen.mjs';
 import { renderLicence, prependLicenceBanner } from './licence-screen.mjs';
+import { renderDemoRequests } from './demo-requests-screen.mjs';
 import { renderLabDashboard } from './lab-dashboard-screen.mjs';
 import { renderFacultyClassSeats } from './class-seats-screen.mjs';
 import { renderVivaTake } from './viva-take-screen.mjs';
@@ -160,6 +161,7 @@ const state = {
       'Lab record settings',
       'Settings',
       'Licence',
+      'Demo requests',
       'Account security'
     ],
     HOD: ['Overview', 'Faculty', 'Courses', 'Classes', 'Students', 'Assessments',
@@ -1184,6 +1186,7 @@ function loadCurrentView() {
     if (view === 'Global Contests') return renderAdminGlobalContests();
     if (view === 'Settings') return renderSuperAdminSettings();
     if (view === 'Licence') return renderLicence();
+    if (view === 'Demo requests') return renderDemoRequests();
   }
 
   // The one screen that is the same for everybody: your own password and your own second
