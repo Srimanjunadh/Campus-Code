@@ -67,7 +67,7 @@ test('the cap counts active students only, across the whole installation', () =>
   assert.equal(licenceRefusal(s), null);
   const full = licenceStatus(storeWith(10, key()), opts);
   assert.equal(full.canRegister, false);
-  assert.match(licenceRefusal(full, 'student'), /All 10 student places on Vignan College's Campus Code licence are in use/);
+  assert.match(licenceRefusal(full, 'student'), /All 10 student places on Vignan College's SmartCompile licence are in use/);
   assert.match(licenceRefusal(full, 'staff'), /platform administrator/);
 });
 

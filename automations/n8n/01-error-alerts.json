@@ -1,10 +1,10 @@
 {
   "id": "RnihFMN7adSVc5cj",
-  "name": "Campus Code - Error alerts",
+  "name": "SmartCompile - Error alerts",
   "nodes": [
     {
       "id": "cc-1",
-      "name": "When any Campus Code workflow fails",
+      "name": "When any SmartCompile workflow fails",
       "type": "n8n-nodes-base.errorTrigger",
       "typeVersion": 1,
       "position": [
@@ -35,7 +35,7 @@
       ],
       "parameters": {
         "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
-        "text": "=<b>Campus Code automation failed</b>\nWorkflow: {{ $json.workflow.name }}\nNode: {{ $json.execution.lastNodeExecuted }}\nError: {{ $json.execution.error.message }}\n{{ $json.execution.url }}",
+        "text": "=<b>SmartCompile automation failed</b>\nWorkflow: {{ $json.workflow.name }}\nNode: {{ $json.execution.lastNodeExecuted }}\nError: {{ $json.execution.error.message }}\n{{ $json.execution.url }}",
         "additionalFields": {
           "parse_mode": "HTML"
         }
@@ -43,7 +43,7 @@
       "credentials": {
         "telegramApi": {
           "id": "CampusCodeTgBot1",
-          "name": "Campus Code Telegram bot"
+          "name": "SmartCompile Telegram bot"
         }
       },
       "onError": "continueRegularOutput"
@@ -60,7 +60,7 @@
       "parameters": {
         "fromEmail": "={{ $env.ALERT_FROM_EMAIL }}",
         "toEmail": "={{ $env.ALERT_EMAIL }}",
-        "subject": "=Campus Code automation failed: {{ $json.workflow.name }}",
+        "subject": "=SmartCompile automation failed: {{ $json.workflow.name }}",
         "emailFormat": "text",
         "text": "=Workflow: {{ $json.workflow.name }}\nNode: {{ $json.execution.lastNodeExecuted }}\nError: {{ $json.execution.error.message }}\nExecution: {{ $json.execution.url }}",
         "options": {}
@@ -68,14 +68,14 @@
       "credentials": {
         "smtp": {
           "id": "CampusCodeSmtp01",
-          "name": "Campus Code SMTP"
+          "name": "SmartCompile SMTP"
         }
       },
       "onError": "continueRegularOutput"
     }
   ],
   "connections": {
-    "When any Campus Code workflow fails": {
+    "When any SmartCompile workflow fails": {
       "main": [
         [
           {

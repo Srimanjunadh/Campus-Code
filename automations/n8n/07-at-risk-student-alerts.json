@@ -1,6 +1,6 @@
 {
   "id": "CampusCodeRisk01",
-  "name": "Campus Code - At-risk student alerts",
+  "name": "SmartCompile - At-risk student alerts",
   "nodes": [
     {
       "parameters": {
@@ -40,7 +40,7 @@
       "typeVersion": 4.2,
       "position": [220, 0],
       "id": "risk-login",
-      "name": "Sign in to Campus Code"
+      "name": "Sign in to SmartCompile"
     },
     {
       "parameters": {
@@ -50,7 +50,7 @@
           "parameters": [
             {
               "name": "Authorization",
-              "value": "=Bearer {{ $('Sign in to Campus Code').item.json.token }}"
+              "value": "=Bearer {{ $('Sign in to SmartCompile').item.json.token }}"
             }
           ]
         },
@@ -76,7 +76,7 @@
       "parameters": {
         "fromEmail": "={{ $env.ALERT_FROM_EMAIL }}",
         "toEmail": "={{ $env.ALERT_EMAIL }}",
-        "subject": "=Campus Code: {{ $json.count }} students to check in on ({{ $json.departmentId }})",
+        "subject": "=SmartCompile: {{ $json.count }} students to check in on ({{ $json.departmentId }})",
         "emailFormat": "text",
         "text": "={{ $json.count }} of {{ $json.considered }} students in {{ $json.departmentId }} could use a word this week.\n\n{{ $json.summary }}\n\nThese are counted from submissions, not marked by anyone. Open the department panel for the figures behind each one.",
         "options": {}
@@ -90,19 +90,19 @@
       "credentials": {
         "smtp": {
           "id": "CampusCodeSmtp01",
-          "name": "Campus Code SMTP"
+          "name": "SmartCompile SMTP"
         }
       }
     }
   ],
   "connections": {
     "Mondays at 8 AM": {
-      "main": [[{ "node": "Sign in to Campus Code", "type": "main", "index": 0 }]]
+      "main": [[{ "node": "Sign in to SmartCompile", "type": "main", "index": 0 }]]
     },
     "Run on demand": {
-      "main": [[{ "node": "Sign in to Campus Code", "type": "main", "index": 0 }]]
+      "main": [[{ "node": "Sign in to SmartCompile", "type": "main", "index": 0 }]]
     },
-    "Sign in to Campus Code": {
+    "Sign in to SmartCompile": {
       "main": [[{ "node": "Get at-risk students", "type": "main", "index": 0 }]]
     },
     "Get at-risk students": {

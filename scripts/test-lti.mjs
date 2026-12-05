@@ -85,7 +85,7 @@ test('a token from another platform is refused, however well formed', () => {
 });
 
 test('a token issued for another tool is refused', () => {
-  assert.match(check({ aud: 'some-other-tool' }).error, /not issued for Campus Code/i);
+  assert.match(check({ aud: 'some-other-tool' }).error, /not issued for SmartCompile/i);
 });
 
 test('a token for several tools must name us, or it is refused', () => {
@@ -181,7 +181,7 @@ test('a resource link launch that does not say which activity is refused', () =>
   assert.match(check({ [CLAIMS.resourceLink]: { title: 'no id' } }).error, /which activity/i);
 });
 
-test('a deployment this Campus Code was not set up for is refused', () => {
+test('a deployment this SmartCompile was not set up for is refused', () => {
   // Otherwise a second course on the same Moodle could put students in the wrong department.
   assert.match(check({ [CLAIMS.deploymentId]: 'dep-99' }).error, /has not been set up for/i);
   assert.match(check({ [CLAIMS.deploymentId]: undefined }).error, /which deployment/i);
@@ -204,7 +204,7 @@ test('a launch cannot be used to send a student off this site', () => {
   // signed-in session attached.
   const out = check({ [CLAIMS.targetLinkUri]: 'https://phishing.example.com/collect' });
   assert.equal(out.ok, false);
-  assert.match(out.error, /outside Campus Code/i);
+  assert.match(out.error, /outside SmartCompile/i);
 });
 
 test('a lookalike host is not us, however it is spelled', () => {

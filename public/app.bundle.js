@@ -361,7 +361,7 @@ function render() {
   el.hidden = false;
   document.body.classList.toggle("is-offline", offline);
   el.dataset.state = offline ? "offline" : "syncing";
-  const lead = offline ? navigator.onLine ? "Campus Code cannot be reached just now. Questions you have already opened can still be read; code cannot run until it is back." : "You are offline. Questions you have already opened can still be read; code cannot run until you are back." : "Back online.";
+  const lead = offline ? navigator.onLine ? "SmartCompile cannot be reached just now. Questions you have already opened can still be read; code cannot run until it is back." : "You are offline. Questions you have already opened can still be read; code cannot run until you are back." : "Back online.";
   el.textContent = waiting ? `${lead} ${waiting}` : lead;
   const stuck = queue.some((item2) => item2.attempts >= MAX_ATTEMPTS);
   if (stuck && !offline) {
@@ -3069,7 +3069,7 @@ async function renderLicence() {
     <div class="welcome"><div>
       <div class="eyebrow">PLATFORM</div>
       <h1 class="h1">Licence</h1>
-      <p class="sub">This college's Campus Code licence: the institution, how many students it covers, and until when. Paste a new key here to renew or add students.</p>
+      <p class="sub">This college's SmartCompile licence: the institution, how many students it covers, and until when. Paste a new key here to renew or add students.</p>
     </div></div>
     ${error ? `<div class="panel"><p style="margin:0;color:var(--muted)">${esc(error)}</p></div>` : `
     <div class="panel" style="display:grid;gap:14px">
@@ -4294,7 +4294,7 @@ async function login(error = "", mode = "signin") {
   $13("#app").innerHTML = `
     <div class="auth-wrap auth-dark">
       <section class="auth-art">
-        <div class="brand"><span class="brand-mark">${codeIcon}</span> Campus Code <span class="auth-tagline">Coding labs and exams for your college</span></div>
+        <div class="brand"><span class="brand-mark">${codeIcon}</span> SmartCompile <span class="auth-tagline">Coding labs and exams for your college</span></div>
         <div class="auth-art-body">
           <h1>Write code. Pass your test cases. <span>Your marks are done.</span></h1>
           <p>Everyone gets the same experiment, but your test cases are your own. Try it: press Run.</p>
@@ -4324,7 +4324,7 @@ async function login(error = "", mode = "signin") {
       </section>
 
       <section class="auth-form">
-        <div class="auth-mobile-brand"><span class="brand-mark">${codeIcon}</span> Campus Code</div>
+        <div class="auth-mobile-brand"><span class="brand-mark">${codeIcon}</span> SmartCompile</div>
         <div class="auth-tabs" role="tablist">
           <button id="auth-tab-signin" type="button" role="tab" aria-selected="${mode === "signin"}" class="${mode === "signin" ? "active" : ""}">Sign in</button>
           <button id="auth-tab-register" type="button" role="tab" aria-selected="${mode === "register"}" class="${mode === "register" ? "active" : ""}">New student</button>
@@ -4541,7 +4541,7 @@ async function login(error = "", mode = "signin") {
         state2.authToken = result.token;
         state2.user = normaliseUser(result.user);
         localStorage.setItem("auth_token", result.token);
-        toast14(result.seat?.status === "WAITLISTED" ? `\u23F3 ${result.message}` : "\u{1F389} Welcome to Campus Code! Registration successful.");
+        toast14(result.seat?.status === "WAITLISTED" ? `\u23F3 ${result.message}` : "\u{1F389} Welcome to SmartCompile! Registration successful.");
         render2();
       } catch (err) {
         login(err.message, "register");
@@ -4724,9 +4724,9 @@ function shell() {
           ${state2.sidebarCollapsed ? "\u25B6" : "\u25C0"}
         </button>
         <div class="brand">
-          <span class="brand-mark">${lavender ? "C" : "\u2756"}</span>
+          <span class="brand-mark">${lavender ? "S" : "\u2756"}</span>
           <div class="brand-text">
-            <strong>${lavender ? "CampusCode" : "CodeLab Campus"}</strong>
+            <strong>SmartCompile</strong>
             ${lavender ? "" : "<span>Enterprise Platform</span>"}
           </div>
         </div>
@@ -4869,7 +4869,7 @@ function shell() {
   $13("#help-btn").onclick = () => {
     showModal("Platform Assistance & Documentation", `
       <div style="line-height:1.6;font-size:13.5px">
-        <h4 style="margin:0 0 8px;color:var(--teal-dark)">CodeLab Campus Enterprise Platform</h4>
+        <h4 style="margin:0 0 8px;color:var(--teal-dark)">SmartCompile</h4>
         <p>This Super Admin Command Center provides complete centralized governance for multi-university deployments.</p>
         <ul>
           <li><strong>Universities:</strong> Multi-tenant isolation, onboarding workflows, domain assignment.</li>
@@ -4894,7 +4894,7 @@ function shell() {
       <div style="background:#f8faf9;border:1px solid var(--line);border-radius:10px;padding:14px;font-size:12.5px;line-height:1.6">
         <div><strong>Access Level:</strong> Global Platform Governance</div>
         <div><strong>Session:</strong> Active (Protected by HS256 JWT)</div>
-        <div><strong>Organization:</strong> CodeLab Campus Core Platform</div>
+        <div><strong>Organization:</strong> SmartCompile</div>
       </div>
     `, `
       <button class="btn btn-light" onclick="state.view='Account security';closeModal();shell()">Account security</button>
@@ -9621,7 +9621,7 @@ async function renderFacultyClasses() {
               </div>
               ${c.figuresNote ? `<small style="display:block;margin-top:10px;color:var(--muted)">${esc(c.figuresNote)}</small>` : ""}
               <small style="display:block;margin-top:6px;color:var(--muted)">
-                Campus Code does not record a lab venue, a degree, a year of study or a class
+                SmartCompile does not record a lab venue, a degree, a year of study or a class
                 representative, so none of those are shown.
               </small>
             </div>
@@ -9992,7 +9992,7 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
             ${(syllabus.notRecorded || []).length ? `
               <div style="margin-top:14px">
                 <small style="color:var(--muted)">
-                  Campus Code does not record a unit structure, contact hours, learning
+                  SmartCompile does not record a unit structure, contact hours, learning
                   objectives or which topics have been taught, so none of those are shown.
                 </small>
               </div>
@@ -16320,7 +16320,7 @@ function renderCompilerWorkspace(opts = {}) {
       }
       if ((e.ctrlKey || e.metaKey) && (e.key === "v" || e.key === "V")) {
         e.preventDefault();
-        toast14("Paste operation is restricted in CodeLab Campus. Please type your code.", "error");
+        toast14("Paste operation is restricted in SmartCompile. Please type your code.", "error");
         if (isExamMode && !isContest) {
           request15("/api/exam/log-activity", {
             method: "POST",

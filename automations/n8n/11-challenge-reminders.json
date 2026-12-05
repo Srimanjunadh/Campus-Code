@@ -1,6 +1,6 @@
 {
   "id": "CcChallengeRem011",
-  "name": "Campus Code - Weekly challenge reminders",
+  "name": "SmartCompile - Weekly challenge reminders",
   "nodes": [
     {
       "id": "wr-1",
@@ -36,7 +36,7 @@
     },
     {
       "id": "wr-3",
-      "name": "Sign in to Campus Code",
+      "name": "Sign in to SmartCompile",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
@@ -69,7 +69,7 @@
           "parameters": [
             {
               "name": "Authorization",
-              "value": "=Bearer {{ $('Sign in to Campus Code').item.json.token }}"
+              "value": "=Bearer {{ $('Sign in to SmartCompile').item.json.token }}"
             }
           ]
         },
@@ -86,7 +86,7 @@
         0
       ],
       "parameters": {
-        "jsCode": "// One friendly reminder per student, the day before their lab's weekly challenge.\nconst reminders = $input.first().json.reminders || [];\nconst base = $env.CAMPUS_BASE_URL;\nconst when = t => new Date(t).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', weekday: 'long', hour: '2-digit', minute: '2-digit' });\nconst out = [];\nfor (const r of reminders) {\n  for (const s of r.students) {\n    const text = [`Hi ${s.name || 'there'},`, '', `Your ${r.lab} weekly coding challenge starts ${when(r.startsAt)} and ends ${when(r.endsAt)}.`, 'Three problems on experiments you have already done: Easy (like your lab exercises), Intermediate (like HackerRank or LeetCode) and Expert (placement test style). It is for practice and is not part of your marks, so just give it your best.', '', `Open Campus Code and go to Weekly challenges: ${base}`, '', 'Good luck!', 'Campus Code'].join('\\n');\n    out.push({ json: { to: s.email, subject: `Weekly coding challenge: ${r.lab}`, text } });\n  }\n}\nreturn out;"
+        "jsCode": "// One friendly reminder per student, the day before their lab's weekly challenge.\nconst reminders = $input.first().json.reminders || [];\nconst base = $env.CAMPUS_BASE_URL;\nconst when = t => new Date(t).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', weekday: 'long', hour: '2-digit', minute: '2-digit' });\nconst out = [];\nfor (const r of reminders) {\n  for (const s of r.students) {\n    const text = [`Hi ${s.name || 'there'},`, '', `Your ${r.lab} weekly coding challenge starts ${when(r.startsAt)} and ends ${when(r.endsAt)}.`, 'Three problems on experiments you have already done: Easy (like your lab exercises), Intermediate (like HackerRank or LeetCode) and Expert (placement test style). It is for practice and is not part of your marks, so just give it your best.', '', `Open SmartCompile and go to Weekly challenges: ${base}`, '', 'Good luck!', 'SmartCompile'].join('\\n');\n    out.push({ json: { to: s.email, subject: `Weekly coding challenge: ${r.lab}`, text } });\n  }\n}\nreturn out;"
       }
     },
     {
@@ -109,13 +109,13 @@
       "credentials": {
         "smtp": {
           "id": "CampusCodeSmtp01",
-          "name": "Campus Code SMTP"
+          "name": "SmartCompile SMTP"
         }
       }
     }
   ],
   "connections": {
-    "Sign in to Campus Code": {
+    "Sign in to SmartCompile": {
       "main": [
         [
           {
@@ -152,7 +152,7 @@
       "main": [
         [
           {
-            "node": "Sign in to Campus Code",
+            "node": "Sign in to SmartCompile",
             "type": "main",
             "index": 0
           }
@@ -163,7 +163,7 @@
       "main": [
         [
           {
-            "node": "Sign in to Campus Code",
+            "node": "Sign in to SmartCompile",
             "type": "main",
             "index": 0
           }

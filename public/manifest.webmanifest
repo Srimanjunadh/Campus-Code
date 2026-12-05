@@ -1,6 +1,6 @@
 {
-  "name": "Campus Code",
-  "short_name": "Campus Code",
+  "name": "SmartCompile",
+  "short_name": "SmartCompile",
   "description": "Practice, labs and assessments for your course. Questions you have opened stay readable without a network, and answers you write are sent as soon as you are back.",
   "start_url": "/",
   "scope": "/",

@@ -1,4 +1,4 @@
-// The service worker: what Campus Code can still do when the network is gone.
+// The service worker: what SmartCompile can still do when the network is gone.
 //
 // What it does NOT do is run code. The sandbox is on the server, so an answer written
 // offline is kept and queued, never marked. A page that told a student their answer passed

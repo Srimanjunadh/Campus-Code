@@ -1,7 +1,7 @@
-# Running Judge0 for Campus Code
+# Running Judge0 for SmartCompile
 
-Judge0 is Campus Code's main code runner. It runs every student program in its own isolated
-box with CPU, memory and time limits, on a server the institution controls. Campus Code calls
+Judge0 is SmartCompile's main code runner. It runs every student program in its own isolated
+box with CPU, memory and time limits, on a server the institution controls. SmartCompile calls
 it over HTTP; when it is down or its queue is full, the next runner takes over (Piston if
 `PISTON_URL` / `PISTON_BACKUP_URL` are set).
 
@@ -32,11 +32,11 @@ Edit `judge0.conf`:
 | Setting | Value | Why |
 | --- | --- | --- |
 | `REDIS_PASSWORD`, `POSTGRES_PASSWORD` | two long random strings | Judge0's own database and queue |
-| `AUTHN_TOKEN` | a long random string | Only Campus Code can submit code. Put the same value in Campus Code's `JUDGE0_AUTH_TOKEN`. |
+| `AUTHN_TOKEN` | a long random string | Only SmartCompile can submit code. Put the same value in SmartCompile's `JUDGE0_AUTH_TOKEN`. |
 | `COUNT` | the number of vCPUs (e.g. `8`) | Programs run at the same time |
 | `MAX_QUEUE_SIZE` | `1000` | The default of 100 is too small for a full slot; each test case is one entry |
-| `ENABLE_BATCHED_SUBMISSIONS` | `true` (the default) | Campus Code sends a submission's test cases as one batch |
-| `MAX_SUBMISSION_BATCH_SIZE` | `20` (the default) | Campus Code sends at most 20 per batch |
+| `ENABLE_BATCHED_SUBMISSIONS` | `true` (the default) | SmartCompile sends a submission's test cases as one batch |
+| `MAX_SUBMISSION_BATCH_SIZE` | `20` (the default) | SmartCompile sends at most 20 per batch |
 | `ENABLE_NETWORK` | `false` (the default) | Student programs cannot reach the network |
 
 Then start it:
@@ -50,13 +50,13 @@ sleep 5s
 
 Check it answers: `curl -H "X-Auth-Token: <AUTHN_TOKEN>" http://<server>:2358/about`.
 
-**Network:** allow port 2358 only from the Campus Code app server (security group or
+**Network:** allow port 2358 only from the SmartCompile app server (security group or
 firewall). Judge0 must never be open to the internet.
 
 Judge0 sends anonymous usage telemetry by default; `TELEMETRY.md` in the release explains it
 and how to turn it off.
 
-## Point Campus Code at it
+## Point SmartCompile at it
 
 ```
 JUDGE0_URL=http://<judge0-server-private-ip>:2358
@@ -72,21 +72,21 @@ Optional:
 | `JUDGE0_LANGUAGE_IDS` | CE 1.13.1 ids | e.g. `python=92,cpp=76` if the server has other compiler versions (see `/languages` on the server) |
 | `PISTON_URL`, `PISTON_BACKUP_URL` | | Backup runners if Judge0 is down |
 
-Restart Campus Code. "Ready for lab day?" on each lab now checks that Judge0 answers and has
+Restart SmartCompile. "Ready for lab day?" on each lab now checks that Judge0 answers and has
 workers free, and `/api/sandbox/status` (HOD and platform admin) shows its version, queue and
 how many submissions this app has in flight.
 
 ## No server: hosted Judge0 on RapidAPI
 
-Until a college has its own Judge0 server, Campus Code can use the hosted Judge0 CE that its
+Until a college has its own Judge0 server, SmartCompile can use the hosted Judge0 CE that its
 makers sell on RapidAPI (https://rapidapi.com/judge0-official/api/judge0-ce). Nothing to install:
 
 1. Subscribe to a Judge0 CE plan on RapidAPI and copy the application key
    (RapidAPI, Judge0 CE, "Authorization" or "Headers" tab, `X-RapidAPI-Key`).
-2. On the Campus Code server set `JUDGE0_API_KEY=<that key>`. Leave `JUDGE0_URL` empty: the
+2. On the SmartCompile server set `JUDGE0_API_KEY=<that key>`. Leave `JUDGE0_URL` empty: the
    key alone means `https://judge0-ce.p.rapidapi.com`, and the `X-RapidAPI-Host` header follows
    from the address. Never commit the key or paste it into chat.
-3. Restart Campus Code. Code runs show `judge0-rapidapi` as the runner, and "Ready for lab day?"
+3. Restart SmartCompile. Code runs show `judge0-rapidapi` as the runner, and "Ready for lab day?"
    says whether the hosted Judge0 answers.
 
 What changes for a hosted Judge0, because every call counts against the plan:
@@ -107,7 +107,7 @@ server you install.
 
 ## Licence (GPL-3.0): what to do when installing on a college's cloud
 
-Judge0 is licensed under the GNU General Public License v3.0. Campus Code stays private because
+Judge0 is licensed under the GNU General Public License v3.0. SmartCompile stays private because
 it does not include, link or modify any Judge0 code: Judge0 runs unchanged as a separate program
 on its own server, and the two talk over HTTP.
 

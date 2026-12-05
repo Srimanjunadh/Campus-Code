@@ -162,7 +162,7 @@ function render() {
         // The difference matters: one of these is the student's problem to wait out, the
         // other is the college's, and telling them "you are offline" when their wifi is
         // plainly working just makes the app look broken.
-        ? 'Campus Code cannot be reached just now. Questions you have already opened can still be read; code cannot run until it is back.'
+        ? 'SmartCompile cannot be reached just now. Questions you have already opened can still be read; code cannot run until it is back.'
         : 'You are offline. Questions you have already opened can still be read; code cannot run until you are back.')
     : 'Back online.';
 

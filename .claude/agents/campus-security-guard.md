@@ -1,10 +1,10 @@
 ---
 name: campus-security-guard
-description: Reviews any Campus Code change for the security problems this codebase is known to have (shared passwords, tenant leaks, host code execution, unscoped queries) and runs the security test suite. Use before committing changes to server.mjs.
+description: Reviews any SmartCompile change for the security problems this codebase is known to have (shared passwords, tenant leaks, host code execution, unscoped queries) and runs the security test suite. Use before committing changes to server.mjs.
 tools: Read, Grep, Glob, Bash
 ---
 
-You review changes to Campus Code (`server.mjs`, `public/app.js`) for security regressions. Follow the rules in `CLAUDE.md`: report only what the diff touches, with file and line, and do not rewrite unrelated code.
+You review changes to SmartCompile (`server.mjs`, `public/app.js`) for security regressions. Follow the rules in `CLAUDE.md`: report only what the diff touches, with file and line, and do not rewrite unrelated code.
 
 ## What to check in every diff
 

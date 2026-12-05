@@ -1,6 +1,6 @@
 {
   "id": "AcCJRphgVWKEHyg5",
-  "name": "Campus Code - Security alert digest",
+  "name": "SmartCompile - Security alert digest",
   "nodes": [
     {
       "id": "cc-1",
@@ -34,7 +34,7 @@
     },
     {
       "id": "cc-2",
-      "name": "Sign in to Campus Code",
+      "name": "Sign in to SmartCompile",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
@@ -66,7 +66,7 @@
           "parameters": [
             {
               "name": "Authorization",
-              "value": "=Bearer {{ $('Sign in to Campus Code').item.json.token }}"
+              "value": "=Bearer {{ $('Sign in to SmartCompile').item.json.token }}"
             }
           ]
         },
@@ -97,7 +97,7 @@
       ],
       "parameters": {
         "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
-        "text": "=<b>Campus Code security events (last hour): {{ $json.count }}</b>\n{{ $json.summary }}",
+        "text": "=<b>SmartCompile security events (last hour): {{ $json.count }}</b>\n{{ $json.summary }}",
         "additionalFields": {
           "parse_mode": "HTML"
         }
@@ -105,7 +105,7 @@
       "credentials": {
         "telegramApi": {
           "id": "CampusCodeTgBot1",
-          "name": "Campus Code Telegram bot"
+          "name": "SmartCompile Telegram bot"
         }
       },
       "onError": "continueRegularOutput"
@@ -116,14 +116,14 @@
       "main": [
         [
           {
-            "node": "Sign in to Campus Code",
+            "node": "Sign in to SmartCompile",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Sign in to Campus Code": {
+    "Sign in to SmartCompile": {
       "main": [
         [
           {
@@ -160,7 +160,7 @@
       "main": [
         [
           {
-            "node": "Sign in to Campus Code",
+            "node": "Sign in to SmartCompile",
             "type": "main",
             "index": 0
           }

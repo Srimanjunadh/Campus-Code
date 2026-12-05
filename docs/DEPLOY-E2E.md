@@ -1,4 +1,4 @@
-# Running Campus Code on E2E Networks with auto-scaling
+# Running SmartCompile on E2E Networks with auto-scaling
 
 One college = one separate setup: its own database, its own scale group, its own load
 balancer. Students reach the load balancer; it shares them out over 2 or more copies of the
@@ -52,7 +52,7 @@ single server.
    Group", the group above, port **3101**. **"Routing Policy": "Round Robin" or "Least
    Connection" — not "Source IP Hash"**: a whole campus usually reaches the internet from one
    address, and Source IP Hash would send every student to the same copy. Tick "Health
-   Check": E2E sends `HEAD /`, which Campus Code answers with 200 only while that copy can
+   Check": E2E sends `HEAD /`, which SmartCompile answers with 200 only while that copy can
    reach the database and keep in step.
 5. **DNS** — point the college's address (for example `code.college.edu`) at the load
    balancer's public IP.

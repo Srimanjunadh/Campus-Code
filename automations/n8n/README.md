@@ -1,8 +1,8 @@
-# Campus Code n8n workflows
+# SmartCompile n8n workflows
 
-Eleven importable workflows that connect n8n to the Campus Code API. Import each JSON file in n8n (Workflows > Import from file), add the credentials below, then activate it.
+Eleven importable workflows that connect n8n to the SmartCompile API. Import each JSON file in n8n (Workflows > Import from file), add the credentials below, then activate it.
 
-| File | Trigger | What it does | Campus Code routes |
+| File | Trigger | What it does | SmartCompile routes |
 | --- | --- | --- | --- |
 | `01-error-alerts.json` | Any workflow fails | Sends the failed workflow, node and error to Telegram and email | none |
 | `02-health-monitor.json` | Every 5 minutes | Alerts by email and Telegram when `/api/health` fails or does not answer `ok: true` (or `status: "ok"`) | `GET /api/health` |
@@ -39,17 +39,17 @@ All times use the Asia/Kolkata time zone (set in each workflow's settings).
 
 2. **Environment variables** on the n8n server:
    - `CAMPUS_BASE_URL`, for example `https://campus.example.edu` (no trailing slash)
-   - `CAMPUS_AUTOMATION_EMAIL`, `CAMPUS_AUTOMATION_PASSWORD`: a dedicated Campus Code account. Workflows 03, 04 and 06 call super-admin routes, so this must be a super admin until Campus Code has a narrower automation role.
+   - `CAMPUS_AUTOMATION_EMAIL`, `CAMPUS_AUTOMATION_PASSWORD`: a dedicated SmartCompile account. Workflows 03, 04 and 06 call super-admin routes, so this must be a super admin until SmartCompile has a narrower automation role.
    - `TELEGRAM_CHAT_ID`, `ALERT_EMAIL`, `ALERT_FROM_EMAIL`
    - n8n 1.x and later block `$env` in nodes when `N8N_BLOCK_ENV_ACCESS_IN_NODE=true`. Set it to `false`, or replace the `$env` expressions with n8n Variables (`$vars`).
 3. **Error workflow**: import `01-error-alerts.json` first, then in each other workflow's Settings choose it as the Error workflow.
 
 ## Notes
 
-- Campus Code now keeps its data in PostgreSQL across 16 tables, so reports and audit logs survive a restart.
-- Campus Code rate-limits sign-ins (10 a minute per IP). Each run signs in once, so the schedules above stay well inside that.
+- SmartCompile now keeps its data in PostgreSQL across 16 tables, so reports and audit logs survive a restart.
+- SmartCompile rate-limits sign-ins (10 a minute per IP). Each run signs in once, so the schedules above stay well inside that.
 - **Every workflow has been run in a real n8n instance** (n8n 2.35.7, local, 2 Dec 2026)
-  against a running Campus Code server. What that found and fixed:
+  against a running SmartCompile server. What that found and fixed:
   - All six shared one tag name, and `n8n import:workflow` cannot create the same tag twice,
     so the import failed outright. The tag is gone; apply one in the editor if you want it.
   - The credential references carried `"id": ""`, which n8n treats as an invalid credential
@@ -72,9 +72,9 @@ All times use the Asia/Kolkata time zone (set in each workflow's settings).
 - Not verified, because they need your own secrets: the Telegram sends (a bot token) and
   delivery to a real mailbox (the runs above used a local SMTP sink).
 - The pending-approvals reminder was first written up here as unable to fire, on the
-  grounds that Campus Code had no approval status on a question. That was wrong: a question
+  grounds that SmartCompile had no approval status on a question. That was wrong: a question
   written by faculty is created PENDING and there is an approve route already. It found
   nothing only because every seeded question is already APPROVED. Verified since by writing
-  one as faculty and running the workflow, which emailed `1 Campus Code question is waiting
+  one as faculty and running the workflow, which emailed `1 SmartCompile question is waiting
   for approval`, grouped by topic.
 - Reference templates from the n8n-workflows repo are in `../n8n-templates/` for patterns only.

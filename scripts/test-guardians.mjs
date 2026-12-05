@@ -280,7 +280,7 @@ test('a run can be looked at in full before anything leaves the building', () =>
 test('a guardian of a student who has left, or been deactivated, is held back', () => {
   const gone = planRun({ users: [], questions: QUESTIONS, submissions: [] }, [LINK], { now: NOW });
   assert.equal(gone.outbox.length, 0);
-  assert.match(gone.held[0].reason, /no longer on Campus Code/i);
+  assert.match(gone.held[0].reason, /no longer on SmartCompile/i);
 
   const off = planRun({ users: [{ ...STUDENT, active: false }], questions: QUESTIONS, submissions: [] },
     [LINK], { now: NOW });
