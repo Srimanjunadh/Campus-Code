@@ -103,3 +103,9 @@ test('the 8-period example uploads as it is, one 3-period lab per batch, Monday 
   // With no batches yet it still shows a readable example.
   assert.match(exampleTimetable([]), /CSE-A Batch 1,Mon,09:00,11:40/);
 });
+
+test('times in messages are India time, not UTC', async () => {
+  const { collegeTime } = await import('../lib/timetable.mjs');
+  assert.match(collegeTime('2026-12-07T03:30:00Z'), /7 Dec.*9:00 am IST/);
+  assert.match(collegeTime(Date.parse('2026-12-07T18:45:00Z')), /8 Dec.*12:15 am IST/);
+});
