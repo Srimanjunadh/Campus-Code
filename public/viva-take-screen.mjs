@@ -1,5 +1,6 @@
 // Student: the lab viva, one question at a time, typed or spoken.
 // The mark is suggested by the AI and shown to the student only after faculty confirm it.
+import { mathText } from './math.mjs';
 import { esc } from './view-helpers.mjs';
 
 const w = () => (typeof window !== 'undefined' ? window : {});
@@ -33,7 +34,7 @@ export async function renderVivaTake({ submissionId, vivaId, onDone }) {
         <p class="sub">Take your time. Answer in your own words; there are no trick questions. You can type, or press the microphone and speak.</p>
       </div></div>
       <div class="panel" style="display:grid;gap:12px">
-        <div style="font-size:16px;font-weight:700;line-height:1.5">${esc(q.text)}</div>
+        <div style="font-size:16px;font-weight:700;line-height:1.5">${mathText(q.text)}</div>
         <textarea id="vt-answer" rows="5" style="width:100%;font-size:14px;padding:10px" placeholder="Your answer…"></textarea>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           ${Speech ? '<button class="btn btn-sm btn-light" id="vt-mic">🎤 Speak</button>' : ''}

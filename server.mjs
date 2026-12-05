@@ -15,6 +15,7 @@ import { createClusterSync } from './lib/cluster-sync.mjs';
 import { createShortLived } from './lib/short-lived.mjs';
 import { seedData } from './lib/seed-data.mjs';
 import { applyAdminBootstrap } from './lib/admin-bootstrap.mjs';
+import { removeDemoData } from './lib/demo-data.mjs';
 import { scrubSecrets } from './lib/response-guard.mjs';
 import { scopeToTenant, scopeByParent, coursesForStaff, actorTenantId, sameTenant } from './lib/tenant-scope.mjs';
 // The Settings screen's controls, which until now were stored and never read. See
@@ -98,7 +99,7 @@ function currentMainModel() {
 }
 import { buildSyllabusDraft, applyFacultyEdits, confirmSyllabus, syllabusSummary } from './lib/syllabus-store.mjs';
 import { makeSession, planWeekly, clashes, experimentStatus, decide, missedStudents } from './lib/lab-sessions.mjs';
-import { parseTimetable, planFromTimetable, slotGroups, examSlots, collegeToday } from './lib/timetable.mjs';
+import { parseTimetable, planFromTimetable, slotGroups, examSlots, collegeToday, collegeTime } from './lib/timetable.mjs';
 import { addLoadTestStudents } from './lib/load-test-seed.mjs';
 import { checkPassword } from './lib/password-check.mjs';
 import { seatState, placeStudent, fillFromWaitlist, setCapacity, waitlistOf } from './lib/class-seats.mjs';
@@ -187,7 +188,8 @@ const mime = {
   '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
-  '.jpg': 'image/jpeg'
+  '.jpg': 'image/jpeg',
+  '.woff2': 'font/woff2'
 };
 
 // Which kind of deployment this is, decided from the evidence rather than from NODE_ENV
@@ -10444,7 +10446,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
 
     for (const [i, session] of result.sessions.entries()) {
       const hit = clashes(session, [...dbStore.labSessions, ...result.sessions.slice(0, i)]);
-      if (hit.length) return json(res, 409, { error: `This overlaps another session on ${new Date(hit[0].startsAt).toUTCString()}. Pick another time.` });
+      if (hit.length) return json(res, 409, { error: `This overlaps another session on ${collegeTime(hit[0].startsAt)}. Pick another time.` });
     }
     dbStore.labSessions.push(...result.sessions);
     recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: 'LAB_SESSIONS_SCHEDULED', entityType: 'LAB', entityId: lab.id, details: `${result.sessions.length} ${mode.toLowerCase()} session(s) scheduled for ${lab.code || lab.id}.`, metadata: { sessionIds: result.sessions.map(s => s.id) } });
@@ -10469,7 +10471,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     if (result.error) return json(res, 400, { error: result.error });
     for (const [i, session] of result.sessions.entries()) {
       const hit = clashes(session, [...dbStore.labSessions, ...result.sessions.slice(0, i)]);
-      if (hit.length) return json(res, 409, { error: `${classes.find(c => c.id === session.classId)?.name || session.classId} already has a session on ${new Date(hit[0].startsAt).toUTCString()}. Cancel it or change the timetable.` });
+      if (hit.length) return json(res, 409, { error: `${classes.find(c => c.id === session.classId)?.name || session.classId} already has a session on ${collegeTime(hit[0].startsAt)}. Cancel it or change the timetable.` });
     }
     dbStore.labSessions.push(...result.sessions);
     lab.timetable = parsed.slots;
@@ -10535,8 +10537,19 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     if (!Array.isArray(studentIds) || studentIds.some(id => !allowed.has(id))) return json(res, 400, { error: 'Choose students from this lab.' });
     const result = decide({ approvals: (dbStore.labApprovals ||= []), experimentId, studentIds, decision, by: user.id, note });
     if (result.error) return json(res, 400, { error: result.error });
+    // A faculty-checked experiment has no test cases to pass, so its viva starts when faculty
+    // mark it Completed, written from the work the student handed in (in the background).
+    const labExp = labExperiments(lab).find(e => e.id === experimentId);
+    let vivas = 0;
+    if (decision === 'COMPLETED' && labExp.source === 'SYLLABUS' && experimentKind(labExp) === 'MANUAL') {
+      for (const { studentId } of result.made) {
+        const student = dbStore.users.find(u => u.id === studentId);
+        const work = (dbStore.submissions || []).find(s => s.userId === studentId && s.experimentId === experimentId && String(s.sourceCode || '').trim().length >= 20);
+        if (student && work && !labVivaFor(experimentId, studentId)) { prepareLabViva({ submission: work, student, labExp }); vivas++; }
+      }
+    }
     recordAuditLog({ actorId: user.id, actorEmail: user.email, actorRole: user.role, action: decision === 'COMPLETED' ? 'LAB_MARKED_COMPLETED' : 'LAB_MARKED_REPRACTICE', entityType: 'EXPERIMENT', entityId: experimentId, details: `${result.made.length} student(s) marked ${decision === 'COMPLETED' ? 'Completed' : 'Re-practice'}.`, metadata: { studentIds: result.made.map(a => a.studentId) } });
-    return json(res, 201, { made: result.made.length });
+    return json(res, 201, { made: result.made.length, vivasStarted: vivas });
   },
 
   // PAGE 6: AI Question Bank & Generation
@@ -12336,6 +12349,12 @@ if (MULTI_INSTANCE) {
 // makes those that invent something (a random number, a new record, a password hash), or
 // two copies starting together would each invent their own.
 const bootCorrections = runsTimedJobs();
+
+// REMOVE_DEMO_DATA=true: a real site drops the demonstration campus (lib/demo-data.mjs).
+if (bootCorrections && process.env.REMOVE_DEMO_DATA === 'true') {
+  const demo = removeDemoData(dbStore);
+  if (demo.removed) console.log(`Boot: removed ${demo.removed} demo records (${Object.entries(demo.counts).map(([k, n]) => `${k} ${n}`).join(', ')}).`);
+}
 
 // A certificate with no number cannot be verified by anybody, so every certificate gets one.
 const numbered = bootCorrections ? backfillNumbers(dbStore, () => randomBytes(4).toString('hex').toUpperCase()) : 0;

@@ -1,3 +1,14494 @@
+// node_modules/katex/dist/katex.mjs
+var SourceLocation = class _SourceLocation {
+  // The + prefix indicates that these fields aren't writeable
+  // Lexer holding the input string.
+  // Start offset, zero-based inclusive.
+  // End offset, zero-based exclusive.
+  constructor(lexer, start, end) {
+    this.lexer = void 0;
+    this.start = void 0;
+    this.end = void 0;
+    this.lexer = lexer;
+    this.start = start;
+    this.end = end;
+  }
+  /**
+   * Merges two `SourceLocation`s from location providers, given they are
+   * provided in order of appearance.
+   * - Returns the first one's location if only the first is provided.
+   * - Returns a merged range of the first and the last if both are provided
+   *   and their lexers match.
+   * - Otherwise, returns null.
+   */
+  static range(first, second) {
+    if (!second) {
+      return first && first.loc;
+    } else if (!first || !first.loc || !second.loc || first.loc.lexer !== second.loc.lexer) {
+      return null;
+    } else {
+      return new _SourceLocation(first.loc.lexer, first.loc.start, second.loc.end);
+    }
+  }
+};
+var Token = class _Token {
+  // don't expand the token
+  // used in \noexpand
+  constructor(text2, loc) {
+    this.text = void 0;
+    this.loc = void 0;
+    this.noexpand = void 0;
+    this.treatAsRelax = void 0;
+    this.text = text2;
+    this.loc = loc;
+  }
+  /**
+   * Given a pair of tokens (this and endToken), compute a `Token` encompassing
+   * the whole input range enclosed by these two.
+   */
+  range(endToken, text2) {
+    return new _Token(text2, SourceLocation.range(this, endToken));
+  }
+};
+var ParseError = class _ParseError {
+  // Error start position based on passed-in Token or ParseNode.
+  // Length of affected text based on passed-in Token or ParseNode.
+  // The underlying error message without any context added.
+  constructor(message, token) {
+    this.name = void 0;
+    this.position = void 0;
+    this.length = void 0;
+    this.rawMessage = void 0;
+    var error = "KaTeX parse error: " + message;
+    var start;
+    var end;
+    var loc = token && token.loc;
+    if (loc && loc.start <= loc.end) {
+      var input = loc.lexer.input;
+      start = loc.start;
+      end = loc.end;
+      if (start === input.length) {
+        error += " at end of input: ";
+      } else {
+        error += " at position " + (start + 1) + ": ";
+      }
+      var underlined = input.slice(start, end).replace(/[^]/g, "$&\u0332");
+      var left;
+      if (start > 15) {
+        left = "\u2026" + input.slice(start - 15, start);
+      } else {
+        left = input.slice(0, start);
+      }
+      var right;
+      if (end + 15 < input.length) {
+        right = input.slice(end, end + 15) + "\u2026";
+      } else {
+        right = input.slice(end);
+      }
+      error += left + underlined + right;
+    }
+    var self = new Error(error);
+    self.name = "ParseError";
+    self.__proto__ = _ParseError.prototype;
+    self.position = start;
+    if (start != null && end != null) {
+      self.length = end - start;
+    }
+    self.rawMessage = message;
+    return self;
+  }
+};
+ParseError.prototype.__proto__ = Error.prototype;
+var uppercase = /([A-Z])/g;
+var hyphenate = (str) => str.replace(uppercase, "-$1").toLowerCase();
+var ESCAPE_LOOKUP = {
+  "&": "&amp;",
+  ">": "&gt;",
+  "<": "&lt;",
+  '"': "&quot;",
+  "'": "&#x27;"
+};
+var ESCAPE_REGEX = /[&><"']/g;
+var escape = (text2) => String(text2).replace(ESCAPE_REGEX, (match) => ESCAPE_LOOKUP[match]);
+var getBaseElem = (group) => {
+  if (group.type === "ordgroup") {
+    if (group.body.length === 1) {
+      return getBaseElem(group.body[0]);
+    } else {
+      return group;
+    }
+  } else if (group.type === "color") {
+    if (group.body.length === 1) {
+      return getBaseElem(group.body[0]);
+    } else {
+      return group;
+    }
+  } else if (group.type === "font") {
+    return getBaseElem(group.body);
+  } else {
+    return group;
+  }
+};
+var characterNodesTypes = /* @__PURE__ */ new Set(["mathord", "textord", "atom"]);
+var isCharacterBox = (group) => characterNodesTypes.has(getBaseElem(group).type);
+var protocolFromUrl = (url) => {
+  var protocol = /^[\x00-\x20]*([^\\/#?]*?)(:|&#0*58|&#x0*3a|&colon)/i.exec(url);
+  if (!protocol) {
+    return "_relative";
+  }
+  if (protocol[2] !== ":") {
+    return null;
+  }
+  if (!/^[a-zA-Z][a-zA-Z0-9+\-.]*$/.test(protocol[1])) {
+    return null;
+  }
+  return protocol[1].toLowerCase();
+};
+var SETTINGS_SCHEMA = {
+  displayMode: {
+    type: "boolean",
+    description: "Render math in display mode, which puts the math in display style (so \\int and \\sum are large, for example), and centers the math on the page on its own line.",
+    cli: "-d, --display-mode"
+  },
+  output: {
+    type: {
+      enum: ["htmlAndMathml", "html", "mathml"]
+    },
+    description: "Determines the markup language of the output.",
+    cli: "-F, --format <type>"
+  },
+  leqno: {
+    type: "boolean",
+    description: "Render display math in leqno style (left-justified tags)."
+  },
+  fleqn: {
+    type: "boolean",
+    description: "Render display math flush left."
+  },
+  throwOnError: {
+    type: "boolean",
+    default: true,
+    cli: "-t, --no-throw-on-error",
+    cliDescription: "Render errors (in the color given by --error-color) instead of throwing a ParseError exception when encountering an error."
+  },
+  errorColor: {
+    type: "string",
+    default: "#cc0000",
+    cli: "-c, --error-color <color>",
+    cliDescription: "A color string given in the format 'rgb' or 'rrggbb' (no #). This option determines the color of errors rendered by the -t option.",
+    cliProcessor: (color) => "#" + color
+  },
+  macros: {
+    type: "object",
+    cli: "-m, --macro <def>",
+    cliDescription: "Define custom macro of the form '\\foo:expansion' (use multiple -m arguments for multiple macros).",
+    cliDefault: [],
+    cliProcessor: (def, defs) => {
+      defs.push(def);
+      return defs;
+    }
+  },
+  minRuleThickness: {
+    type: "number",
+    description: "Specifies a minimum thickness, in ems, for fraction lines, `\\sqrt` top lines, `{array}` vertical lines, `\\hline`, `\\hdashline`, `\\underline`, `\\overline`, and the borders of `\\fbox`, `\\boxed`, and `\\fcolorbox`.",
+    processor: (t) => Math.max(0, t),
+    cli: "--min-rule-thickness <size>",
+    cliProcessor: parseFloat
+  },
+  colorIsTextColor: {
+    type: "boolean",
+    description: "Makes \\color behave like LaTeX's 2-argument \\textcolor, instead of LaTeX's one-argument \\color mode change.",
+    cli: "-b, --color-is-text-color"
+  },
+  strict: {
+    type: [{
+      enum: ["warn", "ignore", "error"]
+    }, "boolean", "function"],
+    description: "Turn on strict / LaTeX faithfulness mode, which throws an error if the input uses features that are not supported by LaTeX.",
+    cli: "-S, --strict",
+    cliDefault: false
+  },
+  trust: {
+    type: ["boolean", "function"],
+    description: "Trust the input, enabling all HTML features such as \\url.",
+    cli: "-T, --trust"
+  },
+  maxSize: {
+    type: "number",
+    default: Infinity,
+    description: "If non-zero, all user-specified sizes, e.g. in \\rule{500em}{500em}, will be capped to maxSize ems. Otherwise, elements and spaces can be arbitrarily large",
+    processor: (s) => Math.max(0, s),
+    cli: "-s, --max-size <n>",
+    cliProcessor: parseInt
+  },
+  maxExpand: {
+    type: "number",
+    default: 1e3,
+    description: "Limit the number of macro expansions to the specified number, to prevent e.g. infinite macro loops. If set to Infinity, the macro expander will try to fully expand as in LaTeX.",
+    processor: (n) => Math.max(0, n),
+    cli: "-e, --max-expand <n>",
+    cliProcessor: (n) => n === "Infinity" ? Infinity : parseInt(n)
+  },
+  globalGroup: {
+    type: "boolean",
+    cli: false
+  }
+};
+function getDefaultValue(schema) {
+  if (schema.default) {
+    return schema.default;
+  }
+  var type = schema.type;
+  var defaultType = Array.isArray(type) ? type[0] : type;
+  if (typeof defaultType !== "string") {
+    return defaultType.enum[0];
+  }
+  switch (defaultType) {
+    case "boolean":
+      return false;
+    case "string":
+      return "";
+    case "number":
+      return 0;
+    case "object":
+      return {};
+  }
+}
+var Settings = class {
+  constructor(options) {
+    this.displayMode = void 0;
+    this.output = void 0;
+    this.leqno = void 0;
+    this.fleqn = void 0;
+    this.throwOnError = void 0;
+    this.errorColor = void 0;
+    this.macros = void 0;
+    this.minRuleThickness = void 0;
+    this.colorIsTextColor = void 0;
+    this.strict = void 0;
+    this.trust = void 0;
+    this.maxSize = void 0;
+    this.maxExpand = void 0;
+    this.globalGroup = void 0;
+    options = options || {};
+    for (var prop in SETTINGS_SCHEMA) {
+      if (SETTINGS_SCHEMA.hasOwnProperty(prop)) {
+        var schema = SETTINGS_SCHEMA[prop];
+        this[prop] = options[prop] !== void 0 ? schema.processor ? schema.processor(options[prop]) : options[prop] : getDefaultValue(schema);
+      }
+    }
+  }
+  /**
+   * Report nonstrict (non-LaTeX-compatible) input.
+   * Can safely not be called if `this.strict` is false in JavaScript.
+   */
+  reportNonstrict(errorCode, errorMsg, token) {
+    var strict = this.strict;
+    if (typeof strict === "function") {
+      strict = strict(errorCode, errorMsg, token);
+    }
+    if (!strict || strict === "ignore") {
+      return;
+    } else if (strict === true || strict === "error") {
+      throw new ParseError("LaTeX-incompatible input and strict mode is set to 'error': " + (errorMsg + " [" + errorCode + "]"), token);
+    } else if (strict === "warn") {
+      typeof console !== "undefined" && console.warn("LaTeX-incompatible input and strict mode is set to 'warn': " + (errorMsg + " [" + errorCode + "]"));
+    } else {
+      typeof console !== "undefined" && console.warn("LaTeX-incompatible input and strict mode is set to " + ("unrecognized '" + strict + "': " + errorMsg + " [" + errorCode + "]"));
+    }
+  }
+  /**
+   * Check whether to apply strict (LaTeX-adhering) behavior for unusual
+   * input (like `\\`).  Unlike `nonstrict`, will not throw an error;
+   * instead, "error" translates to a return value of `true`, while "ignore"
+   * translates to a return value of `false`.  May still print a warning:
+   * "warn" prints a warning and returns `false`.
+   * This is for the second category of `errorCode`s listed in the README.
+   */
+  useStrictBehavior(errorCode, errorMsg, token) {
+    var strict = this.strict;
+    if (typeof strict === "function") {
+      try {
+        strict = strict(errorCode, errorMsg, token);
+      } catch (error) {
+        strict = "error";
+      }
+    }
+    if (!strict || strict === "ignore") {
+      return false;
+    } else if (strict === true || strict === "error") {
+      return true;
+    } else if (strict === "warn") {
+      typeof console !== "undefined" && console.warn("LaTeX-incompatible input and strict mode is set to 'warn': " + (errorMsg + " [" + errorCode + "]"));
+      return false;
+    } else {
+      typeof console !== "undefined" && console.warn("LaTeX-incompatible input and strict mode is set to " + ("unrecognized '" + strict + "': " + errorMsg + " [" + errorCode + "]"));
+      return false;
+    }
+  }
+  /**
+   * Check whether to test potentially dangerous input, and return
+   * `true` (trusted) or `false` (untrusted).  The sole argument `context`
+   * should be an object with `command` field specifying the relevant LaTeX
+   * command (as a string starting with `\`), and any other arguments, etc.
+   * If `context` has a `url` field, a `protocol` field will automatically
+   * get added by this function (changing the specified object).
+   */
+  isTrusted(context) {
+    if (context.url && !context.protocol) {
+      var protocol = protocolFromUrl(context.url);
+      if (protocol == null) {
+        return false;
+      }
+      context.protocol = protocol;
+    }
+    var trust = typeof this.trust === "function" ? this.trust(context) : this.trust;
+    return Boolean(trust);
+  }
+};
+var Style = class {
+  constructor(id, size, cramped) {
+    this.id = void 0;
+    this.size = void 0;
+    this.cramped = void 0;
+    this.id = id;
+    this.size = size;
+    this.cramped = cramped;
+  }
+  /**
+   * Get the style of a superscript given a base in the current style.
+   */
+  sup() {
+    return styles[sup[this.id]];
+  }
+  /**
+   * Get the style of a subscript given a base in the current style.
+   */
+  sub() {
+    return styles[sub[this.id]];
+  }
+  /**
+   * Get the style of a fraction numerator given the fraction in the current
+   * style.
+   */
+  fracNum() {
+    return styles[fracNum[this.id]];
+  }
+  /**
+   * Get the style of a fraction denominator given the fraction in the current
+   * style.
+   */
+  fracDen() {
+    return styles[fracDen[this.id]];
+  }
+  /**
+   * Get the cramped version of a style (in particular, cramping a cramped style
+   * doesn't change the style).
+   */
+  cramp() {
+    return styles[cramp[this.id]];
+  }
+  /**
+   * Get a text or display version of this style.
+   */
+  text() {
+    return styles[text$1[this.id]];
+  }
+  /**
+   * Return true if this style is tightly spaced (scriptstyle/scriptscriptstyle)
+   */
+  isTight() {
+    return this.size >= 2;
+  }
+};
+var D = 0;
+var Dc = 1;
+var T = 2;
+var Tc = 3;
+var S = 4;
+var Sc = 5;
+var SS = 6;
+var SSc = 7;
+var styles = [new Style(D, 0, false), new Style(Dc, 0, true), new Style(T, 1, false), new Style(Tc, 1, true), new Style(S, 2, false), new Style(Sc, 2, true), new Style(SS, 3, false), new Style(SSc, 3, true)];
+var sup = [S, Sc, S, Sc, SS, SSc, SS, SSc];
+var sub = [Sc, Sc, Sc, Sc, SSc, SSc, SSc, SSc];
+var fracNum = [T, Tc, S, Sc, SS, SSc, SS, SSc];
+var fracDen = [Tc, Tc, Sc, Sc, SSc, SSc, SSc, SSc];
+var cramp = [Dc, Dc, Tc, Tc, Sc, Sc, SSc, SSc];
+var text$1 = [D, Dc, T, Tc, T, Tc, T, Tc];
+var Style$1 = {
+  DISPLAY: styles[D],
+  TEXT: styles[T],
+  SCRIPT: styles[S],
+  SCRIPTSCRIPT: styles[SS]
+};
+var scriptData = [{
+  // Latin characters beyond the Latin-1 characters we have metrics for.
+  // Needed for Czech, Hungarian and Turkish text, for example.
+  name: "latin",
+  blocks: [
+    [256, 591],
+    // Latin Extended-A and Latin Extended-B
+    [768, 879]
+    // Combining Diacritical marks
+  ]
+}, {
+  // The Cyrillic script used by Russian and related languages.
+  // A Cyrillic subset used to be supported as explicitly defined
+  // symbols in symbols.js
+  name: "cyrillic",
+  blocks: [[1024, 1279]]
+}, {
+  // Armenian
+  name: "armenian",
+  blocks: [[1328, 1423]]
+}, {
+  // The Brahmic scripts of South and Southeast Asia
+  // Devanagari (0900–097F)
+  // Bengali (0980–09FF)
+  // Gurmukhi (0A00–0A7F)
+  // Gujarati (0A80–0AFF)
+  // Oriya (0B00–0B7F)
+  // Tamil (0B80–0BFF)
+  // Telugu (0C00–0C7F)
+  // Kannada (0C80–0CFF)
+  // Malayalam (0D00–0D7F)
+  // Sinhala (0D80–0DFF)
+  // Thai (0E00–0E7F)
+  // Lao (0E80–0EFF)
+  // Tibetan (0F00–0FFF)
+  // Myanmar (1000–109F)
+  name: "brahmic",
+  blocks: [[2304, 4255]]
+}, {
+  name: "georgian",
+  blocks: [[4256, 4351]]
+}, {
+  // Chinese and Japanese.
+  // The "k" in cjk is for Korean, but we've separated Korean out
+  name: "cjk",
+  blocks: [
+    [12288, 12543],
+    // CJK symbols and punctuation, Hiragana, Katakana
+    [19968, 40879],
+    // CJK ideograms
+    [65280, 65376]
+    // Fullwidth punctuation
+    // TODO: add halfwidth Katakana and Romanji glyphs
+  ]
+}, {
+  // Korean
+  name: "hangul",
+  blocks: [[44032, 55215]]
+}];
+function scriptFromCodepoint(codepoint) {
+  for (var i2 = 0; i2 < scriptData.length; i2++) {
+    var script = scriptData[i2];
+    for (var _i6 = 0; _i6 < script.blocks.length; _i6++) {
+      var block = script.blocks[_i6];
+      if (codepoint >= block[0] && codepoint <= block[1]) {
+        return script.name;
+      }
+    }
+  }
+  return null;
+}
+var allBlocks = [];
+scriptData.forEach((s) => s.blocks.forEach((b) => allBlocks.push(...b)));
+function supportedCodepoint(codepoint) {
+  for (var i2 = 0; i2 < allBlocks.length; i2 += 2) {
+    if (codepoint >= allBlocks[i2] && codepoint <= allBlocks[i2 + 1]) {
+      return true;
+    }
+  }
+  return false;
+}
+var hLinePad = 80;
+var sqrtMain = function sqrtMain2(extraVinculum, hLinePad2) {
+  return "M95," + (622 + extraVinculum + hLinePad2) + "\nc-2.7,0,-7.17,-2.7,-13.5,-8c-5.8,-5.3,-9.5,-10,-9.5,-14\nc0,-2,0.3,-3.3,1,-4c1.3,-2.7,23.83,-20.7,67.5,-54\nc44.2,-33.3,65.8,-50.3,66.5,-51c1.3,-1.3,3,-2,5,-2c4.7,0,8.7,3.3,12,10\ns173,378,173,378c0.7,0,35.3,-71,104,-213c68.7,-142,137.5,-285,206.5,-429\nc69,-144,104.5,-217.7,106.5,-221\nl" + extraVinculum / 2.075 + " -" + extraVinculum + "\nc5.3,-9.3,12,-14,20,-14\nH400000v" + (40 + extraVinculum) + "H845.2724\ns-225.272,467,-225.272,467s-235,486,-235,486c-2.7,4.7,-9,7,-19,7\nc-6,0,-10,-1,-12,-3s-194,-422,-194,-422s-65,47,-65,47z\nM" + (834 + extraVinculum) + " " + hLinePad2 + "h400000v" + (40 + extraVinculum) + "h-400000z";
+};
+var sqrtSize1 = function sqrtSize12(extraVinculum, hLinePad2) {
+  return "M263," + (601 + extraVinculum + hLinePad2) + "c0.7,0,18,39.7,52,119\nc34,79.3,68.167,158.7,102.5,238c34.3,79.3,51.8,119.3,52.5,120\nc340,-704.7,510.7,-1060.3,512,-1067\nl" + extraVinculum / 2.084 + " -" + extraVinculum + "\nc4.7,-7.3,11,-11,19,-11\nH40000v" + (40 + extraVinculum) + "H1012.3\ns-271.3,567,-271.3,567c-38.7,80.7,-84,175,-136,283c-52,108,-89.167,185.3,-111.5,232\nc-22.3,46.7,-33.8,70.3,-34.5,71c-4.7,4.7,-12.3,7,-23,7s-12,-1,-12,-1\ns-109,-253,-109,-253c-72.7,-168,-109.3,-252,-110,-252c-10.7,8,-22,16.7,-34,26\nc-22,17.3,-33.3,26,-34,26s-26,-26,-26,-26s76,-59,76,-59s76,-60,76,-60z\nM" + (1001 + extraVinculum) + " " + hLinePad2 + "h400000v" + (40 + extraVinculum) + "h-400000z";
+};
+var sqrtSize2 = function sqrtSize22(extraVinculum, hLinePad2) {
+  return "M983 " + (10 + extraVinculum + hLinePad2) + "\nl" + extraVinculum / 3.13 + " -" + extraVinculum + "\nc4,-6.7,10,-10,18,-10 H400000v" + (40 + extraVinculum) + "\nH1013.1s-83.4,268,-264.1,840c-180.7,572,-277,876.3,-289,913c-4.7,4.7,-12.7,7,-24,7\ns-12,0,-12,0c-1.3,-3.3,-3.7,-11.7,-7,-25c-35.3,-125.3,-106.7,-373.3,-214,-744\nc-10,12,-21,25,-33,39s-32,39,-32,39c-6,-5.3,-15,-14,-27,-26s25,-30,25,-30\nc26.7,-32.7,52,-63,76,-91s52,-60,52,-60s208,722,208,722\nc56,-175.3,126.3,-397.3,211,-666c84.7,-268.7,153.8,-488.2,207.5,-658.5\nc53.7,-170.3,84.5,-266.8,92.5,-289.5z\nM" + (1001 + extraVinculum) + " " + hLinePad2 + "h400000v" + (40 + extraVinculum) + "h-400000z";
+};
+var sqrtSize3 = function sqrtSize32(extraVinculum, hLinePad2) {
+  return "M424," + (2398 + extraVinculum + hLinePad2) + "\nc-1.3,-0.7,-38.5,-172,-111.5,-514c-73,-342,-109.8,-513.3,-110.5,-514\nc0,-2,-10.7,14.3,-32,49c-4.7,7.3,-9.8,15.7,-15.5,25c-5.7,9.3,-9.8,16,-12.5,20\ns-5,7,-5,7c-4,-3.3,-8.3,-7.7,-13,-13s-13,-13,-13,-13s76,-122,76,-122s77,-121,77,-121\ns209,968,209,968c0,-2,84.7,-361.7,254,-1079c169.3,-717.3,254.7,-1077.7,256,-1081\nl" + extraVinculum / 4.223 + " -" + extraVinculum + "c4,-6.7,10,-10,18,-10 H400000\nv" + (40 + extraVinculum) + "H1014.6\ns-87.3,378.7,-272.6,1166c-185.3,787.3,-279.3,1182.3,-282,1185\nc-2,6,-10,9,-24,9\nc-8,0,-12,-0.7,-12,-2z M" + (1001 + extraVinculum) + " " + hLinePad2 + "\nh400000v" + (40 + extraVinculum) + "h-400000z";
+};
+var sqrtSize4 = function sqrtSize42(extraVinculum, hLinePad2) {
+  return "M473," + (2713 + extraVinculum + hLinePad2) + "\nc339.3,-1799.3,509.3,-2700,510,-2702 l" + extraVinculum / 5.298 + " -" + extraVinculum + "\nc3.3,-7.3,9.3,-11,18,-11 H400000v" + (40 + extraVinculum) + "H1017.7\ns-90.5,478,-276.2,1466c-185.7,988,-279.5,1483,-281.5,1485c-2,6,-10,9,-24,9\nc-8,0,-12,-0.7,-12,-2c0,-1.3,-5.3,-32,-16,-92c-50.7,-293.3,-119.7,-693.3,-207,-1200\nc0,-1.3,-5.3,8.7,-16,30c-10.7,21.3,-21.3,42.7,-32,64s-16,33,-16,33s-26,-26,-26,-26\ns76,-153,76,-153s77,-151,77,-151c0.7,0.7,35.7,202,105,604c67.3,400.7,102,602.7,104,\n606zM" + (1001 + extraVinculum) + " " + hLinePad2 + "h400000v" + (40 + extraVinculum) + "H1017.7z";
+};
+var phasePath = function phasePath2(y) {
+  var x = y / 2;
+  return "M400000 " + y + " H0 L" + x + " 0 l65 45 L145 " + (y - 80) + " H400000z";
+};
+var sqrtTall = function sqrtTall2(extraVinculum, hLinePad2, viewBoxHeight) {
+  var vertSegment = viewBoxHeight - 54 - hLinePad2 - extraVinculum;
+  return "M702 " + (extraVinculum + hLinePad2) + "H400000" + (40 + extraVinculum) + "\nH742v" + vertSegment + "l-4 4-4 4c-.667.7 -2 1.5-4 2.5s-4.167 1.833-6.5 2.5-5.5 1-9.5 1\nh-12l-28-84c-16.667-52-96.667 -294.333-240-727l-212 -643 -85 170\nc-4-3.333-8.333-7.667-13 -13l-13-13l77-155 77-156c66 199.333 139 419.667\n219 661 l218 661zM702 " + hLinePad2 + "H400000v" + (40 + extraVinculum) + "H742z";
+};
+var sqrtPath = function sqrtPath2(size, extraVinculum, viewBoxHeight) {
+  extraVinculum = 1e3 * extraVinculum;
+  var path2 = "";
+  switch (size) {
+    case "sqrtMain":
+      path2 = sqrtMain(extraVinculum, hLinePad);
+      break;
+    case "sqrtSize1":
+      path2 = sqrtSize1(extraVinculum, hLinePad);
+      break;
+    case "sqrtSize2":
+      path2 = sqrtSize2(extraVinculum, hLinePad);
+      break;
+    case "sqrtSize3":
+      path2 = sqrtSize3(extraVinculum, hLinePad);
+      break;
+    case "sqrtSize4":
+      path2 = sqrtSize4(extraVinculum, hLinePad);
+      break;
+    case "sqrtTall":
+      path2 = sqrtTall(extraVinculum, hLinePad, viewBoxHeight);
+  }
+  return path2;
+};
+var innerPath = function innerPath2(name, height) {
+  switch (name) {
+    case "\u239C":
+      return "M291 0 H417 V" + height + " H291z M291 0 H417 V" + height + " H291z";
+    case "\u2223":
+      return "M145 0 H188 V" + height + " H145z M145 0 H188 V" + height + " H145z";
+    case "\u2225":
+      return "M145 0 H188 V" + height + " H145z M145 0 H188 V" + height + " H145z" + ("M367 0 H410 V" + height + " H367z M367 0 H410 V" + height + " H367z");
+    case "\u239F":
+      return "M457 0 H583 V" + height + " H457z M457 0 H583 V" + height + " H457z";
+    case "\u23A2":
+      return "M319 0 H403 V" + height + " H319z M319 0 H403 V" + height + " H319z";
+    case "\u23A5":
+      return "M263 0 H347 V" + height + " H263z M263 0 H347 V" + height + " H263z";
+    case "\u23AA":
+      return "M384 0 H504 V" + height + " H384z M384 0 H504 V" + height + " H384z";
+    case "\u23D0":
+      return "M312 0 H355 V" + height + " H312z M312 0 H355 V" + height + " H312z";
+    case "\u2016":
+      return "M257 0 H300 V" + height + " H257z M257 0 H300 V" + height + " H257z" + ("M478 0 H521 V" + height + " H478z M478 0 H521 V" + height + " H478z");
+    default:
+      return "";
+  }
+};
+var path = {
+  // The doubleleftarrow geometry is from glyph U+21D0 in the font KaTeX Main
+  doubleleftarrow: "M262 157\nl10-10c34-36 62.7-77 86-123 3.3-8 5-13.3 5-16 0-5.3-6.7-8-20-8-7.3\n 0-12.2.5-14.5 1.5-2.3 1-4.8 4.5-7.5 10.5-49.3 97.3-121.7 169.3-217 216-28\n 14-57.3 25-88 33-6.7 2-11 3.8-13 5.5-2 1.7-3 4.2-3 7.5s1 5.8 3 7.5\nc2 1.7 6.3 3.5 13 5.5 68 17.3 128.2 47.8 180.5 91.5 52.3 43.7 93.8 96.2 124.5\n 157.5 9.3 8 15.3 12.3 18 13h6c12-.7 18-4 18-10 0-2-1.7-7-5-15-23.3-46-52-87\n-86-123l-10-10h399738v-40H218c328 0 0 0 0 0l-10-8c-26.7-20-65.7-43-117-69 2.7\n-2 6-3.7 10-5 36.7-16 72.3-37.3 107-64l10-8h399782v-40z\nm8 0v40h399730v-40zm0 194v40h399730v-40z",
+  // doublerightarrow is from glyph U+21D2 in font KaTeX Main
+  doublerightarrow: "M399738 392l\n-10 10c-34 36-62.7 77-86 123-3.3 8-5 13.3-5 16 0 5.3 6.7 8 20 8 7.3 0 12.2-.5\n 14.5-1.5 2.3-1 4.8-4.5 7.5-10.5 49.3-97.3 121.7-169.3 217-216 28-14 57.3-25 88\n-33 6.7-2 11-3.8 13-5.5 2-1.7 3-4.2 3-7.5s-1-5.8-3-7.5c-2-1.7-6.3-3.5-13-5.5-68\n-17.3-128.2-47.8-180.5-91.5-52.3-43.7-93.8-96.2-124.5-157.5-9.3-8-15.3-12.3-18\n-13h-6c-12 .7-18 4-18 10 0 2 1.7 7 5 15 23.3 46 52 87 86 123l10 10H0v40h399782\nc-328 0 0 0 0 0l10 8c26.7 20 65.7 43 117 69-2.7 2-6 3.7-10 5-36.7 16-72.3 37.3\n-107 64l-10 8H0v40zM0 157v40h399730v-40zm0 194v40h399730v-40z",
+  // leftarrow is from glyph U+2190 in font KaTeX Main
+  leftarrow: "M400000 241H110l3-3c68.7-52.7 113.7-120\n 135-202 4-14.7 6-23 6-25 0-7.3-7-11-21-11-8 0-13.2.8-15.5 2.5-2.3 1.7-4.2 5.8\n-5.5 12.5-1.3 4.7-2.7 10.3-4 17-12 48.7-34.8 92-68.5 130S65.3 228.3 18 247\nc-10 4-16 7.7-18 11 0 8.7 6 14.3 18 17 47.3 18.7 87.8 47 121.5 85S196 441.3 208\n 490c.7 2 1.3 5 2 9s1.2 6.7 1.5 8c.3 1.3 1 3.3 2 6s2.2 4.5 3.5 5.5c1.3 1 3.3\n 1.8 6 2.5s6 1 10 1c14 0 21-3.7 21-11 0-2-2-10.3-6-25-20-79.3-65-146.7-135-202\n l-3-3h399890zM100 241v40h399900v-40z",
+  // overbrace is from glyphs U+23A9/23A8/23A7 in font KaTeX_Size4-Regular
+  leftbrace: "M6 548l-6-6v-35l6-11c56-104 135.3-181.3 238-232 57.3-28.7 117\n-45 179-50h399577v120H403c-43.3 7-81 15-113 26-100.7 33-179.7 91-237 174-2.7\n 5-6 9-10 13-.7 1-7.3 1-20 1H6z",
+  leftbraceunder: "M0 6l6-6h17c12.688 0 19.313.3 20 1 4 4 7.313 8.3 10 13\n 35.313 51.3 80.813 93.8 136.5 127.5 55.688 33.7 117.188 55.8 184.5 66.5.688\n 0 2 .3 4 1 18.688 2.7 76 4.3 172 5h399450v120H429l-6-1c-124.688-8-235-61.7\n-331-161C60.687 138.7 32.312 99.3 7 54L0 41V6z",
+  // overgroup is from the MnSymbol package (public domain)
+  leftgroup: "M400000 80\nH435C64 80 168.3 229.4 21 260c-5.9 1.2-18 0-18 0-2 0-3-1-3-3v-38C76 61 257 0\n 435 0h399565z",
+  leftgroupunder: "M400000 262\nH435C64 262 168.3 112.6 21 82c-5.9-1.2-18 0-18 0-2 0-3 1-3 3v38c76 158 257 219\n 435 219h399565z",
+  // Harpoons are from glyph U+21BD in font KaTeX Main
+  leftharpoon: "M0 267c.7 5.3 3 10 7 14h399993v-40H93c3.3\n-3.3 10.2-9.5 20.5-18.5s17.8-15.8 22.5-20.5c50.7-52 88-110.3 112-175 4-11.3 5\n-18.3 3-21-1.3-4-7.3-6-18-6-8 0-13 .7-15 2s-4.7 6.7-8 16c-42 98.7-107.3 174.7\n-196 228-6.7 4.7-10.7 8-12 10-1.3 2-2 5.7-2 11zm100-26v40h399900v-40z",
+  leftharpoonplus: "M0 267c.7 5.3 3 10 7 14h399993v-40H93c3.3-3.3 10.2-9.5\n 20.5-18.5s17.8-15.8 22.5-20.5c50.7-52 88-110.3 112-175 4-11.3 5-18.3 3-21-1.3\n-4-7.3-6-18-6-8 0-13 .7-15 2s-4.7 6.7-8 16c-42 98.7-107.3 174.7-196 228-6.7 4.7\n-10.7 8-12 10-1.3 2-2 5.7-2 11zm100-26v40h399900v-40zM0 435v40h400000v-40z\nm0 0v40h400000v-40z",
+  leftharpoondown: "M7 241c-4 4-6.333 8.667-7 14 0 5.333.667 9 2 11s5.333\n 5.333 12 10c90.667 54 156 130 196 228 3.333 10.667 6.333 16.333 9 17 2 .667 5\n 1 9 1h5c10.667 0 16.667-2 18-6 2-2.667 1-9.667-3-21-32-87.333-82.667-157.667\n-152-211l-3-3h399907v-40zM93 281 H400000 v-40L7 241z",
+  leftharpoondownplus: "M7 435c-4 4-6.3 8.7-7 14 0 5.3.7 9 2 11s5.3 5.3 12\n 10c90.7 54 156 130 196 228 3.3 10.7 6.3 16.3 9 17 2 .7 5 1 9 1h5c10.7 0 16.7\n-2 18-6 2-2.7 1-9.7-3-21-32-87.3-82.7-157.7-152-211l-3-3h399907v-40H7zm93 0\nv40h399900v-40zM0 241v40h399900v-40zm0 0v40h399900v-40z",
+  // hook is from glyph U+21A9 in font KaTeX Main
+  lefthook: "M400000 281 H103s-33-11.2-61-33.5S0 197.3 0 164s14.2-61.2 42.5\n-83.5C70.8 58.2 104 47 142 47 c16.7 0 25 6.7 25 20 0 12-8.7 18.7-26 20-40 3.3\n-68.7 15.7-86 37-10 12-15 25.3-15 40 0 22.7 9.8 40.7 29.5 54 19.7 13.3 43.5 21\n 71.5 23h399859zM103 281v-40h399897v40z",
+  leftlinesegment: "M40 281 V428 H0 V94 H40 V241 H400000 v40z\nM40 281 V428 H0 V94 H40 V241 H400000 v40z",
+  leftmapsto: "M40 281 V448H0V74H40V241H400000v40z\nM40 281 V448H0V74H40V241H400000v40z",
+  // tofrom is from glyph U+21C4 in font KaTeX AMS Regular
+  leftToFrom: "M0 147h400000v40H0zm0 214c68 40 115.7 95.7 143 167h22c15.3 0 23\n-.3 23-1 0-1.3-5.3-13.7-16-37-18-35.3-41.3-69-70-101l-7-8h399905v-40H95l7-8\nc28.7-32 52-65.7 70-101 10.7-23.3 16-35.7 16-37 0-.7-7.7-1-23-1h-22C115.7 265.3\n 68 321 0 361zm0-174v-40h399900v40zm100 154v40h399900v-40z",
+  longequal: "M0 50 h400000 v40H0z m0 194h40000v40H0z\nM0 50 h400000 v40H0z m0 194h40000v40H0z",
+  midbrace: "M200428 334\nc-100.7-8.3-195.3-44-280-108-55.3-42-101.7-93-139-153l-9-14c-2.7 4-5.7 8.7-9 14\n-53.3 86.7-123.7 153-211 199-66.7 36-137.3 56.3-212 62H0V214h199568c178.3-11.7\n 311.7-78.3 403-201 6-8 9.7-12 11-12 .7-.7 6.7-1 18-1s17.3.3 18 1c1.3 0 5 4 11\n 12 44.7 59.3 101.3 106.3 170 141s145.3 54.3 229 60h199572v120z",
+  midbraceunder: "M199572 214\nc100.7 8.3 195.3 44 280 108 55.3 42 101.7 93 139 153l9 14c2.7-4 5.7-8.7 9-14\n 53.3-86.7 123.7-153 211-199 66.7-36 137.3-56.3 212-62h199568v120H200432c-178.3\n 11.7-311.7 78.3-403 201-6 8-9.7 12-11 12-.7.7-6.7 1-18 1s-17.3-.3-18-1c-1.3 0\n-5-4-11-12-44.7-59.3-101.3-106.3-170-141s-145.3-54.3-229-60H0V214z",
+  oiintSize1: "M512.6 71.6c272.6 0 320.3 106.8 320.3 178.2 0 70.8-47.7 177.6\n-320.3 177.6S193.1 320.6 193.1 249.8c0-71.4 46.9-178.2 319.5-178.2z\nm368.1 178.2c0-86.4-60.9-215.4-368.1-215.4-306.4 0-367.3 129-367.3 215.4 0 85.8\n60.9 214.8 367.3 214.8 307.2 0 368.1-129 368.1-214.8z",
+  oiintSize2: "M757.8 100.1c384.7 0 451.1 137.6 451.1 230 0 91.3-66.4 228.8\n-451.1 228.8-386.3 0-452.7-137.5-452.7-228.8 0-92.4 66.4-230 452.7-230z\nm502.4 230c0-111.2-82.4-277.2-502.4-277.2s-504 166-504 277.2\nc0 110 84 276 504 276s502.4-166 502.4-276z",
+  oiiintSize1: "M681.4 71.6c408.9 0 480.5 106.8 480.5 178.2 0 70.8-71.6 177.6\n-480.5 177.6S202.1 320.6 202.1 249.8c0-71.4 70.5-178.2 479.3-178.2z\nm525.8 178.2c0-86.4-86.8-215.4-525.7-215.4-437.9 0-524.7 129-524.7 215.4 0\n85.8 86.8 214.8 524.7 214.8 438.9 0 525.7-129 525.7-214.8z",
+  oiiintSize2: "M1021.2 53c603.6 0 707.8 165.8 707.8 277.2 0 110-104.2 275.8\n-707.8 275.8-606 0-710.2-165.8-710.2-275.8C311 218.8 415.2 53 1021.2 53z\nm770.4 277.1c0-131.2-126.4-327.6-770.5-327.6S248.4 198.9 248.4 330.1\nc0 130 128.8 326.4 772.7 326.4s770.5-196.4 770.5-326.4z",
+  rightarrow: "M0 241v40h399891c-47.3 35.3-84 78-110 128\n-16.7 32-27.7 63.7-33 95 0 1.3-.2 2.7-.5 4-.3 1.3-.5 2.3-.5 3 0 7.3 6.7 11 20\n 11 8 0 13.2-.8 15.5-2.5 2.3-1.7 4.2-5.5 5.5-11.5 2-13.3 5.7-27 11-41 14.7-44.7\n 39-84.5 73-119.5s73.7-60.2 119-75.5c6-2 9-5.7 9-11s-3-9-9-11c-45.3-15.3-85\n-40.5-119-75.5s-58.3-74.8-73-119.5c-4.7-14-8.3-27.3-11-40-1.3-6.7-3.2-10.8-5.5\n-12.5-2.3-1.7-7.5-2.5-15.5-2.5-14 0-21 3.7-21 11 0 2 2 10.3 6 25 20.7 83.3 67\n 151.7 139 205zm0 0v40h399900v-40z",
+  rightbrace: "M400000 542l\n-6 6h-17c-12.7 0-19.3-.3-20-1-4-4-7.3-8.3-10-13-35.3-51.3-80.8-93.8-136.5-127.5\ns-117.2-55.8-184.5-66.5c-.7 0-2-.3-4-1-18.7-2.7-76-4.3-172-5H0V214h399571l6 1\nc124.7 8 235 61.7 331 161 31.3 33.3 59.7 72.7 85 118l7 13v35z",
+  rightbraceunder: "M399994 0l6 6v35l-6 11c-56 104-135.3 181.3-238 232-57.3\n 28.7-117 45-179 50H-300V214h399897c43.3-7 81-15 113-26 100.7-33 179.7-91 237\n-174 2.7-5 6-9 10-13 .7-1 7.3-1 20-1h17z",
+  rightgroup: "M0 80h399565c371 0 266.7 149.4 414 180 5.9 1.2 18 0 18 0 2 0\n 3-1 3-3v-38c-76-158-257-219-435-219H0z",
+  rightgroupunder: "M0 262h399565c371 0 266.7-149.4 414-180 5.9-1.2 18 0 18\n 0 2 0 3 1 3 3v38c-76 158-257 219-435 219H0z",
+  rightharpoon: "M0 241v40h399993c4.7-4.7 7-9.3 7-14 0-9.3\n-3.7-15.3-11-18-92.7-56.7-159-133.7-199-231-3.3-9.3-6-14.7-8-16-2-1.3-7-2-15-2\n-10.7 0-16.7 2-18 6-2 2.7-1 9.7 3 21 15.3 42 36.7 81.8 64 119.5 27.3 37.7 58\n 69.2 92 94.5zm0 0v40h399900v-40z",
+  rightharpoonplus: "M0 241v40h399993c4.7-4.7 7-9.3 7-14 0-9.3-3.7-15.3-11\n-18-92.7-56.7-159-133.7-199-231-3.3-9.3-6-14.7-8-16-2-1.3-7-2-15-2-10.7 0-16.7\n 2-18 6-2 2.7-1 9.7 3 21 15.3 42 36.7 81.8 64 119.5 27.3 37.7 58 69.2 92 94.5z\nm0 0v40h399900v-40z m100 194v40h399900v-40zm0 0v40h399900v-40z",
+  rightharpoondown: "M399747 511c0 7.3 6.7 11 20 11 8 0 13-.8 15-2.5s4.7-6.8\n 8-15.5c40-94 99.3-166.3 178-217 13.3-8 20.3-12.3 21-13 5.3-3.3 8.5-5.8 9.5\n-7.5 1-1.7 1.5-5.2 1.5-10.5s-2.3-10.3-7-15H0v40h399908c-34 25.3-64.7 57-92 95\n-27.3 38-48.7 77.7-64 119-3.3 8.7-5 14-5 16zM0 241v40h399900v-40z",
+  rightharpoondownplus: "M399747 705c0 7.3 6.7 11 20 11 8 0 13-.8\n 15-2.5s4.7-6.8 8-15.5c40-94 99.3-166.3 178-217 13.3-8 20.3-12.3 21-13 5.3-3.3\n 8.5-5.8 9.5-7.5 1-1.7 1.5-5.2 1.5-10.5s-2.3-10.3-7-15H0v40h399908c-34 25.3\n-64.7 57-92 95-27.3 38-48.7 77.7-64 119-3.3 8.7-5 14-5 16zM0 435v40h399900v-40z\nm0-194v40h400000v-40zm0 0v40h400000v-40z",
+  righthook: "M399859 241c-764 0 0 0 0 0 40-3.3 68.7-15.7 86-37 10-12 15-25.3\n 15-40 0-22.7-9.8-40.7-29.5-54-19.7-13.3-43.5-21-71.5-23-17.3-1.3-26-8-26-20 0\n-13.3 8.7-20 26-20 38 0 71 11.2 99 33.5 0 0 7 5.6 21 16.7 14 11.2 21 33.5 21\n 66.8s-14 61.2-42 83.5c-28 22.3-61 33.5-99 33.5L0 241z M0 281v-40h399859v40z",
+  rightlinesegment: "M399960 241 V94 h40 V428 h-40 V281 H0 v-40z\nM399960 241 V94 h40 V428 h-40 V281 H0 v-40z",
+  rightToFrom: "M400000 167c-70.7-42-118-97.7-142-167h-23c-15.3 0-23 .3-23\n 1 0 1.3 5.3 13.7 16 37 18 35.3 41.3 69 70 101l7 8H0v40h399905l-7 8c-28.7 32\n-52 65.7-70 101-10.7 23.3-16 35.7-16 37 0 .7 7.7 1 23 1h23c24-69.3 71.3-125 142\n-167z M100 147v40h399900v-40zM0 341v40h399900v-40z",
+  // twoheadleftarrow is from glyph U+219E in font KaTeX AMS Regular
+  twoheadleftarrow: "M0 167c68 40\n 115.7 95.7 143 167h22c15.3 0 23-.3 23-1 0-1.3-5.3-13.7-16-37-18-35.3-41.3-69\n-70-101l-7-8h125l9 7c50.7 39.3 85 86 103 140h46c0-4.7-6.3-18.7-19-42-18-35.3\n-40-67.3-66-96l-9-9h399716v-40H284l9-9c26-28.7 48-60.7 66-96 12.7-23.333 19\n-37.333 19-42h-46c-18 54-52.3 100.7-103 140l-9 7H95l7-8c28.7-32 52-65.7 70-101\n 10.7-23.333 16-35.7 16-37 0-.7-7.7-1-23-1h-22C115.7 71.3 68 127 0 167z",
+  twoheadrightarrow: "M400000 167\nc-68-40-115.7-95.7-143-167h-22c-15.3 0-23 .3-23 1 0 1.3 5.3 13.7 16 37 18 35.3\n 41.3 69 70 101l7 8h-125l-9-7c-50.7-39.3-85-86-103-140h-46c0 4.7 6.3 18.7 19 42\n 18 35.3 40 67.3 66 96l9 9H0v40h399716l-9 9c-26 28.7-48 60.7-66 96-12.7 23.333\n-19 37.333-19 42h46c18-54 52.3-100.7 103-140l9-7h125l-7 8c-28.7 32-52 65.7-70\n 101-10.7 23.333-16 35.7-16 37 0 .7 7.7 1 23 1h22c27.3-71.3 75-127 143-167z",
+  // tilde1 is a modified version of a glyph from the MnSymbol package
+  tilde1: "M200 55.538c-77 0-168 73.953-177 73.953-3 0-7\n-2.175-9-5.437L2 97c-1-2-2-4-2-6 0-4 2-7 5-9l20-12C116 12 171 0 207 0c86 0\n 114 68 191 68 78 0 168-68 177-68 4 0 7 2 9 5l12 19c1 2.175 2 4.35 2 6.525 0\n 4.35-2 7.613-5 9.788l-19 13.05c-92 63.077-116.937 75.308-183 76.128\n-68.267.847-113-73.952-191-73.952z",
+  // ditto tilde2, tilde3, & tilde4
+  tilde2: "M344 55.266c-142 0-300.638 81.316-311.5 86.418\n-8.01 3.762-22.5 10.91-23.5 5.562L1 120c-1-2-1-3-1-4 0-5 3-9 8-10l18.4-9C160.9\n 31.9 283 0 358 0c148 0 188 122 331 122s314-97 326-97c4 0 8 2 10 7l7 21.114\nc1 2.14 1 3.21 1 4.28 0 5.347-3 9.626-7 10.696l-22.3 12.622C852.6 158.372 751\n 181.476 676 181.476c-149 0-189-126.21-332-126.21z",
+  tilde3: "M786 59C457 59 32 175.242 13 175.242c-6 0-10-3.457\n-11-10.37L.15 138c-1-7 3-12 10-13l19.2-6.4C378.4 40.7 634.3 0 804.3 0c337 0\n 411.8 157 746.8 157 328 0 754-112 773-112 5 0 10 3 11 9l1 14.075c1 8.066-.697\n 16.595-6.697 17.492l-21.052 7.31c-367.9 98.146-609.15 122.696-778.15 122.696\n -338 0-409-156.573-744-156.573z",
+  tilde4: "M786 58C457 58 32 177.487 13 177.487c-6 0-10-3.345\n-11-10.035L.15 143c-1-7 3-12 10-13l22-6.7C381.2 35 637.15 0 807.15 0c337 0 409\n 177 744 177 328 0 754-127 773-127 5 0 10 3 11 9l1 14.794c1 7.805-3 13.38-9\n 14.495l-20.7 5.574c-366.85 99.79-607.3 139.372-776.3 139.372-338 0-409\n -175.236-744-175.236z",
+  // vec is from glyph U+20D7 in font KaTeX Main
+  vec: "M377 20c0-5.333 1.833-10 5.5-14S391 0 397 0c4.667 0 8.667 1.667 12 5\n3.333 2.667 6.667 9 10 19 6.667 24.667 20.333 43.667 41 57 7.333 4.667 11\n10.667 11 18 0 6-1 10-3 12s-6.667 5-14 9c-28.667 14.667-53.667 35.667-75 63\n-1.333 1.333-3.167 3.5-5.5 6.5s-4 4.833-5 5.5c-1 .667-2.5 1.333-4.5 2s-4.333 1\n-7 1c-4.667 0-9.167-1.833-13.5-5.5S337 184 337 178c0-12.667 15.667-32.333 47-59\nH213l-171-1c-8.667-6-13-12.333-13-19 0-4.667 4.333-11.333 13-20h359\nc-16-25.333-24-45-24-59z",
+  // widehat1 is a modified version of a glyph from the MnSymbol package
+  widehat1: "M529 0h5l519 115c5 1 9 5 9 10 0 1-1 2-1 3l-4 22\nc-1 5-5 9-11 9h-2L532 67 19 159h-2c-5 0-9-4-11-9l-5-22c-1-6 2-12 8-13z",
+  // ditto widehat2, widehat3, & widehat4
+  widehat2: "M1181 0h2l1171 176c6 0 10 5 10 11l-2 23c-1 6-5 10\n-11 10h-1L1182 67 15 220h-1c-6 0-10-4-11-10l-2-23c-1-6 4-11 10-11z",
+  widehat3: "M1181 0h2l1171 236c6 0 10 5 10 11l-2 23c-1 6-5 10\n-11 10h-1L1182 67 15 280h-1c-6 0-10-4-11-10l-2-23c-1-6 4-11 10-11z",
+  widehat4: "M1181 0h2l1171 296c6 0 10 5 10 11l-2 23c-1 6-5 10\n-11 10h-1L1182 67 15 340h-1c-6 0-10-4-11-10l-2-23c-1-6 4-11 10-11z",
+  // widecheck paths are all inverted versions of widehat
+  widecheck1: "M529,159h5l519,-115c5,-1,9,-5,9,-10c0,-1,-1,-2,-1,-3l-4,-22c-1,\n-5,-5,-9,-11,-9h-2l-512,92l-513,-92h-2c-5,0,-9,4,-11,9l-5,22c-1,6,2,12,8,13z",
+  widecheck2: "M1181,220h2l1171,-176c6,0,10,-5,10,-11l-2,-23c-1,-6,-5,-10,\n-11,-10h-1l-1168,153l-1167,-153h-1c-6,0,-10,4,-11,10l-2,23c-1,6,4,11,10,11z",
+  widecheck3: "M1181,280h2l1171,-236c6,0,10,-5,10,-11l-2,-23c-1,-6,-5,-10,\n-11,-10h-1l-1168,213l-1167,-213h-1c-6,0,-10,4,-11,10l-2,23c-1,6,4,11,10,11z",
+  widecheck4: "M1181,340h2l1171,-296c6,0,10,-5,10,-11l-2,-23c-1,-6,-5,-10,\n-11,-10h-1l-1168,273l-1167,-273h-1c-6,0,-10,4,-11,10l-2,23c-1,6,4,11,10,11z",
+  // The next ten paths support reaction arrows from the mhchem package.
+  // Arrows for \ce{<-->} are offset from xAxis by 0.22ex, per mhchem in LaTeX
+  // baraboveleftarrow is mostly from glyph U+2190 in font KaTeX Main
+  baraboveleftarrow: "M400000 620h-399890l3 -3c68.7 -52.7 113.7 -120 135 -202\nc4 -14.7 6 -23 6 -25c0 -7.3 -7 -11 -21 -11c-8 0 -13.2 0.8 -15.5 2.5\nc-2.3 1.7 -4.2 5.8 -5.5 12.5c-1.3 4.7 -2.7 10.3 -4 17c-12 48.7 -34.8 92 -68.5 130\ns-74.2 66.3 -121.5 85c-10 4 -16 7.7 -18 11c0 8.7 6 14.3 18 17c47.3 18.7 87.8 47\n121.5 85s56.5 81.3 68.5 130c0.7 2 1.3 5 2 9s1.2 6.7 1.5 8c0.3 1.3 1 3.3 2 6\ns2.2 4.5 3.5 5.5c1.3 1 3.3 1.8 6 2.5s6 1 10 1c14 0 21 -3.7 21 -11\nc0 -2 -2 -10.3 -6 -25c-20 -79.3 -65 -146.7 -135 -202l-3 -3h399890z\nM100 620v40h399900v-40z M0 241v40h399900v-40zM0 241v40h399900v-40z",
+  // rightarrowabovebar is mostly from glyph U+2192, KaTeX Main
+  rightarrowabovebar: "M0 241v40h399891c-47.3 35.3-84 78-110 128-16.7 32\n-27.7 63.7-33 95 0 1.3-.2 2.7-.5 4-.3 1.3-.5 2.3-.5 3 0 7.3 6.7 11 20 11 8 0\n13.2-.8 15.5-2.5 2.3-1.7 4.2-5.5 5.5-11.5 2-13.3 5.7-27 11-41 14.7-44.7 39\n-84.5 73-119.5s73.7-60.2 119-75.5c6-2 9-5.7 9-11s-3-9-9-11c-45.3-15.3-85-40.5\n-119-75.5s-58.3-74.8-73-119.5c-4.7-14-8.3-27.3-11-40-1.3-6.7-3.2-10.8-5.5\n-12.5-2.3-1.7-7.5-2.5-15.5-2.5-14 0-21 3.7-21 11 0 2 2 10.3 6 25 20.7 83.3 67\n151.7 139 205zm96 379h399894v40H0zm0 0h399904v40H0z",
+  // The short left harpoon has 0.5em (i.e. 500 units) kern on the left end.
+  // Ref from mhchem.sty: \rlap{\raisebox{-.22ex}{$\kern0.5em
+  baraboveshortleftharpoon: "M507,435c-4,4,-6.3,8.7,-7,14c0,5.3,0.7,9,2,11\nc1.3,2,5.3,5.3,12,10c90.7,54,156,130,196,228c3.3,10.7,6.3,16.3,9,17\nc2,0.7,5,1,9,1c0,0,5,0,5,0c10.7,0,16.7,-2,18,-6c2,-2.7,1,-9.7,-3,-21\nc-32,-87.3,-82.7,-157.7,-152,-211c0,0,-3,-3,-3,-3l399351,0l0,-40\nc-398570,0,-399437,0,-399437,0z M593 435 v40 H399500 v-40z\nM0 281 v-40 H399908 v40z M0 281 v-40 H399908 v40z",
+  rightharpoonaboveshortbar: "M0,241 l0,40c399126,0,399993,0,399993,0\nc4.7,-4.7,7,-9.3,7,-14c0,-9.3,-3.7,-15.3,-11,-18c-92.7,-56.7,-159,-133.7,-199,\n-231c-3.3,-9.3,-6,-14.7,-8,-16c-2,-1.3,-7,-2,-15,-2c-10.7,0,-16.7,2,-18,6\nc-2,2.7,-1,9.7,3,21c15.3,42,36.7,81.8,64,119.5c27.3,37.7,58,69.2,92,94.5z\nM0 241 v40 H399908 v-40z M0 475 v-40 H399500 v40z M0 475 v-40 H399500 v40z",
+  shortbaraboveleftharpoon: "M7,435c-4,4,-6.3,8.7,-7,14c0,5.3,0.7,9,2,11\nc1.3,2,5.3,5.3,12,10c90.7,54,156,130,196,228c3.3,10.7,6.3,16.3,9,17c2,0.7,5,1,9,\n1c0,0,5,0,5,0c10.7,0,16.7,-2,18,-6c2,-2.7,1,-9.7,-3,-21c-32,-87.3,-82.7,-157.7,\n-152,-211c0,0,-3,-3,-3,-3l399907,0l0,-40c-399126,0,-399993,0,-399993,0z\nM93 435 v40 H400000 v-40z M500 241 v40 H400000 v-40z M500 241 v40 H400000 v-40z",
+  shortrightharpoonabovebar: "M53,241l0,40c398570,0,399437,0,399437,0\nc4.7,-4.7,7,-9.3,7,-14c0,-9.3,-3.7,-15.3,-11,-18c-92.7,-56.7,-159,-133.7,-199,\n-231c-3.3,-9.3,-6,-14.7,-8,-16c-2,-1.3,-7,-2,-15,-2c-10.7,0,-16.7,2,-18,6\nc-2,2.7,-1,9.7,3,21c15.3,42,36.7,81.8,64,119.5c27.3,37.7,58,69.2,92,94.5z\nM500 241 v40 H399408 v-40z M500 435 v40 H400000 v-40z"
+};
+var tallDelim = function tallDelim2(label, midHeight) {
+  switch (label) {
+    case "lbrack":
+      return "M403 1759 V84 H666 V0 H319 V1759 v" + midHeight + " v1759 h347 v-84\nH403z M403 1759 V0 H319 V1759 v" + midHeight + " v1759 h84z";
+    case "rbrack":
+      return "M347 1759 V0 H0 V84 H263 V1759 v" + midHeight + " v1759 H0 v84 H347z\nM347 1759 V0 H263 V1759 v" + midHeight + " v1759 h84z";
+    case "vert":
+      return "M145 15 v585 v" + midHeight + " v585 c2.667,10,9.667,15,21,15\nc10,0,16.667,-5,20,-15 v-585 v" + -midHeight + " v-585 c-2.667,-10,-9.667,-15,-21,-15\nc-10,0,-16.667,5,-20,15z M188 15 H145 v585 v" + midHeight + " v585 h43z";
+    case "doublevert":
+      return "M145 15 v585 v" + midHeight + " v585 c2.667,10,9.667,15,21,15\nc10,0,16.667,-5,20,-15 v-585 v" + -midHeight + " v-585 c-2.667,-10,-9.667,-15,-21,-15\nc-10,0,-16.667,5,-20,15z M188 15 H145 v585 v" + midHeight + " v585 h43z\nM367 15 v585 v" + midHeight + " v585 c2.667,10,9.667,15,21,15\nc10,0,16.667,-5,20,-15 v-585 v" + -midHeight + " v-585 c-2.667,-10,-9.667,-15,-21,-15\nc-10,0,-16.667,5,-20,15z M410 15 H367 v585 v" + midHeight + " v585 h43z";
+    case "lfloor":
+      return "M319 602 V0 H403 V602 v" + midHeight + " v1715 h263 v84 H319z\nMM319 602 V0 H403 V602 v" + midHeight + " v1715 H319z";
+    case "rfloor":
+      return "M319 602 V0 H403 V602 v" + midHeight + " v1799 H0 v-84 H319z\nMM319 602 V0 H403 V602 v" + midHeight + " v1715 H319z";
+    case "lceil":
+      return "M403 1759 V84 H666 V0 H319 V1759 v" + midHeight + " v602 h84z\nM403 1759 V0 H319 V1759 v" + midHeight + " v602 h84z";
+    case "rceil":
+      return "M347 1759 V0 H0 V84 H263 V1759 v" + midHeight + " v602 h84z\nM347 1759 V0 h-84 V1759 v" + midHeight + " v602 h84z";
+    case "lparen":
+      return "M863,9c0,-2,-2,-5,-6,-9c0,0,-17,0,-17,0c-12.7,0,-19.3,0.3,-20,1\nc-5.3,5.3,-10.3,11,-15,17c-242.7,294.7,-395.3,682,-458,1162c-21.3,163.3,-33.3,349,\n-36,557 l0," + (midHeight + 84) + "c0.2,6,0,26,0,60c2,159.3,10,310.7,24,454c53.3,528,210,\n949.7,470,1265c4.7,6,9.7,11.7,15,17c0.7,0.7,7,1,19,1c0,0,18,0,18,0c4,-4,6,-7,6,-9\nc0,-2.7,-3.3,-8.7,-10,-18c-135.3,-192.7,-235.5,-414.3,-300.5,-665c-65,-250.7,-102.5,\n-544.7,-112.5,-882c-2,-104,-3,-167,-3,-189\nl0,-" + (midHeight + 92) + "c0,-162.7,5.7,-314,17,-454c20.7,-272,63.7,-513,129,-723c65.3,\n-210,155.3,-396.3,270,-559c6.7,-9.3,10,-15.3,10,-18z";
+    case "rparen":
+      return "M76,0c-16.7,0,-25,3,-25,9c0,2,2,6.3,6,13c21.3,28.7,42.3,60.3,\n63,95c96.7,156.7,172.8,332.5,228.5,527.5c55.7,195,92.8,416.5,111.5,664.5\nc11.3,139.3,17,290.7,17,454c0,28,1.7,43,3.3,45l0," + (midHeight + 9) + "\nc-3,4,-3.3,16.7,-3.3,38c0,162,-5.7,313.7,-17,455c-18.7,248,-55.8,469.3,-111.5,664\nc-55.7,194.7,-131.8,370.3,-228.5,527c-20.7,34.7,-41.7,66.3,-63,95c-2,3.3,-4,7,-6,11\nc0,7.3,5.7,11,17,11c0,0,11,0,11,0c9.3,0,14.3,-0.3,15,-1c5.3,-5.3,10.3,-11,15,-17\nc242.7,-294.7,395.3,-681.7,458,-1161c21.3,-164.7,33.3,-350.7,36,-558\nl0,-" + (midHeight + 144) + "c-2,-159.3,-10,-310.7,-24,-454c-53.3,-528,-210,-949.7,\n-470,-1265c-4.7,-6,-9.7,-11.7,-15,-17c-0.7,-0.7,-6.7,-1,-18,-1z";
+    default:
+      throw new Error("Unknown stretchy delimiter.");
+  }
+};
+var DocumentFragment = class {
+  // Never used; needed for satisfying interface.
+  constructor(children) {
+    this.children = void 0;
+    this.classes = void 0;
+    this.height = void 0;
+    this.depth = void 0;
+    this.maxFontSize = void 0;
+    this.style = void 0;
+    this.children = children;
+    this.classes = [];
+    this.height = 0;
+    this.depth = 0;
+    this.maxFontSize = 0;
+    this.style = {};
+  }
+  hasClass(className) {
+    return this.classes.includes(className);
+  }
+  /** Convert the fragment into a node. */
+  toNode() {
+    var frag = document.createDocumentFragment();
+    for (var i2 = 0; i2 < this.children.length; i2++) {
+      frag.appendChild(this.children[i2].toNode());
+    }
+    return frag;
+  }
+  /** Convert the fragment into HTML markup. */
+  toMarkup() {
+    var markup = "";
+    for (var i2 = 0; i2 < this.children.length; i2++) {
+      markup += this.children[i2].toMarkup();
+    }
+    return markup;
+  }
+  /**
+   * Converts the math node into a string, similar to innerText. Applies to
+   * MathDomNode's only.
+   */
+  toText() {
+    var toText = (child) => child.toText();
+    return this.children.map(toText).join("");
+  }
+};
+var fontMetricsData = {
+  "AMS-Regular": {
+    "32": [0, 0, 0, 0, 0.25],
+    "65": [0, 0.68889, 0, 0, 0.72222],
+    "66": [0, 0.68889, 0, 0, 0.66667],
+    "67": [0, 0.68889, 0, 0, 0.72222],
+    "68": [0, 0.68889, 0, 0, 0.72222],
+    "69": [0, 0.68889, 0, 0, 0.66667],
+    "70": [0, 0.68889, 0, 0, 0.61111],
+    "71": [0, 0.68889, 0, 0, 0.77778],
+    "72": [0, 0.68889, 0, 0, 0.77778],
+    "73": [0, 0.68889, 0, 0, 0.38889],
+    "74": [0.16667, 0.68889, 0, 0, 0.5],
+    "75": [0, 0.68889, 0, 0, 0.77778],
+    "76": [0, 0.68889, 0, 0, 0.66667],
+    "77": [0, 0.68889, 0, 0, 0.94445],
+    "78": [0, 0.68889, 0, 0, 0.72222],
+    "79": [0.16667, 0.68889, 0, 0, 0.77778],
+    "80": [0, 0.68889, 0, 0, 0.61111],
+    "81": [0.16667, 0.68889, 0, 0, 0.77778],
+    "82": [0, 0.68889, 0, 0, 0.72222],
+    "83": [0, 0.68889, 0, 0, 0.55556],
+    "84": [0, 0.68889, 0, 0, 0.66667],
+    "85": [0, 0.68889, 0, 0, 0.72222],
+    "86": [0, 0.68889, 0, 0, 0.72222],
+    "87": [0, 0.68889, 0, 0, 1],
+    "88": [0, 0.68889, 0, 0, 0.72222],
+    "89": [0, 0.68889, 0, 0, 0.72222],
+    "90": [0, 0.68889, 0, 0, 0.66667],
+    "107": [0, 0.68889, 0, 0, 0.55556],
+    "160": [0, 0, 0, 0, 0.25],
+    "165": [0, 0.675, 0.025, 0, 0.75],
+    "174": [0.15559, 0.69224, 0, 0, 0.94666],
+    "240": [0, 0.68889, 0, 0, 0.55556],
+    "295": [0, 0.68889, 0, 0, 0.54028],
+    "710": [0, 0.825, 0, 0, 2.33334],
+    "732": [0, 0.9, 0, 0, 2.33334],
+    "770": [0, 0.825, 0, 0, 2.33334],
+    "771": [0, 0.9, 0, 0, 2.33334],
+    "989": [0.08167, 0.58167, 0, 0, 0.77778],
+    "1008": [0, 0.43056, 0.04028, 0, 0.66667],
+    "8245": [0, 0.54986, 0, 0, 0.275],
+    "8463": [0, 0.68889, 0, 0, 0.54028],
+    "8487": [0, 0.68889, 0, 0, 0.72222],
+    "8498": [0, 0.68889, 0, 0, 0.55556],
+    "8502": [0, 0.68889, 0, 0, 0.66667],
+    "8503": [0, 0.68889, 0, 0, 0.44445],
+    "8504": [0, 0.68889, 0, 0, 0.66667],
+    "8513": [0, 0.68889, 0, 0, 0.63889],
+    "8592": [-0.03598, 0.46402, 0, 0, 0.5],
+    "8594": [-0.03598, 0.46402, 0, 0, 0.5],
+    "8602": [-0.13313, 0.36687, 0, 0, 1],
+    "8603": [-0.13313, 0.36687, 0, 0, 1],
+    "8606": [0.01354, 0.52239, 0, 0, 1],
+    "8608": [0.01354, 0.52239, 0, 0, 1],
+    "8610": [0.01354, 0.52239, 0, 0, 1.11111],
+    "8611": [0.01354, 0.52239, 0, 0, 1.11111],
+    "8619": [0, 0.54986, 0, 0, 1],
+    "8620": [0, 0.54986, 0, 0, 1],
+    "8621": [-0.13313, 0.37788, 0, 0, 1.38889],
+    "8622": [-0.13313, 0.36687, 0, 0, 1],
+    "8624": [0, 0.69224, 0, 0, 0.5],
+    "8625": [0, 0.69224, 0, 0, 0.5],
+    "8630": [0, 0.43056, 0, 0, 1],
+    "8631": [0, 0.43056, 0, 0, 1],
+    "8634": [0.08198, 0.58198, 0, 0, 0.77778],
+    "8635": [0.08198, 0.58198, 0, 0, 0.77778],
+    "8638": [0.19444, 0.69224, 0, 0, 0.41667],
+    "8639": [0.19444, 0.69224, 0, 0, 0.41667],
+    "8642": [0.19444, 0.69224, 0, 0, 0.41667],
+    "8643": [0.19444, 0.69224, 0, 0, 0.41667],
+    "8644": [0.1808, 0.675, 0, 0, 1],
+    "8646": [0.1808, 0.675, 0, 0, 1],
+    "8647": [0.1808, 0.675, 0, 0, 1],
+    "8648": [0.19444, 0.69224, 0, 0, 0.83334],
+    "8649": [0.1808, 0.675, 0, 0, 1],
+    "8650": [0.19444, 0.69224, 0, 0, 0.83334],
+    "8651": [0.01354, 0.52239, 0, 0, 1],
+    "8652": [0.01354, 0.52239, 0, 0, 1],
+    "8653": [-0.13313, 0.36687, 0, 0, 1],
+    "8654": [-0.13313, 0.36687, 0, 0, 1],
+    "8655": [-0.13313, 0.36687, 0, 0, 1],
+    "8666": [0.13667, 0.63667, 0, 0, 1],
+    "8667": [0.13667, 0.63667, 0, 0, 1],
+    "8669": [-0.13313, 0.37788, 0, 0, 1],
+    "8672": [-0.064, 0.437, 0, 0, 1.334],
+    "8674": [-0.064, 0.437, 0, 0, 1.334],
+    "8705": [0, 0.825, 0, 0, 0.5],
+    "8708": [0, 0.68889, 0, 0, 0.55556],
+    "8709": [0.08167, 0.58167, 0, 0, 0.77778],
+    "8717": [0, 0.43056, 0, 0, 0.42917],
+    "8722": [-0.03598, 0.46402, 0, 0, 0.5],
+    "8724": [0.08198, 0.69224, 0, 0, 0.77778],
+    "8726": [0.08167, 0.58167, 0, 0, 0.77778],
+    "8733": [0, 0.69224, 0, 0, 0.77778],
+    "8736": [0, 0.69224, 0, 0, 0.72222],
+    "8737": [0, 0.69224, 0, 0, 0.72222],
+    "8738": [0.03517, 0.52239, 0, 0, 0.72222],
+    "8739": [0.08167, 0.58167, 0, 0, 0.22222],
+    "8740": [0.25142, 0.74111, 0, 0, 0.27778],
+    "8741": [0.08167, 0.58167, 0, 0, 0.38889],
+    "8742": [0.25142, 0.74111, 0, 0, 0.5],
+    "8756": [0, 0.69224, 0, 0, 0.66667],
+    "8757": [0, 0.69224, 0, 0, 0.66667],
+    "8764": [-0.13313, 0.36687, 0, 0, 0.77778],
+    "8765": [-0.13313, 0.37788, 0, 0, 0.77778],
+    "8769": [-0.13313, 0.36687, 0, 0, 0.77778],
+    "8770": [-0.03625, 0.46375, 0, 0, 0.77778],
+    "8774": [0.30274, 0.79383, 0, 0, 0.77778],
+    "8776": [-0.01688, 0.48312, 0, 0, 0.77778],
+    "8778": [0.08167, 0.58167, 0, 0, 0.77778],
+    "8782": [0.06062, 0.54986, 0, 0, 0.77778],
+    "8783": [0.06062, 0.54986, 0, 0, 0.77778],
+    "8785": [0.08198, 0.58198, 0, 0, 0.77778],
+    "8786": [0.08198, 0.58198, 0, 0, 0.77778],
+    "8787": [0.08198, 0.58198, 0, 0, 0.77778],
+    "8790": [0, 0.69224, 0, 0, 0.77778],
+    "8791": [0.22958, 0.72958, 0, 0, 0.77778],
+    "8796": [0.08198, 0.91667, 0, 0, 0.77778],
+    "8806": [0.25583, 0.75583, 0, 0, 0.77778],
+    "8807": [0.25583, 0.75583, 0, 0, 0.77778],
+    "8808": [0.25142, 0.75726, 0, 0, 0.77778],
+    "8809": [0.25142, 0.75726, 0, 0, 0.77778],
+    "8812": [0.25583, 0.75583, 0, 0, 0.5],
+    "8814": [0.20576, 0.70576, 0, 0, 0.77778],
+    "8815": [0.20576, 0.70576, 0, 0, 0.77778],
+    "8816": [0.30274, 0.79383, 0, 0, 0.77778],
+    "8817": [0.30274, 0.79383, 0, 0, 0.77778],
+    "8818": [0.22958, 0.72958, 0, 0, 0.77778],
+    "8819": [0.22958, 0.72958, 0, 0, 0.77778],
+    "8822": [0.1808, 0.675, 0, 0, 0.77778],
+    "8823": [0.1808, 0.675, 0, 0, 0.77778],
+    "8828": [0.13667, 0.63667, 0, 0, 0.77778],
+    "8829": [0.13667, 0.63667, 0, 0, 0.77778],
+    "8830": [0.22958, 0.72958, 0, 0, 0.77778],
+    "8831": [0.22958, 0.72958, 0, 0, 0.77778],
+    "8832": [0.20576, 0.70576, 0, 0, 0.77778],
+    "8833": [0.20576, 0.70576, 0, 0, 0.77778],
+    "8840": [0.30274, 0.79383, 0, 0, 0.77778],
+    "8841": [0.30274, 0.79383, 0, 0, 0.77778],
+    "8842": [0.13597, 0.63597, 0, 0, 0.77778],
+    "8843": [0.13597, 0.63597, 0, 0, 0.77778],
+    "8847": [0.03517, 0.54986, 0, 0, 0.77778],
+    "8848": [0.03517, 0.54986, 0, 0, 0.77778],
+    "8858": [0.08198, 0.58198, 0, 0, 0.77778],
+    "8859": [0.08198, 0.58198, 0, 0, 0.77778],
+    "8861": [0.08198, 0.58198, 0, 0, 0.77778],
+    "8862": [0, 0.675, 0, 0, 0.77778],
+    "8863": [0, 0.675, 0, 0, 0.77778],
+    "8864": [0, 0.675, 0, 0, 0.77778],
+    "8865": [0, 0.675, 0, 0, 0.77778],
+    "8872": [0, 0.69224, 0, 0, 0.61111],
+    "8873": [0, 0.69224, 0, 0, 0.72222],
+    "8874": [0, 0.69224, 0, 0, 0.88889],
+    "8876": [0, 0.68889, 0, 0, 0.61111],
+    "8877": [0, 0.68889, 0, 0, 0.61111],
+    "8878": [0, 0.68889, 0, 0, 0.72222],
+    "8879": [0, 0.68889, 0, 0, 0.72222],
+    "8882": [0.03517, 0.54986, 0, 0, 0.77778],
+    "8883": [0.03517, 0.54986, 0, 0, 0.77778],
+    "8884": [0.13667, 0.63667, 0, 0, 0.77778],
+    "8885": [0.13667, 0.63667, 0, 0, 0.77778],
+    "8888": [0, 0.54986, 0, 0, 1.11111],
+    "8890": [0.19444, 0.43056, 0, 0, 0.55556],
+    "8891": [0.19444, 0.69224, 0, 0, 0.61111],
+    "8892": [0.19444, 0.69224, 0, 0, 0.61111],
+    "8901": [0, 0.54986, 0, 0, 0.27778],
+    "8903": [0.08167, 0.58167, 0, 0, 0.77778],
+    "8905": [0.08167, 0.58167, 0, 0, 0.77778],
+    "8906": [0.08167, 0.58167, 0, 0, 0.77778],
+    "8907": [0, 0.69224, 0, 0, 0.77778],
+    "8908": [0, 0.69224, 0, 0, 0.77778],
+    "8909": [-0.03598, 0.46402, 0, 0, 0.77778],
+    "8910": [0, 0.54986, 0, 0, 0.76042],
+    "8911": [0, 0.54986, 0, 0, 0.76042],
+    "8912": [0.03517, 0.54986, 0, 0, 0.77778],
+    "8913": [0.03517, 0.54986, 0, 0, 0.77778],
+    "8914": [0, 0.54986, 0, 0, 0.66667],
+    "8915": [0, 0.54986, 0, 0, 0.66667],
+    "8916": [0, 0.69224, 0, 0, 0.66667],
+    "8918": [0.0391, 0.5391, 0, 0, 0.77778],
+    "8919": [0.0391, 0.5391, 0, 0, 0.77778],
+    "8920": [0.03517, 0.54986, 0, 0, 1.33334],
+    "8921": [0.03517, 0.54986, 0, 0, 1.33334],
+    "8922": [0.38569, 0.88569, 0, 0, 0.77778],
+    "8923": [0.38569, 0.88569, 0, 0, 0.77778],
+    "8926": [0.13667, 0.63667, 0, 0, 0.77778],
+    "8927": [0.13667, 0.63667, 0, 0, 0.77778],
+    "8928": [0.30274, 0.79383, 0, 0, 0.77778],
+    "8929": [0.30274, 0.79383, 0, 0, 0.77778],
+    "8934": [0.23222, 0.74111, 0, 0, 0.77778],
+    "8935": [0.23222, 0.74111, 0, 0, 0.77778],
+    "8936": [0.23222, 0.74111, 0, 0, 0.77778],
+    "8937": [0.23222, 0.74111, 0, 0, 0.77778],
+    "8938": [0.20576, 0.70576, 0, 0, 0.77778],
+    "8939": [0.20576, 0.70576, 0, 0, 0.77778],
+    "8940": [0.30274, 0.79383, 0, 0, 0.77778],
+    "8941": [0.30274, 0.79383, 0, 0, 0.77778],
+    "8994": [0.19444, 0.69224, 0, 0, 0.77778],
+    "8995": [0.19444, 0.69224, 0, 0, 0.77778],
+    "9416": [0.15559, 0.69224, 0, 0, 0.90222],
+    "9484": [0, 0.69224, 0, 0, 0.5],
+    "9488": [0, 0.69224, 0, 0, 0.5],
+    "9492": [0, 0.37788, 0, 0, 0.5],
+    "9496": [0, 0.37788, 0, 0, 0.5],
+    "9585": [0.19444, 0.68889, 0, 0, 0.88889],
+    "9586": [0.19444, 0.74111, 0, 0, 0.88889],
+    "9632": [0, 0.675, 0, 0, 0.77778],
+    "9633": [0, 0.675, 0, 0, 0.77778],
+    "9650": [0, 0.54986, 0, 0, 0.72222],
+    "9651": [0, 0.54986, 0, 0, 0.72222],
+    "9654": [0.03517, 0.54986, 0, 0, 0.77778],
+    "9660": [0, 0.54986, 0, 0, 0.72222],
+    "9661": [0, 0.54986, 0, 0, 0.72222],
+    "9664": [0.03517, 0.54986, 0, 0, 0.77778],
+    "9674": [0.11111, 0.69224, 0, 0, 0.66667],
+    "9733": [0.19444, 0.69224, 0, 0, 0.94445],
+    "10003": [0, 0.69224, 0, 0, 0.83334],
+    "10016": [0, 0.69224, 0, 0, 0.83334],
+    "10731": [0.11111, 0.69224, 0, 0, 0.66667],
+    "10846": [0.19444, 0.75583, 0, 0, 0.61111],
+    "10877": [0.13667, 0.63667, 0, 0, 0.77778],
+    "10878": [0.13667, 0.63667, 0, 0, 0.77778],
+    "10885": [0.25583, 0.75583, 0, 0, 0.77778],
+    "10886": [0.25583, 0.75583, 0, 0, 0.77778],
+    "10887": [0.13597, 0.63597, 0, 0, 0.77778],
+    "10888": [0.13597, 0.63597, 0, 0, 0.77778],
+    "10889": [0.26167, 0.75726, 0, 0, 0.77778],
+    "10890": [0.26167, 0.75726, 0, 0, 0.77778],
+    "10891": [0.48256, 0.98256, 0, 0, 0.77778],
+    "10892": [0.48256, 0.98256, 0, 0, 0.77778],
+    "10901": [0.13667, 0.63667, 0, 0, 0.77778],
+    "10902": [0.13667, 0.63667, 0, 0, 0.77778],
+    "10933": [0.25142, 0.75726, 0, 0, 0.77778],
+    "10934": [0.25142, 0.75726, 0, 0, 0.77778],
+    "10935": [0.26167, 0.75726, 0, 0, 0.77778],
+    "10936": [0.26167, 0.75726, 0, 0, 0.77778],
+    "10937": [0.26167, 0.75726, 0, 0, 0.77778],
+    "10938": [0.26167, 0.75726, 0, 0, 0.77778],
+    "10949": [0.25583, 0.75583, 0, 0, 0.77778],
+    "10950": [0.25583, 0.75583, 0, 0, 0.77778],
+    "10955": [0.28481, 0.79383, 0, 0, 0.77778],
+    "10956": [0.28481, 0.79383, 0, 0, 0.77778],
+    "57350": [0.08167, 0.58167, 0, 0, 0.22222],
+    "57351": [0.08167, 0.58167, 0, 0, 0.38889],
+    "57352": [0.08167, 0.58167, 0, 0, 0.77778],
+    "57353": [0, 0.43056, 0.04028, 0, 0.66667],
+    "57356": [0.25142, 0.75726, 0, 0, 0.77778],
+    "57357": [0.25142, 0.75726, 0, 0, 0.77778],
+    "57358": [0.41951, 0.91951, 0, 0, 0.77778],
+    "57359": [0.30274, 0.79383, 0, 0, 0.77778],
+    "57360": [0.30274, 0.79383, 0, 0, 0.77778],
+    "57361": [0.41951, 0.91951, 0, 0, 0.77778],
+    "57366": [0.25142, 0.75726, 0, 0, 0.77778],
+    "57367": [0.25142, 0.75726, 0, 0, 0.77778],
+    "57368": [0.25142, 0.75726, 0, 0, 0.77778],
+    "57369": [0.25142, 0.75726, 0, 0, 0.77778],
+    "57370": [0.13597, 0.63597, 0, 0, 0.77778],
+    "57371": [0.13597, 0.63597, 0, 0, 0.77778]
+  },
+  "Caligraphic-Regular": {
+    "32": [0, 0, 0, 0, 0.25],
+    "65": [0, 0.68333, 0, 0.19445, 0.79847],
+    "66": [0, 0.68333, 0.03041, 0.13889, 0.65681],
+    "67": [0, 0.68333, 0.05834, 0.13889, 0.52653],
+    "68": [0, 0.68333, 0.02778, 0.08334, 0.77139],
+    "69": [0, 0.68333, 0.08944, 0.11111, 0.52778],
+    "70": [0, 0.68333, 0.09931, 0.11111, 0.71875],
+    "71": [0.09722, 0.68333, 0.0593, 0.11111, 0.59487],
+    "72": [0, 0.68333, 965e-5, 0.11111, 0.84452],
+    "73": [0, 0.68333, 0.07382, 0, 0.54452],
+    "74": [0.09722, 0.68333, 0.18472, 0.16667, 0.67778],
+    "75": [0, 0.68333, 0.01445, 0.05556, 0.76195],
+    "76": [0, 0.68333, 0, 0.13889, 0.68972],
+    "77": [0, 0.68333, 0, 0.13889, 1.2009],
+    "78": [0, 0.68333, 0.14736, 0.08334, 0.82049],
+    "79": [0, 0.68333, 0.02778, 0.11111, 0.79611],
+    "80": [0, 0.68333, 0.08222, 0.08334, 0.69556],
+    "81": [0.09722, 0.68333, 0, 0.11111, 0.81667],
+    "82": [0, 0.68333, 0, 0.08334, 0.8475],
+    "83": [0, 0.68333, 0.075, 0.13889, 0.60556],
+    "84": [0, 0.68333, 0.25417, 0, 0.54464],
+    "85": [0, 0.68333, 0.09931, 0.08334, 0.62583],
+    "86": [0, 0.68333, 0.08222, 0, 0.61278],
+    "87": [0, 0.68333, 0.08222, 0.08334, 0.98778],
+    "88": [0, 0.68333, 0.14643, 0.13889, 0.7133],
+    "89": [0.09722, 0.68333, 0.08222, 0.08334, 0.66834],
+    "90": [0, 0.68333, 0.07944, 0.13889, 0.72473],
+    "160": [0, 0, 0, 0, 0.25]
+  },
+  "Fraktur-Regular": {
+    "32": [0, 0, 0, 0, 0.25],
+    "33": [0, 0.69141, 0, 0, 0.29574],
+    "34": [0, 0.69141, 0, 0, 0.21471],
+    "38": [0, 0.69141, 0, 0, 0.73786],
+    "39": [0, 0.69141, 0, 0, 0.21201],
+    "40": [0.24982, 0.74947, 0, 0, 0.38865],
+    "41": [0.24982, 0.74947, 0, 0, 0.38865],
+    "42": [0, 0.62119, 0, 0, 0.27764],
+    "43": [0.08319, 0.58283, 0, 0, 0.75623],
+    "44": [0, 0.10803, 0, 0, 0.27764],
+    "45": [0.08319, 0.58283, 0, 0, 0.75623],
+    "46": [0, 0.10803, 0, 0, 0.27764],
+    "47": [0.24982, 0.74947, 0, 0, 0.50181],
+    "48": [0, 0.47534, 0, 0, 0.50181],
+    "49": [0, 0.47534, 0, 0, 0.50181],
+    "50": [0, 0.47534, 0, 0, 0.50181],
+    "51": [0.18906, 0.47534, 0, 0, 0.50181],
+    "52": [0.18906, 0.47534, 0, 0, 0.50181],
+    "53": [0.18906, 0.47534, 0, 0, 0.50181],
+    "54": [0, 0.69141, 0, 0, 0.50181],
+    "55": [0.18906, 0.47534, 0, 0, 0.50181],
+    "56": [0, 0.69141, 0, 0, 0.50181],
+    "57": [0.18906, 0.47534, 0, 0, 0.50181],
+    "58": [0, 0.47534, 0, 0, 0.21606],
+    "59": [0.12604, 0.47534, 0, 0, 0.21606],
+    "61": [-0.13099, 0.36866, 0, 0, 0.75623],
+    "63": [0, 0.69141, 0, 0, 0.36245],
+    "65": [0, 0.69141, 0, 0, 0.7176],
+    "66": [0, 0.69141, 0, 0, 0.88397],
+    "67": [0, 0.69141, 0, 0, 0.61254],
+    "68": [0, 0.69141, 0, 0, 0.83158],
+    "69": [0, 0.69141, 0, 0, 0.66278],
+    "70": [0.12604, 0.69141, 0, 0, 0.61119],
+    "71": [0, 0.69141, 0, 0, 0.78539],
+    "72": [0.06302, 0.69141, 0, 0, 0.7203],
+    "73": [0, 0.69141, 0, 0, 0.55448],
+    "74": [0.12604, 0.69141, 0, 0, 0.55231],
+    "75": [0, 0.69141, 0, 0, 0.66845],
+    "76": [0, 0.69141, 0, 0, 0.66602],
+    "77": [0, 0.69141, 0, 0, 1.04953],
+    "78": [0, 0.69141, 0, 0, 0.83212],
+    "79": [0, 0.69141, 0, 0, 0.82699],
+    "80": [0.18906, 0.69141, 0, 0, 0.82753],
+    "81": [0.03781, 0.69141, 0, 0, 0.82699],
+    "82": [0, 0.69141, 0, 0, 0.82807],
+    "83": [0, 0.69141, 0, 0, 0.82861],
+    "84": [0, 0.69141, 0, 0, 0.66899],
+    "85": [0, 0.69141, 0, 0, 0.64576],
+    "86": [0, 0.69141, 0, 0, 0.83131],
+    "87": [0, 0.69141, 0, 0, 1.04602],
+    "88": [0, 0.69141, 0, 0, 0.71922],
+    "89": [0.18906, 0.69141, 0, 0, 0.83293],
+    "90": [0.12604, 0.69141, 0, 0, 0.60201],
+    "91": [0.24982, 0.74947, 0, 0, 0.27764],
+    "93": [0.24982, 0.74947, 0, 0, 0.27764],
+    "94": [0, 0.69141, 0, 0, 0.49965],
+    "97": [0, 0.47534, 0, 0, 0.50046],
+    "98": [0, 0.69141, 0, 0, 0.51315],
+    "99": [0, 0.47534, 0, 0, 0.38946],
+    "100": [0, 0.62119, 0, 0, 0.49857],
+    "101": [0, 0.47534, 0, 0, 0.40053],
+    "102": [0.18906, 0.69141, 0, 0, 0.32626],
+    "103": [0.18906, 0.47534, 0, 0, 0.5037],
+    "104": [0.18906, 0.69141, 0, 0, 0.52126],
+    "105": [0, 0.69141, 0, 0, 0.27899],
+    "106": [0, 0.69141, 0, 0, 0.28088],
+    "107": [0, 0.69141, 0, 0, 0.38946],
+    "108": [0, 0.69141, 0, 0, 0.27953],
+    "109": [0, 0.47534, 0, 0, 0.76676],
+    "110": [0, 0.47534, 0, 0, 0.52666],
+    "111": [0, 0.47534, 0, 0, 0.48885],
+    "112": [0.18906, 0.52396, 0, 0, 0.50046],
+    "113": [0.18906, 0.47534, 0, 0, 0.48912],
+    "114": [0, 0.47534, 0, 0, 0.38919],
+    "115": [0, 0.47534, 0, 0, 0.44266],
+    "116": [0, 0.62119, 0, 0, 0.33301],
+    "117": [0, 0.47534, 0, 0, 0.5172],
+    "118": [0, 0.52396, 0, 0, 0.5118],
+    "119": [0, 0.52396, 0, 0, 0.77351],
+    "120": [0.18906, 0.47534, 0, 0, 0.38865],
+    "121": [0.18906, 0.47534, 0, 0, 0.49884],
+    "122": [0.18906, 0.47534, 0, 0, 0.39054],
+    "160": [0, 0, 0, 0, 0.25],
+    "8216": [0, 0.69141, 0, 0, 0.21471],
+    "8217": [0, 0.69141, 0, 0, 0.21471],
+    "58112": [0, 0.62119, 0, 0, 0.49749],
+    "58113": [0, 0.62119, 0, 0, 0.4983],
+    "58114": [0.18906, 0.69141, 0, 0, 0.33328],
+    "58115": [0.18906, 0.69141, 0, 0, 0.32923],
+    "58116": [0.18906, 0.47534, 0, 0, 0.50343],
+    "58117": [0, 0.69141, 0, 0, 0.33301],
+    "58118": [0, 0.62119, 0, 0, 0.33409],
+    "58119": [0, 0.47534, 0, 0, 0.50073]
+  },
+  "Main-Bold": {
+    "32": [0, 0, 0, 0, 0.25],
+    "33": [0, 0.69444, 0, 0, 0.35],
+    "34": [0, 0.69444, 0, 0, 0.60278],
+    "35": [0.19444, 0.69444, 0, 0, 0.95833],
+    "36": [0.05556, 0.75, 0, 0, 0.575],
+    "37": [0.05556, 0.75, 0, 0, 0.95833],
+    "38": [0, 0.69444, 0, 0, 0.89444],
+    "39": [0, 0.69444, 0, 0, 0.31944],
+    "40": [0.25, 0.75, 0, 0, 0.44722],
+    "41": [0.25, 0.75, 0, 0, 0.44722],
+    "42": [0, 0.75, 0, 0, 0.575],
+    "43": [0.13333, 0.63333, 0, 0, 0.89444],
+    "44": [0.19444, 0.15556, 0, 0, 0.31944],
+    "45": [0, 0.44444, 0, 0, 0.38333],
+    "46": [0, 0.15556, 0, 0, 0.31944],
+    "47": [0.25, 0.75, 0, 0, 0.575],
+    "48": [0, 0.64444, 0, 0, 0.575],
+    "49": [0, 0.64444, 0, 0, 0.575],
+    "50": [0, 0.64444, 0, 0, 0.575],
+    "51": [0, 0.64444, 0, 0, 0.575],
+    "52": [0, 0.64444, 0, 0, 0.575],
+    "53": [0, 0.64444, 0, 0, 0.575],
+    "54": [0, 0.64444, 0, 0, 0.575],
+    "55": [0, 0.64444, 0, 0, 0.575],
+    "56": [0, 0.64444, 0, 0, 0.575],
+    "57": [0, 0.64444, 0, 0, 0.575],
+    "58": [0, 0.44444, 0, 0, 0.31944],
+    "59": [0.19444, 0.44444, 0, 0, 0.31944],
+    "60": [0.08556, 0.58556, 0, 0, 0.89444],
+    "61": [-0.10889, 0.39111, 0, 0, 0.89444],
+    "62": [0.08556, 0.58556, 0, 0, 0.89444],
+    "63": [0, 0.69444, 0, 0, 0.54305],
+    "64": [0, 0.69444, 0, 0, 0.89444],
+    "65": [0, 0.68611, 0, 0, 0.86944],
+    "66": [0, 0.68611, 0, 0, 0.81805],
+    "67": [0, 0.68611, 0, 0, 0.83055],
+    "68": [0, 0.68611, 0, 0, 0.88194],
+    "69": [0, 0.68611, 0, 0, 0.75555],
+    "70": [0, 0.68611, 0, 0, 0.72361],
+    "71": [0, 0.68611, 0, 0, 0.90416],
+    "72": [0, 0.68611, 0, 0, 0.9],
+    "73": [0, 0.68611, 0, 0, 0.43611],
+    "74": [0, 0.68611, 0, 0, 0.59444],
+    "75": [0, 0.68611, 0, 0, 0.90138],
+    "76": [0, 0.68611, 0, 0, 0.69166],
+    "77": [0, 0.68611, 0, 0, 1.09166],
+    "78": [0, 0.68611, 0, 0, 0.9],
+    "79": [0, 0.68611, 0, 0, 0.86388],
+    "80": [0, 0.68611, 0, 0, 0.78611],
+    "81": [0.19444, 0.68611, 0, 0, 0.86388],
+    "82": [0, 0.68611, 0, 0, 0.8625],
+    "83": [0, 0.68611, 0, 0, 0.63889],
+    "84": [0, 0.68611, 0, 0, 0.8],
+    "85": [0, 0.68611, 0, 0, 0.88472],
+    "86": [0, 0.68611, 0.01597, 0, 0.86944],
+    "87": [0, 0.68611, 0.01597, 0, 1.18888],
+    "88": [0, 0.68611, 0, 0, 0.86944],
+    "89": [0, 0.68611, 0.02875, 0, 0.86944],
+    "90": [0, 0.68611, 0, 0, 0.70277],
+    "91": [0.25, 0.75, 0, 0, 0.31944],
+    "92": [0.25, 0.75, 0, 0, 0.575],
+    "93": [0.25, 0.75, 0, 0, 0.31944],
+    "94": [0, 0.69444, 0, 0, 0.575],
+    "95": [0.31, 0.13444, 0.03194, 0, 0.575],
+    "97": [0, 0.44444, 0, 0, 0.55902],
+    "98": [0, 0.69444, 0, 0, 0.63889],
+    "99": [0, 0.44444, 0, 0, 0.51111],
+    "100": [0, 0.69444, 0, 0, 0.63889],
+    "101": [0, 0.44444, 0, 0, 0.52708],
+    "102": [0, 0.69444, 0.10903, 0, 0.35139],
+    "103": [0.19444, 0.44444, 0.01597, 0, 0.575],
+    "104": [0, 0.69444, 0, 0, 0.63889],
+    "105": [0, 0.69444, 0, 0, 0.31944],
+    "106": [0.19444, 0.69444, 0, 0, 0.35139],
+    "107": [0, 0.69444, 0, 0, 0.60694],
+    "108": [0, 0.69444, 0, 0, 0.31944],
+    "109": [0, 0.44444, 0, 0, 0.95833],
+    "110": [0, 0.44444, 0, 0, 0.63889],
+    "111": [0, 0.44444, 0, 0, 0.575],
+    "112": [0.19444, 0.44444, 0, 0, 0.63889],
+    "113": [0.19444, 0.44444, 0, 0, 0.60694],
+    "114": [0, 0.44444, 0, 0, 0.47361],
+    "115": [0, 0.44444, 0, 0, 0.45361],
+    "116": [0, 0.63492, 0, 0, 0.44722],
+    "117": [0, 0.44444, 0, 0, 0.63889],
+    "118": [0, 0.44444, 0.01597, 0, 0.60694],
+    "119": [0, 0.44444, 0.01597, 0, 0.83055],
+    "120": [0, 0.44444, 0, 0, 0.60694],
+    "121": [0.19444, 0.44444, 0.01597, 0, 0.60694],
+    "122": [0, 0.44444, 0, 0, 0.51111],
+    "123": [0.25, 0.75, 0, 0, 0.575],
+    "124": [0.25, 0.75, 0, 0, 0.31944],
+    "125": [0.25, 0.75, 0, 0, 0.575],
+    "126": [0.35, 0.34444, 0, 0, 0.575],
+    "160": [0, 0, 0, 0, 0.25],
+    "163": [0, 0.69444, 0, 0, 0.86853],
+    "168": [0, 0.69444, 0, 0, 0.575],
+    "172": [0, 0.44444, 0, 0, 0.76666],
+    "176": [0, 0.69444, 0, 0, 0.86944],
+    "177": [0.13333, 0.63333, 0, 0, 0.89444],
+    "184": [0.17014, 0, 0, 0, 0.51111],
+    "198": [0, 0.68611, 0, 0, 1.04166],
+    "215": [0.13333, 0.63333, 0, 0, 0.89444],
+    "216": [0.04861, 0.73472, 0, 0, 0.89444],
+    "223": [0, 0.69444, 0, 0, 0.59722],
+    "230": [0, 0.44444, 0, 0, 0.83055],
+    "247": [0.13333, 0.63333, 0, 0, 0.89444],
+    "248": [0.09722, 0.54167, 0, 0, 0.575],
+    "305": [0, 0.44444, 0, 0, 0.31944],
+    "338": [0, 0.68611, 0, 0, 1.16944],
+    "339": [0, 0.44444, 0, 0, 0.89444],
+    "567": [0.19444, 0.44444, 0, 0, 0.35139],
+    "710": [0, 0.69444, 0, 0, 0.575],
+    "711": [0, 0.63194, 0, 0, 0.575],
+    "713": [0, 0.59611, 0, 0, 0.575],
+    "714": [0, 0.69444, 0, 0, 0.575],
+    "715": [0, 0.69444, 0, 0, 0.575],
+    "728": [0, 0.69444, 0, 0, 0.575],
+    "729": [0, 0.69444, 0, 0, 0.31944],
+    "730": [0, 0.69444, 0, 0, 0.86944],
+    "732": [0, 0.69444, 0, 0, 0.575],
+    "733": [0, 0.69444, 0, 0, 0.575],
+    "915": [0, 0.68611, 0, 0, 0.69166],
+    "916": [0, 0.68611, 0, 0, 0.95833],
+    "920": [0, 0.68611, 0, 0, 0.89444],
+    "923": [0, 0.68611, 0, 0, 0.80555],
+    "926": [0, 0.68611, 0, 0, 0.76666],
+    "928": [0, 0.68611, 0, 0, 0.9],
+    "931": [0, 0.68611, 0, 0, 0.83055],
+    "933": [0, 0.68611, 0, 0, 0.89444],
+    "934": [0, 0.68611, 0, 0, 0.83055],
+    "936": [0, 0.68611, 0, 0, 0.89444],
+    "937": [0, 0.68611, 0, 0, 0.83055],
+    "8211": [0, 0.44444, 0.03194, 0, 0.575],
+    "8212": [0, 0.44444, 0.03194, 0, 1.14999],
+    "8216": [0, 0.69444, 0, 0, 0.31944],
+    "8217": [0, 0.69444, 0, 0, 0.31944],
+    "8220": [0, 0.69444, 0, 0, 0.60278],
+    "8221": [0, 0.69444, 0, 0, 0.60278],
+    "8224": [0.19444, 0.69444, 0, 0, 0.51111],
+    "8225": [0.19444, 0.69444, 0, 0, 0.51111],
+    "8242": [0, 0.55556, 0, 0, 0.34444],
+    "8407": [0, 0.72444, 0.15486, 0, 0.575],
+    "8463": [0, 0.69444, 0, 0, 0.66759],
+    "8465": [0, 0.69444, 0, 0, 0.83055],
+    "8467": [0, 0.69444, 0, 0, 0.47361],
+    "8472": [0.19444, 0.44444, 0, 0, 0.74027],
+    "8476": [0, 0.69444, 0, 0, 0.83055],
+    "8501": [0, 0.69444, 0, 0, 0.70277],
+    "8592": [-0.10889, 0.39111, 0, 0, 1.14999],
+    "8593": [0.19444, 0.69444, 0, 0, 0.575],
+    "8594": [-0.10889, 0.39111, 0, 0, 1.14999],
+    "8595": [0.19444, 0.69444, 0, 0, 0.575],
+    "8596": [-0.10889, 0.39111, 0, 0, 1.14999],
+    "8597": [0.25, 0.75, 0, 0, 0.575],
+    "8598": [0.19444, 0.69444, 0, 0, 1.14999],
+    "8599": [0.19444, 0.69444, 0, 0, 1.14999],
+    "8600": [0.19444, 0.69444, 0, 0, 1.14999],
+    "8601": [0.19444, 0.69444, 0, 0, 1.14999],
+    "8636": [-0.10889, 0.39111, 0, 0, 1.14999],
+    "8637": [-0.10889, 0.39111, 0, 0, 1.14999],
+    "8640": [-0.10889, 0.39111, 0, 0, 1.14999],
+    "8641": [-0.10889, 0.39111, 0, 0, 1.14999],
+    "8656": [-0.10889, 0.39111, 0, 0, 1.14999],
+    "8657": [0.19444, 0.69444, 0, 0, 0.70277],
+    "8658": [-0.10889, 0.39111, 0, 0, 1.14999],
+    "8659": [0.19444, 0.69444, 0, 0, 0.70277],
+    "8660": [-0.10889, 0.39111, 0, 0, 1.14999],
+    "8661": [0.25, 0.75, 0, 0, 0.70277],
+    "8704": [0, 0.69444, 0, 0, 0.63889],
+    "8706": [0, 0.69444, 0.06389, 0, 0.62847],
+    "8707": [0, 0.69444, 0, 0, 0.63889],
+    "8709": [0.05556, 0.75, 0, 0, 0.575],
+    "8711": [0, 0.68611, 0, 0, 0.95833],
+    "8712": [0.08556, 0.58556, 0, 0, 0.76666],
+    "8715": [0.08556, 0.58556, 0, 0, 0.76666],
+    "8722": [0.13333, 0.63333, 0, 0, 0.89444],
+    "8723": [0.13333, 0.63333, 0, 0, 0.89444],
+    "8725": [0.25, 0.75, 0, 0, 0.575],
+    "8726": [0.25, 0.75, 0, 0, 0.575],
+    "8727": [-0.02778, 0.47222, 0, 0, 0.575],
+    "8728": [-0.02639, 0.47361, 0, 0, 0.575],
+    "8729": [-0.02639, 0.47361, 0, 0, 0.575],
+    "8730": [0.18, 0.82, 0, 0, 0.95833],
+    "8733": [0, 0.44444, 0, 0, 0.89444],
+    "8734": [0, 0.44444, 0, 0, 1.14999],
+    "8736": [0, 0.69224, 0, 0, 0.72222],
+    "8739": [0.25, 0.75, 0, 0, 0.31944],
+    "8741": [0.25, 0.75, 0, 0, 0.575],
+    "8743": [0, 0.55556, 0, 0, 0.76666],
+    "8744": [0, 0.55556, 0, 0, 0.76666],
+    "8745": [0, 0.55556, 0, 0, 0.76666],
+    "8746": [0, 0.55556, 0, 0, 0.76666],
+    "8747": [0.19444, 0.69444, 0.12778, 0, 0.56875],
+    "8764": [-0.10889, 0.39111, 0, 0, 0.89444],
+    "8768": [0.19444, 0.69444, 0, 0, 0.31944],
+    "8771": [222e-5, 0.50222, 0, 0, 0.89444],
+    "8773": [0.027, 0.638, 0, 0, 0.894],
+    "8776": [0.02444, 0.52444, 0, 0, 0.89444],
+    "8781": [222e-5, 0.50222, 0, 0, 0.89444],
+    "8801": [222e-5, 0.50222, 0, 0, 0.89444],
+    "8804": [0.19667, 0.69667, 0, 0, 0.89444],
+    "8805": [0.19667, 0.69667, 0, 0, 0.89444],
+    "8810": [0.08556, 0.58556, 0, 0, 1.14999],
+    "8811": [0.08556, 0.58556, 0, 0, 1.14999],
+    "8826": [0.08556, 0.58556, 0, 0, 0.89444],
+    "8827": [0.08556, 0.58556, 0, 0, 0.89444],
+    "8834": [0.08556, 0.58556, 0, 0, 0.89444],
+    "8835": [0.08556, 0.58556, 0, 0, 0.89444],
+    "8838": [0.19667, 0.69667, 0, 0, 0.89444],
+    "8839": [0.19667, 0.69667, 0, 0, 0.89444],
+    "8846": [0, 0.55556, 0, 0, 0.76666],
+    "8849": [0.19667, 0.69667, 0, 0, 0.89444],
+    "8850": [0.19667, 0.69667, 0, 0, 0.89444],
+    "8851": [0, 0.55556, 0, 0, 0.76666],
+    "8852": [0, 0.55556, 0, 0, 0.76666],
+    "8853": [0.13333, 0.63333, 0, 0, 0.89444],
+    "8854": [0.13333, 0.63333, 0, 0, 0.89444],
+    "8855": [0.13333, 0.63333, 0, 0, 0.89444],
+    "8856": [0.13333, 0.63333, 0, 0, 0.89444],
+    "8857": [0.13333, 0.63333, 0, 0, 0.89444],
+    "8866": [0, 0.69444, 0, 0, 0.70277],
+    "8867": [0, 0.69444, 0, 0, 0.70277],
+    "8868": [0, 0.69444, 0, 0, 0.89444],
+    "8869": [0, 0.69444, 0, 0, 0.89444],
+    "8900": [-0.02639, 0.47361, 0, 0, 0.575],
+    "8901": [-0.02639, 0.47361, 0, 0, 0.31944],
+    "8902": [-0.02778, 0.47222, 0, 0, 0.575],
+    "8968": [0.25, 0.75, 0, 0, 0.51111],
+    "8969": [0.25, 0.75, 0, 0, 0.51111],
+    "8970": [0.25, 0.75, 0, 0, 0.51111],
+    "8971": [0.25, 0.75, 0, 0, 0.51111],
+    "8994": [-0.13889, 0.36111, 0, 0, 1.14999],
+    "8995": [-0.13889, 0.36111, 0, 0, 1.14999],
+    "9651": [0.19444, 0.69444, 0, 0, 1.02222],
+    "9657": [-0.02778, 0.47222, 0, 0, 0.575],
+    "9661": [0.19444, 0.69444, 0, 0, 1.02222],
+    "9667": [-0.02778, 0.47222, 0, 0, 0.575],
+    "9711": [0.19444, 0.69444, 0, 0, 1.14999],
+    "9824": [0.12963, 0.69444, 0, 0, 0.89444],
+    "9825": [0.12963, 0.69444, 0, 0, 0.89444],
+    "9826": [0.12963, 0.69444, 0, 0, 0.89444],
+    "9827": [0.12963, 0.69444, 0, 0, 0.89444],
+    "9837": [0, 0.75, 0, 0, 0.44722],
+    "9838": [0.19444, 0.69444, 0, 0, 0.44722],
+    "9839": [0.19444, 0.69444, 0, 0, 0.44722],
+    "10216": [0.25, 0.75, 0, 0, 0.44722],
+    "10217": [0.25, 0.75, 0, 0, 0.44722],
+    "10815": [0, 0.68611, 0, 0, 0.9],
+    "10927": [0.19667, 0.69667, 0, 0, 0.89444],
+    "10928": [0.19667, 0.69667, 0, 0, 0.89444],
+    "57376": [0.19444, 0.69444, 0, 0, 0]
+  },
+  "Main-BoldItalic": {
+    "32": [0, 0, 0, 0, 0.25],
+    "33": [0, 0.69444, 0.11417, 0, 0.38611],
+    "34": [0, 0.69444, 0.07939, 0, 0.62055],
+    "35": [0.19444, 0.69444, 0.06833, 0, 0.94444],
+    "37": [0.05556, 0.75, 0.12861, 0, 0.94444],
+    "38": [0, 0.69444, 0.08528, 0, 0.88555],
+    "39": [0, 0.69444, 0.12945, 0, 0.35555],
+    "40": [0.25, 0.75, 0.15806, 0, 0.47333],
+    "41": [0.25, 0.75, 0.03306, 0, 0.47333],
+    "42": [0, 0.75, 0.14333, 0, 0.59111],
+    "43": [0.10333, 0.60333, 0.03306, 0, 0.88555],
+    "44": [0.19444, 0.14722, 0, 0, 0.35555],
+    "45": [0, 0.44444, 0.02611, 0, 0.41444],
+    "46": [0, 0.14722, 0, 0, 0.35555],
+    "47": [0.25, 0.75, 0.15806, 0, 0.59111],
+    "48": [0, 0.64444, 0.13167, 0, 0.59111],
+    "49": [0, 0.64444, 0.13167, 0, 0.59111],
+    "50": [0, 0.64444, 0.13167, 0, 0.59111],
+    "51": [0, 0.64444, 0.13167, 0, 0.59111],
+    "52": [0.19444, 0.64444, 0.13167, 0, 0.59111],
+    "53": [0, 0.64444, 0.13167, 0, 0.59111],
+    "54": [0, 0.64444, 0.13167, 0, 0.59111],
+    "55": [0.19444, 0.64444, 0.13167, 0, 0.59111],
+    "56": [0, 0.64444, 0.13167, 0, 0.59111],
+    "57": [0, 0.64444, 0.13167, 0, 0.59111],
+    "58": [0, 0.44444, 0.06695, 0, 0.35555],
+    "59": [0.19444, 0.44444, 0.06695, 0, 0.35555],
+    "61": [-0.10889, 0.39111, 0.06833, 0, 0.88555],
+    "63": [0, 0.69444, 0.11472, 0, 0.59111],
+    "64": [0, 0.69444, 0.09208, 0, 0.88555],
+    "65": [0, 0.68611, 0, 0, 0.86555],
+    "66": [0, 0.68611, 0.0992, 0, 0.81666],
+    "67": [0, 0.68611, 0.14208, 0, 0.82666],
+    "68": [0, 0.68611, 0.09062, 0, 0.87555],
+    "69": [0, 0.68611, 0.11431, 0, 0.75666],
+    "70": [0, 0.68611, 0.12903, 0, 0.72722],
+    "71": [0, 0.68611, 0.07347, 0, 0.89527],
+    "72": [0, 0.68611, 0.17208, 0, 0.8961],
+    "73": [0, 0.68611, 0.15681, 0, 0.47166],
+    "74": [0, 0.68611, 0.145, 0, 0.61055],
+    "75": [0, 0.68611, 0.14208, 0, 0.89499],
+    "76": [0, 0.68611, 0, 0, 0.69777],
+    "77": [0, 0.68611, 0.17208, 0, 1.07277],
+    "78": [0, 0.68611, 0.17208, 0, 0.8961],
+    "79": [0, 0.68611, 0.09062, 0, 0.85499],
+    "80": [0, 0.68611, 0.0992, 0, 0.78721],
+    "81": [0.19444, 0.68611, 0.09062, 0, 0.85499],
+    "82": [0, 0.68611, 0.02559, 0, 0.85944],
+    "83": [0, 0.68611, 0.11264, 0, 0.64999],
+    "84": [0, 0.68611, 0.12903, 0, 0.7961],
+    "85": [0, 0.68611, 0.17208, 0, 0.88083],
+    "86": [0, 0.68611, 0.18625, 0, 0.86555],
+    "87": [0, 0.68611, 0.18625, 0, 1.15999],
+    "88": [0, 0.68611, 0.15681, 0, 0.86555],
+    "89": [0, 0.68611, 0.19803, 0, 0.86555],
+    "90": [0, 0.68611, 0.14208, 0, 0.70888],
+    "91": [0.25, 0.75, 0.1875, 0, 0.35611],
+    "93": [0.25, 0.75, 0.09972, 0, 0.35611],
+    "94": [0, 0.69444, 0.06709, 0, 0.59111],
+    "95": [0.31, 0.13444, 0.09811, 0, 0.59111],
+    "97": [0, 0.44444, 0.09426, 0, 0.59111],
+    "98": [0, 0.69444, 0.07861, 0, 0.53222],
+    "99": [0, 0.44444, 0.05222, 0, 0.53222],
+    "100": [0, 0.69444, 0.10861, 0, 0.59111],
+    "101": [0, 0.44444, 0.085, 0, 0.53222],
+    "102": [0.19444, 0.69444, 0.21778, 0, 0.4],
+    "103": [0.19444, 0.44444, 0.105, 0, 0.53222],
+    "104": [0, 0.69444, 0.09426, 0, 0.59111],
+    "105": [0, 0.69326, 0.11387, 0, 0.35555],
+    "106": [0.19444, 0.69326, 0.1672, 0, 0.35555],
+    "107": [0, 0.69444, 0.11111, 0, 0.53222],
+    "108": [0, 0.69444, 0.10861, 0, 0.29666],
+    "109": [0, 0.44444, 0.09426, 0, 0.94444],
+    "110": [0, 0.44444, 0.09426, 0, 0.64999],
+    "111": [0, 0.44444, 0.07861, 0, 0.59111],
+    "112": [0.19444, 0.44444, 0.07861, 0, 0.59111],
+    "113": [0.19444, 0.44444, 0.105, 0, 0.53222],
+    "114": [0, 0.44444, 0.11111, 0, 0.50167],
+    "115": [0, 0.44444, 0.08167, 0, 0.48694],
+    "116": [0, 0.63492, 0.09639, 0, 0.385],
+    "117": [0, 0.44444, 0.09426, 0, 0.62055],
+    "118": [0, 0.44444, 0.11111, 0, 0.53222],
+    "119": [0, 0.44444, 0.11111, 0, 0.76777],
+    "120": [0, 0.44444, 0.12583, 0, 0.56055],
+    "121": [0.19444, 0.44444, 0.105, 0, 0.56166],
+    "122": [0, 0.44444, 0.13889, 0, 0.49055],
+    "126": [0.35, 0.34444, 0.11472, 0, 0.59111],
+    "160": [0, 0, 0, 0, 0.25],
+    "168": [0, 0.69444, 0.11473, 0, 0.59111],
+    "176": [0, 0.69444, 0, 0, 0.94888],
+    "184": [0.17014, 0, 0, 0, 0.53222],
+    "198": [0, 0.68611, 0.11431, 0, 1.02277],
+    "216": [0.04861, 0.73472, 0.09062, 0, 0.88555],
+    "223": [0.19444, 0.69444, 0.09736, 0, 0.665],
+    "230": [0, 0.44444, 0.085, 0, 0.82666],
+    "248": [0.09722, 0.54167, 0.09458, 0, 0.59111],
+    "305": [0, 0.44444, 0.09426, 0, 0.35555],
+    "338": [0, 0.68611, 0.11431, 0, 1.14054],
+    "339": [0, 0.44444, 0.085, 0, 0.82666],
+    "567": [0.19444, 0.44444, 0.04611, 0, 0.385],
+    "710": [0, 0.69444, 0.06709, 0, 0.59111],
+    "711": [0, 0.63194, 0.08271, 0, 0.59111],
+    "713": [0, 0.59444, 0.10444, 0, 0.59111],
+    "714": [0, 0.69444, 0.08528, 0, 0.59111],
+    "715": [0, 0.69444, 0, 0, 0.59111],
+    "728": [0, 0.69444, 0.10333, 0, 0.59111],
+    "729": [0, 0.69444, 0.12945, 0, 0.35555],
+    "730": [0, 0.69444, 0, 0, 0.94888],
+    "732": [0, 0.69444, 0.11472, 0, 0.59111],
+    "733": [0, 0.69444, 0.11472, 0, 0.59111],
+    "915": [0, 0.68611, 0.12903, 0, 0.69777],
+    "916": [0, 0.68611, 0, 0, 0.94444],
+    "920": [0, 0.68611, 0.09062, 0, 0.88555],
+    "923": [0, 0.68611, 0, 0, 0.80666],
+    "926": [0, 0.68611, 0.15092, 0, 0.76777],
+    "928": [0, 0.68611, 0.17208, 0, 0.8961],
+    "931": [0, 0.68611, 0.11431, 0, 0.82666],
+    "933": [0, 0.68611, 0.10778, 0, 0.88555],
+    "934": [0, 0.68611, 0.05632, 0, 0.82666],
+    "936": [0, 0.68611, 0.10778, 0, 0.88555],
+    "937": [0, 0.68611, 0.0992, 0, 0.82666],
+    "8211": [0, 0.44444, 0.09811, 0, 0.59111],
+    "8212": [0, 0.44444, 0.09811, 0, 1.18221],
+    "8216": [0, 0.69444, 0.12945, 0, 0.35555],
+    "8217": [0, 0.69444, 0.12945, 0, 0.35555],
+    "8220": [0, 0.69444, 0.16772, 0, 0.62055],
+    "8221": [0, 0.69444, 0.07939, 0, 0.62055]
+  },
+  "Main-Italic": {
+    "32": [0, 0, 0, 0, 0.25],
+    "33": [0, 0.69444, 0.12417, 0, 0.30667],
+    "34": [0, 0.69444, 0.06961, 0, 0.51444],
+    "35": [0.19444, 0.69444, 0.06616, 0, 0.81777],
+    "37": [0.05556, 0.75, 0.13639, 0, 0.81777],
+    "38": [0, 0.69444, 0.09694, 0, 0.76666],
+    "39": [0, 0.69444, 0.12417, 0, 0.30667],
+    "40": [0.25, 0.75, 0.16194, 0, 0.40889],
+    "41": [0.25, 0.75, 0.03694, 0, 0.40889],
+    "42": [0, 0.75, 0.14917, 0, 0.51111],
+    "43": [0.05667, 0.56167, 0.03694, 0, 0.76666],
+    "44": [0.19444, 0.10556, 0, 0, 0.30667],
+    "45": [0, 0.43056, 0.02826, 0, 0.35778],
+    "46": [0, 0.10556, 0, 0, 0.30667],
+    "47": [0.25, 0.75, 0.16194, 0, 0.51111],
+    "48": [0, 0.64444, 0.13556, 0, 0.51111],
+    "49": [0, 0.64444, 0.13556, 0, 0.51111],
+    "50": [0, 0.64444, 0.13556, 0, 0.51111],
+    "51": [0, 0.64444, 0.13556, 0, 0.51111],
+    "52": [0.19444, 0.64444, 0.13556, 0, 0.51111],
+    "53": [0, 0.64444, 0.13556, 0, 0.51111],
+    "54": [0, 0.64444, 0.13556, 0, 0.51111],
+    "55": [0.19444, 0.64444, 0.13556, 0, 0.51111],
+    "56": [0, 0.64444, 0.13556, 0, 0.51111],
+    "57": [0, 0.64444, 0.13556, 0, 0.51111],
+    "58": [0, 0.43056, 0.0582, 0, 0.30667],
+    "59": [0.19444, 0.43056, 0.0582, 0, 0.30667],
+    "61": [-0.13313, 0.36687, 0.06616, 0, 0.76666],
+    "63": [0, 0.69444, 0.1225, 0, 0.51111],
+    "64": [0, 0.69444, 0.09597, 0, 0.76666],
+    "65": [0, 0.68333, 0, 0, 0.74333],
+    "66": [0, 0.68333, 0.10257, 0, 0.70389],
+    "67": [0, 0.68333, 0.14528, 0, 0.71555],
+    "68": [0, 0.68333, 0.09403, 0, 0.755],
+    "69": [0, 0.68333, 0.12028, 0, 0.67833],
+    "70": [0, 0.68333, 0.13305, 0, 0.65277],
+    "71": [0, 0.68333, 0.08722, 0, 0.77361],
+    "72": [0, 0.68333, 0.16389, 0, 0.74333],
+    "73": [0, 0.68333, 0.15806, 0, 0.38555],
+    "74": [0, 0.68333, 0.14028, 0, 0.525],
+    "75": [0, 0.68333, 0.14528, 0, 0.76888],
+    "76": [0, 0.68333, 0, 0, 0.62722],
+    "77": [0, 0.68333, 0.16389, 0, 0.89666],
+    "78": [0, 0.68333, 0.16389, 0, 0.74333],
+    "79": [0, 0.68333, 0.09403, 0, 0.76666],
+    "80": [0, 0.68333, 0.10257, 0, 0.67833],
+    "81": [0.19444, 0.68333, 0.09403, 0, 0.76666],
+    "82": [0, 0.68333, 0.03868, 0, 0.72944],
+    "83": [0, 0.68333, 0.11972, 0, 0.56222],
+    "84": [0, 0.68333, 0.13305, 0, 0.71555],
+    "85": [0, 0.68333, 0.16389, 0, 0.74333],
+    "86": [0, 0.68333, 0.18361, 0, 0.74333],
+    "87": [0, 0.68333, 0.18361, 0, 0.99888],
+    "88": [0, 0.68333, 0.15806, 0, 0.74333],
+    "89": [0, 0.68333, 0.19383, 0, 0.74333],
+    "90": [0, 0.68333, 0.14528, 0, 0.61333],
+    "91": [0.25, 0.75, 0.1875, 0, 0.30667],
+    "93": [0.25, 0.75, 0.10528, 0, 0.30667],
+    "94": [0, 0.69444, 0.06646, 0, 0.51111],
+    "95": [0.31, 0.12056, 0.09208, 0, 0.51111],
+    "97": [0, 0.43056, 0.07671, 0, 0.51111],
+    "98": [0, 0.69444, 0.06312, 0, 0.46],
+    "99": [0, 0.43056, 0.05653, 0, 0.46],
+    "100": [0, 0.69444, 0.10333, 0, 0.51111],
+    "101": [0, 0.43056, 0.07514, 0, 0.46],
+    "102": [0.19444, 0.69444, 0.21194, 0, 0.30667],
+    "103": [0.19444, 0.43056, 0.08847, 0, 0.46],
+    "104": [0, 0.69444, 0.07671, 0, 0.51111],
+    "105": [0, 0.65536, 0.1019, 0, 0.30667],
+    "106": [0.19444, 0.65536, 0.14467, 0, 0.30667],
+    "107": [0, 0.69444, 0.10764, 0, 0.46],
+    "108": [0, 0.69444, 0.10333, 0, 0.25555],
+    "109": [0, 0.43056, 0.07671, 0, 0.81777],
+    "110": [0, 0.43056, 0.07671, 0, 0.56222],
+    "111": [0, 0.43056, 0.06312, 0, 0.51111],
+    "112": [0.19444, 0.43056, 0.06312, 0, 0.51111],
+    "113": [0.19444, 0.43056, 0.08847, 0, 0.46],
+    "114": [0, 0.43056, 0.10764, 0, 0.42166],
+    "115": [0, 0.43056, 0.08208, 0, 0.40889],
+    "116": [0, 0.61508, 0.09486, 0, 0.33222],
+    "117": [0, 0.43056, 0.07671, 0, 0.53666],
+    "118": [0, 0.43056, 0.10764, 0, 0.46],
+    "119": [0, 0.43056, 0.10764, 0, 0.66444],
+    "120": [0, 0.43056, 0.12042, 0, 0.46389],
+    "121": [0.19444, 0.43056, 0.08847, 0, 0.48555],
+    "122": [0, 0.43056, 0.12292, 0, 0.40889],
+    "126": [0.35, 0.31786, 0.11585, 0, 0.51111],
+    "160": [0, 0, 0, 0, 0.25],
+    "168": [0, 0.66786, 0.10474, 0, 0.51111],
+    "176": [0, 0.69444, 0, 0, 0.83129],
+    "184": [0.17014, 0, 0, 0, 0.46],
+    "198": [0, 0.68333, 0.12028, 0, 0.88277],
+    "216": [0.04861, 0.73194, 0.09403, 0, 0.76666],
+    "223": [0.19444, 0.69444, 0.10514, 0, 0.53666],
+    "230": [0, 0.43056, 0.07514, 0, 0.71555],
+    "248": [0.09722, 0.52778, 0.09194, 0, 0.51111],
+    "338": [0, 0.68333, 0.12028, 0, 0.98499],
+    "339": [0, 0.43056, 0.07514, 0, 0.71555],
+    "710": [0, 0.69444, 0.06646, 0, 0.51111],
+    "711": [0, 0.62847, 0.08295, 0, 0.51111],
+    "713": [0, 0.56167, 0.10333, 0, 0.51111],
+    "714": [0, 0.69444, 0.09694, 0, 0.51111],
+    "715": [0, 0.69444, 0, 0, 0.51111],
+    "728": [0, 0.69444, 0.10806, 0, 0.51111],
+    "729": [0, 0.66786, 0.11752, 0, 0.30667],
+    "730": [0, 0.69444, 0, 0, 0.83129],
+    "732": [0, 0.66786, 0.11585, 0, 0.51111],
+    "733": [0, 0.69444, 0.1225, 0, 0.51111],
+    "915": [0, 0.68333, 0.13305, 0, 0.62722],
+    "916": [0, 0.68333, 0, 0, 0.81777],
+    "920": [0, 0.68333, 0.09403, 0, 0.76666],
+    "923": [0, 0.68333, 0, 0, 0.69222],
+    "926": [0, 0.68333, 0.15294, 0, 0.66444],
+    "928": [0, 0.68333, 0.16389, 0, 0.74333],
+    "931": [0, 0.68333, 0.12028, 0, 0.71555],
+    "933": [0, 0.68333, 0.11111, 0, 0.76666],
+    "934": [0, 0.68333, 0.05986, 0, 0.71555],
+    "936": [0, 0.68333, 0.11111, 0, 0.76666],
+    "937": [0, 0.68333, 0.10257, 0, 0.71555],
+    "8211": [0, 0.43056, 0.09208, 0, 0.51111],
+    "8212": [0, 0.43056, 0.09208, 0, 1.02222],
+    "8216": [0, 0.69444, 0.12417, 0, 0.30667],
+    "8217": [0, 0.69444, 0.12417, 0, 0.30667],
+    "8220": [0, 0.69444, 0.1685, 0, 0.51444],
+    "8221": [0, 0.69444, 0.06961, 0, 0.51444],
+    "8463": [0, 0.68889, 0, 0, 0.54028]
+  },
+  "Main-Regular": {
+    "32": [0, 0, 0, 0, 0.25],
+    "33": [0, 0.69444, 0, 0, 0.27778],
+    "34": [0, 0.69444, 0, 0, 0.5],
+    "35": [0.19444, 0.69444, 0, 0, 0.83334],
+    "36": [0.05556, 0.75, 0, 0, 0.5],
+    "37": [0.05556, 0.75, 0, 0, 0.83334],
+    "38": [0, 0.69444, 0, 0, 0.77778],
+    "39": [0, 0.69444, 0, 0, 0.27778],
+    "40": [0.25, 0.75, 0, 0, 0.38889],
+    "41": [0.25, 0.75, 0, 0, 0.38889],
+    "42": [0, 0.75, 0, 0, 0.5],
+    "43": [0.08333, 0.58333, 0, 0, 0.77778],
+    "44": [0.19444, 0.10556, 0, 0, 0.27778],
+    "45": [0, 0.43056, 0, 0, 0.33333],
+    "46": [0, 0.10556, 0, 0, 0.27778],
+    "47": [0.25, 0.75, 0, 0, 0.5],
+    "48": [0, 0.64444, 0, 0, 0.5],
+    "49": [0, 0.64444, 0, 0, 0.5],
+    "50": [0, 0.64444, 0, 0, 0.5],
+    "51": [0, 0.64444, 0, 0, 0.5],
+    "52": [0, 0.64444, 0, 0, 0.5],
+    "53": [0, 0.64444, 0, 0, 0.5],
+    "54": [0, 0.64444, 0, 0, 0.5],
+    "55": [0, 0.64444, 0, 0, 0.5],
+    "56": [0, 0.64444, 0, 0, 0.5],
+    "57": [0, 0.64444, 0, 0, 0.5],
+    "58": [0, 0.43056, 0, 0, 0.27778],
+    "59": [0.19444, 0.43056, 0, 0, 0.27778],
+    "60": [0.0391, 0.5391, 0, 0, 0.77778],
+    "61": [-0.13313, 0.36687, 0, 0, 0.77778],
+    "62": [0.0391, 0.5391, 0, 0, 0.77778],
+    "63": [0, 0.69444, 0, 0, 0.47222],
+    "64": [0, 0.69444, 0, 0, 0.77778],
+    "65": [0, 0.68333, 0, 0, 0.75],
+    "66": [0, 0.68333, 0, 0, 0.70834],
+    "67": [0, 0.68333, 0, 0, 0.72222],
+    "68": [0, 0.68333, 0, 0, 0.76389],
+    "69": [0, 0.68333, 0, 0, 0.68056],
+    "70": [0, 0.68333, 0, 0, 0.65278],
+    "71": [0, 0.68333, 0, 0, 0.78472],
+    "72": [0, 0.68333, 0, 0, 0.75],
+    "73": [0, 0.68333, 0, 0, 0.36111],
+    "74": [0, 0.68333, 0, 0, 0.51389],
+    "75": [0, 0.68333, 0, 0, 0.77778],
+    "76": [0, 0.68333, 0, 0, 0.625],
+    "77": [0, 0.68333, 0, 0, 0.91667],
+    "78": [0, 0.68333, 0, 0, 0.75],
+    "79": [0, 0.68333, 0, 0, 0.77778],
+    "80": [0, 0.68333, 0, 0, 0.68056],
+    "81": [0.19444, 0.68333, 0, 0, 0.77778],
+    "82": [0, 0.68333, 0, 0, 0.73611],
+    "83": [0, 0.68333, 0, 0, 0.55556],
+    "84": [0, 0.68333, 0, 0, 0.72222],
+    "85": [0, 0.68333, 0, 0, 0.75],
+    "86": [0, 0.68333, 0.01389, 0, 0.75],
+    "87": [0, 0.68333, 0.01389, 0, 1.02778],
+    "88": [0, 0.68333, 0, 0, 0.75],
+    "89": [0, 0.68333, 0.025, 0, 0.75],
+    "90": [0, 0.68333, 0, 0, 0.61111],
+    "91": [0.25, 0.75, 0, 0, 0.27778],
+    "92": [0.25, 0.75, 0, 0, 0.5],
+    "93": [0.25, 0.75, 0, 0, 0.27778],
+    "94": [0, 0.69444, 0, 0, 0.5],
+    "95": [0.31, 0.12056, 0.02778, 0, 0.5],
+    "97": [0, 0.43056, 0, 0, 0.5],
+    "98": [0, 0.69444, 0, 0, 0.55556],
+    "99": [0, 0.43056, 0, 0, 0.44445],
+    "100": [0, 0.69444, 0, 0, 0.55556],
+    "101": [0, 0.43056, 0, 0, 0.44445],
+    "102": [0, 0.69444, 0.07778, 0, 0.30556],
+    "103": [0.19444, 0.43056, 0.01389, 0, 0.5],
+    "104": [0, 0.69444, 0, 0, 0.55556],
+    "105": [0, 0.66786, 0, 0, 0.27778],
+    "106": [0.19444, 0.66786, 0, 0, 0.30556],
+    "107": [0, 0.69444, 0, 0, 0.52778],
+    "108": [0, 0.69444, 0, 0, 0.27778],
+    "109": [0, 0.43056, 0, 0, 0.83334],
+    "110": [0, 0.43056, 0, 0, 0.55556],
+    "111": [0, 0.43056, 0, 0, 0.5],
+    "112": [0.19444, 0.43056, 0, 0, 0.55556],
+    "113": [0.19444, 0.43056, 0, 0, 0.52778],
+    "114": [0, 0.43056, 0, 0, 0.39167],
+    "115": [0, 0.43056, 0, 0, 0.39445],
+    "116": [0, 0.61508, 0, 0, 0.38889],
+    "117": [0, 0.43056, 0, 0, 0.55556],
+    "118": [0, 0.43056, 0.01389, 0, 0.52778],
+    "119": [0, 0.43056, 0.01389, 0, 0.72222],
+    "120": [0, 0.43056, 0, 0, 0.52778],
+    "121": [0.19444, 0.43056, 0.01389, 0, 0.52778],
+    "122": [0, 0.43056, 0, 0, 0.44445],
+    "123": [0.25, 0.75, 0, 0, 0.5],
+    "124": [0.25, 0.75, 0, 0, 0.27778],
+    "125": [0.25, 0.75, 0, 0, 0.5],
+    "126": [0.35, 0.31786, 0, 0, 0.5],
+    "160": [0, 0, 0, 0, 0.25],
+    "163": [0, 0.69444, 0, 0, 0.76909],
+    "167": [0.19444, 0.69444, 0, 0, 0.44445],
+    "168": [0, 0.66786, 0, 0, 0.5],
+    "172": [0, 0.43056, 0, 0, 0.66667],
+    "176": [0, 0.69444, 0, 0, 0.75],
+    "177": [0.08333, 0.58333, 0, 0, 0.77778],
+    "182": [0.19444, 0.69444, 0, 0, 0.61111],
+    "184": [0.17014, 0, 0, 0, 0.44445],
+    "198": [0, 0.68333, 0, 0, 0.90278],
+    "215": [0.08333, 0.58333, 0, 0, 0.77778],
+    "216": [0.04861, 0.73194, 0, 0, 0.77778],
+    "223": [0, 0.69444, 0, 0, 0.5],
+    "230": [0, 0.43056, 0, 0, 0.72222],
+    "247": [0.08333, 0.58333, 0, 0, 0.77778],
+    "248": [0.09722, 0.52778, 0, 0, 0.5],
+    "305": [0, 0.43056, 0, 0, 0.27778],
+    "338": [0, 0.68333, 0, 0, 1.01389],
+    "339": [0, 0.43056, 0, 0, 0.77778],
+    "567": [0.19444, 0.43056, 0, 0, 0.30556],
+    "710": [0, 0.69444, 0, 0, 0.5],
+    "711": [0, 0.62847, 0, 0, 0.5],
+    "713": [0, 0.56778, 0, 0, 0.5],
+    "714": [0, 0.69444, 0, 0, 0.5],
+    "715": [0, 0.69444, 0, 0, 0.5],
+    "728": [0, 0.69444, 0, 0, 0.5],
+    "729": [0, 0.66786, 0, 0, 0.27778],
+    "730": [0, 0.69444, 0, 0, 0.75],
+    "732": [0, 0.66786, 0, 0, 0.5],
+    "733": [0, 0.69444, 0, 0, 0.5],
+    "915": [0, 0.68333, 0, 0, 0.625],
+    "916": [0, 0.68333, 0, 0, 0.83334],
+    "920": [0, 0.68333, 0, 0, 0.77778],
+    "923": [0, 0.68333, 0, 0, 0.69445],
+    "926": [0, 0.68333, 0, 0, 0.66667],
+    "928": [0, 0.68333, 0, 0, 0.75],
+    "931": [0, 0.68333, 0, 0, 0.72222],
+    "933": [0, 0.68333, 0, 0, 0.77778],
+    "934": [0, 0.68333, 0, 0, 0.72222],
+    "936": [0, 0.68333, 0, 0, 0.77778],
+    "937": [0, 0.68333, 0, 0, 0.72222],
+    "8211": [0, 0.43056, 0.02778, 0, 0.5],
+    "8212": [0, 0.43056, 0.02778, 0, 1],
+    "8216": [0, 0.69444, 0, 0, 0.27778],
+    "8217": [0, 0.69444, 0, 0, 0.27778],
+    "8220": [0, 0.69444, 0, 0, 0.5],
+    "8221": [0, 0.69444, 0, 0, 0.5],
+    "8224": [0.19444, 0.69444, 0, 0, 0.44445],
+    "8225": [0.19444, 0.69444, 0, 0, 0.44445],
+    "8230": [0, 0.123, 0, 0, 1.172],
+    "8242": [0, 0.55556, 0, 0, 0.275],
+    "8407": [0, 0.71444, 0.15382, 0, 0.5],
+    "8463": [0, 0.68889, 0, 0, 0.54028],
+    "8465": [0, 0.69444, 0, 0, 0.72222],
+    "8467": [0, 0.69444, 0, 0.11111, 0.41667],
+    "8472": [0.19444, 0.43056, 0, 0.11111, 0.63646],
+    "8476": [0, 0.69444, 0, 0, 0.72222],
+    "8501": [0, 0.69444, 0, 0, 0.61111],
+    "8592": [-0.13313, 0.36687, 0, 0, 1],
+    "8593": [0.19444, 0.69444, 0, 0, 0.5],
+    "8594": [-0.13313, 0.36687, 0, 0, 1],
+    "8595": [0.19444, 0.69444, 0, 0, 0.5],
+    "8596": [-0.13313, 0.36687, 0, 0, 1],
+    "8597": [0.25, 0.75, 0, 0, 0.5],
+    "8598": [0.19444, 0.69444, 0, 0, 1],
+    "8599": [0.19444, 0.69444, 0, 0, 1],
+    "8600": [0.19444, 0.69444, 0, 0, 1],
+    "8601": [0.19444, 0.69444, 0, 0, 1],
+    "8614": [0.011, 0.511, 0, 0, 1],
+    "8617": [0.011, 0.511, 0, 0, 1.126],
+    "8618": [0.011, 0.511, 0, 0, 1.126],
+    "8636": [-0.13313, 0.36687, 0, 0, 1],
+    "8637": [-0.13313, 0.36687, 0, 0, 1],
+    "8640": [-0.13313, 0.36687, 0, 0, 1],
+    "8641": [-0.13313, 0.36687, 0, 0, 1],
+    "8652": [0.011, 0.671, 0, 0, 1],
+    "8656": [-0.13313, 0.36687, 0, 0, 1],
+    "8657": [0.19444, 0.69444, 0, 0, 0.61111],
+    "8658": [-0.13313, 0.36687, 0, 0, 1],
+    "8659": [0.19444, 0.69444, 0, 0, 0.61111],
+    "8660": [-0.13313, 0.36687, 0, 0, 1],
+    "8661": [0.25, 0.75, 0, 0, 0.61111],
+    "8704": [0, 0.69444, 0, 0, 0.55556],
+    "8706": [0, 0.69444, 0.05556, 0.08334, 0.5309],
+    "8707": [0, 0.69444, 0, 0, 0.55556],
+    "8709": [0.05556, 0.75, 0, 0, 0.5],
+    "8711": [0, 0.68333, 0, 0, 0.83334],
+    "8712": [0.0391, 0.5391, 0, 0, 0.66667],
+    "8715": [0.0391, 0.5391, 0, 0, 0.66667],
+    "8722": [0.08333, 0.58333, 0, 0, 0.77778],
+    "8723": [0.08333, 0.58333, 0, 0, 0.77778],
+    "8725": [0.25, 0.75, 0, 0, 0.5],
+    "8726": [0.25, 0.75, 0, 0, 0.5],
+    "8727": [-0.03472, 0.46528, 0, 0, 0.5],
+    "8728": [-0.05555, 0.44445, 0, 0, 0.5],
+    "8729": [-0.05555, 0.44445, 0, 0, 0.5],
+    "8730": [0.2, 0.8, 0, 0, 0.83334],
+    "8733": [0, 0.43056, 0, 0, 0.77778],
+    "8734": [0, 0.43056, 0, 0, 1],
+    "8736": [0, 0.69224, 0, 0, 0.72222],
+    "8739": [0.25, 0.75, 0, 0, 0.27778],
+    "8741": [0.25, 0.75, 0, 0, 0.5],
+    "8743": [0, 0.55556, 0, 0, 0.66667],
+    "8744": [0, 0.55556, 0, 0, 0.66667],
+    "8745": [0, 0.55556, 0, 0, 0.66667],
+    "8746": [0, 0.55556, 0, 0, 0.66667],
+    "8747": [0.19444, 0.69444, 0.11111, 0, 0.41667],
+    "8764": [-0.13313, 0.36687, 0, 0, 0.77778],
+    "8768": [0.19444, 0.69444, 0, 0, 0.27778],
+    "8771": [-0.03625, 0.46375, 0, 0, 0.77778],
+    "8773": [-0.022, 0.589, 0, 0, 0.778],
+    "8776": [-0.01688, 0.48312, 0, 0, 0.77778],
+    "8781": [-0.03625, 0.46375, 0, 0, 0.77778],
+    "8784": [-0.133, 0.673, 0, 0, 0.778],
+    "8801": [-0.03625, 0.46375, 0, 0, 0.77778],
+    "8804": [0.13597, 0.63597, 0, 0, 0.77778],
+    "8805": [0.13597, 0.63597, 0, 0, 0.77778],
+    "8810": [0.0391, 0.5391, 0, 0, 1],
+    "8811": [0.0391, 0.5391, 0, 0, 1],
+    "8826": [0.0391, 0.5391, 0, 0, 0.77778],
+    "8827": [0.0391, 0.5391, 0, 0, 0.77778],
+    "8834": [0.0391, 0.5391, 0, 0, 0.77778],
+    "8835": [0.0391, 0.5391, 0, 0, 0.77778],
+    "8838": [0.13597, 0.63597, 0, 0, 0.77778],
+    "8839": [0.13597, 0.63597, 0, 0, 0.77778],
+    "8846": [0, 0.55556, 0, 0, 0.66667],
+    "8849": [0.13597, 0.63597, 0, 0, 0.77778],
+    "8850": [0.13597, 0.63597, 0, 0, 0.77778],
+    "8851": [0, 0.55556, 0, 0, 0.66667],
+    "8852": [0, 0.55556, 0, 0, 0.66667],
+    "8853": [0.08333, 0.58333, 0, 0, 0.77778],
+    "8854": [0.08333, 0.58333, 0, 0, 0.77778],
+    "8855": [0.08333, 0.58333, 0, 0, 0.77778],
+    "8856": [0.08333, 0.58333, 0, 0, 0.77778],
+    "8857": [0.08333, 0.58333, 0, 0, 0.77778],
+    "8866": [0, 0.69444, 0, 0, 0.61111],
+    "8867": [0, 0.69444, 0, 0, 0.61111],
+    "8868": [0, 0.69444, 0, 0, 0.77778],
+    "8869": [0, 0.69444, 0, 0, 0.77778],
+    "8872": [0.249, 0.75, 0, 0, 0.867],
+    "8900": [-0.05555, 0.44445, 0, 0, 0.5],
+    "8901": [-0.05555, 0.44445, 0, 0, 0.27778],
+    "8902": [-0.03472, 0.46528, 0, 0, 0.5],
+    "8904": [5e-3, 0.505, 0, 0, 0.9],
+    "8942": [0.03, 0.903, 0, 0, 0.278],
+    "8943": [-0.19, 0.313, 0, 0, 1.172],
+    "8945": [-0.1, 0.823, 0, 0, 1.282],
+    "8968": [0.25, 0.75, 0, 0, 0.44445],
+    "8969": [0.25, 0.75, 0, 0, 0.44445],
+    "8970": [0.25, 0.75, 0, 0, 0.44445],
+    "8971": [0.25, 0.75, 0, 0, 0.44445],
+    "8994": [-0.14236, 0.35764, 0, 0, 1],
+    "8995": [-0.14236, 0.35764, 0, 0, 1],
+    "9136": [0.244, 0.744, 0, 0, 0.412],
+    "9137": [0.244, 0.745, 0, 0, 0.412],
+    "9651": [0.19444, 0.69444, 0, 0, 0.88889],
+    "9657": [-0.03472, 0.46528, 0, 0, 0.5],
+    "9661": [0.19444, 0.69444, 0, 0, 0.88889],
+    "9667": [-0.03472, 0.46528, 0, 0, 0.5],
+    "9711": [0.19444, 0.69444, 0, 0, 1],
+    "9824": [0.12963, 0.69444, 0, 0, 0.77778],
+    "9825": [0.12963, 0.69444, 0, 0, 0.77778],
+    "9826": [0.12963, 0.69444, 0, 0, 0.77778],
+    "9827": [0.12963, 0.69444, 0, 0, 0.77778],
+    "9837": [0, 0.75, 0, 0, 0.38889],
+    "9838": [0.19444, 0.69444, 0, 0, 0.38889],
+    "9839": [0.19444, 0.69444, 0, 0, 0.38889],
+    "10216": [0.25, 0.75, 0, 0, 0.38889],
+    "10217": [0.25, 0.75, 0, 0, 0.38889],
+    "10222": [0.244, 0.744, 0, 0, 0.412],
+    "10223": [0.244, 0.745, 0, 0, 0.412],
+    "10229": [0.011, 0.511, 0, 0, 1.609],
+    "10230": [0.011, 0.511, 0, 0, 1.638],
+    "10231": [0.011, 0.511, 0, 0, 1.859],
+    "10232": [0.024, 0.525, 0, 0, 1.609],
+    "10233": [0.024, 0.525, 0, 0, 1.638],
+    "10234": [0.024, 0.525, 0, 0, 1.858],
+    "10236": [0.011, 0.511, 0, 0, 1.638],
+    "10815": [0, 0.68333, 0, 0, 0.75],
+    "10927": [0.13597, 0.63597, 0, 0, 0.77778],
+    "10928": [0.13597, 0.63597, 0, 0, 0.77778],
+    "57376": [0.19444, 0.69444, 0, 0, 0]
+  },
+  "Math-BoldItalic": {
+    "32": [0, 0, 0, 0, 0.25],
+    "48": [0, 0.44444, 0, 0, 0.575],
+    "49": [0, 0.44444, 0, 0, 0.575],
+    "50": [0, 0.44444, 0, 0, 0.575],
+    "51": [0.19444, 0.44444, 0, 0, 0.575],
+    "52": [0.19444, 0.44444, 0, 0, 0.575],
+    "53": [0.19444, 0.44444, 0, 0, 0.575],
+    "54": [0, 0.64444, 0, 0, 0.575],
+    "55": [0.19444, 0.44444, 0, 0, 0.575],
+    "56": [0, 0.64444, 0, 0, 0.575],
+    "57": [0.19444, 0.44444, 0, 0, 0.575],
+    "65": [0, 0.68611, 0, 0, 0.86944],
+    "66": [0, 0.68611, 0.04835, 0, 0.8664],
+    "67": [0, 0.68611, 0.06979, 0, 0.81694],
+    "68": [0, 0.68611, 0.03194, 0, 0.93812],
+    "69": [0, 0.68611, 0.05451, 0, 0.81007],
+    "70": [0, 0.68611, 0.15972, 0, 0.68889],
+    "71": [0, 0.68611, 0, 0, 0.88673],
+    "72": [0, 0.68611, 0.08229, 0, 0.98229],
+    "73": [0, 0.68611, 0.07778, 0, 0.51111],
+    "74": [0, 0.68611, 0.10069, 0, 0.63125],
+    "75": [0, 0.68611, 0.06979, 0, 0.97118],
+    "76": [0, 0.68611, 0, 0, 0.75555],
+    "77": [0, 0.68611, 0.11424, 0, 1.14201],
+    "78": [0, 0.68611, 0.11424, 0, 0.95034],
+    "79": [0, 0.68611, 0.03194, 0, 0.83666],
+    "80": [0, 0.68611, 0.15972, 0, 0.72309],
+    "81": [0.19444, 0.68611, 0, 0, 0.86861],
+    "82": [0, 0.68611, 421e-5, 0, 0.87235],
+    "83": [0, 0.68611, 0.05382, 0, 0.69271],
+    "84": [0, 0.68611, 0.15972, 0, 0.63663],
+    "85": [0, 0.68611, 0.11424, 0, 0.80027],
+    "86": [0, 0.68611, 0.25555, 0, 0.67778],
+    "87": [0, 0.68611, 0.15972, 0, 1.09305],
+    "88": [0, 0.68611, 0.07778, 0, 0.94722],
+    "89": [0, 0.68611, 0.25555, 0, 0.67458],
+    "90": [0, 0.68611, 0.06979, 0, 0.77257],
+    "97": [0, 0.44444, 0, 0, 0.63287],
+    "98": [0, 0.69444, 0, 0, 0.52083],
+    "99": [0, 0.44444, 0, 0, 0.51342],
+    "100": [0, 0.69444, 0, 0, 0.60972],
+    "101": [0, 0.44444, 0, 0, 0.55361],
+    "102": [0.19444, 0.69444, 0.11042, 0, 0.56806],
+    "103": [0.19444, 0.44444, 0.03704, 0, 0.5449],
+    "104": [0, 0.69444, 0, 0, 0.66759],
+    "105": [0, 0.69326, 0, 0, 0.4048],
+    "106": [0.19444, 0.69326, 0.0622, 0, 0.47083],
+    "107": [0, 0.69444, 0.01852, 0, 0.6037],
+    "108": [0, 0.69444, 88e-4, 0, 0.34815],
+    "109": [0, 0.44444, 0, 0, 1.0324],
+    "110": [0, 0.44444, 0, 0, 0.71296],
+    "111": [0, 0.44444, 0, 0, 0.58472],
+    "112": [0.19444, 0.44444, 0, 0, 0.60092],
+    "113": [0.19444, 0.44444, 0.03704, 0, 0.54213],
+    "114": [0, 0.44444, 0.03194, 0, 0.5287],
+    "115": [0, 0.44444, 0, 0, 0.53125],
+    "116": [0, 0.63492, 0, 0, 0.41528],
+    "117": [0, 0.44444, 0, 0, 0.68102],
+    "118": [0, 0.44444, 0.03704, 0, 0.56666],
+    "119": [0, 0.44444, 0.02778, 0, 0.83148],
+    "120": [0, 0.44444, 0, 0, 0.65903],
+    "121": [0.19444, 0.44444, 0.03704, 0, 0.59028],
+    "122": [0, 0.44444, 0.04213, 0, 0.55509],
+    "160": [0, 0, 0, 0, 0.25],
+    "915": [0, 0.68611, 0.15972, 0, 0.65694],
+    "916": [0, 0.68611, 0, 0, 0.95833],
+    "920": [0, 0.68611, 0.03194, 0, 0.86722],
+    "923": [0, 0.68611, 0, 0, 0.80555],
+    "926": [0, 0.68611, 0.07458, 0, 0.84125],
+    "928": [0, 0.68611, 0.08229, 0, 0.98229],
+    "931": [0, 0.68611, 0.05451, 0, 0.88507],
+    "933": [0, 0.68611, 0.15972, 0, 0.67083],
+    "934": [0, 0.68611, 0, 0, 0.76666],
+    "936": [0, 0.68611, 0.11653, 0, 0.71402],
+    "937": [0, 0.68611, 0.04835, 0, 0.8789],
+    "945": [0, 0.44444, 0, 0, 0.76064],
+    "946": [0.19444, 0.69444, 0.03403, 0, 0.65972],
+    "947": [0.19444, 0.44444, 0.06389, 0, 0.59003],
+    "948": [0, 0.69444, 0.03819, 0, 0.52222],
+    "949": [0, 0.44444, 0, 0, 0.52882],
+    "950": [0.19444, 0.69444, 0.06215, 0, 0.50833],
+    "951": [0.19444, 0.44444, 0.03704, 0, 0.6],
+    "952": [0, 0.69444, 0.03194, 0, 0.5618],
+    "953": [0, 0.44444, 0, 0, 0.41204],
+    "954": [0, 0.44444, 0, 0, 0.66759],
+    "955": [0, 0.69444, 0, 0, 0.67083],
+    "956": [0.19444, 0.44444, 0, 0, 0.70787],
+    "957": [0, 0.44444, 0.06898, 0, 0.57685],
+    "958": [0.19444, 0.69444, 0.03021, 0, 0.50833],
+    "959": [0, 0.44444, 0, 0, 0.58472],
+    "960": [0, 0.44444, 0.03704, 0, 0.68241],
+    "961": [0.19444, 0.44444, 0, 0, 0.6118],
+    "962": [0.09722, 0.44444, 0.07917, 0, 0.42361],
+    "963": [0, 0.44444, 0.03704, 0, 0.68588],
+    "964": [0, 0.44444, 0.13472, 0, 0.52083],
+    "965": [0, 0.44444, 0.03704, 0, 0.63055],
+    "966": [0.19444, 0.44444, 0, 0, 0.74722],
+    "967": [0.19444, 0.44444, 0, 0, 0.71805],
+    "968": [0.19444, 0.69444, 0.03704, 0, 0.75833],
+    "969": [0, 0.44444, 0.03704, 0, 0.71782],
+    "977": [0, 0.69444, 0, 0, 0.69155],
+    "981": [0.19444, 0.69444, 0, 0, 0.7125],
+    "982": [0, 0.44444, 0.03194, 0, 0.975],
+    "1009": [0.19444, 0.44444, 0, 0, 0.6118],
+    "1013": [0, 0.44444, 0, 0, 0.48333],
+    "57649": [0, 0.44444, 0, 0, 0.39352],
+    "57911": [0.19444, 0.44444, 0, 0, 0.43889]
+  },
+  "Math-Italic": {
+    "32": [0, 0, 0, 0, 0.25],
+    "48": [0, 0.43056, 0, 0, 0.5],
+    "49": [0, 0.43056, 0, 0, 0.5],
+    "50": [0, 0.43056, 0, 0, 0.5],
+    "51": [0.19444, 0.43056, 0, 0, 0.5],
+    "52": [0.19444, 0.43056, 0, 0, 0.5],
+    "53": [0.19444, 0.43056, 0, 0, 0.5],
+    "54": [0, 0.64444, 0, 0, 0.5],
+    "55": [0.19444, 0.43056, 0, 0, 0.5],
+    "56": [0, 0.64444, 0, 0, 0.5],
+    "57": [0.19444, 0.43056, 0, 0, 0.5],
+    "65": [0, 0.68333, 0, 0.13889, 0.75],
+    "66": [0, 0.68333, 0.05017, 0.08334, 0.75851],
+    "67": [0, 0.68333, 0.07153, 0.08334, 0.71472],
+    "68": [0, 0.68333, 0.02778, 0.05556, 0.82792],
+    "69": [0, 0.68333, 0.05764, 0.08334, 0.7382],
+    "70": [0, 0.68333, 0.13889, 0.08334, 0.64306],
+    "71": [0, 0.68333, 0, 0.08334, 0.78625],
+    "72": [0, 0.68333, 0.08125, 0.05556, 0.83125],
+    "73": [0, 0.68333, 0.07847, 0.11111, 0.43958],
+    "74": [0, 0.68333, 0.09618, 0.16667, 0.55451],
+    "75": [0, 0.68333, 0.07153, 0.05556, 0.84931],
+    "76": [0, 0.68333, 0, 0.02778, 0.68056],
+    "77": [0, 0.68333, 0.10903, 0.08334, 0.97014],
+    "78": [0, 0.68333, 0.10903, 0.08334, 0.80347],
+    "79": [0, 0.68333, 0.02778, 0.08334, 0.76278],
+    "80": [0, 0.68333, 0.13889, 0.08334, 0.64201],
+    "81": [0.19444, 0.68333, 0, 0.08334, 0.79056],
+    "82": [0, 0.68333, 773e-5, 0.08334, 0.75929],
+    "83": [0, 0.68333, 0.05764, 0.08334, 0.6132],
+    "84": [0, 0.68333, 0.13889, 0.08334, 0.58438],
+    "85": [0, 0.68333, 0.10903, 0.02778, 0.68278],
+    "86": [0, 0.68333, 0.22222, 0, 0.58333],
+    "87": [0, 0.68333, 0.13889, 0, 0.94445],
+    "88": [0, 0.68333, 0.07847, 0.08334, 0.82847],
+    "89": [0, 0.68333, 0.22222, 0, 0.58056],
+    "90": [0, 0.68333, 0.07153, 0.08334, 0.68264],
+    "97": [0, 0.43056, 0, 0, 0.52859],
+    "98": [0, 0.69444, 0, 0, 0.42917],
+    "99": [0, 0.43056, 0, 0.05556, 0.43276],
+    "100": [0, 0.69444, 0, 0.16667, 0.52049],
+    "101": [0, 0.43056, 0, 0.05556, 0.46563],
+    "102": [0.19444, 0.69444, 0.10764, 0.16667, 0.48959],
+    "103": [0.19444, 0.43056, 0.03588, 0.02778, 0.47697],
+    "104": [0, 0.69444, 0, 0, 0.57616],
+    "105": [0, 0.65952, 0, 0, 0.34451],
+    "106": [0.19444, 0.65952, 0.05724, 0, 0.41181],
+    "107": [0, 0.69444, 0.03148, 0, 0.5206],
+    "108": [0, 0.69444, 0.01968, 0.08334, 0.29838],
+    "109": [0, 0.43056, 0, 0, 0.87801],
+    "110": [0, 0.43056, 0, 0, 0.60023],
+    "111": [0, 0.43056, 0, 0.05556, 0.48472],
+    "112": [0.19444, 0.43056, 0, 0.08334, 0.50313],
+    "113": [0.19444, 0.43056, 0.03588, 0.08334, 0.44641],
+    "114": [0, 0.43056, 0.02778, 0.05556, 0.45116],
+    "115": [0, 0.43056, 0, 0.05556, 0.46875],
+    "116": [0, 0.61508, 0, 0.08334, 0.36111],
+    "117": [0, 0.43056, 0, 0.02778, 0.57246],
+    "118": [0, 0.43056, 0.03588, 0.02778, 0.48472],
+    "119": [0, 0.43056, 0.02691, 0.08334, 0.71592],
+    "120": [0, 0.43056, 0, 0.02778, 0.57153],
+    "121": [0.19444, 0.43056, 0.03588, 0.05556, 0.49028],
+    "122": [0, 0.43056, 0.04398, 0.05556, 0.46505],
+    "160": [0, 0, 0, 0, 0.25],
+    "915": [0, 0.68333, 0.13889, 0.08334, 0.61528],
+    "916": [0, 0.68333, 0, 0.16667, 0.83334],
+    "920": [0, 0.68333, 0.02778, 0.08334, 0.76278],
+    "923": [0, 0.68333, 0, 0.16667, 0.69445],
+    "926": [0, 0.68333, 0.07569, 0.08334, 0.74236],
+    "928": [0, 0.68333, 0.08125, 0.05556, 0.83125],
+    "931": [0, 0.68333, 0.05764, 0.08334, 0.77986],
+    "933": [0, 0.68333, 0.13889, 0.05556, 0.58333],
+    "934": [0, 0.68333, 0, 0.08334, 0.66667],
+    "936": [0, 0.68333, 0.11, 0.05556, 0.61222],
+    "937": [0, 0.68333, 0.05017, 0.08334, 0.7724],
+    "945": [0, 0.43056, 37e-4, 0.02778, 0.6397],
+    "946": [0.19444, 0.69444, 0.05278, 0.08334, 0.56563],
+    "947": [0.19444, 0.43056, 0.05556, 0, 0.51773],
+    "948": [0, 0.69444, 0.03785, 0.05556, 0.44444],
+    "949": [0, 0.43056, 0, 0.08334, 0.46632],
+    "950": [0.19444, 0.69444, 0.07378, 0.08334, 0.4375],
+    "951": [0.19444, 0.43056, 0.03588, 0.05556, 0.49653],
+    "952": [0, 0.69444, 0.02778, 0.08334, 0.46944],
+    "953": [0, 0.43056, 0, 0.05556, 0.35394],
+    "954": [0, 0.43056, 0, 0, 0.57616],
+    "955": [0, 0.69444, 0, 0, 0.58334],
+    "956": [0.19444, 0.43056, 0, 0.02778, 0.60255],
+    "957": [0, 0.43056, 0.06366, 0.02778, 0.49398],
+    "958": [0.19444, 0.69444, 0.04601, 0.11111, 0.4375],
+    "959": [0, 0.43056, 0, 0.05556, 0.48472],
+    "960": [0, 0.43056, 0.03588, 0, 0.57003],
+    "961": [0.19444, 0.43056, 0, 0.08334, 0.51702],
+    "962": [0.09722, 0.43056, 0.07986, 0.08334, 0.36285],
+    "963": [0, 0.43056, 0.03588, 0, 0.57141],
+    "964": [0, 0.43056, 0.1132, 0.02778, 0.43715],
+    "965": [0, 0.43056, 0.03588, 0.02778, 0.54028],
+    "966": [0.19444, 0.43056, 0, 0.08334, 0.65417],
+    "967": [0.19444, 0.43056, 0, 0.05556, 0.62569],
+    "968": [0.19444, 0.69444, 0.03588, 0.11111, 0.65139],
+    "969": [0, 0.43056, 0.03588, 0, 0.62245],
+    "977": [0, 0.69444, 0, 0.08334, 0.59144],
+    "981": [0.19444, 0.69444, 0, 0.08334, 0.59583],
+    "982": [0, 0.43056, 0.02778, 0, 0.82813],
+    "1009": [0.19444, 0.43056, 0, 0.08334, 0.51702],
+    "1013": [0, 0.43056, 0, 0.05556, 0.4059],
+    "57649": [0, 0.43056, 0, 0.02778, 0.32246],
+    "57911": [0.19444, 0.43056, 0, 0.08334, 0.38403]
+  },
+  "SansSerif-Bold": {
+    "32": [0, 0, 0, 0, 0.25],
+    "33": [0, 0.69444, 0, 0, 0.36667],
+    "34": [0, 0.69444, 0, 0, 0.55834],
+    "35": [0.19444, 0.69444, 0, 0, 0.91667],
+    "36": [0.05556, 0.75, 0, 0, 0.55],
+    "37": [0.05556, 0.75, 0, 0, 1.02912],
+    "38": [0, 0.69444, 0, 0, 0.83056],
+    "39": [0, 0.69444, 0, 0, 0.30556],
+    "40": [0.25, 0.75, 0, 0, 0.42778],
+    "41": [0.25, 0.75, 0, 0, 0.42778],
+    "42": [0, 0.75, 0, 0, 0.55],
+    "43": [0.11667, 0.61667, 0, 0, 0.85556],
+    "44": [0.10556, 0.13056, 0, 0, 0.30556],
+    "45": [0, 0.45833, 0, 0, 0.36667],
+    "46": [0, 0.13056, 0, 0, 0.30556],
+    "47": [0.25, 0.75, 0, 0, 0.55],
+    "48": [0, 0.69444, 0, 0, 0.55],
+    "49": [0, 0.69444, 0, 0, 0.55],
+    "50": [0, 0.69444, 0, 0, 0.55],
+    "51": [0, 0.69444, 0, 0, 0.55],
+    "52": [0, 0.69444, 0, 0, 0.55],
+    "53": [0, 0.69444, 0, 0, 0.55],
+    "54": [0, 0.69444, 0, 0, 0.55],
+    "55": [0, 0.69444, 0, 0, 0.55],
+    "56": [0, 0.69444, 0, 0, 0.55],
+    "57": [0, 0.69444, 0, 0, 0.55],
+    "58": [0, 0.45833, 0, 0, 0.30556],
+    "59": [0.10556, 0.45833, 0, 0, 0.30556],
+    "61": [-0.09375, 0.40625, 0, 0, 0.85556],
+    "63": [0, 0.69444, 0, 0, 0.51945],
+    "64": [0, 0.69444, 0, 0, 0.73334],
+    "65": [0, 0.69444, 0, 0, 0.73334],
+    "66": [0, 0.69444, 0, 0, 0.73334],
+    "67": [0, 0.69444, 0, 0, 0.70278],
+    "68": [0, 0.69444, 0, 0, 0.79445],
+    "69": [0, 0.69444, 0, 0, 0.64167],
+    "70": [0, 0.69444, 0, 0, 0.61111],
+    "71": [0, 0.69444, 0, 0, 0.73334],
+    "72": [0, 0.69444, 0, 0, 0.79445],
+    "73": [0, 0.69444, 0, 0, 0.33056],
+    "74": [0, 0.69444, 0, 0, 0.51945],
+    "75": [0, 0.69444, 0, 0, 0.76389],
+    "76": [0, 0.69444, 0, 0, 0.58056],
+    "77": [0, 0.69444, 0, 0, 0.97778],
+    "78": [0, 0.69444, 0, 0, 0.79445],
+    "79": [0, 0.69444, 0, 0, 0.79445],
+    "80": [0, 0.69444, 0, 0, 0.70278],
+    "81": [0.10556, 0.69444, 0, 0, 0.79445],
+    "82": [0, 0.69444, 0, 0, 0.70278],
+    "83": [0, 0.69444, 0, 0, 0.61111],
+    "84": [0, 0.69444, 0, 0, 0.73334],
+    "85": [0, 0.69444, 0, 0, 0.76389],
+    "86": [0, 0.69444, 0.01528, 0, 0.73334],
+    "87": [0, 0.69444, 0.01528, 0, 1.03889],
+    "88": [0, 0.69444, 0, 0, 0.73334],
+    "89": [0, 0.69444, 0.0275, 0, 0.73334],
+    "90": [0, 0.69444, 0, 0, 0.67223],
+    "91": [0.25, 0.75, 0, 0, 0.34306],
+    "93": [0.25, 0.75, 0, 0, 0.34306],
+    "94": [0, 0.69444, 0, 0, 0.55],
+    "95": [0.35, 0.10833, 0.03056, 0, 0.55],
+    "97": [0, 0.45833, 0, 0, 0.525],
+    "98": [0, 0.69444, 0, 0, 0.56111],
+    "99": [0, 0.45833, 0, 0, 0.48889],
+    "100": [0, 0.69444, 0, 0, 0.56111],
+    "101": [0, 0.45833, 0, 0, 0.51111],
+    "102": [0, 0.69444, 0.07639, 0, 0.33611],
+    "103": [0.19444, 0.45833, 0.01528, 0, 0.55],
+    "104": [0, 0.69444, 0, 0, 0.56111],
+    "105": [0, 0.69444, 0, 0, 0.25556],
+    "106": [0.19444, 0.69444, 0, 0, 0.28611],
+    "107": [0, 0.69444, 0, 0, 0.53056],
+    "108": [0, 0.69444, 0, 0, 0.25556],
+    "109": [0, 0.45833, 0, 0, 0.86667],
+    "110": [0, 0.45833, 0, 0, 0.56111],
+    "111": [0, 0.45833, 0, 0, 0.55],
+    "112": [0.19444, 0.45833, 0, 0, 0.56111],
+    "113": [0.19444, 0.45833, 0, 0, 0.56111],
+    "114": [0, 0.45833, 0.01528, 0, 0.37222],
+    "115": [0, 0.45833, 0, 0, 0.42167],
+    "116": [0, 0.58929, 0, 0, 0.40417],
+    "117": [0, 0.45833, 0, 0, 0.56111],
+    "118": [0, 0.45833, 0.01528, 0, 0.5],
+    "119": [0, 0.45833, 0.01528, 0, 0.74445],
+    "120": [0, 0.45833, 0, 0, 0.5],
+    "121": [0.19444, 0.45833, 0.01528, 0, 0.5],
+    "122": [0, 0.45833, 0, 0, 0.47639],
+    "126": [0.35, 0.34444, 0, 0, 0.55],
+    "160": [0, 0, 0, 0, 0.25],
+    "168": [0, 0.69444, 0, 0, 0.55],
+    "176": [0, 0.69444, 0, 0, 0.73334],
+    "180": [0, 0.69444, 0, 0, 0.55],
+    "184": [0.17014, 0, 0, 0, 0.48889],
+    "305": [0, 0.45833, 0, 0, 0.25556],
+    "567": [0.19444, 0.45833, 0, 0, 0.28611],
+    "710": [0, 0.69444, 0, 0, 0.55],
+    "711": [0, 0.63542, 0, 0, 0.55],
+    "713": [0, 0.63778, 0, 0, 0.55],
+    "728": [0, 0.69444, 0, 0, 0.55],
+    "729": [0, 0.69444, 0, 0, 0.30556],
+    "730": [0, 0.69444, 0, 0, 0.73334],
+    "732": [0, 0.69444, 0, 0, 0.55],
+    "733": [0, 0.69444, 0, 0, 0.55],
+    "915": [0, 0.69444, 0, 0, 0.58056],
+    "916": [0, 0.69444, 0, 0, 0.91667],
+    "920": [0, 0.69444, 0, 0, 0.85556],
+    "923": [0, 0.69444, 0, 0, 0.67223],
+    "926": [0, 0.69444, 0, 0, 0.73334],
+    "928": [0, 0.69444, 0, 0, 0.79445],
+    "931": [0, 0.69444, 0, 0, 0.79445],
+    "933": [0, 0.69444, 0, 0, 0.85556],
+    "934": [0, 0.69444, 0, 0, 0.79445],
+    "936": [0, 0.69444, 0, 0, 0.85556],
+    "937": [0, 0.69444, 0, 0, 0.79445],
+    "8211": [0, 0.45833, 0.03056, 0, 0.55],
+    "8212": [0, 0.45833, 0.03056, 0, 1.10001],
+    "8216": [0, 0.69444, 0, 0, 0.30556],
+    "8217": [0, 0.69444, 0, 0, 0.30556],
+    "8220": [0, 0.69444, 0, 0, 0.55834],
+    "8221": [0, 0.69444, 0, 0, 0.55834]
+  },
+  "SansSerif-Italic": {
+    "32": [0, 0, 0, 0, 0.25],
+    "33": [0, 0.69444, 0.05733, 0, 0.31945],
+    "34": [0, 0.69444, 316e-5, 0, 0.5],
+    "35": [0.19444, 0.69444, 0.05087, 0, 0.83334],
+    "36": [0.05556, 0.75, 0.11156, 0, 0.5],
+    "37": [0.05556, 0.75, 0.03126, 0, 0.83334],
+    "38": [0, 0.69444, 0.03058, 0, 0.75834],
+    "39": [0, 0.69444, 0.07816, 0, 0.27778],
+    "40": [0.25, 0.75, 0.13164, 0, 0.38889],
+    "41": [0.25, 0.75, 0.02536, 0, 0.38889],
+    "42": [0, 0.75, 0.11775, 0, 0.5],
+    "43": [0.08333, 0.58333, 0.02536, 0, 0.77778],
+    "44": [0.125, 0.08333, 0, 0, 0.27778],
+    "45": [0, 0.44444, 0.01946, 0, 0.33333],
+    "46": [0, 0.08333, 0, 0, 0.27778],
+    "47": [0.25, 0.75, 0.13164, 0, 0.5],
+    "48": [0, 0.65556, 0.11156, 0, 0.5],
+    "49": [0, 0.65556, 0.11156, 0, 0.5],
+    "50": [0, 0.65556, 0.11156, 0, 0.5],
+    "51": [0, 0.65556, 0.11156, 0, 0.5],
+    "52": [0, 0.65556, 0.11156, 0, 0.5],
+    "53": [0, 0.65556, 0.11156, 0, 0.5],
+    "54": [0, 0.65556, 0.11156, 0, 0.5],
+    "55": [0, 0.65556, 0.11156, 0, 0.5],
+    "56": [0, 0.65556, 0.11156, 0, 0.5],
+    "57": [0, 0.65556, 0.11156, 0, 0.5],
+    "58": [0, 0.44444, 0.02502, 0, 0.27778],
+    "59": [0.125, 0.44444, 0.02502, 0, 0.27778],
+    "61": [-0.13, 0.37, 0.05087, 0, 0.77778],
+    "63": [0, 0.69444, 0.11809, 0, 0.47222],
+    "64": [0, 0.69444, 0.07555, 0, 0.66667],
+    "65": [0, 0.69444, 0, 0, 0.66667],
+    "66": [0, 0.69444, 0.08293, 0, 0.66667],
+    "67": [0, 0.69444, 0.11983, 0, 0.63889],
+    "68": [0, 0.69444, 0.07555, 0, 0.72223],
+    "69": [0, 0.69444, 0.11983, 0, 0.59722],
+    "70": [0, 0.69444, 0.13372, 0, 0.56945],
+    "71": [0, 0.69444, 0.11983, 0, 0.66667],
+    "72": [0, 0.69444, 0.08094, 0, 0.70834],
+    "73": [0, 0.69444, 0.13372, 0, 0.27778],
+    "74": [0, 0.69444, 0.08094, 0, 0.47222],
+    "75": [0, 0.69444, 0.11983, 0, 0.69445],
+    "76": [0, 0.69444, 0, 0, 0.54167],
+    "77": [0, 0.69444, 0.08094, 0, 0.875],
+    "78": [0, 0.69444, 0.08094, 0, 0.70834],
+    "79": [0, 0.69444, 0.07555, 0, 0.73611],
+    "80": [0, 0.69444, 0.08293, 0, 0.63889],
+    "81": [0.125, 0.69444, 0.07555, 0, 0.73611],
+    "82": [0, 0.69444, 0.08293, 0, 0.64584],
+    "83": [0, 0.69444, 0.09205, 0, 0.55556],
+    "84": [0, 0.69444, 0.13372, 0, 0.68056],
+    "85": [0, 0.69444, 0.08094, 0, 0.6875],
+    "86": [0, 0.69444, 0.1615, 0, 0.66667],
+    "87": [0, 0.69444, 0.1615, 0, 0.94445],
+    "88": [0, 0.69444, 0.13372, 0, 0.66667],
+    "89": [0, 0.69444, 0.17261, 0, 0.66667],
+    "90": [0, 0.69444, 0.11983, 0, 0.61111],
+    "91": [0.25, 0.75, 0.15942, 0, 0.28889],
+    "93": [0.25, 0.75, 0.08719, 0, 0.28889],
+    "94": [0, 0.69444, 0.0799, 0, 0.5],
+    "95": [0.35, 0.09444, 0.08616, 0, 0.5],
+    "97": [0, 0.44444, 981e-5, 0, 0.48056],
+    "98": [0, 0.69444, 0.03057, 0, 0.51667],
+    "99": [0, 0.44444, 0.08336, 0, 0.44445],
+    "100": [0, 0.69444, 0.09483, 0, 0.51667],
+    "101": [0, 0.44444, 0.06778, 0, 0.44445],
+    "102": [0, 0.69444, 0.21705, 0, 0.30556],
+    "103": [0.19444, 0.44444, 0.10836, 0, 0.5],
+    "104": [0, 0.69444, 0.01778, 0, 0.51667],
+    "105": [0, 0.67937, 0.09718, 0, 0.23889],
+    "106": [0.19444, 0.67937, 0.09162, 0, 0.26667],
+    "107": [0, 0.69444, 0.08336, 0, 0.48889],
+    "108": [0, 0.69444, 0.09483, 0, 0.23889],
+    "109": [0, 0.44444, 0.01778, 0, 0.79445],
+    "110": [0, 0.44444, 0.01778, 0, 0.51667],
+    "111": [0, 0.44444, 0.06613, 0, 0.5],
+    "112": [0.19444, 0.44444, 0.0389, 0, 0.51667],
+    "113": [0.19444, 0.44444, 0.04169, 0, 0.51667],
+    "114": [0, 0.44444, 0.10836, 0, 0.34167],
+    "115": [0, 0.44444, 0.0778, 0, 0.38333],
+    "116": [0, 0.57143, 0.07225, 0, 0.36111],
+    "117": [0, 0.44444, 0.04169, 0, 0.51667],
+    "118": [0, 0.44444, 0.10836, 0, 0.46111],
+    "119": [0, 0.44444, 0.10836, 0, 0.68334],
+    "120": [0, 0.44444, 0.09169, 0, 0.46111],
+    "121": [0.19444, 0.44444, 0.10836, 0, 0.46111],
+    "122": [0, 0.44444, 0.08752, 0, 0.43472],
+    "126": [0.35, 0.32659, 0.08826, 0, 0.5],
+    "160": [0, 0, 0, 0, 0.25],
+    "168": [0, 0.67937, 0.06385, 0, 0.5],
+    "176": [0, 0.69444, 0, 0, 0.73752],
+    "184": [0.17014, 0, 0, 0, 0.44445],
+    "305": [0, 0.44444, 0.04169, 0, 0.23889],
+    "567": [0.19444, 0.44444, 0.04169, 0, 0.26667],
+    "710": [0, 0.69444, 0.0799, 0, 0.5],
+    "711": [0, 0.63194, 0.08432, 0, 0.5],
+    "713": [0, 0.60889, 0.08776, 0, 0.5],
+    "714": [0, 0.69444, 0.09205, 0, 0.5],
+    "715": [0, 0.69444, 0, 0, 0.5],
+    "728": [0, 0.69444, 0.09483, 0, 0.5],
+    "729": [0, 0.67937, 0.07774, 0, 0.27778],
+    "730": [0, 0.69444, 0, 0, 0.73752],
+    "732": [0, 0.67659, 0.08826, 0, 0.5],
+    "733": [0, 0.69444, 0.09205, 0, 0.5],
+    "915": [0, 0.69444, 0.13372, 0, 0.54167],
+    "916": [0, 0.69444, 0, 0, 0.83334],
+    "920": [0, 0.69444, 0.07555, 0, 0.77778],
+    "923": [0, 0.69444, 0, 0, 0.61111],
+    "926": [0, 0.69444, 0.12816, 0, 0.66667],
+    "928": [0, 0.69444, 0.08094, 0, 0.70834],
+    "931": [0, 0.69444, 0.11983, 0, 0.72222],
+    "933": [0, 0.69444, 0.09031, 0, 0.77778],
+    "934": [0, 0.69444, 0.04603, 0, 0.72222],
+    "936": [0, 0.69444, 0.09031, 0, 0.77778],
+    "937": [0, 0.69444, 0.08293, 0, 0.72222],
+    "8211": [0, 0.44444, 0.08616, 0, 0.5],
+    "8212": [0, 0.44444, 0.08616, 0, 1],
+    "8216": [0, 0.69444, 0.07816, 0, 0.27778],
+    "8217": [0, 0.69444, 0.07816, 0, 0.27778],
+    "8220": [0, 0.69444, 0.14205, 0, 0.5],
+    "8221": [0, 0.69444, 316e-5, 0, 0.5]
+  },
+  "SansSerif-Regular": {
+    "32": [0, 0, 0, 0, 0.25],
+    "33": [0, 0.69444, 0, 0, 0.31945],
+    "34": [0, 0.69444, 0, 0, 0.5],
+    "35": [0.19444, 0.69444, 0, 0, 0.83334],
+    "36": [0.05556, 0.75, 0, 0, 0.5],
+    "37": [0.05556, 0.75, 0, 0, 0.83334],
+    "38": [0, 0.69444, 0, 0, 0.75834],
+    "39": [0, 0.69444, 0, 0, 0.27778],
+    "40": [0.25, 0.75, 0, 0, 0.38889],
+    "41": [0.25, 0.75, 0, 0, 0.38889],
+    "42": [0, 0.75, 0, 0, 0.5],
+    "43": [0.08333, 0.58333, 0, 0, 0.77778],
+    "44": [0.125, 0.08333, 0, 0, 0.27778],
+    "45": [0, 0.44444, 0, 0, 0.33333],
+    "46": [0, 0.08333, 0, 0, 0.27778],
+    "47": [0.25, 0.75, 0, 0, 0.5],
+    "48": [0, 0.65556, 0, 0, 0.5],
+    "49": [0, 0.65556, 0, 0, 0.5],
+    "50": [0, 0.65556, 0, 0, 0.5],
+    "51": [0, 0.65556, 0, 0, 0.5],
+    "52": [0, 0.65556, 0, 0, 0.5],
+    "53": [0, 0.65556, 0, 0, 0.5],
+    "54": [0, 0.65556, 0, 0, 0.5],
+    "55": [0, 0.65556, 0, 0, 0.5],
+    "56": [0, 0.65556, 0, 0, 0.5],
+    "57": [0, 0.65556, 0, 0, 0.5],
+    "58": [0, 0.44444, 0, 0, 0.27778],
+    "59": [0.125, 0.44444, 0, 0, 0.27778],
+    "61": [-0.13, 0.37, 0, 0, 0.77778],
+    "63": [0, 0.69444, 0, 0, 0.47222],
+    "64": [0, 0.69444, 0, 0, 0.66667],
+    "65": [0, 0.69444, 0, 0, 0.66667],
+    "66": [0, 0.69444, 0, 0, 0.66667],
+    "67": [0, 0.69444, 0, 0, 0.63889],
+    "68": [0, 0.69444, 0, 0, 0.72223],
+    "69": [0, 0.69444, 0, 0, 0.59722],
+    "70": [0, 0.69444, 0, 0, 0.56945],
+    "71": [0, 0.69444, 0, 0, 0.66667],
+    "72": [0, 0.69444, 0, 0, 0.70834],
+    "73": [0, 0.69444, 0, 0, 0.27778],
+    "74": [0, 0.69444, 0, 0, 0.47222],
+    "75": [0, 0.69444, 0, 0, 0.69445],
+    "76": [0, 0.69444, 0, 0, 0.54167],
+    "77": [0, 0.69444, 0, 0, 0.875],
+    "78": [0, 0.69444, 0, 0, 0.70834],
+    "79": [0, 0.69444, 0, 0, 0.73611],
+    "80": [0, 0.69444, 0, 0, 0.63889],
+    "81": [0.125, 0.69444, 0, 0, 0.73611],
+    "82": [0, 0.69444, 0, 0, 0.64584],
+    "83": [0, 0.69444, 0, 0, 0.55556],
+    "84": [0, 0.69444, 0, 0, 0.68056],
+    "85": [0, 0.69444, 0, 0, 0.6875],
+    "86": [0, 0.69444, 0.01389, 0, 0.66667],
+    "87": [0, 0.69444, 0.01389, 0, 0.94445],
+    "88": [0, 0.69444, 0, 0, 0.66667],
+    "89": [0, 0.69444, 0.025, 0, 0.66667],
+    "90": [0, 0.69444, 0, 0, 0.61111],
+    "91": [0.25, 0.75, 0, 0, 0.28889],
+    "93": [0.25, 0.75, 0, 0, 0.28889],
+    "94": [0, 0.69444, 0, 0, 0.5],
+    "95": [0.35, 0.09444, 0.02778, 0, 0.5],
+    "97": [0, 0.44444, 0, 0, 0.48056],
+    "98": [0, 0.69444, 0, 0, 0.51667],
+    "99": [0, 0.44444, 0, 0, 0.44445],
+    "100": [0, 0.69444, 0, 0, 0.51667],
+    "101": [0, 0.44444, 0, 0, 0.44445],
+    "102": [0, 0.69444, 0.06944, 0, 0.30556],
+    "103": [0.19444, 0.44444, 0.01389, 0, 0.5],
+    "104": [0, 0.69444, 0, 0, 0.51667],
+    "105": [0, 0.67937, 0, 0, 0.23889],
+    "106": [0.19444, 0.67937, 0, 0, 0.26667],
+    "107": [0, 0.69444, 0, 0, 0.48889],
+    "108": [0, 0.69444, 0, 0, 0.23889],
+    "109": [0, 0.44444, 0, 0, 0.79445],
+    "110": [0, 0.44444, 0, 0, 0.51667],
+    "111": [0, 0.44444, 0, 0, 0.5],
+    "112": [0.19444, 0.44444, 0, 0, 0.51667],
+    "113": [0.19444, 0.44444, 0, 0, 0.51667],
+    "114": [0, 0.44444, 0.01389, 0, 0.34167],
+    "115": [0, 0.44444, 0, 0, 0.38333],
+    "116": [0, 0.57143, 0, 0, 0.36111],
+    "117": [0, 0.44444, 0, 0, 0.51667],
+    "118": [0, 0.44444, 0.01389, 0, 0.46111],
+    "119": [0, 0.44444, 0.01389, 0, 0.68334],
+    "120": [0, 0.44444, 0, 0, 0.46111],
+    "121": [0.19444, 0.44444, 0.01389, 0, 0.46111],
+    "122": [0, 0.44444, 0, 0, 0.43472],
+    "126": [0.35, 0.32659, 0, 0, 0.5],
+    "160": [0, 0, 0, 0, 0.25],
+    "168": [0, 0.67937, 0, 0, 0.5],
+    "176": [0, 0.69444, 0, 0, 0.66667],
+    "184": [0.17014, 0, 0, 0, 0.44445],
+    "305": [0, 0.44444, 0, 0, 0.23889],
+    "567": [0.19444, 0.44444, 0, 0, 0.26667],
+    "710": [0, 0.69444, 0, 0, 0.5],
+    "711": [0, 0.63194, 0, 0, 0.5],
+    "713": [0, 0.60889, 0, 0, 0.5],
+    "714": [0, 0.69444, 0, 0, 0.5],
+    "715": [0, 0.69444, 0, 0, 0.5],
+    "728": [0, 0.69444, 0, 0, 0.5],
+    "729": [0, 0.67937, 0, 0, 0.27778],
+    "730": [0, 0.69444, 0, 0, 0.66667],
+    "732": [0, 0.67659, 0, 0, 0.5],
+    "733": [0, 0.69444, 0, 0, 0.5],
+    "915": [0, 0.69444, 0, 0, 0.54167],
+    "916": [0, 0.69444, 0, 0, 0.83334],
+    "920": [0, 0.69444, 0, 0, 0.77778],
+    "923": [0, 0.69444, 0, 0, 0.61111],
+    "926": [0, 0.69444, 0, 0, 0.66667],
+    "928": [0, 0.69444, 0, 0, 0.70834],
+    "931": [0, 0.69444, 0, 0, 0.72222],
+    "933": [0, 0.69444, 0, 0, 0.77778],
+    "934": [0, 0.69444, 0, 0, 0.72222],
+    "936": [0, 0.69444, 0, 0, 0.77778],
+    "937": [0, 0.69444, 0, 0, 0.72222],
+    "8211": [0, 0.44444, 0.02778, 0, 0.5],
+    "8212": [0, 0.44444, 0.02778, 0, 1],
+    "8216": [0, 0.69444, 0, 0, 0.27778],
+    "8217": [0, 0.69444, 0, 0, 0.27778],
+    "8220": [0, 0.69444, 0, 0, 0.5],
+    "8221": [0, 0.69444, 0, 0, 0.5]
+  },
+  "Script-Regular": {
+    "32": [0, 0, 0, 0, 0.25],
+    "65": [0, 0.7, 0.22925, 0, 0.80253],
+    "66": [0, 0.7, 0.04087, 0, 0.90757],
+    "67": [0, 0.7, 0.1689, 0, 0.66619],
+    "68": [0, 0.7, 0.09371, 0, 0.77443],
+    "69": [0, 0.7, 0.18583, 0, 0.56162],
+    "70": [0, 0.7, 0.13634, 0, 0.89544],
+    "71": [0, 0.7, 0.17322, 0, 0.60961],
+    "72": [0, 0.7, 0.29694, 0, 0.96919],
+    "73": [0, 0.7, 0.19189, 0, 0.80907],
+    "74": [0.27778, 0.7, 0.19189, 0, 1.05159],
+    "75": [0, 0.7, 0.31259, 0, 0.91364],
+    "76": [0, 0.7, 0.19189, 0, 0.87373],
+    "77": [0, 0.7, 0.15981, 0, 1.08031],
+    "78": [0, 0.7, 0.3525, 0, 0.9015],
+    "79": [0, 0.7, 0.08078, 0, 0.73787],
+    "80": [0, 0.7, 0.08078, 0, 1.01262],
+    "81": [0, 0.7, 0.03305, 0, 0.88282],
+    "82": [0, 0.7, 0.06259, 0, 0.85],
+    "83": [0, 0.7, 0.19189, 0, 0.86767],
+    "84": [0, 0.7, 0.29087, 0, 0.74697],
+    "85": [0, 0.7, 0.25815, 0, 0.79996],
+    "86": [0, 0.7, 0.27523, 0, 0.62204],
+    "87": [0, 0.7, 0.27523, 0, 0.80532],
+    "88": [0, 0.7, 0.26006, 0, 0.94445],
+    "89": [0, 0.7, 0.2939, 0, 0.70961],
+    "90": [0, 0.7, 0.24037, 0, 0.8212],
+    "160": [0, 0, 0, 0, 0.25]
+  },
+  "Size1-Regular": {
+    "32": [0, 0, 0, 0, 0.25],
+    "40": [0.35001, 0.85, 0, 0, 0.45834],
+    "41": [0.35001, 0.85, 0, 0, 0.45834],
+    "47": [0.35001, 0.85, 0, 0, 0.57778],
+    "91": [0.35001, 0.85, 0, 0, 0.41667],
+    "92": [0.35001, 0.85, 0, 0, 0.57778],
+    "93": [0.35001, 0.85, 0, 0, 0.41667],
+    "123": [0.35001, 0.85, 0, 0, 0.58334],
+    "125": [0.35001, 0.85, 0, 0, 0.58334],
+    "160": [0, 0, 0, 0, 0.25],
+    "710": [0, 0.72222, 0, 0, 0.55556],
+    "732": [0, 0.72222, 0, 0, 0.55556],
+    "770": [0, 0.72222, 0, 0, 0.55556],
+    "771": [0, 0.72222, 0, 0, 0.55556],
+    "8214": [-99e-5, 0.601, 0, 0, 0.77778],
+    "8593": [1e-5, 0.6, 0, 0, 0.66667],
+    "8595": [1e-5, 0.6, 0, 0, 0.66667],
+    "8657": [1e-5, 0.6, 0, 0, 0.77778],
+    "8659": [1e-5, 0.6, 0, 0, 0.77778],
+    "8719": [0.25001, 0.75, 0, 0, 0.94445],
+    "8720": [0.25001, 0.75, 0, 0, 0.94445],
+    "8721": [0.25001, 0.75, 0, 0, 1.05556],
+    "8730": [0.35001, 0.85, 0, 0, 1],
+    "8739": [-599e-5, 0.606, 0, 0, 0.33333],
+    "8741": [-599e-5, 0.606, 0, 0, 0.55556],
+    "8747": [0.30612, 0.805, 0.19445, 0, 0.47222],
+    "8748": [0.306, 0.805, 0.19445, 0, 0.47222],
+    "8749": [0.306, 0.805, 0.19445, 0, 0.47222],
+    "8750": [0.30612, 0.805, 0.19445, 0, 0.47222],
+    "8896": [0.25001, 0.75, 0, 0, 0.83334],
+    "8897": [0.25001, 0.75, 0, 0, 0.83334],
+    "8898": [0.25001, 0.75, 0, 0, 0.83334],
+    "8899": [0.25001, 0.75, 0, 0, 0.83334],
+    "8968": [0.35001, 0.85, 0, 0, 0.47222],
+    "8969": [0.35001, 0.85, 0, 0, 0.47222],
+    "8970": [0.35001, 0.85, 0, 0, 0.47222],
+    "8971": [0.35001, 0.85, 0, 0, 0.47222],
+    "9168": [-99e-5, 0.601, 0, 0, 0.66667],
+    "10216": [0.35001, 0.85, 0, 0, 0.47222],
+    "10217": [0.35001, 0.85, 0, 0, 0.47222],
+    "10752": [0.25001, 0.75, 0, 0, 1.11111],
+    "10753": [0.25001, 0.75, 0, 0, 1.11111],
+    "10754": [0.25001, 0.75, 0, 0, 1.11111],
+    "10756": [0.25001, 0.75, 0, 0, 0.83334],
+    "10758": [0.25001, 0.75, 0, 0, 0.83334]
+  },
+  "Size2-Regular": {
+    "32": [0, 0, 0, 0, 0.25],
+    "40": [0.65002, 1.15, 0, 0, 0.59722],
+    "41": [0.65002, 1.15, 0, 0, 0.59722],
+    "47": [0.65002, 1.15, 0, 0, 0.81111],
+    "91": [0.65002, 1.15, 0, 0, 0.47222],
+    "92": [0.65002, 1.15, 0, 0, 0.81111],
+    "93": [0.65002, 1.15, 0, 0, 0.47222],
+    "123": [0.65002, 1.15, 0, 0, 0.66667],
+    "125": [0.65002, 1.15, 0, 0, 0.66667],
+    "160": [0, 0, 0, 0, 0.25],
+    "710": [0, 0.75, 0, 0, 1],
+    "732": [0, 0.75, 0, 0, 1],
+    "770": [0, 0.75, 0, 0, 1],
+    "771": [0, 0.75, 0, 0, 1],
+    "8719": [0.55001, 1.05, 0, 0, 1.27778],
+    "8720": [0.55001, 1.05, 0, 0, 1.27778],
+    "8721": [0.55001, 1.05, 0, 0, 1.44445],
+    "8730": [0.65002, 1.15, 0, 0, 1],
+    "8747": [0.86225, 1.36, 0.44445, 0, 0.55556],
+    "8748": [0.862, 1.36, 0.44445, 0, 0.55556],
+    "8749": [0.862, 1.36, 0.44445, 0, 0.55556],
+    "8750": [0.86225, 1.36, 0.44445, 0, 0.55556],
+    "8896": [0.55001, 1.05, 0, 0, 1.11111],
+    "8897": [0.55001, 1.05, 0, 0, 1.11111],
+    "8898": [0.55001, 1.05, 0, 0, 1.11111],
+    "8899": [0.55001, 1.05, 0, 0, 1.11111],
+    "8968": [0.65002, 1.15, 0, 0, 0.52778],
+    "8969": [0.65002, 1.15, 0, 0, 0.52778],
+    "8970": [0.65002, 1.15, 0, 0, 0.52778],
+    "8971": [0.65002, 1.15, 0, 0, 0.52778],
+    "10216": [0.65002, 1.15, 0, 0, 0.61111],
+    "10217": [0.65002, 1.15, 0, 0, 0.61111],
+    "10752": [0.55001, 1.05, 0, 0, 1.51112],
+    "10753": [0.55001, 1.05, 0, 0, 1.51112],
+    "10754": [0.55001, 1.05, 0, 0, 1.51112],
+    "10756": [0.55001, 1.05, 0, 0, 1.11111],
+    "10758": [0.55001, 1.05, 0, 0, 1.11111]
+  },
+  "Size3-Regular": {
+    "32": [0, 0, 0, 0, 0.25],
+    "40": [0.95003, 1.45, 0, 0, 0.73611],
+    "41": [0.95003, 1.45, 0, 0, 0.73611],
+    "47": [0.95003, 1.45, 0, 0, 1.04445],
+    "91": [0.95003, 1.45, 0, 0, 0.52778],
+    "92": [0.95003, 1.45, 0, 0, 1.04445],
+    "93": [0.95003, 1.45, 0, 0, 0.52778],
+    "123": [0.95003, 1.45, 0, 0, 0.75],
+    "125": [0.95003, 1.45, 0, 0, 0.75],
+    "160": [0, 0, 0, 0, 0.25],
+    "710": [0, 0.75, 0, 0, 1.44445],
+    "732": [0, 0.75, 0, 0, 1.44445],
+    "770": [0, 0.75, 0, 0, 1.44445],
+    "771": [0, 0.75, 0, 0, 1.44445],
+    "8730": [0.95003, 1.45, 0, 0, 1],
+    "8968": [0.95003, 1.45, 0, 0, 0.58334],
+    "8969": [0.95003, 1.45, 0, 0, 0.58334],
+    "8970": [0.95003, 1.45, 0, 0, 0.58334],
+    "8971": [0.95003, 1.45, 0, 0, 0.58334],
+    "10216": [0.95003, 1.45, 0, 0, 0.75],
+    "10217": [0.95003, 1.45, 0, 0, 0.75]
+  },
+  "Size4-Regular": {
+    "32": [0, 0, 0, 0, 0.25],
+    "40": [1.25003, 1.75, 0, 0, 0.79167],
+    "41": [1.25003, 1.75, 0, 0, 0.79167],
+    "47": [1.25003, 1.75, 0, 0, 1.27778],
+    "91": [1.25003, 1.75, 0, 0, 0.58334],
+    "92": [1.25003, 1.75, 0, 0, 1.27778],
+    "93": [1.25003, 1.75, 0, 0, 0.58334],
+    "123": [1.25003, 1.75, 0, 0, 0.80556],
+    "125": [1.25003, 1.75, 0, 0, 0.80556],
+    "160": [0, 0, 0, 0, 0.25],
+    "710": [0, 0.825, 0, 0, 1.8889],
+    "732": [0, 0.825, 0, 0, 1.8889],
+    "770": [0, 0.825, 0, 0, 1.8889],
+    "771": [0, 0.825, 0, 0, 1.8889],
+    "8730": [1.25003, 1.75, 0, 0, 1],
+    "8968": [1.25003, 1.75, 0, 0, 0.63889],
+    "8969": [1.25003, 1.75, 0, 0, 0.63889],
+    "8970": [1.25003, 1.75, 0, 0, 0.63889],
+    "8971": [1.25003, 1.75, 0, 0, 0.63889],
+    "9115": [0.64502, 1.155, 0, 0, 0.875],
+    "9116": [1e-5, 0.6, 0, 0, 0.875],
+    "9117": [0.64502, 1.155, 0, 0, 0.875],
+    "9118": [0.64502, 1.155, 0, 0, 0.875],
+    "9119": [1e-5, 0.6, 0, 0, 0.875],
+    "9120": [0.64502, 1.155, 0, 0, 0.875],
+    "9121": [0.64502, 1.155, 0, 0, 0.66667],
+    "9122": [-99e-5, 0.601, 0, 0, 0.66667],
+    "9123": [0.64502, 1.155, 0, 0, 0.66667],
+    "9124": [0.64502, 1.155, 0, 0, 0.66667],
+    "9125": [-99e-5, 0.601, 0, 0, 0.66667],
+    "9126": [0.64502, 1.155, 0, 0, 0.66667],
+    "9127": [1e-5, 0.9, 0, 0, 0.88889],
+    "9128": [0.65002, 1.15, 0, 0, 0.88889],
+    "9129": [0.90001, 0, 0, 0, 0.88889],
+    "9130": [0, 0.3, 0, 0, 0.88889],
+    "9131": [1e-5, 0.9, 0, 0, 0.88889],
+    "9132": [0.65002, 1.15, 0, 0, 0.88889],
+    "9133": [0.90001, 0, 0, 0, 0.88889],
+    "9143": [0.88502, 0.915, 0, 0, 1.05556],
+    "10216": [1.25003, 1.75, 0, 0, 0.80556],
+    "10217": [1.25003, 1.75, 0, 0, 0.80556],
+    "57344": [-499e-5, 0.605, 0, 0, 1.05556],
+    "57345": [-499e-5, 0.605, 0, 0, 1.05556],
+    "57680": [0, 0.12, 0, 0, 0.45],
+    "57681": [0, 0.12, 0, 0, 0.45],
+    "57682": [0, 0.12, 0, 0, 0.45],
+    "57683": [0, 0.12, 0, 0, 0.45]
+  },
+  "Typewriter-Regular": {
+    "32": [0, 0, 0, 0, 0.525],
+    "33": [0, 0.61111, 0, 0, 0.525],
+    "34": [0, 0.61111, 0, 0, 0.525],
+    "35": [0, 0.61111, 0, 0, 0.525],
+    "36": [0.08333, 0.69444, 0, 0, 0.525],
+    "37": [0.08333, 0.69444, 0, 0, 0.525],
+    "38": [0, 0.61111, 0, 0, 0.525],
+    "39": [0, 0.61111, 0, 0, 0.525],
+    "40": [0.08333, 0.69444, 0, 0, 0.525],
+    "41": [0.08333, 0.69444, 0, 0, 0.525],
+    "42": [0, 0.52083, 0, 0, 0.525],
+    "43": [-0.08056, 0.53055, 0, 0, 0.525],
+    "44": [0.13889, 0.125, 0, 0, 0.525],
+    "45": [-0.08056, 0.53055, 0, 0, 0.525],
+    "46": [0, 0.125, 0, 0, 0.525],
+    "47": [0.08333, 0.69444, 0, 0, 0.525],
+    "48": [0, 0.61111, 0, 0, 0.525],
+    "49": [0, 0.61111, 0, 0, 0.525],
+    "50": [0, 0.61111, 0, 0, 0.525],
+    "51": [0, 0.61111, 0, 0, 0.525],
+    "52": [0, 0.61111, 0, 0, 0.525],
+    "53": [0, 0.61111, 0, 0, 0.525],
+    "54": [0, 0.61111, 0, 0, 0.525],
+    "55": [0, 0.61111, 0, 0, 0.525],
+    "56": [0, 0.61111, 0, 0, 0.525],
+    "57": [0, 0.61111, 0, 0, 0.525],
+    "58": [0, 0.43056, 0, 0, 0.525],
+    "59": [0.13889, 0.43056, 0, 0, 0.525],
+    "60": [-0.05556, 0.55556, 0, 0, 0.525],
+    "61": [-0.19549, 0.41562, 0, 0, 0.525],
+    "62": [-0.05556, 0.55556, 0, 0, 0.525],
+    "63": [0, 0.61111, 0, 0, 0.525],
+    "64": [0, 0.61111, 0, 0, 0.525],
+    "65": [0, 0.61111, 0, 0, 0.525],
+    "66": [0, 0.61111, 0, 0, 0.525],
+    "67": [0, 0.61111, 0, 0, 0.525],
+    "68": [0, 0.61111, 0, 0, 0.525],
+    "69": [0, 0.61111, 0, 0, 0.525],
+    "70": [0, 0.61111, 0, 0, 0.525],
+    "71": [0, 0.61111, 0, 0, 0.525],
+    "72": [0, 0.61111, 0, 0, 0.525],
+    "73": [0, 0.61111, 0, 0, 0.525],
+    "74": [0, 0.61111, 0, 0, 0.525],
+    "75": [0, 0.61111, 0, 0, 0.525],
+    "76": [0, 0.61111, 0, 0, 0.525],
+    "77": [0, 0.61111, 0, 0, 0.525],
+    "78": [0, 0.61111, 0, 0, 0.525],
+    "79": [0, 0.61111, 0, 0, 0.525],
+    "80": [0, 0.61111, 0, 0, 0.525],
+    "81": [0.13889, 0.61111, 0, 0, 0.525],
+    "82": [0, 0.61111, 0, 0, 0.525],
+    "83": [0, 0.61111, 0, 0, 0.525],
+    "84": [0, 0.61111, 0, 0, 0.525],
+    "85": [0, 0.61111, 0, 0, 0.525],
+    "86": [0, 0.61111, 0, 0, 0.525],
+    "87": [0, 0.61111, 0, 0, 0.525],
+    "88": [0, 0.61111, 0, 0, 0.525],
+    "89": [0, 0.61111, 0, 0, 0.525],
+    "90": [0, 0.61111, 0, 0, 0.525],
+    "91": [0.08333, 0.69444, 0, 0, 0.525],
+    "92": [0.08333, 0.69444, 0, 0, 0.525],
+    "93": [0.08333, 0.69444, 0, 0, 0.525],
+    "94": [0, 0.61111, 0, 0, 0.525],
+    "95": [0.09514, 0, 0, 0, 0.525],
+    "96": [0, 0.61111, 0, 0, 0.525],
+    "97": [0, 0.43056, 0, 0, 0.525],
+    "98": [0, 0.61111, 0, 0, 0.525],
+    "99": [0, 0.43056, 0, 0, 0.525],
+    "100": [0, 0.61111, 0, 0, 0.525],
+    "101": [0, 0.43056, 0, 0, 0.525],
+    "102": [0, 0.61111, 0, 0, 0.525],
+    "103": [0.22222, 0.43056, 0, 0, 0.525],
+    "104": [0, 0.61111, 0, 0, 0.525],
+    "105": [0, 0.61111, 0, 0, 0.525],
+    "106": [0.22222, 0.61111, 0, 0, 0.525],
+    "107": [0, 0.61111, 0, 0, 0.525],
+    "108": [0, 0.61111, 0, 0, 0.525],
+    "109": [0, 0.43056, 0, 0, 0.525],
+    "110": [0, 0.43056, 0, 0, 0.525],
+    "111": [0, 0.43056, 0, 0, 0.525],
+    "112": [0.22222, 0.43056, 0, 0, 0.525],
+    "113": [0.22222, 0.43056, 0, 0, 0.525],
+    "114": [0, 0.43056, 0, 0, 0.525],
+    "115": [0, 0.43056, 0, 0, 0.525],
+    "116": [0, 0.55358, 0, 0, 0.525],
+    "117": [0, 0.43056, 0, 0, 0.525],
+    "118": [0, 0.43056, 0, 0, 0.525],
+    "119": [0, 0.43056, 0, 0, 0.525],
+    "120": [0, 0.43056, 0, 0, 0.525],
+    "121": [0.22222, 0.43056, 0, 0, 0.525],
+    "122": [0, 0.43056, 0, 0, 0.525],
+    "123": [0.08333, 0.69444, 0, 0, 0.525],
+    "124": [0.08333, 0.69444, 0, 0, 0.525],
+    "125": [0.08333, 0.69444, 0, 0, 0.525],
+    "126": [0, 0.61111, 0, 0, 0.525],
+    "127": [0, 0.61111, 0, 0, 0.525],
+    "160": [0, 0, 0, 0, 0.525],
+    "176": [0, 0.61111, 0, 0, 0.525],
+    "184": [0.19445, 0, 0, 0, 0.525],
+    "305": [0, 0.43056, 0, 0, 0.525],
+    "567": [0.22222, 0.43056, 0, 0, 0.525],
+    "711": [0, 0.56597, 0, 0, 0.525],
+    "713": [0, 0.56555, 0, 0, 0.525],
+    "714": [0, 0.61111, 0, 0, 0.525],
+    "715": [0, 0.61111, 0, 0, 0.525],
+    "728": [0, 0.61111, 0, 0, 0.525],
+    "730": [0, 0.61111, 0, 0, 0.525],
+    "770": [0, 0.61111, 0, 0, 0.525],
+    "771": [0, 0.61111, 0, 0, 0.525],
+    "776": [0, 0.61111, 0, 0, 0.525],
+    "915": [0, 0.61111, 0, 0, 0.525],
+    "916": [0, 0.61111, 0, 0, 0.525],
+    "920": [0, 0.61111, 0, 0, 0.525],
+    "923": [0, 0.61111, 0, 0, 0.525],
+    "926": [0, 0.61111, 0, 0, 0.525],
+    "928": [0, 0.61111, 0, 0, 0.525],
+    "931": [0, 0.61111, 0, 0, 0.525],
+    "933": [0, 0.61111, 0, 0, 0.525],
+    "934": [0, 0.61111, 0, 0, 0.525],
+    "936": [0, 0.61111, 0, 0, 0.525],
+    "937": [0, 0.61111, 0, 0, 0.525],
+    "8216": [0, 0.61111, 0, 0, 0.525],
+    "8217": [0, 0.61111, 0, 0, 0.525],
+    "8242": [0, 0.61111, 0, 0, 0.525],
+    "9251": [0.11111, 0.21944, 0, 0, 0.525]
+  }
+};
+var sigmasAndXis = {
+  slant: [0.25, 0.25, 0.25],
+  // sigma1
+  space: [0, 0, 0],
+  // sigma2
+  stretch: [0, 0, 0],
+  // sigma3
+  shrink: [0, 0, 0],
+  // sigma4
+  xHeight: [0.431, 0.431, 0.431],
+  // sigma5
+  quad: [1, 1.171, 1.472],
+  // sigma6
+  extraSpace: [0, 0, 0],
+  // sigma7
+  num1: [0.677, 0.732, 0.925],
+  // sigma8
+  num2: [0.394, 0.384, 0.387],
+  // sigma9
+  num3: [0.444, 0.471, 0.504],
+  // sigma10
+  denom1: [0.686, 0.752, 1.025],
+  // sigma11
+  denom2: [0.345, 0.344, 0.532],
+  // sigma12
+  sup1: [0.413, 0.503, 0.504],
+  // sigma13
+  sup2: [0.363, 0.431, 0.404],
+  // sigma14
+  sup3: [0.289, 0.286, 0.294],
+  // sigma15
+  sub1: [0.15, 0.143, 0.2],
+  // sigma16
+  sub2: [0.247, 0.286, 0.4],
+  // sigma17
+  supDrop: [0.386, 0.353, 0.494],
+  // sigma18
+  subDrop: [0.05, 0.071, 0.1],
+  // sigma19
+  delim1: [2.39, 1.7, 1.98],
+  // sigma20
+  delim2: [1.01, 1.157, 1.42],
+  // sigma21
+  axisHeight: [0.25, 0.25, 0.25],
+  // sigma22
+  // These font metrics are extracted from TeX by using tftopl on cmex10.tfm;
+  // they correspond to the font parameters of the extension fonts (family 3).
+  // See the TeXbook, page 441. In AMSTeX, the extension fonts scale; to
+  // match cmex7, we'd use cmex7.tfm values for script and scriptscript
+  // values.
+  defaultRuleThickness: [0.04, 0.049, 0.049],
+  // xi8; cmex7: 0.049
+  bigOpSpacing1: [0.111, 0.111, 0.111],
+  // xi9
+  bigOpSpacing2: [0.166, 0.166, 0.166],
+  // xi10
+  bigOpSpacing3: [0.2, 0.2, 0.2],
+  // xi11
+  bigOpSpacing4: [0.6, 0.611, 0.611],
+  // xi12; cmex7: 0.611
+  bigOpSpacing5: [0.1, 0.143, 0.143],
+  // xi13; cmex7: 0.143
+  // The \sqrt rule width is taken from the height of the surd character.
+  // Since we use the same font at all sizes, this thickness doesn't scale.
+  sqrtRuleThickness: [0.04, 0.04, 0.04],
+  // This value determines how large a pt is, for metrics which are defined
+  // in terms of pts.
+  // This value is also used in katex.scss; if you change it make sure the
+  // values match.
+  ptPerEm: [10, 10, 10],
+  // The space between adjacent `|` columns in an array definition. From
+  // `\showthe\doublerulesep` in LaTeX. Equals 2.0 / ptPerEm.
+  doubleRuleSep: [0.2, 0.2, 0.2],
+  // The width of separator lines in {array} environments. From
+  // `\showthe\arrayrulewidth` in LaTeX. Equals 0.4 / ptPerEm.
+  arrayRuleWidth: [0.04, 0.04, 0.04],
+  // Two values from LaTeX source2e:
+  fboxsep: [0.3, 0.3, 0.3],
+  //        3 pt / ptPerEm
+  fboxrule: [0.04, 0.04, 0.04]
+  // 0.4 pt / ptPerEm
+};
+var extraCharacterMap = {
+  // Latin-1
+  "\xC5": "A",
+  "\xD0": "D",
+  "\xDE": "o",
+  "\xE5": "a",
+  "\xF0": "d",
+  "\xFE": "o",
+  // Cyrillic
+  "\u0410": "A",
+  "\u0411": "B",
+  "\u0412": "B",
+  "\u0413": "F",
+  "\u0414": "A",
+  "\u0415": "E",
+  "\u0416": "K",
+  "\u0417": "3",
+  "\u0418": "N",
+  "\u0419": "N",
+  "\u041A": "K",
+  "\u041B": "N",
+  "\u041C": "M",
+  "\u041D": "H",
+  "\u041E": "O",
+  "\u041F": "N",
+  "\u0420": "P",
+  "\u0421": "C",
+  "\u0422": "T",
+  "\u0423": "y",
+  "\u0424": "O",
+  "\u0425": "X",
+  "\u0426": "U",
+  "\u0427": "h",
+  "\u0428": "W",
+  "\u0429": "W",
+  "\u042A": "B",
+  "\u042B": "X",
+  "\u042C": "B",
+  "\u042D": "3",
+  "\u042E": "X",
+  "\u042F": "R",
+  "\u0430": "a",
+  "\u0431": "b",
+  "\u0432": "a",
+  "\u0433": "r",
+  "\u0434": "y",
+  "\u0435": "e",
+  "\u0436": "m",
+  "\u0437": "e",
+  "\u0438": "n",
+  "\u0439": "n",
+  "\u043A": "n",
+  "\u043B": "n",
+  "\u043C": "m",
+  "\u043D": "n",
+  "\u043E": "o",
+  "\u043F": "n",
+  "\u0440": "p",
+  "\u0441": "c",
+  "\u0442": "o",
+  "\u0443": "y",
+  "\u0444": "b",
+  "\u0445": "x",
+  "\u0446": "n",
+  "\u0447": "n",
+  "\u0448": "w",
+  "\u0449": "w",
+  "\u044A": "a",
+  "\u044B": "m",
+  "\u044C": "a",
+  "\u044D": "e",
+  "\u044E": "m",
+  "\u044F": "r"
+};
+function setFontMetrics(fontName, metrics) {
+  fontMetricsData[fontName] = metrics;
+}
+function getCharacterMetrics(character, font, mode) {
+  if (!fontMetricsData[font]) {
+    throw new Error("Font metrics not found for font: " + font + ".");
+  }
+  var ch2 = character.charCodeAt(0);
+  var metrics = fontMetricsData[font][ch2];
+  if (!metrics && character[0] in extraCharacterMap) {
+    ch2 = extraCharacterMap[character[0]].charCodeAt(0);
+    metrics = fontMetricsData[font][ch2];
+  }
+  if (!metrics && mode === "text") {
+    if (supportedCodepoint(ch2)) {
+      metrics = fontMetricsData[font][77];
+    }
+  }
+  if (metrics) {
+    return {
+      depth: metrics[0],
+      height: metrics[1],
+      italic: metrics[2],
+      skew: metrics[3],
+      width: metrics[4]
+    };
+  }
+}
+var fontMetricsBySizeIndex = {};
+function getGlobalMetrics(size) {
+  var sizeIndex;
+  if (size >= 5) {
+    sizeIndex = 0;
+  } else if (size >= 3) {
+    sizeIndex = 1;
+  } else {
+    sizeIndex = 2;
+  }
+  if (!fontMetricsBySizeIndex[sizeIndex]) {
+    var metrics = fontMetricsBySizeIndex[sizeIndex] = {
+      cssEmPerMu: sigmasAndXis.quad[sizeIndex] / 18
+    };
+    for (var key in sigmasAndXis) {
+      if (sigmasAndXis.hasOwnProperty(key)) {
+        metrics[key] = sigmasAndXis[key][sizeIndex];
+      }
+    }
+  }
+  return fontMetricsBySizeIndex[sizeIndex];
+}
+var sizeStyleMap = [
+  // Each element contains [textsize, scriptsize, scriptscriptsize].
+  // The size mappings are taken from TeX with \normalsize=10pt.
+  [1, 1, 1],
+  // size1: [5, 5, 5]              \tiny
+  [2, 1, 1],
+  // size2: [6, 5, 5]
+  [3, 1, 1],
+  // size3: [7, 5, 5]              \scriptsize
+  [4, 2, 1],
+  // size4: [8, 6, 5]              \footnotesize
+  [5, 2, 1],
+  // size5: [9, 6, 5]              \small
+  [6, 3, 1],
+  // size6: [10, 7, 5]             \normalsize
+  [7, 4, 2],
+  // size7: [12, 8, 6]             \large
+  [8, 6, 3],
+  // size8: [14.4, 10, 7]          \Large
+  [9, 7, 6],
+  // size9: [17.28, 12, 10]        \LARGE
+  [10, 8, 7],
+  // size10: [20.74, 14.4, 12]     \huge
+  [11, 10, 9]
+  // size11: [24.88, 20.74, 17.28] \HUGE
+];
+var sizeMultipliers = [
+  // fontMetrics.js:getGlobalMetrics also uses size indexes, so if
+  // you change size indexes, change that function.
+  0.5,
+  0.6,
+  0.7,
+  0.8,
+  0.9,
+  1,
+  1.2,
+  1.44,
+  1.728,
+  2.074,
+  2.488
+];
+var sizeAtStyle = function sizeAtStyle2(size, style) {
+  return style.size < 2 ? size : sizeStyleMap[size - 1][style.size - 1];
+};
+var Options = class _Options {
+  // A font family applies to a group of fonts (i.e. SansSerif), while a font
+  // represents a specific font (i.e. SansSerif Bold).
+  // See: https://tex.stackexchange.com/questions/22350/difference-between-textrm-and-mathrm
+  /**
+   * The base size index.
+   */
+  constructor(data) {
+    this.style = void 0;
+    this.color = void 0;
+    this.size = void 0;
+    this.textSize = void 0;
+    this.phantom = void 0;
+    this.font = void 0;
+    this.fontFamily = void 0;
+    this.fontWeight = void 0;
+    this.fontShape = void 0;
+    this.sizeMultiplier = void 0;
+    this.maxSize = void 0;
+    this.minRuleThickness = void 0;
+    this._fontMetrics = void 0;
+    this.style = data.style;
+    this.color = data.color;
+    this.size = data.size || _Options.BASESIZE;
+    this.textSize = data.textSize || this.size;
+    this.phantom = !!data.phantom;
+    this.font = data.font || "";
+    this.fontFamily = data.fontFamily || "";
+    this.fontWeight = data.fontWeight || "";
+    this.fontShape = data.fontShape || "";
+    this.sizeMultiplier = sizeMultipliers[this.size - 1];
+    this.maxSize = data.maxSize;
+    this.minRuleThickness = data.minRuleThickness;
+    this._fontMetrics = void 0;
+  }
+  /**
+   * Returns a new options object with the same properties as "this".  Properties
+   * from "extension" will be copied to the new options object.
+   */
+  extend(extension) {
+    var data = {
+      style: this.style,
+      size: this.size,
+      textSize: this.textSize,
+      color: this.color,
+      phantom: this.phantom,
+      font: this.font,
+      fontFamily: this.fontFamily,
+      fontWeight: this.fontWeight,
+      fontShape: this.fontShape,
+      maxSize: this.maxSize,
+      minRuleThickness: this.minRuleThickness
+    };
+    for (var key in extension) {
+      if (extension.hasOwnProperty(key)) {
+        data[key] = extension[key];
+      }
+    }
+    return new _Options(data);
+  }
+  /**
+   * Return an options object with the given style. If `this.style === style`,
+   * returns `this`.
+   */
+  havingStyle(style) {
+    if (this.style === style) {
+      return this;
+    } else {
+      return this.extend({
+        style,
+        size: sizeAtStyle(this.textSize, style)
+      });
+    }
+  }
+  /**
+   * Return an options object with a cramped version of the current style. If
+   * the current style is cramped, returns `this`.
+   */
+  havingCrampedStyle() {
+    return this.havingStyle(this.style.cramp());
+  }
+  /**
+   * Return an options object with the given size and in at least `\textstyle`.
+   * Returns `this` if appropriate.
+   */
+  havingSize(size) {
+    if (this.size === size && this.textSize === size) {
+      return this;
+    } else {
+      return this.extend({
+        style: this.style.text(),
+        size,
+        textSize: size,
+        sizeMultiplier: sizeMultipliers[size - 1]
+      });
+    }
+  }
+  /**
+   * Like `this.havingSize(BASESIZE).havingStyle(style)`. If `style` is omitted,
+   * changes to at least `\textstyle`.
+   */
+  havingBaseStyle(style) {
+    style = style || this.style.text();
+    var wantSize = sizeAtStyle(_Options.BASESIZE, style);
+    if (this.size === wantSize && this.textSize === _Options.BASESIZE && this.style === style) {
+      return this;
+    } else {
+      return this.extend({
+        style,
+        size: wantSize
+      });
+    }
+  }
+  /**
+   * Remove the effect of sizing changes such as \Huge.
+   * Keep the effect of the current style, such as \scriptstyle.
+   */
+  havingBaseSizing() {
+    var size;
+    switch (this.style.id) {
+      case 4:
+      case 5:
+        size = 3;
+        break;
+      case 6:
+      case 7:
+        size = 1;
+        break;
+      default:
+        size = 6;
+    }
+    return this.extend({
+      style: this.style.text(),
+      size
+    });
+  }
+  /**
+   * Create a new options object with the given color.
+   */
+  withColor(color) {
+    return this.extend({
+      color
+    });
+  }
+  /**
+   * Create a new options object with "phantom" set to true.
+   */
+  withPhantom() {
+    return this.extend({
+      phantom: true
+    });
+  }
+  /**
+   * Creates a new options object with the given math font or old text font.
+   * @type {[type]}
+   */
+  withFont(font) {
+    return this.extend({
+      font
+    });
+  }
+  /**
+   * Create a new options objects with the given fontFamily.
+   */
+  withTextFontFamily(fontFamily) {
+    return this.extend({
+      fontFamily,
+      font: ""
+    });
+  }
+  /**
+   * Creates a new options object with the given font weight
+   */
+  withTextFontWeight(fontWeight) {
+    return this.extend({
+      fontWeight,
+      font: ""
+    });
+  }
+  /**
+   * Creates a new options object with the given font weight
+   */
+  withTextFontShape(fontShape) {
+    return this.extend({
+      fontShape,
+      font: ""
+    });
+  }
+  /**
+   * Return the CSS sizing classes required to switch from enclosing options
+   * `oldOptions` to `this`. Returns an array of classes.
+   */
+  sizingClasses(oldOptions) {
+    if (oldOptions.size !== this.size) {
+      return ["sizing", "reset-size" + oldOptions.size, "size" + this.size];
+    } else {
+      return [];
+    }
+  }
+  /**
+   * Return the CSS sizing classes required to switch to the base size. Like
+   * `this.havingSize(BASESIZE).sizingClasses(this)`.
+   */
+  baseSizingClasses() {
+    if (this.size !== _Options.BASESIZE) {
+      return ["sizing", "reset-size" + this.size, "size" + _Options.BASESIZE];
+    } else {
+      return [];
+    }
+  }
+  /**
+   * Return the font metrics for this size.
+   */
+  fontMetrics() {
+    if (!this._fontMetrics) {
+      this._fontMetrics = getGlobalMetrics(this.size);
+    }
+    return this._fontMetrics;
+  }
+  /**
+   * Gets the CSS color of the current options object
+   */
+  getColor() {
+    if (this.phantom) {
+      return "transparent";
+    } else {
+      return this.color;
+    }
+  }
+};
+Options.BASESIZE = 6;
+var ptPerUnit = {
+  // https://en.wikibooks.org/wiki/LaTeX/Lengths and
+  // https://tex.stackexchange.com/a/8263
+  "pt": 1,
+  // TeX point
+  "mm": 7227 / 2540,
+  // millimeter
+  "cm": 7227 / 254,
+  // centimeter
+  "in": 72.27,
+  // inch
+  "bp": 803 / 800,
+  // big (PostScript) points
+  "pc": 12,
+  // pica
+  "dd": 1238 / 1157,
+  // didot
+  "cc": 14856 / 1157,
+  // cicero (12 didot)
+  "nd": 685 / 642,
+  // new didot
+  "nc": 1370 / 107,
+  // new cicero (12 new didot)
+  "sp": 1 / 65536,
+  // scaled point (TeX's internal smallest unit)
+  // https://tex.stackexchange.com/a/41371
+  "px": 803 / 800
+  // \pdfpxdimen defaults to 1 bp in pdfTeX and LuaTeX
+};
+var relativeUnit = {
+  "ex": true,
+  "em": true,
+  "mu": true
+};
+var validUnit = function validUnit2(unit) {
+  if (typeof unit !== "string") {
+    unit = unit.unit;
+  }
+  return unit in ptPerUnit || unit in relativeUnit || unit === "ex";
+};
+var calculateSize = function calculateSize2(sizeValue, options) {
+  var scale;
+  if (sizeValue.unit in ptPerUnit) {
+    scale = ptPerUnit[sizeValue.unit] / options.fontMetrics().ptPerEm / options.sizeMultiplier;
+  } else if (sizeValue.unit === "mu") {
+    scale = options.fontMetrics().cssEmPerMu;
+  } else {
+    var unitOptions;
+    if (options.style.isTight()) {
+      unitOptions = options.havingStyle(options.style.text());
+    } else {
+      unitOptions = options;
+    }
+    if (sizeValue.unit === "ex") {
+      scale = unitOptions.fontMetrics().xHeight;
+    } else if (sizeValue.unit === "em") {
+      scale = unitOptions.fontMetrics().quad;
+    } else {
+      throw new ParseError("Invalid unit: '" + sizeValue.unit + "'");
+    }
+    if (unitOptions !== options) {
+      scale *= unitOptions.sizeMultiplier / options.sizeMultiplier;
+    }
+  }
+  return Math.min(sizeValue.number * scale, options.maxSize);
+};
+var makeEm = function makeEm2(n) {
+  return +n.toFixed(4) + "em";
+};
+var createClass = function createClass2(classes) {
+  return classes.filter((cls) => cls).join(" ");
+};
+var initNode = function initNode2(classes, options, style) {
+  this.classes = classes || [];
+  this.attributes = {};
+  this.height = 0;
+  this.depth = 0;
+  this.maxFontSize = 0;
+  this.style = style || {};
+  if (options) {
+    if (options.style.isTight()) {
+      this.classes.push("mtight");
+    }
+    var color = options.getColor();
+    if (color) {
+      this.style.color = color;
+    }
+  }
+};
+var toNode = function toNode2(tagName) {
+  var node = document.createElement(tagName);
+  node.className = createClass(this.classes);
+  for (var style in this.style) {
+    if (this.style.hasOwnProperty(style)) {
+      node.style[style] = this.style[style];
+    }
+  }
+  for (var attr in this.attributes) {
+    if (this.attributes.hasOwnProperty(attr)) {
+      node.setAttribute(attr, this.attributes[attr]);
+    }
+  }
+  for (var i2 = 0; i2 < this.children.length; i2++) {
+    node.appendChild(this.children[i2].toNode());
+  }
+  return node;
+};
+var invalidAttributeNameRegex = /[\s"'>/=\x00-\x1f]/;
+var toMarkup = function toMarkup2(tagName) {
+  var markup = "<" + tagName;
+  if (this.classes.length) {
+    markup += ' class="' + escape(createClass(this.classes)) + '"';
+  }
+  var styles2 = "";
+  for (var style in this.style) {
+    if (this.style.hasOwnProperty(style)) {
+      styles2 += hyphenate(style) + ":" + this.style[style] + ";";
+    }
+  }
+  if (styles2) {
+    markup += ' style="' + escape(styles2) + '"';
+  }
+  for (var attr in this.attributes) {
+    if (this.attributes.hasOwnProperty(attr)) {
+      if (invalidAttributeNameRegex.test(attr)) {
+        throw new ParseError("Invalid attribute name '" + attr + "'");
+      }
+      markup += " " + attr + '="' + escape(this.attributes[attr]) + '"';
+    }
+  }
+  markup += ">";
+  for (var i2 = 0; i2 < this.children.length; i2++) {
+    markup += this.children[i2].toMarkup();
+  }
+  markup += "</" + tagName + ">";
+  return markup;
+};
+var Span = class {
+  constructor(classes, children, options, style) {
+    this.children = void 0;
+    this.attributes = void 0;
+    this.classes = void 0;
+    this.height = void 0;
+    this.depth = void 0;
+    this.width = void 0;
+    this.maxFontSize = void 0;
+    this.style = void 0;
+    initNode.call(this, classes, options, style);
+    this.children = children || [];
+  }
+  /**
+   * Sets an arbitrary attribute on the span. Warning: use this wisely. Not
+   * all browsers support attributes the same, and having too many custom
+   * attributes is probably bad.
+   */
+  setAttribute(attribute, value) {
+    this.attributes[attribute] = value;
+  }
+  hasClass(className) {
+    return this.classes.includes(className);
+  }
+  toNode() {
+    return toNode.call(this, "span");
+  }
+  toMarkup() {
+    return toMarkup.call(this, "span");
+  }
+};
+var Anchor = class {
+  constructor(href, classes, children, options) {
+    this.children = void 0;
+    this.attributes = void 0;
+    this.classes = void 0;
+    this.height = void 0;
+    this.depth = void 0;
+    this.maxFontSize = void 0;
+    this.style = void 0;
+    initNode.call(this, classes, options);
+    this.children = children || [];
+    this.setAttribute("href", href);
+  }
+  setAttribute(attribute, value) {
+    this.attributes[attribute] = value;
+  }
+  hasClass(className) {
+    return this.classes.includes(className);
+  }
+  toNode() {
+    return toNode.call(this, "a");
+  }
+  toMarkup() {
+    return toMarkup.call(this, "a");
+  }
+};
+var Img = class {
+  constructor(src, alt, style) {
+    this.src = void 0;
+    this.alt = void 0;
+    this.classes = void 0;
+    this.height = void 0;
+    this.depth = void 0;
+    this.maxFontSize = void 0;
+    this.style = void 0;
+    this.alt = alt;
+    this.src = src;
+    this.classes = ["mord"];
+    this.style = style;
+  }
+  hasClass(className) {
+    return this.classes.includes(className);
+  }
+  toNode() {
+    var node = document.createElement("img");
+    node.src = this.src;
+    node.alt = this.alt;
+    node.className = "mord";
+    for (var style in this.style) {
+      if (this.style.hasOwnProperty(style)) {
+        node.style[style] = this.style[style];
+      }
+    }
+    return node;
+  }
+  toMarkup() {
+    var markup = '<img src="' + escape(this.src) + '"' + (' alt="' + escape(this.alt) + '"');
+    var styles2 = "";
+    for (var style in this.style) {
+      if (this.style.hasOwnProperty(style)) {
+        styles2 += hyphenate(style) + ":" + this.style[style] + ";";
+      }
+    }
+    if (styles2) {
+      markup += ' style="' + escape(styles2) + '"';
+    }
+    markup += "'/>";
+    return markup;
+  }
+};
+var iCombinations = {
+  "\xEE": "\u0131\u0302",
+  "\xEF": "\u0131\u0308",
+  "\xED": "\u0131\u0301",
+  // 'ī': '\u0131\u0304', // enable when we add Extended Latin
+  "\xEC": "\u0131\u0300"
+};
+var SymbolNode = class {
+  constructor(text2, height, depth, italic, skew, width, classes, style) {
+    this.text = void 0;
+    this.height = void 0;
+    this.depth = void 0;
+    this.italic = void 0;
+    this.skew = void 0;
+    this.width = void 0;
+    this.maxFontSize = void 0;
+    this.classes = void 0;
+    this.style = void 0;
+    this.text = text2;
+    this.height = height || 0;
+    this.depth = depth || 0;
+    this.italic = italic || 0;
+    this.skew = skew || 0;
+    this.width = width || 0;
+    this.classes = classes || [];
+    this.style = style || {};
+    this.maxFontSize = 0;
+    var script = scriptFromCodepoint(this.text.charCodeAt(0));
+    if (script) {
+      this.classes.push(script + "_fallback");
+    }
+    if (/[îïíì]/.test(this.text)) {
+      this.text = iCombinations[this.text];
+    }
+  }
+  hasClass(className) {
+    return this.classes.includes(className);
+  }
+  /**
+   * Creates a text node or span from a symbol node. Note that a span is only
+   * created if it is needed.
+   */
+  toNode() {
+    var node = document.createTextNode(this.text);
+    var span = null;
+    if (this.italic > 0) {
+      span = document.createElement("span");
+      span.style.marginRight = makeEm(this.italic);
+    }
+    if (this.classes.length > 0) {
+      span = span || document.createElement("span");
+      span.className = createClass(this.classes);
+    }
+    for (var style in this.style) {
+      if (this.style.hasOwnProperty(style)) {
+        span = span || document.createElement("span");
+        span.style[style] = this.style[style];
+      }
+    }
+    if (span) {
+      span.appendChild(node);
+      return span;
+    } else {
+      return node;
+    }
+  }
+  /**
+   * Creates markup for a symbol node.
+   */
+  toMarkup() {
+    var needsSpan = false;
+    var markup = "<span";
+    if (this.classes.length) {
+      needsSpan = true;
+      markup += ' class="';
+      markup += escape(createClass(this.classes));
+      markup += '"';
+    }
+    var styles2 = "";
+    if (this.italic > 0) {
+      styles2 += "margin-right:" + this.italic + "em;";
+    }
+    for (var style in this.style) {
+      if (this.style.hasOwnProperty(style)) {
+        styles2 += hyphenate(style) + ":" + this.style[style] + ";";
+      }
+    }
+    if (styles2) {
+      needsSpan = true;
+      markup += ' style="' + escape(styles2) + '"';
+    }
+    var escaped = escape(this.text);
+    if (needsSpan) {
+      markup += ">";
+      markup += escaped;
+      markup += "</span>";
+      return markup;
+    } else {
+      return escaped;
+    }
+  }
+};
+var SvgNode = class {
+  constructor(children, attributes) {
+    this.children = void 0;
+    this.attributes = void 0;
+    this.children = children || [];
+    this.attributes = attributes || {};
+  }
+  toNode() {
+    var svgNS = "http://www.w3.org/2000/svg";
+    var node = document.createElementNS(svgNS, "svg");
+    for (var attr in this.attributes) {
+      if (Object.prototype.hasOwnProperty.call(this.attributes, attr)) {
+        node.setAttribute(attr, this.attributes[attr]);
+      }
+    }
+    for (var i2 = 0; i2 < this.children.length; i2++) {
+      node.appendChild(this.children[i2].toNode());
+    }
+    return node;
+  }
+  toMarkup() {
+    var markup = '<svg xmlns="http://www.w3.org/2000/svg"';
+    for (var attr in this.attributes) {
+      if (Object.prototype.hasOwnProperty.call(this.attributes, attr)) {
+        markup += " " + attr + '="' + escape(this.attributes[attr]) + '"';
+      }
+    }
+    markup += ">";
+    for (var i2 = 0; i2 < this.children.length; i2++) {
+      markup += this.children[i2].toMarkup();
+    }
+    markup += "</svg>";
+    return markup;
+  }
+};
+var PathNode = class {
+  constructor(pathName, alternate) {
+    this.pathName = void 0;
+    this.alternate = void 0;
+    this.pathName = pathName;
+    this.alternate = alternate;
+  }
+  toNode() {
+    var svgNS = "http://www.w3.org/2000/svg";
+    var node = document.createElementNS(svgNS, "path");
+    if (this.alternate) {
+      node.setAttribute("d", this.alternate);
+    } else {
+      node.setAttribute("d", path[this.pathName]);
+    }
+    return node;
+  }
+  toMarkup() {
+    if (this.alternate) {
+      return '<path d="' + escape(this.alternate) + '"/>';
+    } else {
+      return '<path d="' + escape(path[this.pathName]) + '"/>';
+    }
+  }
+};
+var LineNode = class {
+  constructor(attributes) {
+    this.attributes = void 0;
+    this.attributes = attributes || {};
+  }
+  toNode() {
+    var svgNS = "http://www.w3.org/2000/svg";
+    var node = document.createElementNS(svgNS, "line");
+    for (var attr in this.attributes) {
+      if (Object.prototype.hasOwnProperty.call(this.attributes, attr)) {
+        node.setAttribute(attr, this.attributes[attr]);
+      }
+    }
+    return node;
+  }
+  toMarkup() {
+    var markup = "<line";
+    for (var attr in this.attributes) {
+      if (Object.prototype.hasOwnProperty.call(this.attributes, attr)) {
+        markup += " " + attr + '="' + escape(this.attributes[attr]) + '"';
+      }
+    }
+    markup += "/>";
+    return markup;
+  }
+};
+function assertSymbolDomNode(group) {
+  if (group instanceof SymbolNode) {
+    return group;
+  } else {
+    throw new Error("Expected symbolNode but got " + String(group) + ".");
+  }
+}
+function assertSpan(group) {
+  if (group instanceof Span) {
+    return group;
+  } else {
+    throw new Error("Expected span<HtmlDomNode> but got " + String(group) + ".");
+  }
+}
+var ATOMS = {
+  "bin": 1,
+  "close": 1,
+  "inner": 1,
+  "open": 1,
+  "punct": 1,
+  "rel": 1
+};
+var NON_ATOMS = {
+  "accent-token": 1,
+  "mathord": 1,
+  "op-token": 1,
+  "spacing": 1,
+  "textord": 1
+};
+var symbols = {
+  "math": {},
+  "text": {}
+};
+function defineSymbol(mode, font, group, replace, name, acceptUnicodeChar) {
+  symbols[mode][name] = {
+    font,
+    group,
+    replace
+  };
+  if (acceptUnicodeChar && replace) {
+    symbols[mode][replace] = symbols[mode][name];
+  }
+}
+var math = "math";
+var text = "text";
+var main = "main";
+var ams = "ams";
+var accent = "accent-token";
+var bin = "bin";
+var close = "close";
+var inner = "inner";
+var mathord = "mathord";
+var op = "op-token";
+var open = "open";
+var punct = "punct";
+var rel = "rel";
+var spacing = "spacing";
+var textord = "textord";
+defineSymbol(math, main, rel, "\u2261", "\\equiv", true);
+defineSymbol(math, main, rel, "\u227A", "\\prec", true);
+defineSymbol(math, main, rel, "\u227B", "\\succ", true);
+defineSymbol(math, main, rel, "\u223C", "\\sim", true);
+defineSymbol(math, main, rel, "\u22A5", "\\perp");
+defineSymbol(math, main, rel, "\u2AAF", "\\preceq", true);
+defineSymbol(math, main, rel, "\u2AB0", "\\succeq", true);
+defineSymbol(math, main, rel, "\u2243", "\\simeq", true);
+defineSymbol(math, main, rel, "\u2223", "\\mid", true);
+defineSymbol(math, main, rel, "\u226A", "\\ll", true);
+defineSymbol(math, main, rel, "\u226B", "\\gg", true);
+defineSymbol(math, main, rel, "\u224D", "\\asymp", true);
+defineSymbol(math, main, rel, "\u2225", "\\parallel");
+defineSymbol(math, main, rel, "\u22C8", "\\bowtie", true);
+defineSymbol(math, main, rel, "\u2323", "\\smile", true);
+defineSymbol(math, main, rel, "\u2291", "\\sqsubseteq", true);
+defineSymbol(math, main, rel, "\u2292", "\\sqsupseteq", true);
+defineSymbol(math, main, rel, "\u2250", "\\doteq", true);
+defineSymbol(math, main, rel, "\u2322", "\\frown", true);
+defineSymbol(math, main, rel, "\u220B", "\\ni", true);
+defineSymbol(math, main, rel, "\u221D", "\\propto", true);
+defineSymbol(math, main, rel, "\u22A2", "\\vdash", true);
+defineSymbol(math, main, rel, "\u22A3", "\\dashv", true);
+defineSymbol(math, main, rel, "\u220B", "\\owns");
+defineSymbol(math, main, punct, ".", "\\ldotp");
+defineSymbol(math, main, punct, "\u22C5", "\\cdotp");
+defineSymbol(math, main, textord, "#", "\\#");
+defineSymbol(text, main, textord, "#", "\\#");
+defineSymbol(math, main, textord, "&", "\\&");
+defineSymbol(text, main, textord, "&", "\\&");
+defineSymbol(math, main, textord, "\u2135", "\\aleph", true);
+defineSymbol(math, main, textord, "\u2200", "\\forall", true);
+defineSymbol(math, main, textord, "\u210F", "\\hbar", true);
+defineSymbol(math, main, textord, "\u2203", "\\exists", true);
+defineSymbol(math, main, textord, "\u2207", "\\nabla", true);
+defineSymbol(math, main, textord, "\u266D", "\\flat", true);
+defineSymbol(math, main, textord, "\u2113", "\\ell", true);
+defineSymbol(math, main, textord, "\u266E", "\\natural", true);
+defineSymbol(math, main, textord, "\u2663", "\\clubsuit", true);
+defineSymbol(math, main, textord, "\u2118", "\\wp", true);
+defineSymbol(math, main, textord, "\u266F", "\\sharp", true);
+defineSymbol(math, main, textord, "\u2662", "\\diamondsuit", true);
+defineSymbol(math, main, textord, "\u211C", "\\Re", true);
+defineSymbol(math, main, textord, "\u2661", "\\heartsuit", true);
+defineSymbol(math, main, textord, "\u2111", "\\Im", true);
+defineSymbol(math, main, textord, "\u2660", "\\spadesuit", true);
+defineSymbol(math, main, textord, "\xA7", "\\S", true);
+defineSymbol(text, main, textord, "\xA7", "\\S");
+defineSymbol(math, main, textord, "\xB6", "\\P", true);
+defineSymbol(text, main, textord, "\xB6", "\\P");
+defineSymbol(math, main, textord, "\u2020", "\\dag");
+defineSymbol(text, main, textord, "\u2020", "\\dag");
+defineSymbol(text, main, textord, "\u2020", "\\textdagger");
+defineSymbol(math, main, textord, "\u2021", "\\ddag");
+defineSymbol(text, main, textord, "\u2021", "\\ddag");
+defineSymbol(text, main, textord, "\u2021", "\\textdaggerdbl");
+defineSymbol(math, main, close, "\u23B1", "\\rmoustache", true);
+defineSymbol(math, main, open, "\u23B0", "\\lmoustache", true);
+defineSymbol(math, main, close, "\u27EF", "\\rgroup", true);
+defineSymbol(math, main, open, "\u27EE", "\\lgroup", true);
+defineSymbol(math, main, bin, "\u2213", "\\mp", true);
+defineSymbol(math, main, bin, "\u2296", "\\ominus", true);
+defineSymbol(math, main, bin, "\u228E", "\\uplus", true);
+defineSymbol(math, main, bin, "\u2293", "\\sqcap", true);
+defineSymbol(math, main, bin, "\u2217", "\\ast");
+defineSymbol(math, main, bin, "\u2294", "\\sqcup", true);
+defineSymbol(math, main, bin, "\u25EF", "\\bigcirc", true);
+defineSymbol(math, main, bin, "\u2219", "\\bullet", true);
+defineSymbol(math, main, bin, "\u2021", "\\ddagger");
+defineSymbol(math, main, bin, "\u2240", "\\wr", true);
+defineSymbol(math, main, bin, "\u2A3F", "\\amalg");
+defineSymbol(math, main, bin, "&", "\\And");
+defineSymbol(math, main, rel, "\u27F5", "\\longleftarrow", true);
+defineSymbol(math, main, rel, "\u21D0", "\\Leftarrow", true);
+defineSymbol(math, main, rel, "\u27F8", "\\Longleftarrow", true);
+defineSymbol(math, main, rel, "\u27F6", "\\longrightarrow", true);
+defineSymbol(math, main, rel, "\u21D2", "\\Rightarrow", true);
+defineSymbol(math, main, rel, "\u27F9", "\\Longrightarrow", true);
+defineSymbol(math, main, rel, "\u2194", "\\leftrightarrow", true);
+defineSymbol(math, main, rel, "\u27F7", "\\longleftrightarrow", true);
+defineSymbol(math, main, rel, "\u21D4", "\\Leftrightarrow", true);
+defineSymbol(math, main, rel, "\u27FA", "\\Longleftrightarrow", true);
+defineSymbol(math, main, rel, "\u21A6", "\\mapsto", true);
+defineSymbol(math, main, rel, "\u27FC", "\\longmapsto", true);
+defineSymbol(math, main, rel, "\u2197", "\\nearrow", true);
+defineSymbol(math, main, rel, "\u21A9", "\\hookleftarrow", true);
+defineSymbol(math, main, rel, "\u21AA", "\\hookrightarrow", true);
+defineSymbol(math, main, rel, "\u2198", "\\searrow", true);
+defineSymbol(math, main, rel, "\u21BC", "\\leftharpoonup", true);
+defineSymbol(math, main, rel, "\u21C0", "\\rightharpoonup", true);
+defineSymbol(math, main, rel, "\u2199", "\\swarrow", true);
+defineSymbol(math, main, rel, "\u21BD", "\\leftharpoondown", true);
+defineSymbol(math, main, rel, "\u21C1", "\\rightharpoondown", true);
+defineSymbol(math, main, rel, "\u2196", "\\nwarrow", true);
+defineSymbol(math, main, rel, "\u21CC", "\\rightleftharpoons", true);
+defineSymbol(math, ams, rel, "\u226E", "\\nless", true);
+defineSymbol(math, ams, rel, "\uE010", "\\@nleqslant");
+defineSymbol(math, ams, rel, "\uE011", "\\@nleqq");
+defineSymbol(math, ams, rel, "\u2A87", "\\lneq", true);
+defineSymbol(math, ams, rel, "\u2268", "\\lneqq", true);
+defineSymbol(math, ams, rel, "\uE00C", "\\@lvertneqq");
+defineSymbol(math, ams, rel, "\u22E6", "\\lnsim", true);
+defineSymbol(math, ams, rel, "\u2A89", "\\lnapprox", true);
+defineSymbol(math, ams, rel, "\u2280", "\\nprec", true);
+defineSymbol(math, ams, rel, "\u22E0", "\\npreceq", true);
+defineSymbol(math, ams, rel, "\u22E8", "\\precnsim", true);
+defineSymbol(math, ams, rel, "\u2AB9", "\\precnapprox", true);
+defineSymbol(math, ams, rel, "\u2241", "\\nsim", true);
+defineSymbol(math, ams, rel, "\uE006", "\\@nshortmid");
+defineSymbol(math, ams, rel, "\u2224", "\\nmid", true);
+defineSymbol(math, ams, rel, "\u22AC", "\\nvdash", true);
+defineSymbol(math, ams, rel, "\u22AD", "\\nvDash", true);
+defineSymbol(math, ams, rel, "\u22EA", "\\ntriangleleft");
+defineSymbol(math, ams, rel, "\u22EC", "\\ntrianglelefteq", true);
+defineSymbol(math, ams, rel, "\u228A", "\\subsetneq", true);
+defineSymbol(math, ams, rel, "\uE01A", "\\@varsubsetneq");
+defineSymbol(math, ams, rel, "\u2ACB", "\\subsetneqq", true);
+defineSymbol(math, ams, rel, "\uE017", "\\@varsubsetneqq");
+defineSymbol(math, ams, rel, "\u226F", "\\ngtr", true);
+defineSymbol(math, ams, rel, "\uE00F", "\\@ngeqslant");
+defineSymbol(math, ams, rel, "\uE00E", "\\@ngeqq");
+defineSymbol(math, ams, rel, "\u2A88", "\\gneq", true);
+defineSymbol(math, ams, rel, "\u2269", "\\gneqq", true);
+defineSymbol(math, ams, rel, "\uE00D", "\\@gvertneqq");
+defineSymbol(math, ams, rel, "\u22E7", "\\gnsim", true);
+defineSymbol(math, ams, rel, "\u2A8A", "\\gnapprox", true);
+defineSymbol(math, ams, rel, "\u2281", "\\nsucc", true);
+defineSymbol(math, ams, rel, "\u22E1", "\\nsucceq", true);
+defineSymbol(math, ams, rel, "\u22E9", "\\succnsim", true);
+defineSymbol(math, ams, rel, "\u2ABA", "\\succnapprox", true);
+defineSymbol(math, ams, rel, "\u2246", "\\ncong", true);
+defineSymbol(math, ams, rel, "\uE007", "\\@nshortparallel");
+defineSymbol(math, ams, rel, "\u2226", "\\nparallel", true);
+defineSymbol(math, ams, rel, "\u22AF", "\\nVDash", true);
+defineSymbol(math, ams, rel, "\u22EB", "\\ntriangleright");
+defineSymbol(math, ams, rel, "\u22ED", "\\ntrianglerighteq", true);
+defineSymbol(math, ams, rel, "\uE018", "\\@nsupseteqq");
+defineSymbol(math, ams, rel, "\u228B", "\\supsetneq", true);
+defineSymbol(math, ams, rel, "\uE01B", "\\@varsupsetneq");
+defineSymbol(math, ams, rel, "\u2ACC", "\\supsetneqq", true);
+defineSymbol(math, ams, rel, "\uE019", "\\@varsupsetneqq");
+defineSymbol(math, ams, rel, "\u22AE", "\\nVdash", true);
+defineSymbol(math, ams, rel, "\u2AB5", "\\precneqq", true);
+defineSymbol(math, ams, rel, "\u2AB6", "\\succneqq", true);
+defineSymbol(math, ams, rel, "\uE016", "\\@nsubseteqq");
+defineSymbol(math, ams, bin, "\u22B4", "\\unlhd");
+defineSymbol(math, ams, bin, "\u22B5", "\\unrhd");
+defineSymbol(math, ams, rel, "\u219A", "\\nleftarrow", true);
+defineSymbol(math, ams, rel, "\u219B", "\\nrightarrow", true);
+defineSymbol(math, ams, rel, "\u21CD", "\\nLeftarrow", true);
+defineSymbol(math, ams, rel, "\u21CF", "\\nRightarrow", true);
+defineSymbol(math, ams, rel, "\u21AE", "\\nleftrightarrow", true);
+defineSymbol(math, ams, rel, "\u21CE", "\\nLeftrightarrow", true);
+defineSymbol(math, ams, rel, "\u25B3", "\\vartriangle");
+defineSymbol(math, ams, textord, "\u210F", "\\hslash");
+defineSymbol(math, ams, textord, "\u25BD", "\\triangledown");
+defineSymbol(math, ams, textord, "\u25CA", "\\lozenge");
+defineSymbol(math, ams, textord, "\u24C8", "\\circledS");
+defineSymbol(math, ams, textord, "\xAE", "\\circledR");
+defineSymbol(text, ams, textord, "\xAE", "\\circledR");
+defineSymbol(math, ams, textord, "\u2221", "\\measuredangle", true);
+defineSymbol(math, ams, textord, "\u2204", "\\nexists");
+defineSymbol(math, ams, textord, "\u2127", "\\mho");
+defineSymbol(math, ams, textord, "\u2132", "\\Finv", true);
+defineSymbol(math, ams, textord, "\u2141", "\\Game", true);
+defineSymbol(math, ams, textord, "\u2035", "\\backprime");
+defineSymbol(math, ams, textord, "\u25B2", "\\blacktriangle");
+defineSymbol(math, ams, textord, "\u25BC", "\\blacktriangledown");
+defineSymbol(math, ams, textord, "\u25A0", "\\blacksquare");
+defineSymbol(math, ams, textord, "\u29EB", "\\blacklozenge");
+defineSymbol(math, ams, textord, "\u2605", "\\bigstar");
+defineSymbol(math, ams, textord, "\u2222", "\\sphericalangle", true);
+defineSymbol(math, ams, textord, "\u2201", "\\complement", true);
+defineSymbol(math, ams, textord, "\xF0", "\\eth", true);
+defineSymbol(text, main, textord, "\xF0", "\xF0");
+defineSymbol(math, ams, textord, "\u2571", "\\diagup");
+defineSymbol(math, ams, textord, "\u2572", "\\diagdown");
+defineSymbol(math, ams, textord, "\u25A1", "\\square");
+defineSymbol(math, ams, textord, "\u25A1", "\\Box");
+defineSymbol(math, ams, textord, "\u25CA", "\\Diamond");
+defineSymbol(math, ams, textord, "\xA5", "\\yen", true);
+defineSymbol(text, ams, textord, "\xA5", "\\yen", true);
+defineSymbol(math, ams, textord, "\u2713", "\\checkmark", true);
+defineSymbol(text, ams, textord, "\u2713", "\\checkmark");
+defineSymbol(math, ams, textord, "\u2136", "\\beth", true);
+defineSymbol(math, ams, textord, "\u2138", "\\daleth", true);
+defineSymbol(math, ams, textord, "\u2137", "\\gimel", true);
+defineSymbol(math, ams, textord, "\u03DD", "\\digamma", true);
+defineSymbol(math, ams, textord, "\u03F0", "\\varkappa");
+defineSymbol(math, ams, open, "\u250C", "\\@ulcorner", true);
+defineSymbol(math, ams, close, "\u2510", "\\@urcorner", true);
+defineSymbol(math, ams, open, "\u2514", "\\@llcorner", true);
+defineSymbol(math, ams, close, "\u2518", "\\@lrcorner", true);
+defineSymbol(math, ams, rel, "\u2266", "\\leqq", true);
+defineSymbol(math, ams, rel, "\u2A7D", "\\leqslant", true);
+defineSymbol(math, ams, rel, "\u2A95", "\\eqslantless", true);
+defineSymbol(math, ams, rel, "\u2272", "\\lesssim", true);
+defineSymbol(math, ams, rel, "\u2A85", "\\lessapprox", true);
+defineSymbol(math, ams, rel, "\u224A", "\\approxeq", true);
+defineSymbol(math, ams, bin, "\u22D6", "\\lessdot");
+defineSymbol(math, ams, rel, "\u22D8", "\\lll", true);
+defineSymbol(math, ams, rel, "\u2276", "\\lessgtr", true);
+defineSymbol(math, ams, rel, "\u22DA", "\\lesseqgtr", true);
+defineSymbol(math, ams, rel, "\u2A8B", "\\lesseqqgtr", true);
+defineSymbol(math, ams, rel, "\u2251", "\\doteqdot");
+defineSymbol(math, ams, rel, "\u2253", "\\risingdotseq", true);
+defineSymbol(math, ams, rel, "\u2252", "\\fallingdotseq", true);
+defineSymbol(math, ams, rel, "\u223D", "\\backsim", true);
+defineSymbol(math, ams, rel, "\u22CD", "\\backsimeq", true);
+defineSymbol(math, ams, rel, "\u2AC5", "\\subseteqq", true);
+defineSymbol(math, ams, rel, "\u22D0", "\\Subset", true);
+defineSymbol(math, ams, rel, "\u228F", "\\sqsubset", true);
+defineSymbol(math, ams, rel, "\u227C", "\\preccurlyeq", true);
+defineSymbol(math, ams, rel, "\u22DE", "\\curlyeqprec", true);
+defineSymbol(math, ams, rel, "\u227E", "\\precsim", true);
+defineSymbol(math, ams, rel, "\u2AB7", "\\precapprox", true);
+defineSymbol(math, ams, rel, "\u22B2", "\\vartriangleleft");
+defineSymbol(math, ams, rel, "\u22B4", "\\trianglelefteq");
+defineSymbol(math, ams, rel, "\u22A8", "\\vDash", true);
+defineSymbol(math, ams, rel, "\u22AA", "\\Vvdash", true);
+defineSymbol(math, ams, rel, "\u2323", "\\smallsmile");
+defineSymbol(math, ams, rel, "\u2322", "\\smallfrown");
+defineSymbol(math, ams, rel, "\u224F", "\\bumpeq", true);
+defineSymbol(math, ams, rel, "\u224E", "\\Bumpeq", true);
+defineSymbol(math, ams, rel, "\u2267", "\\geqq", true);
+defineSymbol(math, ams, rel, "\u2A7E", "\\geqslant", true);
+defineSymbol(math, ams, rel, "\u2A96", "\\eqslantgtr", true);
+defineSymbol(math, ams, rel, "\u2273", "\\gtrsim", true);
+defineSymbol(math, ams, rel, "\u2A86", "\\gtrapprox", true);
+defineSymbol(math, ams, bin, "\u22D7", "\\gtrdot");
+defineSymbol(math, ams, rel, "\u22D9", "\\ggg", true);
+defineSymbol(math, ams, rel, "\u2277", "\\gtrless", true);
+defineSymbol(math, ams, rel, "\u22DB", "\\gtreqless", true);
+defineSymbol(math, ams, rel, "\u2A8C", "\\gtreqqless", true);
+defineSymbol(math, ams, rel, "\u2256", "\\eqcirc", true);
+defineSymbol(math, ams, rel, "\u2257", "\\circeq", true);
+defineSymbol(math, ams, rel, "\u225C", "\\triangleq", true);
+defineSymbol(math, ams, rel, "\u223C", "\\thicksim");
+defineSymbol(math, ams, rel, "\u2248", "\\thickapprox");
+defineSymbol(math, ams, rel, "\u2AC6", "\\supseteqq", true);
+defineSymbol(math, ams, rel, "\u22D1", "\\Supset", true);
+defineSymbol(math, ams, rel, "\u2290", "\\sqsupset", true);
+defineSymbol(math, ams, rel, "\u227D", "\\succcurlyeq", true);
+defineSymbol(math, ams, rel, "\u22DF", "\\curlyeqsucc", true);
+defineSymbol(math, ams, rel, "\u227F", "\\succsim", true);
+defineSymbol(math, ams, rel, "\u2AB8", "\\succapprox", true);
+defineSymbol(math, ams, rel, "\u22B3", "\\vartriangleright");
+defineSymbol(math, ams, rel, "\u22B5", "\\trianglerighteq");
+defineSymbol(math, ams, rel, "\u22A9", "\\Vdash", true);
+defineSymbol(math, ams, rel, "\u2223", "\\shortmid");
+defineSymbol(math, ams, rel, "\u2225", "\\shortparallel");
+defineSymbol(math, ams, rel, "\u226C", "\\between", true);
+defineSymbol(math, ams, rel, "\u22D4", "\\pitchfork", true);
+defineSymbol(math, ams, rel, "\u221D", "\\varpropto");
+defineSymbol(math, ams, rel, "\u25C0", "\\blacktriangleleft");
+defineSymbol(math, ams, rel, "\u2234", "\\therefore", true);
+defineSymbol(math, ams, rel, "\u220D", "\\backepsilon");
+defineSymbol(math, ams, rel, "\u25B6", "\\blacktriangleright");
+defineSymbol(math, ams, rel, "\u2235", "\\because", true);
+defineSymbol(math, ams, rel, "\u22D8", "\\llless");
+defineSymbol(math, ams, rel, "\u22D9", "\\gggtr");
+defineSymbol(math, ams, bin, "\u22B2", "\\lhd");
+defineSymbol(math, ams, bin, "\u22B3", "\\rhd");
+defineSymbol(math, ams, rel, "\u2242", "\\eqsim", true);
+defineSymbol(math, main, rel, "\u22C8", "\\Join");
+defineSymbol(math, ams, rel, "\u2251", "\\Doteq", true);
+defineSymbol(math, ams, bin, "\u2214", "\\dotplus", true);
+defineSymbol(math, ams, bin, "\u2216", "\\smallsetminus");
+defineSymbol(math, ams, bin, "\u22D2", "\\Cap", true);
+defineSymbol(math, ams, bin, "\u22D3", "\\Cup", true);
+defineSymbol(math, ams, bin, "\u2A5E", "\\doublebarwedge", true);
+defineSymbol(math, ams, bin, "\u229F", "\\boxminus", true);
+defineSymbol(math, ams, bin, "\u229E", "\\boxplus", true);
+defineSymbol(math, ams, bin, "\u22C7", "\\divideontimes", true);
+defineSymbol(math, ams, bin, "\u22C9", "\\ltimes", true);
+defineSymbol(math, ams, bin, "\u22CA", "\\rtimes", true);
+defineSymbol(math, ams, bin, "\u22CB", "\\leftthreetimes", true);
+defineSymbol(math, ams, bin, "\u22CC", "\\rightthreetimes", true);
+defineSymbol(math, ams, bin, "\u22CF", "\\curlywedge", true);
+defineSymbol(math, ams, bin, "\u22CE", "\\curlyvee", true);
+defineSymbol(math, ams, bin, "\u229D", "\\circleddash", true);
+defineSymbol(math, ams, bin, "\u229B", "\\circledast", true);
+defineSymbol(math, ams, bin, "\u22C5", "\\centerdot");
+defineSymbol(math, ams, bin, "\u22BA", "\\intercal", true);
+defineSymbol(math, ams, bin, "\u22D2", "\\doublecap");
+defineSymbol(math, ams, bin, "\u22D3", "\\doublecup");
+defineSymbol(math, ams, bin, "\u22A0", "\\boxtimes", true);
+defineSymbol(math, ams, rel, "\u21E2", "\\dashrightarrow", true);
+defineSymbol(math, ams, rel, "\u21E0", "\\dashleftarrow", true);
+defineSymbol(math, ams, rel, "\u21C7", "\\leftleftarrows", true);
+defineSymbol(math, ams, rel, "\u21C6", "\\leftrightarrows", true);
+defineSymbol(math, ams, rel, "\u21DA", "\\Lleftarrow", true);
+defineSymbol(math, ams, rel, "\u219E", "\\twoheadleftarrow", true);
+defineSymbol(math, ams, rel, "\u21A2", "\\leftarrowtail", true);
+defineSymbol(math, ams, rel, "\u21AB", "\\looparrowleft", true);
+defineSymbol(math, ams, rel, "\u21CB", "\\leftrightharpoons", true);
+defineSymbol(math, ams, rel, "\u21B6", "\\curvearrowleft", true);
+defineSymbol(math, ams, rel, "\u21BA", "\\circlearrowleft", true);
+defineSymbol(math, ams, rel, "\u21B0", "\\Lsh", true);
+defineSymbol(math, ams, rel, "\u21C8", "\\upuparrows", true);
+defineSymbol(math, ams, rel, "\u21BF", "\\upharpoonleft", true);
+defineSymbol(math, ams, rel, "\u21C3", "\\downharpoonleft", true);
+defineSymbol(math, main, rel, "\u22B6", "\\origof", true);
+defineSymbol(math, main, rel, "\u22B7", "\\imageof", true);
+defineSymbol(math, ams, rel, "\u22B8", "\\multimap", true);
+defineSymbol(math, ams, rel, "\u21AD", "\\leftrightsquigarrow", true);
+defineSymbol(math, ams, rel, "\u21C9", "\\rightrightarrows", true);
+defineSymbol(math, ams, rel, "\u21C4", "\\rightleftarrows", true);
+defineSymbol(math, ams, rel, "\u21A0", "\\twoheadrightarrow", true);
+defineSymbol(math, ams, rel, "\u21A3", "\\rightarrowtail", true);
+defineSymbol(math, ams, rel, "\u21AC", "\\looparrowright", true);
+defineSymbol(math, ams, rel, "\u21B7", "\\curvearrowright", true);
+defineSymbol(math, ams, rel, "\u21BB", "\\circlearrowright", true);
+defineSymbol(math, ams, rel, "\u21B1", "\\Rsh", true);
+defineSymbol(math, ams, rel, "\u21CA", "\\downdownarrows", true);
+defineSymbol(math, ams, rel, "\u21BE", "\\upharpoonright", true);
+defineSymbol(math, ams, rel, "\u21C2", "\\downharpoonright", true);
+defineSymbol(math, ams, rel, "\u21DD", "\\rightsquigarrow", true);
+defineSymbol(math, ams, rel, "\u21DD", "\\leadsto");
+defineSymbol(math, ams, rel, "\u21DB", "\\Rrightarrow", true);
+defineSymbol(math, ams, rel, "\u21BE", "\\restriction");
+defineSymbol(math, main, textord, "\u2018", "`");
+defineSymbol(math, main, textord, "$", "\\$");
+defineSymbol(text, main, textord, "$", "\\$");
+defineSymbol(text, main, textord, "$", "\\textdollar");
+defineSymbol(math, main, textord, "%", "\\%");
+defineSymbol(text, main, textord, "%", "\\%");
+defineSymbol(math, main, textord, "_", "\\_");
+defineSymbol(text, main, textord, "_", "\\_");
+defineSymbol(text, main, textord, "_", "\\textunderscore");
+defineSymbol(math, main, textord, "\u2220", "\\angle", true);
+defineSymbol(math, main, textord, "\u221E", "\\infty", true);
+defineSymbol(math, main, textord, "\u2032", "\\prime");
+defineSymbol(math, main, textord, "\u25B3", "\\triangle");
+defineSymbol(math, main, textord, "\u0393", "\\Gamma", true);
+defineSymbol(math, main, textord, "\u0394", "\\Delta", true);
+defineSymbol(math, main, textord, "\u0398", "\\Theta", true);
+defineSymbol(math, main, textord, "\u039B", "\\Lambda", true);
+defineSymbol(math, main, textord, "\u039E", "\\Xi", true);
+defineSymbol(math, main, textord, "\u03A0", "\\Pi", true);
+defineSymbol(math, main, textord, "\u03A3", "\\Sigma", true);
+defineSymbol(math, main, textord, "\u03A5", "\\Upsilon", true);
+defineSymbol(math, main, textord, "\u03A6", "\\Phi", true);
+defineSymbol(math, main, textord, "\u03A8", "\\Psi", true);
+defineSymbol(math, main, textord, "\u03A9", "\\Omega", true);
+defineSymbol(math, main, textord, "A", "\u0391");
+defineSymbol(math, main, textord, "B", "\u0392");
+defineSymbol(math, main, textord, "E", "\u0395");
+defineSymbol(math, main, textord, "Z", "\u0396");
+defineSymbol(math, main, textord, "H", "\u0397");
+defineSymbol(math, main, textord, "I", "\u0399");
+defineSymbol(math, main, textord, "K", "\u039A");
+defineSymbol(math, main, textord, "M", "\u039C");
+defineSymbol(math, main, textord, "N", "\u039D");
+defineSymbol(math, main, textord, "O", "\u039F");
+defineSymbol(math, main, textord, "P", "\u03A1");
+defineSymbol(math, main, textord, "T", "\u03A4");
+defineSymbol(math, main, textord, "X", "\u03A7");
+defineSymbol(math, main, textord, "\xAC", "\\neg", true);
+defineSymbol(math, main, textord, "\xAC", "\\lnot");
+defineSymbol(math, main, textord, "\u22A4", "\\top");
+defineSymbol(math, main, textord, "\u22A5", "\\bot");
+defineSymbol(math, main, textord, "\u2205", "\\emptyset");
+defineSymbol(math, ams, textord, "\u2205", "\\varnothing");
+defineSymbol(math, main, mathord, "\u03B1", "\\alpha", true);
+defineSymbol(math, main, mathord, "\u03B2", "\\beta", true);
+defineSymbol(math, main, mathord, "\u03B3", "\\gamma", true);
+defineSymbol(math, main, mathord, "\u03B4", "\\delta", true);
+defineSymbol(math, main, mathord, "\u03F5", "\\epsilon", true);
+defineSymbol(math, main, mathord, "\u03B6", "\\zeta", true);
+defineSymbol(math, main, mathord, "\u03B7", "\\eta", true);
+defineSymbol(math, main, mathord, "\u03B8", "\\theta", true);
+defineSymbol(math, main, mathord, "\u03B9", "\\iota", true);
+defineSymbol(math, main, mathord, "\u03BA", "\\kappa", true);
+defineSymbol(math, main, mathord, "\u03BB", "\\lambda", true);
+defineSymbol(math, main, mathord, "\u03BC", "\\mu", true);
+defineSymbol(math, main, mathord, "\u03BD", "\\nu", true);
+defineSymbol(math, main, mathord, "\u03BE", "\\xi", true);
+defineSymbol(math, main, mathord, "\u03BF", "\\omicron", true);
+defineSymbol(math, main, mathord, "\u03C0", "\\pi", true);
+defineSymbol(math, main, mathord, "\u03C1", "\\rho", true);
+defineSymbol(math, main, mathord, "\u03C3", "\\sigma", true);
+defineSymbol(math, main, mathord, "\u03C4", "\\tau", true);
+defineSymbol(math, main, mathord, "\u03C5", "\\upsilon", true);
+defineSymbol(math, main, mathord, "\u03D5", "\\phi", true);
+defineSymbol(math, main, mathord, "\u03C7", "\\chi", true);
+defineSymbol(math, main, mathord, "\u03C8", "\\psi", true);
+defineSymbol(math, main, mathord, "\u03C9", "\\omega", true);
+defineSymbol(math, main, mathord, "\u03B5", "\\varepsilon", true);
+defineSymbol(math, main, mathord, "\u03D1", "\\vartheta", true);
+defineSymbol(math, main, mathord, "\u03D6", "\\varpi", true);
+defineSymbol(math, main, mathord, "\u03F1", "\\varrho", true);
+defineSymbol(math, main, mathord, "\u03C2", "\\varsigma", true);
+defineSymbol(math, main, mathord, "\u03C6", "\\varphi", true);
+defineSymbol(math, main, bin, "\u2217", "*", true);
+defineSymbol(math, main, bin, "+", "+");
+defineSymbol(math, main, bin, "\u2212", "-", true);
+defineSymbol(math, main, bin, "\u22C5", "\\cdot", true);
+defineSymbol(math, main, bin, "\u2218", "\\circ", true);
+defineSymbol(math, main, bin, "\xF7", "\\div", true);
+defineSymbol(math, main, bin, "\xB1", "\\pm", true);
+defineSymbol(math, main, bin, "\xD7", "\\times", true);
+defineSymbol(math, main, bin, "\u2229", "\\cap", true);
+defineSymbol(math, main, bin, "\u222A", "\\cup", true);
+defineSymbol(math, main, bin, "\u2216", "\\setminus", true);
+defineSymbol(math, main, bin, "\u2227", "\\land");
+defineSymbol(math, main, bin, "\u2228", "\\lor");
+defineSymbol(math, main, bin, "\u2227", "\\wedge", true);
+defineSymbol(math, main, bin, "\u2228", "\\vee", true);
+defineSymbol(math, main, textord, "\u221A", "\\surd");
+defineSymbol(math, main, open, "\u27E8", "\\langle", true);
+defineSymbol(math, main, open, "\u2223", "\\lvert");
+defineSymbol(math, main, open, "\u2225", "\\lVert");
+defineSymbol(math, main, close, "?", "?");
+defineSymbol(math, main, close, "!", "!");
+defineSymbol(math, main, close, "\u27E9", "\\rangle", true);
+defineSymbol(math, main, close, "\u2223", "\\rvert");
+defineSymbol(math, main, close, "\u2225", "\\rVert");
+defineSymbol(math, main, rel, "=", "=");
+defineSymbol(math, main, rel, ":", ":");
+defineSymbol(math, main, rel, "\u2248", "\\approx", true);
+defineSymbol(math, main, rel, "\u2245", "\\cong", true);
+defineSymbol(math, main, rel, "\u2265", "\\ge");
+defineSymbol(math, main, rel, "\u2265", "\\geq", true);
+defineSymbol(math, main, rel, "\u2190", "\\gets");
+defineSymbol(math, main, rel, ">", "\\gt", true);
+defineSymbol(math, main, rel, "\u2208", "\\in", true);
+defineSymbol(math, main, rel, "\uE020", "\\@not");
+defineSymbol(math, main, rel, "\u2282", "\\subset", true);
+defineSymbol(math, main, rel, "\u2283", "\\supset", true);
+defineSymbol(math, main, rel, "\u2286", "\\subseteq", true);
+defineSymbol(math, main, rel, "\u2287", "\\supseteq", true);
+defineSymbol(math, ams, rel, "\u2288", "\\nsubseteq", true);
+defineSymbol(math, ams, rel, "\u2289", "\\nsupseteq", true);
+defineSymbol(math, main, rel, "\u22A8", "\\models");
+defineSymbol(math, main, rel, "\u2190", "\\leftarrow", true);
+defineSymbol(math, main, rel, "\u2264", "\\le");
+defineSymbol(math, main, rel, "\u2264", "\\leq", true);
+defineSymbol(math, main, rel, "<", "\\lt", true);
+defineSymbol(math, main, rel, "\u2192", "\\rightarrow", true);
+defineSymbol(math, main, rel, "\u2192", "\\to");
+defineSymbol(math, ams, rel, "\u2271", "\\ngeq", true);
+defineSymbol(math, ams, rel, "\u2270", "\\nleq", true);
+defineSymbol(math, main, spacing, "\xA0", "\\ ");
+defineSymbol(math, main, spacing, "\xA0", "\\space");
+defineSymbol(math, main, spacing, "\xA0", "\\nobreakspace");
+defineSymbol(text, main, spacing, "\xA0", "\\ ");
+defineSymbol(text, main, spacing, "\xA0", " ");
+defineSymbol(text, main, spacing, "\xA0", "\\space");
+defineSymbol(text, main, spacing, "\xA0", "\\nobreakspace");
+defineSymbol(math, main, spacing, null, "\\nobreak");
+defineSymbol(math, main, spacing, null, "\\allowbreak");
+defineSymbol(math, main, punct, ",", ",");
+defineSymbol(math, main, punct, ";", ";");
+defineSymbol(math, ams, bin, "\u22BC", "\\barwedge", true);
+defineSymbol(math, ams, bin, "\u22BB", "\\veebar", true);
+defineSymbol(math, main, bin, "\u2299", "\\odot", true);
+defineSymbol(math, main, bin, "\u2295", "\\oplus", true);
+defineSymbol(math, main, bin, "\u2297", "\\otimes", true);
+defineSymbol(math, main, textord, "\u2202", "\\partial", true);
+defineSymbol(math, main, bin, "\u2298", "\\oslash", true);
+defineSymbol(math, ams, bin, "\u229A", "\\circledcirc", true);
+defineSymbol(math, ams, bin, "\u22A1", "\\boxdot", true);
+defineSymbol(math, main, bin, "\u25B3", "\\bigtriangleup");
+defineSymbol(math, main, bin, "\u25BD", "\\bigtriangledown");
+defineSymbol(math, main, bin, "\u2020", "\\dagger");
+defineSymbol(math, main, bin, "\u22C4", "\\diamond");
+defineSymbol(math, main, bin, "\u22C6", "\\star");
+defineSymbol(math, main, bin, "\u25C3", "\\triangleleft");
+defineSymbol(math, main, bin, "\u25B9", "\\triangleright");
+defineSymbol(math, main, open, "{", "\\{");
+defineSymbol(text, main, textord, "{", "\\{");
+defineSymbol(text, main, textord, "{", "\\textbraceleft");
+defineSymbol(math, main, close, "}", "\\}");
+defineSymbol(text, main, textord, "}", "\\}");
+defineSymbol(text, main, textord, "}", "\\textbraceright");
+defineSymbol(math, main, open, "{", "\\lbrace");
+defineSymbol(math, main, close, "}", "\\rbrace");
+defineSymbol(math, main, open, "[", "\\lbrack", true);
+defineSymbol(text, main, textord, "[", "\\lbrack", true);
+defineSymbol(math, main, close, "]", "\\rbrack", true);
+defineSymbol(text, main, textord, "]", "\\rbrack", true);
+defineSymbol(math, main, open, "(", "\\lparen", true);
+defineSymbol(math, main, close, ")", "\\rparen", true);
+defineSymbol(text, main, textord, "<", "\\textless", true);
+defineSymbol(text, main, textord, ">", "\\textgreater", true);
+defineSymbol(math, main, open, "\u230A", "\\lfloor", true);
+defineSymbol(math, main, close, "\u230B", "\\rfloor", true);
+defineSymbol(math, main, open, "\u2308", "\\lceil", true);
+defineSymbol(math, main, close, "\u2309", "\\rceil", true);
+defineSymbol(math, main, textord, "\\", "\\backslash");
+defineSymbol(math, main, textord, "\u2223", "|");
+defineSymbol(math, main, textord, "\u2223", "\\vert");
+defineSymbol(text, main, textord, "|", "\\textbar", true);
+defineSymbol(math, main, textord, "\u2225", "\\|");
+defineSymbol(math, main, textord, "\u2225", "\\Vert");
+defineSymbol(text, main, textord, "\u2225", "\\textbardbl");
+defineSymbol(text, main, textord, "~", "\\textasciitilde");
+defineSymbol(text, main, textord, "\\", "\\textbackslash");
+defineSymbol(text, main, textord, "^", "\\textasciicircum");
+defineSymbol(math, main, rel, "\u2191", "\\uparrow", true);
+defineSymbol(math, main, rel, "\u21D1", "\\Uparrow", true);
+defineSymbol(math, main, rel, "\u2193", "\\downarrow", true);
+defineSymbol(math, main, rel, "\u21D3", "\\Downarrow", true);
+defineSymbol(math, main, rel, "\u2195", "\\updownarrow", true);
+defineSymbol(math, main, rel, "\u21D5", "\\Updownarrow", true);
+defineSymbol(math, main, op, "\u2210", "\\coprod");
+defineSymbol(math, main, op, "\u22C1", "\\bigvee");
+defineSymbol(math, main, op, "\u22C0", "\\bigwedge");
+defineSymbol(math, main, op, "\u2A04", "\\biguplus");
+defineSymbol(math, main, op, "\u22C2", "\\bigcap");
+defineSymbol(math, main, op, "\u22C3", "\\bigcup");
+defineSymbol(math, main, op, "\u222B", "\\int");
+defineSymbol(math, main, op, "\u222B", "\\intop");
+defineSymbol(math, main, op, "\u222C", "\\iint");
+defineSymbol(math, main, op, "\u222D", "\\iiint");
+defineSymbol(math, main, op, "\u220F", "\\prod");
+defineSymbol(math, main, op, "\u2211", "\\sum");
+defineSymbol(math, main, op, "\u2A02", "\\bigotimes");
+defineSymbol(math, main, op, "\u2A01", "\\bigoplus");
+defineSymbol(math, main, op, "\u2A00", "\\bigodot");
+defineSymbol(math, main, op, "\u222E", "\\oint");
+defineSymbol(math, main, op, "\u222F", "\\oiint");
+defineSymbol(math, main, op, "\u2230", "\\oiiint");
+defineSymbol(math, main, op, "\u2A06", "\\bigsqcup");
+defineSymbol(math, main, op, "\u222B", "\\smallint");
+defineSymbol(text, main, inner, "\u2026", "\\textellipsis");
+defineSymbol(math, main, inner, "\u2026", "\\mathellipsis");
+defineSymbol(text, main, inner, "\u2026", "\\ldots", true);
+defineSymbol(math, main, inner, "\u2026", "\\ldots", true);
+defineSymbol(math, main, inner, "\u22EF", "\\@cdots", true);
+defineSymbol(math, main, inner, "\u22F1", "\\ddots", true);
+defineSymbol(math, main, textord, "\u22EE", "\\varvdots");
+defineSymbol(text, main, textord, "\u22EE", "\\varvdots");
+defineSymbol(math, main, accent, "\u02CA", "\\acute");
+defineSymbol(math, main, accent, "\u02CB", "\\grave");
+defineSymbol(math, main, accent, "\xA8", "\\ddot");
+defineSymbol(math, main, accent, "~", "\\tilde");
+defineSymbol(math, main, accent, "\u02C9", "\\bar");
+defineSymbol(math, main, accent, "\u02D8", "\\breve");
+defineSymbol(math, main, accent, "\u02C7", "\\check");
+defineSymbol(math, main, accent, "^", "\\hat");
+defineSymbol(math, main, accent, "\u20D7", "\\vec");
+defineSymbol(math, main, accent, "\u02D9", "\\dot");
+defineSymbol(math, main, accent, "\u02DA", "\\mathring");
+defineSymbol(math, main, mathord, "\uE131", "\\@imath");
+defineSymbol(math, main, mathord, "\uE237", "\\@jmath");
+defineSymbol(math, main, textord, "\u0131", "\u0131");
+defineSymbol(math, main, textord, "\u0237", "\u0237");
+defineSymbol(text, main, textord, "\u0131", "\\i", true);
+defineSymbol(text, main, textord, "\u0237", "\\j", true);
+defineSymbol(text, main, textord, "\xDF", "\\ss", true);
+defineSymbol(text, main, textord, "\xE6", "\\ae", true);
+defineSymbol(text, main, textord, "\u0153", "\\oe", true);
+defineSymbol(text, main, textord, "\xF8", "\\o", true);
+defineSymbol(text, main, textord, "\xC6", "\\AE", true);
+defineSymbol(text, main, textord, "\u0152", "\\OE", true);
+defineSymbol(text, main, textord, "\xD8", "\\O", true);
+defineSymbol(text, main, accent, "\u02CA", "\\'");
+defineSymbol(text, main, accent, "\u02CB", "\\`");
+defineSymbol(text, main, accent, "\u02C6", "\\^");
+defineSymbol(text, main, accent, "\u02DC", "\\~");
+defineSymbol(text, main, accent, "\u02C9", "\\=");
+defineSymbol(text, main, accent, "\u02D8", "\\u");
+defineSymbol(text, main, accent, "\u02D9", "\\.");
+defineSymbol(text, main, accent, "\xB8", "\\c");
+defineSymbol(text, main, accent, "\u02DA", "\\r");
+defineSymbol(text, main, accent, "\u02C7", "\\v");
+defineSymbol(text, main, accent, "\xA8", '\\"');
+defineSymbol(text, main, accent, "\u02DD", "\\H");
+defineSymbol(text, main, accent, "\u25EF", "\\textcircled");
+var ligatures = {
+  "--": true,
+  "---": true,
+  "``": true,
+  "''": true
+};
+defineSymbol(text, main, textord, "\u2013", "--", true);
+defineSymbol(text, main, textord, "\u2013", "\\textendash");
+defineSymbol(text, main, textord, "\u2014", "---", true);
+defineSymbol(text, main, textord, "\u2014", "\\textemdash");
+defineSymbol(text, main, textord, "\u2018", "`", true);
+defineSymbol(text, main, textord, "\u2018", "\\textquoteleft");
+defineSymbol(text, main, textord, "\u2019", "'", true);
+defineSymbol(text, main, textord, "\u2019", "\\textquoteright");
+defineSymbol(text, main, textord, "\u201C", "``", true);
+defineSymbol(text, main, textord, "\u201C", "\\textquotedblleft");
+defineSymbol(text, main, textord, "\u201D", "''", true);
+defineSymbol(text, main, textord, "\u201D", "\\textquotedblright");
+defineSymbol(math, main, textord, "\xB0", "\\degree", true);
+defineSymbol(text, main, textord, "\xB0", "\\degree");
+defineSymbol(text, main, textord, "\xB0", "\\textdegree", true);
+defineSymbol(math, main, textord, "\xA3", "\\pounds");
+defineSymbol(math, main, textord, "\xA3", "\\mathsterling", true);
+defineSymbol(text, main, textord, "\xA3", "\\pounds");
+defineSymbol(text, main, textord, "\xA3", "\\textsterling", true);
+defineSymbol(math, ams, textord, "\u2720", "\\maltese");
+defineSymbol(text, ams, textord, "\u2720", "\\maltese");
+var mathTextSymbols = '0123456789/@."';
+for (i = 0; i < mathTextSymbols.length; i++) {
+  ch = mathTextSymbols.charAt(i);
+  defineSymbol(math, main, textord, ch, ch);
+}
+var ch;
+var i;
+var textSymbols = '0123456789!@*()-=+";:?/.,';
+for (_i = 0; _i < textSymbols.length; _i++) {
+  _ch = textSymbols.charAt(_i);
+  defineSymbol(text, main, textord, _ch, _ch);
+}
+var _ch;
+var _i;
+var letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+for (_i2 = 0; _i2 < letters.length; _i2++) {
+  _ch2 = letters.charAt(_i2);
+  defineSymbol(math, main, mathord, _ch2, _ch2);
+  defineSymbol(text, main, textord, _ch2, _ch2);
+}
+var _ch2;
+var _i2;
+defineSymbol(math, ams, textord, "C", "\u2102");
+defineSymbol(text, ams, textord, "C", "\u2102");
+defineSymbol(math, ams, textord, "H", "\u210D");
+defineSymbol(text, ams, textord, "H", "\u210D");
+defineSymbol(math, ams, textord, "N", "\u2115");
+defineSymbol(text, ams, textord, "N", "\u2115");
+defineSymbol(math, ams, textord, "P", "\u2119");
+defineSymbol(text, ams, textord, "P", "\u2119");
+defineSymbol(math, ams, textord, "Q", "\u211A");
+defineSymbol(text, ams, textord, "Q", "\u211A");
+defineSymbol(math, ams, textord, "R", "\u211D");
+defineSymbol(text, ams, textord, "R", "\u211D");
+defineSymbol(math, ams, textord, "Z", "\u2124");
+defineSymbol(text, ams, textord, "Z", "\u2124");
+defineSymbol(math, main, mathord, "h", "\u210E");
+defineSymbol(text, main, mathord, "h", "\u210E");
+var wideChar = "";
+for (_i3 = 0; _i3 < letters.length; _i3++) {
+  _ch3 = letters.charAt(_i3);
+  wideChar = String.fromCharCode(55349, 56320 + _i3);
+  defineSymbol(math, main, mathord, _ch3, wideChar);
+  defineSymbol(text, main, textord, _ch3, wideChar);
+  wideChar = String.fromCharCode(55349, 56372 + _i3);
+  defineSymbol(math, main, mathord, _ch3, wideChar);
+  defineSymbol(text, main, textord, _ch3, wideChar);
+  wideChar = String.fromCharCode(55349, 56424 + _i3);
+  defineSymbol(math, main, mathord, _ch3, wideChar);
+  defineSymbol(text, main, textord, _ch3, wideChar);
+  wideChar = String.fromCharCode(55349, 56580 + _i3);
+  defineSymbol(math, main, mathord, _ch3, wideChar);
+  defineSymbol(text, main, textord, _ch3, wideChar);
+  wideChar = String.fromCharCode(55349, 56684 + _i3);
+  defineSymbol(math, main, mathord, _ch3, wideChar);
+  defineSymbol(text, main, textord, _ch3, wideChar);
+  wideChar = String.fromCharCode(55349, 56736 + _i3);
+  defineSymbol(math, main, mathord, _ch3, wideChar);
+  defineSymbol(text, main, textord, _ch3, wideChar);
+  wideChar = String.fromCharCode(55349, 56788 + _i3);
+  defineSymbol(math, main, mathord, _ch3, wideChar);
+  defineSymbol(text, main, textord, _ch3, wideChar);
+  wideChar = String.fromCharCode(55349, 56840 + _i3);
+  defineSymbol(math, main, mathord, _ch3, wideChar);
+  defineSymbol(text, main, textord, _ch3, wideChar);
+  wideChar = String.fromCharCode(55349, 56944 + _i3);
+  defineSymbol(math, main, mathord, _ch3, wideChar);
+  defineSymbol(text, main, textord, _ch3, wideChar);
+  if (_i3 < 26) {
+    wideChar = String.fromCharCode(55349, 56632 + _i3);
+    defineSymbol(math, main, mathord, _ch3, wideChar);
+    defineSymbol(text, main, textord, _ch3, wideChar);
+    wideChar = String.fromCharCode(55349, 56476 + _i3);
+    defineSymbol(math, main, mathord, _ch3, wideChar);
+    defineSymbol(text, main, textord, _ch3, wideChar);
+  }
+}
+var _ch3;
+var _i3;
+wideChar = String.fromCharCode(55349, 56668);
+defineSymbol(math, main, mathord, "k", wideChar);
+defineSymbol(text, main, textord, "k", wideChar);
+for (_i4 = 0; _i4 < 10; _i4++) {
+  _ch4 = _i4.toString();
+  wideChar = String.fromCharCode(55349, 57294 + _i4);
+  defineSymbol(math, main, mathord, _ch4, wideChar);
+  defineSymbol(text, main, textord, _ch4, wideChar);
+  wideChar = String.fromCharCode(55349, 57314 + _i4);
+  defineSymbol(math, main, mathord, _ch4, wideChar);
+  defineSymbol(text, main, textord, _ch4, wideChar);
+  wideChar = String.fromCharCode(55349, 57324 + _i4);
+  defineSymbol(math, main, mathord, _ch4, wideChar);
+  defineSymbol(text, main, textord, _ch4, wideChar);
+  wideChar = String.fromCharCode(55349, 57334 + _i4);
+  defineSymbol(math, main, mathord, _ch4, wideChar);
+  defineSymbol(text, main, textord, _ch4, wideChar);
+}
+var _ch4;
+var _i4;
+var extraLatin = "\xD0\xDE\xFE";
+for (_i5 = 0; _i5 < extraLatin.length; _i5++) {
+  _ch5 = extraLatin.charAt(_i5);
+  defineSymbol(math, main, mathord, _ch5, _ch5);
+  defineSymbol(text, main, textord, _ch5, _ch5);
+}
+var _ch5;
+var _i5;
+var wideLatinLetterData = [
+  ["mathbf", "textbf", "Main-Bold"],
+  // A-Z bold upright
+  ["mathbf", "textbf", "Main-Bold"],
+  // a-z bold upright
+  ["mathnormal", "textit", "Math-Italic"],
+  // A-Z italic
+  ["mathnormal", "textit", "Math-Italic"],
+  // a-z italic
+  ["boldsymbol", "boldsymbol", "Main-BoldItalic"],
+  // A-Z bold italic
+  ["boldsymbol", "boldsymbol", "Main-BoldItalic"],
+  // a-z bold italic
+  // Map fancy A-Z letters to script, not calligraphic.
+  // This aligns with unicode-math and math fonts (except Cambria Math).
+  ["mathscr", "textscr", "Script-Regular"],
+  // A-Z script
+  ["", "", ""],
+  // a-z script.  No font
+  ["", "", ""],
+  // A-Z bold script. No font
+  ["", "", ""],
+  // a-z bold script. No font
+  ["mathfrak", "textfrak", "Fraktur-Regular"],
+  // A-Z Fraktur
+  ["mathfrak", "textfrak", "Fraktur-Regular"],
+  // a-z Fraktur
+  ["mathbb", "textbb", "AMS-Regular"],
+  // A-Z double-struck
+  ["mathbb", "textbb", "AMS-Regular"],
+  // k double-struck
+  // Note that we are using a bold font, but font metrics for regular Fraktur.
+  ["mathboldfrak", "textboldfrak", "Fraktur-Regular"],
+  // A-Z bold Fraktur
+  ["mathboldfrak", "textboldfrak", "Fraktur-Regular"],
+  // a-z bold Fraktur
+  ["mathsf", "textsf", "SansSerif-Regular"],
+  // A-Z sans-serif
+  ["mathsf", "textsf", "SansSerif-Regular"],
+  // a-z sans-serif
+  ["mathboldsf", "textboldsf", "SansSerif-Bold"],
+  // A-Z bold sans-serif
+  ["mathboldsf", "textboldsf", "SansSerif-Bold"],
+  // a-z bold sans-serif
+  ["mathitsf", "textitsf", "SansSerif-Italic"],
+  // A-Z italic sans-serif
+  ["mathitsf", "textitsf", "SansSerif-Italic"],
+  // a-z italic sans-serif
+  ["", "", ""],
+  // A-Z bold italic sans. No font
+  ["", "", ""],
+  // a-z bold italic sans. No font
+  ["mathtt", "texttt", "Typewriter-Regular"],
+  // A-Z monospace
+  ["mathtt", "texttt", "Typewriter-Regular"]
+  // a-z monospace
+];
+var wideNumeralData = [
+  ["mathbf", "textbf", "Main-Bold"],
+  // 0-9 bold
+  ["", "", ""],
+  // 0-9 double-struck. No KaTeX font.
+  ["mathsf", "textsf", "SansSerif-Regular"],
+  // 0-9 sans-serif
+  ["mathboldsf", "textboldsf", "SansSerif-Bold"],
+  // 0-9 bold sans-serif
+  ["mathtt", "texttt", "Typewriter-Regular"]
+  // 0-9 monospace
+];
+var wideCharacterFont = function wideCharacterFont2(wideChar2, mode) {
+  var H = wideChar2.charCodeAt(0);
+  var L = wideChar2.charCodeAt(1);
+  var codePoint = (H - 55296) * 1024 + (L - 56320) + 65536;
+  var j = mode === "math" ? 0 : 1;
+  if (119808 <= codePoint && codePoint < 120484) {
+    var i2 = Math.floor((codePoint - 119808) / 26);
+    return [wideLatinLetterData[i2][2], wideLatinLetterData[i2][j]];
+  } else if (120782 <= codePoint && codePoint <= 120831) {
+    var _i6 = Math.floor((codePoint - 120782) / 10);
+    return [wideNumeralData[_i6][2], wideNumeralData[_i6][j]];
+  } else if (codePoint === 120485 || codePoint === 120486) {
+    return [wideLatinLetterData[0][2], wideLatinLetterData[0][j]];
+  } else if (120486 < codePoint && codePoint < 120782) {
+    return ["", ""];
+  } else {
+    throw new ParseError("Unsupported character: " + wideChar2);
+  }
+};
+var lookupSymbol = function lookupSymbol2(value, fontName, mode) {
+  if (symbols[mode][value] && symbols[mode][value].replace) {
+    value = symbols[mode][value].replace;
+  }
+  return {
+    value,
+    metrics: getCharacterMetrics(value, fontName, mode)
+  };
+};
+var makeSymbol = function makeSymbol2(value, fontName, mode, options, classes) {
+  var lookup = lookupSymbol(value, fontName, mode);
+  var metrics = lookup.metrics;
+  value = lookup.value;
+  var symbolNode;
+  if (metrics) {
+    var italic = metrics.italic;
+    if (mode === "text" || options && options.font === "mathit") {
+      italic = 0;
+    }
+    symbolNode = new SymbolNode(value, metrics.height, metrics.depth, italic, metrics.skew, metrics.width, classes);
+  } else {
+    typeof console !== "undefined" && console.warn("No character metrics " + ("for '" + value + "' in style '" + fontName + "' and mode '" + mode + "'"));
+    symbolNode = new SymbolNode(value, 0, 0, 0, 0, 0, classes);
+  }
+  if (options) {
+    symbolNode.maxFontSize = options.sizeMultiplier;
+    if (options.style.isTight()) {
+      symbolNode.classes.push("mtight");
+    }
+    var color = options.getColor();
+    if (color) {
+      symbolNode.style.color = color;
+    }
+  }
+  return symbolNode;
+};
+var mathsym = function mathsym2(value, mode, options, classes) {
+  if (classes === void 0) {
+    classes = [];
+  }
+  if (options.font === "boldsymbol" && lookupSymbol(value, "Main-Bold", mode).metrics) {
+    return makeSymbol(value, "Main-Bold", mode, options, classes.concat(["mathbf"]));
+  } else if (value === "\\" || symbols[mode][value].font === "main") {
+    return makeSymbol(value, "Main-Regular", mode, options, classes);
+  } else {
+    return makeSymbol(value, "AMS-Regular", mode, options, classes.concat(["amsrm"]));
+  }
+};
+var boldsymbol = function boldsymbol2(value, mode, options, classes, type) {
+  if (type !== "textord" && lookupSymbol(value, "Math-BoldItalic", mode).metrics) {
+    return {
+      fontName: "Math-BoldItalic",
+      fontClass: "boldsymbol"
+    };
+  } else {
+    return {
+      fontName: "Main-Bold",
+      fontClass: "mathbf"
+    };
+  }
+};
+var makeOrd = function makeOrd2(group, options, type) {
+  var mode = group.mode;
+  var text2 = group.text;
+  var classes = ["mord"];
+  var isFont = mode === "math" || mode === "text" && options.font;
+  var fontOrFamily = isFont ? options.font : options.fontFamily;
+  var wideFontName = "";
+  var wideFontClass = "";
+  if (text2.charCodeAt(0) === 55349) {
+    [wideFontName, wideFontClass] = wideCharacterFont(text2, mode);
+  }
+  if (wideFontName.length > 0) {
+    return makeSymbol(text2, wideFontName, mode, options, classes.concat(wideFontClass));
+  } else if (fontOrFamily) {
+    var fontName;
+    var fontClasses;
+    if (fontOrFamily === "boldsymbol") {
+      var fontData = boldsymbol(text2, mode, options, classes, type);
+      fontName = fontData.fontName;
+      fontClasses = [fontData.fontClass];
+    } else if (isFont) {
+      fontName = fontMap[fontOrFamily].fontName;
+      fontClasses = [fontOrFamily];
+    } else {
+      fontName = retrieveTextFontName(fontOrFamily, options.fontWeight, options.fontShape);
+      fontClasses = [fontOrFamily, options.fontWeight, options.fontShape];
+    }
+    if (lookupSymbol(text2, fontName, mode).metrics) {
+      return makeSymbol(text2, fontName, mode, options, classes.concat(fontClasses));
+    } else if (ligatures.hasOwnProperty(text2) && fontName.slice(0, 10) === "Typewriter") {
+      var parts = [];
+      for (var i2 = 0; i2 < text2.length; i2++) {
+        parts.push(makeSymbol(text2[i2], fontName, mode, options, classes.concat(fontClasses)));
+      }
+      return makeFragment(parts);
+    }
+  }
+  if (type === "mathord") {
+    return makeSymbol(text2, "Math-Italic", mode, options, classes.concat(["mathnormal"]));
+  } else if (type === "textord") {
+    var font = symbols[mode][text2] && symbols[mode][text2].font;
+    if (font === "ams") {
+      var _fontName = retrieveTextFontName("amsrm", options.fontWeight, options.fontShape);
+      return makeSymbol(text2, _fontName, mode, options, classes.concat("amsrm", options.fontWeight, options.fontShape));
+    } else if (font === "main" || !font) {
+      var _fontName2 = retrieveTextFontName("textrm", options.fontWeight, options.fontShape);
+      return makeSymbol(text2, _fontName2, mode, options, classes.concat(options.fontWeight, options.fontShape));
+    } else {
+      var _fontName3 = retrieveTextFontName(font, options.fontWeight, options.fontShape);
+      return makeSymbol(text2, _fontName3, mode, options, classes.concat(_fontName3, options.fontWeight, options.fontShape));
+    }
+  } else {
+    throw new Error("unexpected type: " + type + " in makeOrd");
+  }
+};
+var canCombine = (prev, next) => {
+  if (createClass(prev.classes) !== createClass(next.classes) || prev.skew !== next.skew || prev.maxFontSize !== next.maxFontSize) {
+    return false;
+  }
+  if (prev.classes.length === 1) {
+    var cls = prev.classes[0];
+    if (cls === "mbin" || cls === "mord") {
+      return false;
+    }
+  }
+  for (var style in prev.style) {
+    if (prev.style.hasOwnProperty(style) && prev.style[style] !== next.style[style]) {
+      return false;
+    }
+  }
+  for (var _style in next.style) {
+    if (next.style.hasOwnProperty(_style) && prev.style[_style] !== next.style[_style]) {
+      return false;
+    }
+  }
+  return true;
+};
+var tryCombineChars = (chars) => {
+  for (var i2 = 0; i2 < chars.length - 1; i2++) {
+    var prev = chars[i2];
+    var next = chars[i2 + 1];
+    if (prev instanceof SymbolNode && next instanceof SymbolNode && canCombine(prev, next)) {
+      prev.text += next.text;
+      prev.height = Math.max(prev.height, next.height);
+      prev.depth = Math.max(prev.depth, next.depth);
+      prev.italic = next.italic;
+      chars.splice(i2 + 1, 1);
+      i2--;
+    }
+  }
+  return chars;
+};
+var sizeElementFromChildren = function sizeElementFromChildren2(elem) {
+  var height = 0;
+  var depth = 0;
+  var maxFontSize = 0;
+  for (var i2 = 0; i2 < elem.children.length; i2++) {
+    var child = elem.children[i2];
+    if (child.height > height) {
+      height = child.height;
+    }
+    if (child.depth > depth) {
+      depth = child.depth;
+    }
+    if (child.maxFontSize > maxFontSize) {
+      maxFontSize = child.maxFontSize;
+    }
+  }
+  elem.height = height;
+  elem.depth = depth;
+  elem.maxFontSize = maxFontSize;
+};
+var makeSpan = function makeSpan2(classes, children, options, style) {
+  var span = new Span(classes, children, options, style);
+  sizeElementFromChildren(span);
+  return span;
+};
+var makeSvgSpan = (classes, children, options, style) => new Span(classes, children, options, style);
+var makeLineSpan = function makeLineSpan2(className, options, thickness) {
+  var line = makeSpan([className], [], options);
+  line.height = Math.max(thickness || options.fontMetrics().defaultRuleThickness, options.minRuleThickness);
+  line.style.borderBottomWidth = makeEm(line.height);
+  line.maxFontSize = 1;
+  return line;
+};
+var makeAnchor = function makeAnchor2(href, classes, children, options) {
+  var anchor = new Anchor(href, classes, children, options);
+  sizeElementFromChildren(anchor);
+  return anchor;
+};
+var makeFragment = function makeFragment2(children) {
+  var fragment = new DocumentFragment(children);
+  sizeElementFromChildren(fragment);
+  return fragment;
+};
+var wrapFragment = function wrapFragment2(group, options) {
+  if (group instanceof DocumentFragment) {
+    return makeSpan([], [group], options);
+  }
+  return group;
+};
+var getVListChildrenAndDepth = function getVListChildrenAndDepth2(params) {
+  if (params.positionType === "individualShift") {
+    var oldChildren = params.children;
+    var children = [oldChildren[0]];
+    var _depth = -oldChildren[0].shift - oldChildren[0].elem.depth;
+    var currPos = _depth;
+    for (var i2 = 1; i2 < oldChildren.length; i2++) {
+      var diff = -oldChildren[i2].shift - currPos - oldChildren[i2].elem.depth;
+      var size = diff - (oldChildren[i2 - 1].elem.height + oldChildren[i2 - 1].elem.depth);
+      currPos = currPos + diff;
+      children.push({
+        type: "kern",
+        size
+      });
+      children.push(oldChildren[i2]);
+    }
+    return {
+      children,
+      depth: _depth
+    };
+  }
+  var depth;
+  if (params.positionType === "top") {
+    var bottom = params.positionData;
+    for (var _i6 = 0; _i6 < params.children.length; _i6++) {
+      var child = params.children[_i6];
+      bottom -= child.type === "kern" ? child.size : child.elem.height + child.elem.depth;
+    }
+    depth = bottom;
+  } else if (params.positionType === "bottom") {
+    depth = -params.positionData;
+  } else {
+    var firstChild = params.children[0];
+    if (firstChild.type !== "elem") {
+      throw new Error('First child must have type "elem".');
+    }
+    if (params.positionType === "shift") {
+      depth = -firstChild.elem.depth - params.positionData;
+    } else if (params.positionType === "firstBaseline") {
+      depth = -firstChild.elem.depth;
+    } else {
+      throw new Error("Invalid positionType " + params.positionType + ".");
+    }
+  }
+  return {
+    children: params.children,
+    depth
+  };
+};
+var makeVList = function makeVList2(params, options) {
+  var {
+    children,
+    depth
+  } = getVListChildrenAndDepth(params);
+  var pstrutSize = 0;
+  for (var i2 = 0; i2 < children.length; i2++) {
+    var child = children[i2];
+    if (child.type === "elem") {
+      var elem = child.elem;
+      pstrutSize = Math.max(pstrutSize, elem.maxFontSize, elem.height);
+    }
+  }
+  pstrutSize += 2;
+  var pstrut = makeSpan(["pstrut"], []);
+  pstrut.style.height = makeEm(pstrutSize);
+  var realChildren = [];
+  var minPos = depth;
+  var maxPos = depth;
+  var currPos = depth;
+  for (var _i22 = 0; _i22 < children.length; _i22++) {
+    var _child = children[_i22];
+    if (_child.type === "kern") {
+      currPos += _child.size;
+    } else {
+      var _elem = _child.elem;
+      var classes = _child.wrapperClasses || [];
+      var style = _child.wrapperStyle || {};
+      var childWrap = makeSpan(classes, [pstrut, _elem], void 0, style);
+      childWrap.style.top = makeEm(-pstrutSize - currPos - _elem.depth);
+      if (_child.marginLeft) {
+        childWrap.style.marginLeft = _child.marginLeft;
+      }
+      if (_child.marginRight) {
+        childWrap.style.marginRight = _child.marginRight;
+      }
+      realChildren.push(childWrap);
+      currPos += _elem.height + _elem.depth;
+    }
+    minPos = Math.min(minPos, currPos);
+    maxPos = Math.max(maxPos, currPos);
+  }
+  var vlist = makeSpan(["vlist"], realChildren);
+  vlist.style.height = makeEm(maxPos);
+  var rows;
+  if (minPos < 0) {
+    var emptySpan = makeSpan([], []);
+    var depthStrut = makeSpan(["vlist"], [emptySpan]);
+    depthStrut.style.height = makeEm(-minPos);
+    var topStrut = makeSpan(["vlist-s"], [new SymbolNode("\u200B")]);
+    rows = [makeSpan(["vlist-r"], [vlist, topStrut]), makeSpan(["vlist-r"], [depthStrut])];
+  } else {
+    rows = [makeSpan(["vlist-r"], [vlist])];
+  }
+  var vtable = makeSpan(["vlist-t"], rows);
+  if (rows.length === 2) {
+    vtable.classes.push("vlist-t2");
+  }
+  vtable.height = maxPos;
+  vtable.depth = -minPos;
+  return vtable;
+};
+var makeGlue = (measurement, options) => {
+  var rule = makeSpan(["mspace"], [], options);
+  var size = calculateSize(measurement, options);
+  rule.style.marginRight = makeEm(size);
+  return rule;
+};
+var retrieveTextFontName = function retrieveTextFontName2(fontFamily, fontWeight, fontShape) {
+  var baseFontName = "";
+  switch (fontFamily) {
+    case "amsrm":
+      baseFontName = "AMS";
+      break;
+    case "textrm":
+      baseFontName = "Main";
+      break;
+    case "textsf":
+      baseFontName = "SansSerif";
+      break;
+    case "texttt":
+      baseFontName = "Typewriter";
+      break;
+    default:
+      baseFontName = fontFamily;
+  }
+  var fontStylesName;
+  if (fontWeight === "textbf" && fontShape === "textit") {
+    fontStylesName = "BoldItalic";
+  } else if (fontWeight === "textbf") {
+    fontStylesName = "Bold";
+  } else if (fontWeight === "textit") {
+    fontStylesName = "Italic";
+  } else {
+    fontStylesName = "Regular";
+  }
+  return baseFontName + "-" + fontStylesName;
+};
+var fontMap = {
+  // styles
+  "mathbf": {
+    variant: "bold",
+    fontName: "Main-Bold"
+  },
+  "mathrm": {
+    variant: "normal",
+    fontName: "Main-Regular"
+  },
+  "textit": {
+    variant: "italic",
+    fontName: "Main-Italic"
+  },
+  "mathit": {
+    variant: "italic",
+    fontName: "Main-Italic"
+  },
+  "mathnormal": {
+    variant: "italic",
+    fontName: "Math-Italic"
+  },
+  "mathsfit": {
+    variant: "sans-serif-italic",
+    fontName: "SansSerif-Italic"
+  },
+  // "boldsymbol" is missing because they require the use of multiple fonts:
+  // Math-BoldItalic and Main-Bold.  This is handled by a special case in
+  // makeOrd which ends up calling boldsymbol.
+  // families
+  "mathbb": {
+    variant: "double-struck",
+    fontName: "AMS-Regular"
+  },
+  "mathcal": {
+    variant: "script",
+    fontName: "Caligraphic-Regular"
+  },
+  "mathfrak": {
+    variant: "fraktur",
+    fontName: "Fraktur-Regular"
+  },
+  "mathscr": {
+    variant: "script",
+    fontName: "Script-Regular"
+  },
+  "mathsf": {
+    variant: "sans-serif",
+    fontName: "SansSerif-Regular"
+  },
+  "mathtt": {
+    variant: "monospace",
+    fontName: "Typewriter-Regular"
+  }
+};
+var svgData = {
+  //   path, width, height
+  vec: ["vec", 0.471, 0.714],
+  // values from the font glyph
+  oiintSize1: ["oiintSize1", 0.957, 0.499],
+  // oval to overlay the integrand
+  oiintSize2: ["oiintSize2", 1.472, 0.659],
+  oiiintSize1: ["oiiintSize1", 1.304, 0.499],
+  oiiintSize2: ["oiiintSize2", 1.98, 0.659]
+};
+var staticSvg = function staticSvg2(value, options) {
+  var [pathName, width, height] = svgData[value];
+  var path2 = new PathNode(pathName);
+  var svgNode = new SvgNode([path2], {
+    "width": makeEm(width),
+    "height": makeEm(height),
+    // Override CSS rule `.katex svg { width: 100% }`
+    "style": "width:" + makeEm(width),
+    "viewBox": "0 0 " + 1e3 * width + " " + 1e3 * height,
+    "preserveAspectRatio": "xMinYMin"
+  });
+  var span = makeSvgSpan(["overlay"], [svgNode], options);
+  span.height = height;
+  span.style.height = makeEm(height);
+  span.style.width = makeEm(width);
+  return span;
+};
+var thinspace = {
+  number: 3,
+  unit: "mu"
+};
+var mediumspace = {
+  number: 4,
+  unit: "mu"
+};
+var thickspace = {
+  number: 5,
+  unit: "mu"
+};
+var spacings = {
+  mord: {
+    mop: thinspace,
+    mbin: mediumspace,
+    mrel: thickspace,
+    minner: thinspace
+  },
+  mop: {
+    mord: thinspace,
+    mop: thinspace,
+    mrel: thickspace,
+    minner: thinspace
+  },
+  mbin: {
+    mord: mediumspace,
+    mop: mediumspace,
+    mopen: mediumspace,
+    minner: mediumspace
+  },
+  mrel: {
+    mord: thickspace,
+    mop: thickspace,
+    mopen: thickspace,
+    minner: thickspace
+  },
+  mopen: {},
+  mclose: {
+    mop: thinspace,
+    mbin: mediumspace,
+    mrel: thickspace,
+    minner: thinspace
+  },
+  mpunct: {
+    mord: thinspace,
+    mop: thinspace,
+    mrel: thickspace,
+    mopen: thinspace,
+    mclose: thinspace,
+    mpunct: thinspace,
+    minner: thinspace
+  },
+  minner: {
+    mord: thinspace,
+    mop: thinspace,
+    mbin: mediumspace,
+    mrel: thickspace,
+    mopen: thinspace,
+    mpunct: thinspace,
+    minner: thinspace
+  }
+};
+var tightSpacings = {
+  mord: {
+    mop: thinspace
+  },
+  mop: {
+    mord: thinspace,
+    mop: thinspace
+  },
+  mbin: {},
+  mrel: {},
+  mopen: {},
+  mclose: {
+    mop: thinspace
+  },
+  mpunct: {},
+  minner: {
+    mop: thinspace
+  }
+};
+var _functions = {};
+var _htmlGroupBuilders = {};
+var _mathmlGroupBuilders = {};
+function defineFunction(_ref) {
+  var {
+    type,
+    names,
+    props,
+    handler,
+    htmlBuilder: htmlBuilder3,
+    mathmlBuilder: mathmlBuilder3
+  } = _ref;
+  var data = {
+    type,
+    numArgs: props.numArgs,
+    argTypes: props.argTypes,
+    allowedInArgument: !!props.allowedInArgument,
+    allowedInText: !!props.allowedInText,
+    allowedInMath: props.allowedInMath === void 0 ? true : props.allowedInMath,
+    numOptionalArgs: props.numOptionalArgs || 0,
+    infix: !!props.infix,
+    primitive: !!props.primitive,
+    handler
+  };
+  for (var i2 = 0; i2 < names.length; ++i2) {
+    _functions[names[i2]] = data;
+  }
+  if (type) {
+    if (htmlBuilder3) {
+      _htmlGroupBuilders[type] = htmlBuilder3;
+    }
+    if (mathmlBuilder3) {
+      _mathmlGroupBuilders[type] = mathmlBuilder3;
+    }
+  }
+}
+function defineFunctionBuilders(_ref2) {
+  var {
+    type,
+    htmlBuilder: htmlBuilder3,
+    mathmlBuilder: mathmlBuilder3
+  } = _ref2;
+  defineFunction({
+    type,
+    names: [],
+    props: {
+      numArgs: 0
+    },
+    handler() {
+      throw new Error("Should never be called.");
+    },
+    htmlBuilder: htmlBuilder3,
+    mathmlBuilder: mathmlBuilder3
+  });
+}
+var normalizeArgument = function normalizeArgument2(arg) {
+  return arg.type === "ordgroup" && arg.body.length === 1 ? arg.body[0] : arg;
+};
+var ordargument = function ordargument2(arg) {
+  return arg.type === "ordgroup" ? arg.body : [arg];
+};
+var binLeftCanceller = /* @__PURE__ */ new Set(["leftmost", "mbin", "mopen", "mrel", "mop", "mpunct"]);
+var binRightCanceller = /* @__PURE__ */ new Set(["rightmost", "mrel", "mclose", "mpunct"]);
+var styleMap$1 = {
+  "display": Style$1.DISPLAY,
+  "text": Style$1.TEXT,
+  "script": Style$1.SCRIPT,
+  "scriptscript": Style$1.SCRIPTSCRIPT
+};
+var DomEnum = {
+  mord: "mord",
+  mop: "mop",
+  mbin: "mbin",
+  mrel: "mrel",
+  mopen: "mopen",
+  mclose: "mclose",
+  mpunct: "mpunct",
+  minner: "minner"
+};
+var buildExpression$1 = function buildExpression(expression, options, isRealGroup, surrounding) {
+  if (surrounding === void 0) {
+    surrounding = [null, null];
+  }
+  var groups = [];
+  for (var i2 = 0; i2 < expression.length; i2++) {
+    var output = buildGroup$1(expression[i2], options);
+    if (output instanceof DocumentFragment) {
+      var children = output.children;
+      groups.push(...children);
+    } else {
+      groups.push(output);
+    }
+  }
+  tryCombineChars(groups);
+  if (!isRealGroup) {
+    return groups;
+  }
+  var glueOptions = options;
+  if (expression.length === 1) {
+    var node = expression[0];
+    if (node.type === "sizing") {
+      glueOptions = options.havingSize(node.size);
+    } else if (node.type === "styling") {
+      glueOptions = options.havingStyle(styleMap$1[node.style]);
+    }
+  }
+  var dummyPrev = makeSpan([surrounding[0] || "leftmost"], [], options);
+  var dummyNext = makeSpan([surrounding[1] || "rightmost"], [], options);
+  var isRoot = isRealGroup === "root";
+  traverseNonSpaceNodes(groups, (node2, prev) => {
+    var prevType = prev.classes[0];
+    var type = node2.classes[0];
+    if (prevType === "mbin" && binRightCanceller.has(type)) {
+      prev.classes[0] = "mord";
+    } else if (type === "mbin" && binLeftCanceller.has(prevType)) {
+      node2.classes[0] = "mord";
+    }
+  }, {
+    node: dummyPrev
+  }, dummyNext, isRoot);
+  traverseNonSpaceNodes(groups, (node2, prev) => {
+    var prevType = getTypeOfDomTree(prev);
+    var type = getTypeOfDomTree(node2);
+    var space = prevType && type ? node2.hasClass("mtight") ? tightSpacings[prevType][type] : spacings[prevType][type] : null;
+    if (space) {
+      return makeGlue(space, glueOptions);
+    }
+  }, {
+    node: dummyPrev
+  }, dummyNext, isRoot);
+  return groups;
+};
+var traverseNonSpaceNodes = function traverseNonSpaceNodes2(nodes, callback, prev, next, isRoot) {
+  if (next) {
+    nodes.push(next);
+  }
+  var i2 = 0;
+  for (; i2 < nodes.length; i2++) {
+    var node = nodes[i2];
+    var partialGroup = checkPartialGroup(node);
+    if (partialGroup) {
+      traverseNonSpaceNodes2(partialGroup.children, callback, prev, null, isRoot);
+      continue;
+    }
+    var nonspace = !node.hasClass("mspace");
+    if (nonspace) {
+      var result = callback(node, prev.node);
+      if (result) {
+        if (prev.insertAfter) {
+          prev.insertAfter(result);
+        } else {
+          nodes.unshift(result);
+          i2++;
+        }
+      }
+    }
+    if (nonspace) {
+      prev.node = node;
+    } else if (isRoot && node.hasClass("newline")) {
+      prev.node = makeSpan(["leftmost"]);
+    }
+    prev.insertAfter = /* @__PURE__ */ ((index) => (n) => {
+      nodes.splice(index + 1, 0, n);
+      i2++;
+    })(i2);
+  }
+  if (next) {
+    nodes.pop();
+  }
+};
+var checkPartialGroup = function checkPartialGroup2(node) {
+  if (node instanceof DocumentFragment || node instanceof Anchor || node instanceof Span && node.hasClass("enclosing")) {
+    return node;
+  }
+  return null;
+};
+var getOutermostNode = function getOutermostNode2(node, side) {
+  var partialGroup = checkPartialGroup(node);
+  if (partialGroup) {
+    var children = partialGroup.children;
+    if (children.length) {
+      if (side === "right") {
+        return getOutermostNode2(children[children.length - 1], "right");
+      } else if (side === "left") {
+        return getOutermostNode2(children[0], "left");
+      }
+    }
+  }
+  return node;
+};
+var getTypeOfDomTree = function getTypeOfDomTree2(node, side) {
+  if (!node) {
+    return null;
+  }
+  if (side) {
+    node = getOutermostNode(node, side);
+  }
+  return DomEnum[node.classes[0]] || null;
+};
+var makeNullDelimiter = function makeNullDelimiter2(options, classes) {
+  var moreClasses = ["nulldelimiter"].concat(options.baseSizingClasses());
+  return makeSpan(classes.concat(moreClasses));
+};
+var buildGroup$1 = function buildGroup(group, options, baseOptions) {
+  if (!group) {
+    return makeSpan();
+  }
+  if (_htmlGroupBuilders[group.type]) {
+    var groupNode = _htmlGroupBuilders[group.type](group, options);
+    if (baseOptions && options.size !== baseOptions.size) {
+      groupNode = makeSpan(options.sizingClasses(baseOptions), [groupNode], options);
+      var multiplier = options.sizeMultiplier / baseOptions.sizeMultiplier;
+      groupNode.height *= multiplier;
+      groupNode.depth *= multiplier;
+    }
+    return groupNode;
+  } else {
+    throw new ParseError("Got group of unknown type: '" + group.type + "'");
+  }
+};
+function buildHTMLUnbreakable(children, options) {
+  var body = makeSpan(["base"], children, options);
+  var strut = makeSpan(["strut"]);
+  strut.style.height = makeEm(body.height + body.depth);
+  if (body.depth) {
+    strut.style.verticalAlign = makeEm(-body.depth);
+  }
+  body.children.unshift(strut);
+  return body;
+}
+function buildHTML(tree, options) {
+  var tag = null;
+  if (tree.length === 1 && tree[0].type === "tag") {
+    tag = tree[0].tag;
+    tree = tree[0].body;
+  }
+  var expression = buildExpression$1(tree, options, "root");
+  var eqnNum;
+  if (expression.length === 2 && expression[1].hasClass("tag")) {
+    eqnNum = expression.pop();
+  }
+  var children = [];
+  var parts = [];
+  for (var i2 = 0; i2 < expression.length; i2++) {
+    parts.push(expression[i2]);
+    if (expression[i2].hasClass("mbin") || expression[i2].hasClass("mrel") || expression[i2].hasClass("allowbreak")) {
+      var nobreak = false;
+      while (i2 < expression.length - 1 && expression[i2 + 1].hasClass("mspace") && !expression[i2 + 1].hasClass("newline")) {
+        i2++;
+        parts.push(expression[i2]);
+        if (expression[i2].hasClass("nobreak")) {
+          nobreak = true;
+        }
+      }
+      if (!nobreak) {
+        children.push(buildHTMLUnbreakable(parts, options));
+        parts = [];
+      }
+    } else if (expression[i2].hasClass("newline")) {
+      parts.pop();
+      if (parts.length > 0) {
+        children.push(buildHTMLUnbreakable(parts, options));
+        parts = [];
+      }
+      children.push(expression[i2]);
+    }
+  }
+  if (parts.length > 0) {
+    children.push(buildHTMLUnbreakable(parts, options));
+  }
+  var tagChild;
+  if (tag) {
+    tagChild = buildHTMLUnbreakable(buildExpression$1(tag, options, true));
+    tagChild.classes = ["tag"];
+    children.push(tagChild);
+  } else if (eqnNum) {
+    children.push(eqnNum);
+  }
+  var htmlNode = makeSpan(["katex-html"], children);
+  htmlNode.setAttribute("aria-hidden", "true");
+  if (tagChild) {
+    var strut = tagChild.children[0];
+    strut.style.height = makeEm(htmlNode.height + htmlNode.depth);
+    if (htmlNode.depth) {
+      strut.style.verticalAlign = makeEm(-htmlNode.depth);
+    }
+  }
+  return htmlNode;
+}
+function newDocumentFragment(children) {
+  return new DocumentFragment(children);
+}
+var MathNode = class {
+  constructor(type, children, classes) {
+    this.type = void 0;
+    this.attributes = void 0;
+    this.children = void 0;
+    this.classes = void 0;
+    this.type = type;
+    this.attributes = {};
+    this.children = children || [];
+    this.classes = classes || [];
+  }
+  /**
+   * Sets an attribute on a MathML node. MathML depends on attributes to convey a
+   * semantic content, so this is used heavily.
+   */
+  setAttribute(name, value) {
+    this.attributes[name] = value;
+  }
+  /**
+   * Gets an attribute on a MathML node.
+   */
+  getAttribute(name) {
+    return this.attributes[name];
+  }
+  /**
+   * Converts the math node into a MathML-namespaced DOM element.
+   */
+  toNode() {
+    var node = document.createElementNS("http://www.w3.org/1998/Math/MathML", this.type);
+    for (var attr in this.attributes) {
+      if (Object.prototype.hasOwnProperty.call(this.attributes, attr)) {
+        node.setAttribute(attr, this.attributes[attr]);
+      }
+    }
+    if (this.classes.length > 0) {
+      node.className = createClass(this.classes);
+    }
+    for (var i2 = 0; i2 < this.children.length; i2++) {
+      if (this.children[i2] instanceof TextNode && this.children[i2 + 1] instanceof TextNode) {
+        var text2 = this.children[i2].toText() + this.children[++i2].toText();
+        while (this.children[i2 + 1] instanceof TextNode) {
+          text2 += this.children[++i2].toText();
+        }
+        node.appendChild(new TextNode(text2).toNode());
+      } else {
+        node.appendChild(this.children[i2].toNode());
+      }
+    }
+    return node;
+  }
+  /**
+   * Converts the math node into an HTML markup string.
+   */
+  toMarkup() {
+    var markup = "<" + this.type;
+    for (var attr in this.attributes) {
+      if (Object.prototype.hasOwnProperty.call(this.attributes, attr)) {
+        markup += " " + attr + '="';
+        markup += escape(this.attributes[attr]);
+        markup += '"';
+      }
+    }
+    if (this.classes.length > 0) {
+      markup += ' class ="' + escape(createClass(this.classes)) + '"';
+    }
+    markup += ">";
+    for (var i2 = 0; i2 < this.children.length; i2++) {
+      markup += this.children[i2].toMarkup();
+    }
+    markup += "</" + this.type + ">";
+    return markup;
+  }
+  /**
+   * Converts the math node into a string, similar to innerText, but escaped.
+   */
+  toText() {
+    return this.children.map((child) => child.toText()).join("");
+  }
+};
+var TextNode = class {
+  constructor(text2) {
+    this.text = void 0;
+    this.text = text2;
+  }
+  /**
+   * Converts the text node into a DOM text node.
+   */
+  toNode() {
+    return document.createTextNode(this.text);
+  }
+  /**
+   * Converts the text node into escaped HTML markup
+   * (representing the text itself).
+   */
+  toMarkup() {
+    return escape(this.toText());
+  }
+  /**
+   * Converts the text node into a string
+   * (representing the text itself).
+   */
+  toText() {
+    return this.text;
+  }
+};
+var SpaceNode = class {
+  /**
+   * Create a Space node with width given in CSS ems.
+   */
+  constructor(width) {
+    this.width = void 0;
+    this.character = void 0;
+    this.width = width;
+    if (width >= 0.05555 && width <= 0.05556) {
+      this.character = "\u200A";
+    } else if (width >= 0.1666 && width <= 0.1667) {
+      this.character = "\u2009";
+    } else if (width >= 0.2222 && width <= 0.2223) {
+      this.character = "\u2005";
+    } else if (width >= 0.2777 && width <= 0.2778) {
+      this.character = "\u2005\u200A";
+    } else if (width >= -0.05556 && width <= -0.05555) {
+      this.character = "\u200A\u2063";
+    } else if (width >= -0.1667 && width <= -0.1666) {
+      this.character = "\u2009\u2063";
+    } else if (width >= -0.2223 && width <= -0.2222) {
+      this.character = "\u205F\u2063";
+    } else if (width >= -0.2778 && width <= -0.2777) {
+      this.character = "\u2005\u2063";
+    } else {
+      this.character = null;
+    }
+  }
+  /**
+   * Converts the math node into a MathML-namespaced DOM element.
+   */
+  toNode() {
+    if (this.character) {
+      return document.createTextNode(this.character);
+    } else {
+      var node = document.createElementNS("http://www.w3.org/1998/Math/MathML", "mspace");
+      node.setAttribute("width", makeEm(this.width));
+      return node;
+    }
+  }
+  /**
+   * Converts the math node into an HTML markup string.
+   */
+  toMarkup() {
+    if (this.character) {
+      return "<mtext>" + this.character + "</mtext>";
+    } else {
+      return '<mspace width="' + makeEm(this.width) + '"/>';
+    }
+  }
+  /**
+   * Converts the math node into a string, similar to innerText.
+   */
+  toText() {
+    if (this.character) {
+      return this.character;
+    } else {
+      return " ";
+    }
+  }
+};
+var noVariantSymbols = /* @__PURE__ */ new Set(["\\imath", "\\jmath"]);
+var rowLikeTypes = /* @__PURE__ */ new Set(["mrow", "mtable"]);
+var makeText = function makeText2(text2, mode, options) {
+  if (symbols[mode][text2] && symbols[mode][text2].replace && text2.charCodeAt(0) !== 55349 && !(ligatures.hasOwnProperty(text2) && options && (options.fontFamily && options.fontFamily.slice(4, 6) === "tt" || options.font && options.font.slice(4, 6) === "tt"))) {
+    text2 = symbols[mode][text2].replace;
+  }
+  return new TextNode(text2);
+};
+var makeRow = function makeRow2(body) {
+  if (body.length === 1) {
+    return body[0];
+  } else {
+    return new MathNode("mrow", body);
+  }
+};
+var getVariant = function getVariant2(group, options) {
+  if (options.fontFamily === "texttt") {
+    return "monospace";
+  } else if (options.fontFamily === "textsf") {
+    if (options.fontShape === "textit" && options.fontWeight === "textbf") {
+      return "sans-serif-bold-italic";
+    } else if (options.fontShape === "textit") {
+      return "sans-serif-italic";
+    } else if (options.fontWeight === "textbf") {
+      return "bold-sans-serif";
+    } else {
+      return "sans-serif";
+    }
+  } else if (options.fontShape === "textit" && options.fontWeight === "textbf") {
+    return "bold-italic";
+  } else if (options.fontShape === "textit") {
+    return "italic";
+  } else if (options.fontWeight === "textbf") {
+    return "bold";
+  }
+  var font = options.font;
+  if (!font || font === "mathnormal") {
+    return null;
+  }
+  var mode = group.mode;
+  if (font === "mathit") {
+    return "italic";
+  } else if (font === "boldsymbol") {
+    return group.type === "textord" ? "bold" : "bold-italic";
+  } else if (font === "mathbf") {
+    return "bold";
+  } else if (font === "mathbb") {
+    return "double-struck";
+  } else if (font === "mathsfit") {
+    return "sans-serif-italic";
+  } else if (font === "mathfrak") {
+    return "fraktur";
+  } else if (font === "mathscr" || font === "mathcal") {
+    return "script";
+  } else if (font === "mathsf") {
+    return "sans-serif";
+  } else if (font === "mathtt") {
+    return "monospace";
+  }
+  var text2 = group.text;
+  if (noVariantSymbols.has(text2)) {
+    return null;
+  }
+  if (symbols[mode][text2] && symbols[mode][text2].replace) {
+    text2 = symbols[mode][text2].replace;
+  }
+  var fontName = fontMap[font].fontName;
+  if (getCharacterMetrics(text2, fontName, mode)) {
+    return fontMap[font].variant;
+  }
+  return null;
+};
+function isNumberPunctuation(group) {
+  if (!group) {
+    return false;
+  }
+  if (group.type === "mi" && group.children.length === 1) {
+    var child = group.children[0];
+    return child instanceof TextNode && child.text === ".";
+  } else if (group.type === "mo" && group.children.length === 1 && group.getAttribute("separator") === "true" && group.getAttribute("lspace") === "0em" && group.getAttribute("rspace") === "0em") {
+    var _child = group.children[0];
+    return _child instanceof TextNode && _child.text === ",";
+  } else {
+    return false;
+  }
+}
+var buildExpression2 = function buildExpression3(expression, options, isOrdgroup) {
+  if (expression.length === 1) {
+    var group = buildGroup2(expression[0], options);
+    if (isOrdgroup && group instanceof MathNode && group.type === "mo") {
+      group.setAttribute("lspace", "0em");
+      group.setAttribute("rspace", "0em");
+    }
+    return [group];
+  }
+  var groups = [];
+  var lastGroup;
+  for (var i2 = 0; i2 < expression.length; i2++) {
+    var _group = buildGroup2(expression[i2], options);
+    if (_group instanceof MathNode && lastGroup instanceof MathNode) {
+      if (_group.type === "mtext" && lastGroup.type === "mtext" && _group.getAttribute("mathvariant") === lastGroup.getAttribute("mathvariant")) {
+        lastGroup.children.push(..._group.children);
+        continue;
+      } else if (_group.type === "mn" && lastGroup.type === "mn") {
+        lastGroup.children.push(..._group.children);
+        continue;
+      } else if (isNumberPunctuation(_group) && lastGroup.type === "mn") {
+        lastGroup.children.push(..._group.children);
+        continue;
+      } else if (_group.type === "mn" && isNumberPunctuation(lastGroup)) {
+        _group.children = [...lastGroup.children, ..._group.children];
+        groups.pop();
+      } else if ((_group.type === "msup" || _group.type === "msub") && _group.children.length >= 1 && (lastGroup.type === "mn" || isNumberPunctuation(lastGroup))) {
+        var base = _group.children[0];
+        if (base instanceof MathNode && base.type === "mn") {
+          base.children = [...lastGroup.children, ...base.children];
+          groups.pop();
+        }
+      } else if (lastGroup.type === "mi" && lastGroup.children.length === 1) {
+        var lastChild = lastGroup.children[0];
+        if (lastChild instanceof TextNode && lastChild.text === "\u0338" && (_group.type === "mo" || _group.type === "mi" || _group.type === "mn")) {
+          var child = _group.children[0];
+          if (child instanceof TextNode && child.text.length > 0) {
+            child.text = child.text.slice(0, 1) + "\u0338" + child.text.slice(1);
+            groups.pop();
+          }
+        }
+      }
+    }
+    groups.push(_group);
+    lastGroup = _group;
+  }
+  return groups;
+};
+var buildExpressionRow = function buildExpressionRow2(expression, options, isOrdgroup) {
+  return makeRow(buildExpression2(expression, options, isOrdgroup));
+};
+var buildGroup2 = function buildGroup3(group, options) {
+  if (!group) {
+    return new MathNode("mrow");
+  }
+  if (_mathmlGroupBuilders[group.type]) {
+    var result = _mathmlGroupBuilders[group.type](group, options);
+    return result;
+  } else {
+    throw new ParseError("Got group of unknown type: '" + group.type + "'");
+  }
+};
+function buildMathML(tree, texExpression, options, isDisplayMode, forMathmlOnly) {
+  var expression = buildExpression2(tree, options);
+  var wrapper;
+  if (expression.length === 1 && expression[0] instanceof MathNode && rowLikeTypes.has(expression[0].type)) {
+    wrapper = expression[0];
+  } else {
+    wrapper = new MathNode("mrow", expression);
+  }
+  var annotation = new MathNode("annotation", [new TextNode(texExpression)]);
+  annotation.setAttribute("encoding", "application/x-tex");
+  var semantics = new MathNode("semantics", [wrapper, annotation]);
+  var math2 = new MathNode("math", [semantics]);
+  math2.setAttribute("xmlns", "http://www.w3.org/1998/Math/MathML");
+  if (isDisplayMode) {
+    math2.setAttribute("display", "block");
+  }
+  var wrapperClass = forMathmlOnly ? "katex" : "katex-mathml";
+  return makeSpan([wrapperClass], [math2]);
+}
+var optionsFromSettings = function optionsFromSettings2(settings) {
+  return new Options({
+    style: settings.displayMode ? Style$1.DISPLAY : Style$1.TEXT,
+    maxSize: settings.maxSize,
+    minRuleThickness: settings.minRuleThickness
+  });
+};
+var displayWrap = function displayWrap2(node, settings) {
+  if (settings.displayMode) {
+    var classes = ["katex-display"];
+    if (settings.leqno) {
+      classes.push("leqno");
+    }
+    if (settings.fleqn) {
+      classes.push("fleqn");
+    }
+    node = makeSpan(classes, [node]);
+  }
+  return node;
+};
+var buildTree = function buildTree2(tree, expression, settings) {
+  var options = optionsFromSettings(settings);
+  var katexNode;
+  if (settings.output === "mathml") {
+    return buildMathML(tree, expression, options, settings.displayMode, true);
+  } else if (settings.output === "html") {
+    var htmlNode = buildHTML(tree, options);
+    katexNode = makeSpan(["katex"], [htmlNode]);
+  } else {
+    var mathMLNode = buildMathML(tree, expression, options, settings.displayMode, false);
+    var _htmlNode = buildHTML(tree, options);
+    katexNode = makeSpan(["katex"], [mathMLNode, _htmlNode]);
+  }
+  return displayWrap(katexNode, settings);
+};
+var buildHTMLTree = function buildHTMLTree2(tree, expression, settings) {
+  var options = optionsFromSettings(settings);
+  var htmlNode = buildHTML(tree, options);
+  var katexNode = makeSpan(["katex"], [htmlNode]);
+  return displayWrap(katexNode, settings);
+};
+var stretchyCodePoint = {
+  widehat: "^",
+  widecheck: "\u02C7",
+  widetilde: "~",
+  utilde: "~",
+  overleftarrow: "\u2190",
+  underleftarrow: "\u2190",
+  xleftarrow: "\u2190",
+  overrightarrow: "\u2192",
+  underrightarrow: "\u2192",
+  xrightarrow: "\u2192",
+  underbrace: "\u23DF",
+  overbrace: "\u23DE",
+  overgroup: "\u23E0",
+  undergroup: "\u23E1",
+  overleftrightarrow: "\u2194",
+  underleftrightarrow: "\u2194",
+  xleftrightarrow: "\u2194",
+  Overrightarrow: "\u21D2",
+  xRightarrow: "\u21D2",
+  overleftharpoon: "\u21BC",
+  xleftharpoonup: "\u21BC",
+  overrightharpoon: "\u21C0",
+  xrightharpoonup: "\u21C0",
+  xLeftarrow: "\u21D0",
+  xLeftrightarrow: "\u21D4",
+  xhookleftarrow: "\u21A9",
+  xhookrightarrow: "\u21AA",
+  xmapsto: "\u21A6",
+  xrightharpoondown: "\u21C1",
+  xleftharpoondown: "\u21BD",
+  xrightleftharpoons: "\u21CC",
+  xleftrightharpoons: "\u21CB",
+  xtwoheadleftarrow: "\u219E",
+  xtwoheadrightarrow: "\u21A0",
+  xlongequal: "=",
+  xtofrom: "\u21C4",
+  xrightleftarrows: "\u21C4",
+  xrightequilibrium: "\u21CC",
+  // Not a perfect match.
+  xleftequilibrium: "\u21CB",
+  // None better available.
+  "\\cdrightarrow": "\u2192",
+  "\\cdleftarrow": "\u2190",
+  "\\cdlongequal": "="
+};
+var stretchyMathML = function stretchyMathML2(label) {
+  var node = new MathNode("mo", [new TextNode(stretchyCodePoint[label.replace(/^\\/, "")])]);
+  node.setAttribute("stretchy", "true");
+  return node;
+};
+var katexImagesData = {
+  //   path(s), minWidth, height, align
+  overrightarrow: [["rightarrow"], 0.888, 522, "xMaxYMin"],
+  overleftarrow: [["leftarrow"], 0.888, 522, "xMinYMin"],
+  underrightarrow: [["rightarrow"], 0.888, 522, "xMaxYMin"],
+  underleftarrow: [["leftarrow"], 0.888, 522, "xMinYMin"],
+  xrightarrow: [["rightarrow"], 1.469, 522, "xMaxYMin"],
+  "\\cdrightarrow": [["rightarrow"], 3, 522, "xMaxYMin"],
+  // CD minwwidth2.5pc
+  xleftarrow: [["leftarrow"], 1.469, 522, "xMinYMin"],
+  "\\cdleftarrow": [["leftarrow"], 3, 522, "xMinYMin"],
+  Overrightarrow: [["doublerightarrow"], 0.888, 560, "xMaxYMin"],
+  xRightarrow: [["doublerightarrow"], 1.526, 560, "xMaxYMin"],
+  xLeftarrow: [["doubleleftarrow"], 1.526, 560, "xMinYMin"],
+  overleftharpoon: [["leftharpoon"], 0.888, 522, "xMinYMin"],
+  xleftharpoonup: [["leftharpoon"], 0.888, 522, "xMinYMin"],
+  xleftharpoondown: [["leftharpoondown"], 0.888, 522, "xMinYMin"],
+  overrightharpoon: [["rightharpoon"], 0.888, 522, "xMaxYMin"],
+  xrightharpoonup: [["rightharpoon"], 0.888, 522, "xMaxYMin"],
+  xrightharpoondown: [["rightharpoondown"], 0.888, 522, "xMaxYMin"],
+  xlongequal: [["longequal"], 0.888, 334, "xMinYMin"],
+  "\\cdlongequal": [["longequal"], 3, 334, "xMinYMin"],
+  xtwoheadleftarrow: [["twoheadleftarrow"], 0.888, 334, "xMinYMin"],
+  xtwoheadrightarrow: [["twoheadrightarrow"], 0.888, 334, "xMaxYMin"],
+  overleftrightarrow: [["leftarrow", "rightarrow"], 0.888, 522],
+  overbrace: [["leftbrace", "midbrace", "rightbrace"], 1.6, 548],
+  underbrace: [["leftbraceunder", "midbraceunder", "rightbraceunder"], 1.6, 548],
+  underleftrightarrow: [["leftarrow", "rightarrow"], 0.888, 522],
+  xleftrightarrow: [["leftarrow", "rightarrow"], 1.75, 522],
+  xLeftrightarrow: [["doubleleftarrow", "doublerightarrow"], 1.75, 560],
+  xrightleftharpoons: [["leftharpoondownplus", "rightharpoonplus"], 1.75, 716],
+  xleftrightharpoons: [["leftharpoonplus", "rightharpoondownplus"], 1.75, 716],
+  xhookleftarrow: [["leftarrow", "righthook"], 1.08, 522],
+  xhookrightarrow: [["lefthook", "rightarrow"], 1.08, 522],
+  overlinesegment: [["leftlinesegment", "rightlinesegment"], 0.888, 522],
+  underlinesegment: [["leftlinesegment", "rightlinesegment"], 0.888, 522],
+  overgroup: [["leftgroup", "rightgroup"], 0.888, 342],
+  undergroup: [["leftgroupunder", "rightgroupunder"], 0.888, 342],
+  xmapsto: [["leftmapsto", "rightarrow"], 1.5, 522],
+  xtofrom: [["leftToFrom", "rightToFrom"], 1.75, 528],
+  // The next three arrows are from the mhchem package.
+  // In mhchem.sty, min-length is 2.0em. But these arrows might appear in the
+  // document as \xrightarrow or \xrightleftharpoons. Those have
+  // min-length = 1.75em, so we set min-length on these next three to match.
+  xrightleftarrows: [["baraboveleftarrow", "rightarrowabovebar"], 1.75, 901],
+  xrightequilibrium: [["baraboveshortleftharpoon", "rightharpoonaboveshortbar"], 1.75, 716],
+  xleftequilibrium: [["shortbaraboveleftharpoon", "shortrightharpoonabovebar"], 1.75, 716]
+};
+var wideAccentLabels = /* @__PURE__ */ new Set(["widehat", "widecheck", "widetilde", "utilde"]);
+var stretchySvg = function stretchySvg2(group, options) {
+  function buildSvgSpan_() {
+    var viewBoxWidth = 4e5;
+    var label = group.label.slice(1);
+    if (wideAccentLabels.has(label)) {
+      var grp = group;
+      var numChars = grp.base.type === "ordgroup" ? grp.base.body.length : 1;
+      var viewBoxHeight;
+      var pathName;
+      var _height;
+      if (numChars > 5) {
+        if (label === "widehat" || label === "widecheck") {
+          viewBoxHeight = 420;
+          viewBoxWidth = 2364;
+          _height = 0.42;
+          pathName = label + "4";
+        } else {
+          viewBoxHeight = 312;
+          viewBoxWidth = 2340;
+          _height = 0.34;
+          pathName = "tilde4";
+        }
+      } else {
+        var imgIndex = [1, 1, 2, 2, 3, 3][numChars];
+        if (label === "widehat" || label === "widecheck") {
+          viewBoxWidth = [0, 1062, 2364, 2364, 2364][imgIndex];
+          viewBoxHeight = [0, 239, 300, 360, 420][imgIndex];
+          _height = [0, 0.24, 0.3, 0.3, 0.36, 0.42][imgIndex];
+          pathName = label + imgIndex;
+        } else {
+          viewBoxWidth = [0, 600, 1033, 2339, 2340][imgIndex];
+          viewBoxHeight = [0, 260, 286, 306, 312][imgIndex];
+          _height = [0, 0.26, 0.286, 0.3, 0.306, 0.34][imgIndex];
+          pathName = "tilde" + imgIndex;
+        }
+      }
+      var path2 = new PathNode(pathName);
+      var svgNode = new SvgNode([path2], {
+        "width": "100%",
+        "height": makeEm(_height),
+        "viewBox": "0 0 " + viewBoxWidth + " " + viewBoxHeight,
+        "preserveAspectRatio": "none"
+      });
+      return {
+        span: makeSvgSpan([], [svgNode], options),
+        minWidth: 0,
+        height: _height
+      };
+    } else {
+      var spans = [];
+      var data = katexImagesData[label];
+      var [paths, _minWidth, _viewBoxHeight] = data;
+      var _height2 = _viewBoxHeight / 1e3;
+      var numSvgChildren = paths.length;
+      var widthClasses;
+      var aligns;
+      if (numSvgChildren === 1) {
+        var align1 = data[3];
+        widthClasses = ["hide-tail"];
+        aligns = [align1];
+      } else if (numSvgChildren === 2) {
+        widthClasses = ["halfarrow-left", "halfarrow-right"];
+        aligns = ["xMinYMin", "xMaxYMin"];
+      } else if (numSvgChildren === 3) {
+        widthClasses = ["brace-left", "brace-center", "brace-right"];
+        aligns = ["xMinYMin", "xMidYMin", "xMaxYMin"];
+      } else {
+        throw new Error("Correct katexImagesData or update code here to support\n                    " + numSvgChildren + " children.");
+      }
+      for (var i2 = 0; i2 < numSvgChildren; i2++) {
+        var _path = new PathNode(paths[i2]);
+        var _svgNode = new SvgNode([_path], {
+          "width": "400em",
+          "height": makeEm(_height2),
+          "viewBox": "0 0 " + viewBoxWidth + " " + _viewBoxHeight,
+          "preserveAspectRatio": aligns[i2] + " slice"
+        });
+        var _span = makeSvgSpan([widthClasses[i2]], [_svgNode], options);
+        if (numSvgChildren === 1) {
+          return {
+            span: _span,
+            minWidth: _minWidth,
+            height: _height2
+          };
+        } else {
+          _span.style.height = makeEm(_height2);
+          spans.push(_span);
+        }
+      }
+      return {
+        span: makeSpan(["stretchy"], spans, options),
+        minWidth: _minWidth,
+        height: _height2
+      };
+    }
+  }
+  var {
+    span,
+    minWidth,
+    height
+  } = buildSvgSpan_();
+  span.height = height;
+  span.style.height = makeEm(height);
+  if (minWidth > 0) {
+    span.style.minWidth = makeEm(minWidth);
+  }
+  return span;
+};
+var stretchyEnclose = function stretchyEnclose2(inner2, label, topPad, bottomPad, options) {
+  var img;
+  var totalHeight = inner2.height + inner2.depth + topPad + bottomPad;
+  if (/fbox|color|angl/.test(label)) {
+    img = makeSpan(["stretchy", label], [], options);
+    if (label === "fbox") {
+      var color = options.color && options.getColor();
+      if (color) {
+        img.style.borderColor = color;
+      }
+    }
+  } else {
+    var lines = [];
+    if (/^[bx]cancel$/.test(label)) {
+      lines.push(new LineNode({
+        "x1": "0",
+        "y1": "0",
+        "x2": "100%",
+        "y2": "100%",
+        "stroke-width": "0.046em"
+      }));
+    }
+    if (/^x?cancel$/.test(label)) {
+      lines.push(new LineNode({
+        "x1": "0",
+        "y1": "100%",
+        "x2": "100%",
+        "y2": "0",
+        "stroke-width": "0.046em"
+      }));
+    }
+    var svgNode = new SvgNode(lines, {
+      "width": "100%",
+      "height": makeEm(totalHeight)
+    });
+    img = makeSvgSpan([], [svgNode], options);
+  }
+  img.height = totalHeight;
+  img.style.height = makeEm(totalHeight);
+  return img;
+};
+function assertNodeType(node, type) {
+  if (!node || node.type !== type) {
+    throw new Error("Expected node of type " + type + ", but got " + (node ? "node of type " + node.type : String(node)));
+  }
+  return node;
+}
+function assertSymbolNodeType(node) {
+  var typedNode = checkSymbolNodeType(node);
+  if (!typedNode) {
+    throw new Error("Expected node of symbol group type, but got " + (node ? "node of type " + node.type : String(node)));
+  }
+  return typedNode;
+}
+function checkSymbolNodeType(node) {
+  if (node && (node.type === "atom" || NON_ATOMS.hasOwnProperty(node.type))) {
+    return node;
+  }
+  return null;
+}
+var htmlBuilder$a = (grp, options) => {
+  var base;
+  var group;
+  var supSubGroup;
+  if (grp && grp.type === "supsub") {
+    group = assertNodeType(grp.base, "accent");
+    base = group.base;
+    grp.base = base;
+    supSubGroup = assertSpan(buildGroup$1(grp, options));
+    grp.base = group;
+  } else {
+    group = assertNodeType(grp, "accent");
+    base = group.base;
+  }
+  var body = buildGroup$1(base, options.havingCrampedStyle());
+  var mustShift = group.isShifty && isCharacterBox(base);
+  var skew = 0;
+  if (mustShift) {
+    var baseChar = getBaseElem(base);
+    var baseGroup = buildGroup$1(baseChar, options.havingCrampedStyle());
+    skew = assertSymbolDomNode(baseGroup).skew;
+  }
+  var accentBelow = group.label === "\\c";
+  var clearance = accentBelow ? body.height + body.depth : Math.min(body.height, options.fontMetrics().xHeight);
+  var accentBody;
+  if (!group.isStretchy) {
+    var accent2;
+    var width;
+    if (group.label === "\\vec") {
+      accent2 = staticSvg("vec", options);
+      width = svgData.vec[1];
+    } else {
+      accent2 = makeOrd({
+        mode: group.mode,
+        text: group.label
+      }, options, "textord");
+      accent2 = assertSymbolDomNode(accent2);
+      accent2.italic = 0;
+      width = accent2.width;
+      if (accentBelow) {
+        clearance += accent2.depth;
+      }
+    }
+    accentBody = makeSpan(["accent-body"], [accent2]);
+    var accentFull = group.label === "\\textcircled";
+    if (accentFull) {
+      accentBody.classes.push("accent-full");
+      clearance = body.height;
+    }
+    var left = skew;
+    if (!accentFull) {
+      left -= width / 2;
+    }
+    accentBody.style.left = makeEm(left);
+    if (group.label === "\\textcircled") {
+      accentBody.style.top = ".2em";
+    }
+    accentBody = makeVList({
+      positionType: "firstBaseline",
+      children: [{
+        type: "elem",
+        elem: body
+      }, {
+        type: "kern",
+        size: -clearance
+      }, {
+        type: "elem",
+        elem: accentBody
+      }]
+    });
+  } else {
+    accentBody = stretchySvg(group, options);
+    accentBody = makeVList({
+      positionType: "firstBaseline",
+      children: [{
+        type: "elem",
+        elem: body
+      }, {
+        type: "elem",
+        elem: accentBody,
+        wrapperClasses: ["svg-align"],
+        wrapperStyle: skew > 0 ? {
+          width: "calc(100% - " + makeEm(2 * skew) + ")",
+          marginLeft: makeEm(2 * skew)
+        } : void 0
+      }]
+    });
+  }
+  var accentWrap = makeSpan(["mord", "accent"], [accentBody], options);
+  if (supSubGroup) {
+    supSubGroup.children[0] = accentWrap;
+    supSubGroup.height = Math.max(accentWrap.height, supSubGroup.height);
+    supSubGroup.classes[0] = "mord";
+    return supSubGroup;
+  } else {
+    return accentWrap;
+  }
+};
+var mathmlBuilder$9 = (group, options) => {
+  var accentNode = group.isStretchy ? stretchyMathML(group.label) : new MathNode("mo", [makeText(group.label, group.mode)]);
+  var node = new MathNode("mover", [buildGroup2(group.base, options), accentNode]);
+  node.setAttribute("accent", "true");
+  return node;
+};
+var NON_STRETCHY_ACCENT_REGEX = new RegExp(["\\acute", "\\grave", "\\ddot", "\\tilde", "\\bar", "\\breve", "\\check", "\\hat", "\\vec", "\\dot", "\\mathring"].map((accent2) => "\\" + accent2).join("|"));
+defineFunction({
+  type: "accent",
+  names: ["\\acute", "\\grave", "\\ddot", "\\tilde", "\\bar", "\\breve", "\\check", "\\hat", "\\vec", "\\dot", "\\mathring", "\\widecheck", "\\widehat", "\\widetilde", "\\overrightarrow", "\\overleftarrow", "\\Overrightarrow", "\\overleftrightarrow", "\\overgroup", "\\overlinesegment", "\\overleftharpoon", "\\overrightharpoon"],
+  props: {
+    numArgs: 1
+  },
+  handler: (context, args) => {
+    var base = normalizeArgument(args[0]);
+    var isStretchy = !NON_STRETCHY_ACCENT_REGEX.test(context.funcName);
+    var isShifty = !isStretchy || context.funcName === "\\widehat" || context.funcName === "\\widetilde" || context.funcName === "\\widecheck";
+    return {
+      type: "accent",
+      mode: context.parser.mode,
+      label: context.funcName,
+      isStretchy,
+      isShifty,
+      base
+    };
+  },
+  htmlBuilder: htmlBuilder$a,
+  mathmlBuilder: mathmlBuilder$9
+});
+defineFunction({
+  type: "accent",
+  names: ["\\'", "\\`", "\\^", "\\~", "\\=", "\\u", "\\.", '\\"', "\\c", "\\r", "\\H", "\\v", "\\textcircled"],
+  props: {
+    numArgs: 1,
+    allowedInText: true,
+    allowedInMath: true,
+    // unless in strict mode
+    argTypes: ["primitive"]
+  },
+  handler: (context, args) => {
+    var base = args[0];
+    var mode = context.parser.mode;
+    if (mode === "math") {
+      context.parser.settings.reportNonstrict("mathVsTextAccents", "LaTeX's accent " + context.funcName + " works only in text mode");
+      mode = "text";
+    }
+    return {
+      type: "accent",
+      mode,
+      label: context.funcName,
+      isStretchy: false,
+      isShifty: true,
+      base
+    };
+  },
+  htmlBuilder: htmlBuilder$a,
+  mathmlBuilder: mathmlBuilder$9
+});
+defineFunction({
+  type: "accentUnder",
+  names: ["\\underleftarrow", "\\underrightarrow", "\\underleftrightarrow", "\\undergroup", "\\underlinesegment", "\\utilde"],
+  props: {
+    numArgs: 1
+  },
+  handler: (_ref, args) => {
+    var {
+      parser,
+      funcName
+    } = _ref;
+    var base = args[0];
+    return {
+      type: "accentUnder",
+      mode: parser.mode,
+      label: funcName,
+      base
+    };
+  },
+  htmlBuilder: (group, options) => {
+    var innerGroup = buildGroup$1(group.base, options);
+    var accentBody = stretchySvg(group, options);
+    var kern = group.label === "\\utilde" ? 0.12 : 0;
+    var vlist = makeVList({
+      positionType: "top",
+      positionData: innerGroup.height,
+      children: [{
+        type: "elem",
+        elem: accentBody,
+        wrapperClasses: ["svg-align"]
+      }, {
+        type: "kern",
+        size: kern
+      }, {
+        type: "elem",
+        elem: innerGroup
+      }]
+    });
+    return makeSpan(["mord", "accentunder"], [vlist], options);
+  },
+  mathmlBuilder: (group, options) => {
+    var accentNode = stretchyMathML(group.label);
+    var node = new MathNode("munder", [buildGroup2(group.base, options), accentNode]);
+    node.setAttribute("accentunder", "true");
+    return node;
+  }
+});
+var paddedNode = (group) => {
+  var node = new MathNode("mpadded", group ? [group] : []);
+  node.setAttribute("width", "+0.6em");
+  node.setAttribute("lspace", "0.3em");
+  return node;
+};
+defineFunction({
+  type: "xArrow",
+  names: [
+    "\\xleftarrow",
+    "\\xrightarrow",
+    "\\xLeftarrow",
+    "\\xRightarrow",
+    "\\xleftrightarrow",
+    "\\xLeftrightarrow",
+    "\\xhookleftarrow",
+    "\\xhookrightarrow",
+    "\\xmapsto",
+    "\\xrightharpoondown",
+    "\\xrightharpoonup",
+    "\\xleftharpoondown",
+    "\\xleftharpoonup",
+    "\\xrightleftharpoons",
+    "\\xleftrightharpoons",
+    "\\xlongequal",
+    "\\xtwoheadrightarrow",
+    "\\xtwoheadleftarrow",
+    "\\xtofrom",
+    // The next 3 functions are here to support the mhchem extension.
+    // Direct use of these functions is discouraged and may break someday.
+    "\\xrightleftarrows",
+    "\\xrightequilibrium",
+    "\\xleftequilibrium",
+    // The next 3 functions are here only to support the {CD} environment.
+    "\\\\cdrightarrow",
+    "\\\\cdleftarrow",
+    "\\\\cdlongequal"
+  ],
+  props: {
+    numArgs: 1,
+    numOptionalArgs: 1
+  },
+  handler(_ref, args, optArgs) {
+    var {
+      parser,
+      funcName
+    } = _ref;
+    return {
+      type: "xArrow",
+      mode: parser.mode,
+      label: funcName,
+      body: args[0],
+      below: optArgs[0]
+    };
+  },
+  // Flow is unable to correctly infer the type of `group`, even though it's
+  // unambiguously determined from the passed-in `type` above.
+  htmlBuilder(group, options) {
+    var style = options.style;
+    var newOptions = options.havingStyle(style.sup());
+    var upperGroup = wrapFragment(buildGroup$1(group.body, newOptions, options), options);
+    var arrowPrefix = group.label.slice(0, 2) === "\\x" ? "x" : "cd";
+    upperGroup.classes.push(arrowPrefix + "-arrow-pad");
+    var lowerGroup;
+    if (group.below) {
+      newOptions = options.havingStyle(style.sub());
+      lowerGroup = wrapFragment(buildGroup$1(group.below, newOptions, options), options);
+      lowerGroup.classes.push(arrowPrefix + "-arrow-pad");
+    }
+    var arrowBody = stretchySvg(group, options);
+    var arrowShift = -options.fontMetrics().axisHeight + 0.5 * arrowBody.height;
+    var upperShift = -options.fontMetrics().axisHeight - 0.5 * arrowBody.height - 0.111;
+    if (upperGroup.depth > 0.25 || group.label === "\\xleftequilibrium") {
+      upperShift -= upperGroup.depth;
+    }
+    var vlist;
+    if (lowerGroup) {
+      var lowerShift = -options.fontMetrics().axisHeight + lowerGroup.height + 0.5 * arrowBody.height + 0.111;
+      vlist = makeVList({
+        positionType: "individualShift",
+        children: [{
+          type: "elem",
+          elem: upperGroup,
+          shift: upperShift
+        }, {
+          type: "elem",
+          elem: arrowBody,
+          shift: arrowShift
+        }, {
+          type: "elem",
+          elem: lowerGroup,
+          shift: lowerShift
+        }]
+      });
+    } else {
+      vlist = makeVList({
+        positionType: "individualShift",
+        children: [{
+          type: "elem",
+          elem: upperGroup,
+          shift: upperShift
+        }, {
+          type: "elem",
+          elem: arrowBody,
+          shift: arrowShift
+        }]
+      });
+    }
+    vlist.children[0].children[0].children[1].classes.push("svg-align");
+    return makeSpan(["mrel", "x-arrow"], [vlist], options);
+  },
+  mathmlBuilder(group, options) {
+    var arrowNode = stretchyMathML(group.label);
+    arrowNode.setAttribute("minsize", group.label.charAt(0) === "x" ? "1.75em" : "3.0em");
+    var node;
+    if (group.body) {
+      var upperNode = paddedNode(buildGroup2(group.body, options));
+      if (group.below) {
+        var lowerNode = paddedNode(buildGroup2(group.below, options));
+        node = new MathNode("munderover", [arrowNode, lowerNode, upperNode]);
+      } else {
+        node = new MathNode("mover", [arrowNode, upperNode]);
+      }
+    } else if (group.below) {
+      var _lowerNode = paddedNode(buildGroup2(group.below, options));
+      node = new MathNode("munder", [arrowNode, _lowerNode]);
+    } else {
+      node = paddedNode();
+      node = new MathNode("mover", [arrowNode, node]);
+    }
+    return node;
+  }
+});
+function htmlBuilder$9(group, options) {
+  var elements = buildExpression$1(group.body, options, true);
+  return makeSpan([group.mclass], elements, options);
+}
+function mathmlBuilder$8(group, options) {
+  var node;
+  var inner2 = buildExpression2(group.body, options);
+  if (group.mclass === "minner") {
+    node = new MathNode("mpadded", inner2);
+  } else if (group.mclass === "mord") {
+    if (group.isCharacterBox) {
+      node = inner2[0];
+      node.type = "mi";
+    } else {
+      node = new MathNode("mi", inner2);
+    }
+  } else {
+    if (group.isCharacterBox) {
+      node = inner2[0];
+      node.type = "mo";
+    } else {
+      node = new MathNode("mo", inner2);
+    }
+    if (group.mclass === "mbin") {
+      node.attributes.lspace = "0.22em";
+      node.attributes.rspace = "0.22em";
+    } else if (group.mclass === "mpunct") {
+      node.attributes.lspace = "0em";
+      node.attributes.rspace = "0.17em";
+    } else if (group.mclass === "mopen" || group.mclass === "mclose") {
+      node.attributes.lspace = "0em";
+      node.attributes.rspace = "0em";
+    } else if (group.mclass === "minner") {
+      node.attributes.lspace = "0.0556em";
+      node.attributes.width = "+0.1111em";
+    }
+  }
+  return node;
+}
+defineFunction({
+  type: "mclass",
+  names: ["\\mathord", "\\mathbin", "\\mathrel", "\\mathopen", "\\mathclose", "\\mathpunct", "\\mathinner"],
+  props: {
+    numArgs: 1,
+    primitive: true
+  },
+  handler(_ref, args) {
+    var {
+      parser,
+      funcName
+    } = _ref;
+    var body = args[0];
+    return {
+      type: "mclass",
+      mode: parser.mode,
+      mclass: "m" + funcName.slice(5),
+      // TODO(kevinb): don't prefix with 'm'
+      body: ordargument(body),
+      isCharacterBox: isCharacterBox(body)
+    };
+  },
+  htmlBuilder: htmlBuilder$9,
+  mathmlBuilder: mathmlBuilder$8
+});
+var binrelClass = (arg) => {
+  var atom = arg.type === "ordgroup" && arg.body.length ? arg.body[0] : arg;
+  if (atom.type === "atom" && (atom.family === "bin" || atom.family === "rel")) {
+    return "m" + atom.family;
+  } else {
+    return "mord";
+  }
+};
+defineFunction({
+  type: "mclass",
+  names: ["\\@binrel"],
+  props: {
+    numArgs: 2
+  },
+  handler(_ref2, args) {
+    var {
+      parser
+    } = _ref2;
+    return {
+      type: "mclass",
+      mode: parser.mode,
+      mclass: binrelClass(args[0]),
+      body: ordargument(args[1]),
+      isCharacterBox: isCharacterBox(args[1])
+    };
+  }
+});
+defineFunction({
+  type: "mclass",
+  names: ["\\stackrel", "\\overset", "\\underset"],
+  props: {
+    numArgs: 2
+  },
+  handler(_ref3, args) {
+    var {
+      parser,
+      funcName
+    } = _ref3;
+    var baseArg = args[1];
+    var shiftedArg = args[0];
+    var mclass;
+    if (funcName !== "\\stackrel") {
+      mclass = binrelClass(baseArg);
+    } else {
+      mclass = "mrel";
+    }
+    var baseOp = {
+      type: "op",
+      mode: baseArg.mode,
+      limits: true,
+      alwaysHandleSupSub: true,
+      parentIsSupSub: false,
+      symbol: false,
+      suppressBaseShift: funcName !== "\\stackrel",
+      body: ordargument(baseArg)
+    };
+    var supsub = {
+      type: "supsub",
+      mode: shiftedArg.mode,
+      base: baseOp,
+      sup: funcName === "\\underset" ? null : shiftedArg,
+      sub: funcName === "\\underset" ? shiftedArg : null
+    };
+    return {
+      type: "mclass",
+      mode: parser.mode,
+      mclass,
+      body: [supsub],
+      isCharacterBox: isCharacterBox(supsub)
+    };
+  },
+  htmlBuilder: htmlBuilder$9,
+  mathmlBuilder: mathmlBuilder$8
+});
+defineFunction({
+  type: "pmb",
+  names: ["\\pmb"],
+  props: {
+    numArgs: 1,
+    allowedInText: true
+  },
+  handler(_ref, args) {
+    var {
+      parser
+    } = _ref;
+    return {
+      type: "pmb",
+      mode: parser.mode,
+      mclass: binrelClass(args[0]),
+      body: ordargument(args[0])
+    };
+  },
+  htmlBuilder(group, options) {
+    var elements = buildExpression$1(group.body, options, true);
+    var node = makeSpan([group.mclass], elements, options);
+    node.style.textShadow = "0.02em 0.01em 0.04px";
+    return node;
+  },
+  mathmlBuilder(group, style) {
+    var inner2 = buildExpression2(group.body, style);
+    var node = new MathNode("mstyle", inner2);
+    node.setAttribute("style", "text-shadow: 0.02em 0.01em 0.04px");
+    return node;
+  }
+});
+var cdArrowFunctionName = {
+  ">": "\\\\cdrightarrow",
+  "<": "\\\\cdleftarrow",
+  "=": "\\\\cdlongequal",
+  "A": "\\uparrow",
+  "V": "\\downarrow",
+  "|": "\\Vert",
+  ".": "no arrow"
+};
+var newCell = () => {
+  return {
+    type: "styling",
+    body: [],
+    mode: "math",
+    style: "display"
+  };
+};
+var isStartOfArrow = (node) => {
+  return node.type === "textord" && node.text === "@";
+};
+var isLabelEnd = (node, endChar) => {
+  return (node.type === "mathord" || node.type === "atom") && node.text === endChar;
+};
+function cdArrow(arrowChar, labels, parser) {
+  var funcName = cdArrowFunctionName[arrowChar];
+  switch (funcName) {
+    case "\\\\cdrightarrow":
+    case "\\\\cdleftarrow":
+      return parser.callFunction(funcName, [labels[0]], [labels[1]]);
+    case "\\uparrow":
+    case "\\downarrow": {
+      var leftLabel = parser.callFunction("\\\\cdleft", [labels[0]], []);
+      var bareArrow = {
+        type: "atom",
+        text: funcName,
+        mode: "math",
+        family: "rel"
+      };
+      var sizedArrow = parser.callFunction("\\Big", [bareArrow], []);
+      var rightLabel = parser.callFunction("\\\\cdright", [labels[1]], []);
+      var arrowGroup = {
+        type: "ordgroup",
+        mode: "math",
+        body: [leftLabel, sizedArrow, rightLabel]
+      };
+      return parser.callFunction("\\\\cdparent", [arrowGroup], []);
+    }
+    case "\\\\cdlongequal":
+      return parser.callFunction("\\\\cdlongequal", [], []);
+    case "\\Vert": {
+      var arrow = {
+        type: "textord",
+        text: "\\Vert",
+        mode: "math"
+      };
+      return parser.callFunction("\\Big", [arrow], []);
+    }
+    default:
+      return {
+        type: "textord",
+        text: " ",
+        mode: "math"
+      };
+  }
+}
+function parseCD(parser) {
+  var parsedRows = [];
+  parser.gullet.beginGroup();
+  parser.gullet.macros.set("\\cr", "\\\\\\relax");
+  parser.gullet.beginGroup();
+  while (true) {
+    parsedRows.push(parser.parseExpression(false, "\\\\"));
+    parser.gullet.endGroup();
+    parser.gullet.beginGroup();
+    var next = parser.fetch().text;
+    if (next === "&" || next === "\\\\") {
+      parser.consume();
+    } else if (next === "\\end") {
+      if (parsedRows[parsedRows.length - 1].length === 0) {
+        parsedRows.pop();
+      }
+      break;
+    } else {
+      throw new ParseError("Expected \\\\ or \\cr or \\end", parser.nextToken);
+    }
+  }
+  var row2 = [];
+  var body = [row2];
+  for (var i2 = 0; i2 < parsedRows.length; i2++) {
+    var rowNodes = parsedRows[i2];
+    var cell = newCell();
+    for (var j = 0; j < rowNodes.length; j++) {
+      if (!isStartOfArrow(rowNodes[j])) {
+        cell.body.push(rowNodes[j]);
+      } else {
+        row2.push(cell);
+        j += 1;
+        var arrowChar = assertSymbolNodeType(rowNodes[j]).text;
+        var labels = new Array(2);
+        labels[0] = {
+          type: "ordgroup",
+          mode: "math",
+          body: []
+        };
+        labels[1] = {
+          type: "ordgroup",
+          mode: "math",
+          body: []
+        };
+        if ("=|.".includes(arrowChar)) ;
+        else if ("<>AV".includes(arrowChar)) {
+          for (var labelNum = 0; labelNum < 2; labelNum++) {
+            var inLabel = true;
+            for (var k = j + 1; k < rowNodes.length; k++) {
+              if (isLabelEnd(rowNodes[k], arrowChar)) {
+                inLabel = false;
+                j = k;
+                break;
+              }
+              if (isStartOfArrow(rowNodes[k])) {
+                throw new ParseError("Missing a " + arrowChar + " character to complete a CD arrow.", rowNodes[k]);
+              }
+              labels[labelNum].body.push(rowNodes[k]);
+            }
+            if (inLabel) {
+              throw new ParseError("Missing a " + arrowChar + " character to complete a CD arrow.", rowNodes[j]);
+            }
+          }
+        } else {
+          throw new ParseError('Expected one of "<>AV=|." after @', rowNodes[j]);
+        }
+        var arrow = cdArrow(arrowChar, labels, parser);
+        var wrappedArrow = {
+          type: "styling",
+          body: [arrow],
+          mode: "math",
+          style: "display"
+          // CD is always displaystyle.
+        };
+        row2.push(wrappedArrow);
+        cell = newCell();
+      }
+    }
+    if (i2 % 2 === 0) {
+      row2.push(cell);
+    } else {
+      row2.shift();
+    }
+    row2 = [];
+    body.push(row2);
+  }
+  parser.gullet.endGroup();
+  parser.gullet.endGroup();
+  var cols = new Array(body[0].length).fill({
+    type: "align",
+    align: "c",
+    pregap: 0.25,
+    // CD package sets \enskip between columns.
+    postgap: 0.25
+    // So pre and post each get half an \enskip, i.e. 0.25em.
+  });
+  return {
+    type: "array",
+    mode: "math",
+    body,
+    arraystretch: 1,
+    addJot: true,
+    rowGaps: [null],
+    cols,
+    colSeparationType: "CD",
+    hLinesBeforeRow: new Array(body.length + 1).fill([])
+  };
+}
+defineFunction({
+  type: "cdlabel",
+  names: ["\\\\cdleft", "\\\\cdright"],
+  props: {
+    numArgs: 1
+  },
+  handler(_ref, args) {
+    var {
+      parser,
+      funcName
+    } = _ref;
+    return {
+      type: "cdlabel",
+      mode: parser.mode,
+      side: funcName.slice(4),
+      label: args[0]
+    };
+  },
+  htmlBuilder(group, options) {
+    var newOptions = options.havingStyle(options.style.sup());
+    var label = wrapFragment(buildGroup$1(group.label, newOptions, options), options);
+    label.classes.push("cd-label-" + group.side);
+    label.style.bottom = makeEm(0.8 - label.depth);
+    label.height = 0;
+    label.depth = 0;
+    return label;
+  },
+  mathmlBuilder(group, options) {
+    var label = new MathNode("mrow", [buildGroup2(group.label, options)]);
+    label = new MathNode("mpadded", [label]);
+    label.setAttribute("width", "0");
+    if (group.side === "left") {
+      label.setAttribute("lspace", "-1width");
+    }
+    label.setAttribute("voffset", "0.7em");
+    label = new MathNode("mstyle", [label]);
+    label.setAttribute("displaystyle", "false");
+    label.setAttribute("scriptlevel", "1");
+    return label;
+  }
+});
+defineFunction({
+  type: "cdlabelparent",
+  names: ["\\\\cdparent"],
+  props: {
+    numArgs: 1
+  },
+  handler(_ref2, args) {
+    var {
+      parser
+    } = _ref2;
+    return {
+      type: "cdlabelparent",
+      mode: parser.mode,
+      fragment: args[0]
+    };
+  },
+  htmlBuilder(group, options) {
+    var parent = wrapFragment(buildGroup$1(group.fragment, options), options);
+    parent.classes.push("cd-vert-arrow");
+    return parent;
+  },
+  mathmlBuilder(group, options) {
+    return new MathNode("mrow", [buildGroup2(group.fragment, options)]);
+  }
+});
+defineFunction({
+  type: "textord",
+  names: ["\\@char"],
+  props: {
+    numArgs: 1,
+    allowedInText: true
+  },
+  handler(_ref, args) {
+    var {
+      parser
+    } = _ref;
+    var arg = assertNodeType(args[0], "ordgroup");
+    var group = arg.body;
+    var number = "";
+    for (var i2 = 0; i2 < group.length; i2++) {
+      var node = assertNodeType(group[i2], "textord");
+      number += node.text;
+    }
+    var code = parseInt(number);
+    var text2;
+    if (isNaN(code)) {
+      throw new ParseError("\\@char has non-numeric argument " + number);
+    } else if (code < 0 || code >= 1114111) {
+      throw new ParseError("\\@char with invalid code point " + number);
+    } else if (code <= 65535) {
+      text2 = String.fromCharCode(code);
+    } else {
+      code -= 65536;
+      text2 = String.fromCharCode((code >> 10) + 55296, (code & 1023) + 56320);
+    }
+    return {
+      type: "textord",
+      mode: parser.mode,
+      text: text2
+    };
+  }
+});
+var htmlBuilder$8 = (group, options) => {
+  var elements = buildExpression$1(group.body, options.withColor(group.color), false);
+  return makeFragment(elements);
+};
+var mathmlBuilder$7 = (group, options) => {
+  var inner2 = buildExpression2(group.body, options.withColor(group.color));
+  var node = new MathNode("mstyle", inner2);
+  node.setAttribute("mathcolor", group.color);
+  return node;
+};
+defineFunction({
+  type: "color",
+  names: ["\\textcolor"],
+  props: {
+    numArgs: 2,
+    allowedInText: true,
+    argTypes: ["color", "original"]
+  },
+  handler(_ref, args) {
+    var {
+      parser
+    } = _ref;
+    var color = assertNodeType(args[0], "color-token").color;
+    var body = args[1];
+    return {
+      type: "color",
+      mode: parser.mode,
+      color,
+      body: ordargument(body)
+    };
+  },
+  htmlBuilder: htmlBuilder$8,
+  mathmlBuilder: mathmlBuilder$7
+});
+defineFunction({
+  type: "color",
+  names: ["\\color"],
+  props: {
+    numArgs: 1,
+    allowedInText: true,
+    argTypes: ["color"]
+  },
+  handler(_ref2, args) {
+    var {
+      parser,
+      breakOnTokenText
+    } = _ref2;
+    var color = assertNodeType(args[0], "color-token").color;
+    parser.gullet.macros.set("\\current@color", color);
+    var body = parser.parseExpression(true, breakOnTokenText);
+    return {
+      type: "color",
+      mode: parser.mode,
+      color,
+      body
+    };
+  },
+  htmlBuilder: htmlBuilder$8,
+  mathmlBuilder: mathmlBuilder$7
+});
+defineFunction({
+  type: "cr",
+  names: ["\\\\"],
+  props: {
+    numArgs: 0,
+    numOptionalArgs: 0,
+    allowedInText: true
+  },
+  handler(_ref, args, optArgs) {
+    var {
+      parser
+    } = _ref;
+    var size = parser.gullet.future().text === "[" ? parser.parseSizeGroup(true) : null;
+    var newLine = !parser.settings.displayMode || !parser.settings.useStrictBehavior("newLineInDisplayMode", "In LaTeX, \\\\ or \\newline does nothing in display mode");
+    return {
+      type: "cr",
+      mode: parser.mode,
+      newLine,
+      size: size && assertNodeType(size, "size").value
+    };
+  },
+  // The following builders are called only at the top level,
+  // not within tabular/array environments.
+  htmlBuilder(group, options) {
+    var span = makeSpan(["mspace"], [], options);
+    if (group.newLine) {
+      span.classes.push("newline");
+      if (group.size) {
+        span.style.marginTop = makeEm(calculateSize(group.size, options));
+      }
+    }
+    return span;
+  },
+  mathmlBuilder(group, options) {
+    var node = new MathNode("mspace");
+    if (group.newLine) {
+      node.setAttribute("linebreak", "newline");
+      if (group.size) {
+        node.setAttribute("height", makeEm(calculateSize(group.size, options)));
+      }
+    }
+    return node;
+  }
+});
+var globalMap = {
+  "\\global": "\\global",
+  "\\long": "\\\\globallong",
+  "\\\\globallong": "\\\\globallong",
+  "\\def": "\\gdef",
+  "\\gdef": "\\gdef",
+  "\\edef": "\\xdef",
+  "\\xdef": "\\xdef",
+  "\\let": "\\\\globallet",
+  "\\futurelet": "\\\\globalfuture"
+};
+var checkControlSequence = (tok) => {
+  var name = tok.text;
+  if (/^(?:[\\{}$&#^_]|EOF)$/.test(name)) {
+    throw new ParseError("Expected a control sequence", tok);
+  }
+  return name;
+};
+var getRHS = (parser) => {
+  var tok = parser.gullet.popToken();
+  if (tok.text === "=") {
+    tok = parser.gullet.popToken();
+    if (tok.text === " ") {
+      tok = parser.gullet.popToken();
+    }
+  }
+  return tok;
+};
+var letCommand = (parser, name, tok, global) => {
+  var macro = parser.gullet.macros.get(tok.text);
+  if (macro == null) {
+    tok.noexpand = true;
+    macro = {
+      tokens: [tok],
+      numArgs: 0,
+      // reproduce the same behavior in expansion
+      unexpandable: !parser.gullet.isExpandable(tok.text)
+    };
+  }
+  parser.gullet.macros.set(name, macro, global);
+};
+defineFunction({
+  type: "internal",
+  names: [
+    "\\global",
+    "\\long",
+    "\\\\globallong"
+    // can’t be entered directly
+  ],
+  props: {
+    numArgs: 0,
+    allowedInText: true
+  },
+  handler(_ref) {
+    var {
+      parser,
+      funcName
+    } = _ref;
+    parser.consumeSpaces();
+    var token = parser.fetch();
+    if (globalMap[token.text]) {
+      if (funcName === "\\global" || funcName === "\\\\globallong") {
+        token.text = globalMap[token.text];
+      }
+      return assertNodeType(parser.parseFunction(), "internal");
+    }
+    throw new ParseError("Invalid token after macro prefix", token);
+  }
+});
+defineFunction({
+  type: "internal",
+  names: ["\\def", "\\gdef", "\\edef", "\\xdef"],
+  props: {
+    numArgs: 0,
+    allowedInText: true,
+    primitive: true
+  },
+  handler(_ref2) {
+    var {
+      parser,
+      funcName
+    } = _ref2;
+    var tok = parser.gullet.popToken();
+    var name = tok.text;
+    if (/^(?:[\\{}$&#^_]|EOF)$/.test(name)) {
+      throw new ParseError("Expected a control sequence", tok);
+    }
+    var numArgs = 0;
+    var insert;
+    var delimiters2 = [[]];
+    while (parser.gullet.future().text !== "{") {
+      tok = parser.gullet.popToken();
+      if (tok.text === "#") {
+        if (parser.gullet.future().text === "{") {
+          insert = parser.gullet.future();
+          delimiters2[numArgs].push("{");
+          break;
+        }
+        tok = parser.gullet.popToken();
+        if (!/^[1-9]$/.test(tok.text)) {
+          throw new ParseError('Invalid argument number "' + tok.text + '"');
+        }
+        if (parseInt(tok.text) !== numArgs + 1) {
+          throw new ParseError('Argument number "' + tok.text + '" out of order');
+        }
+        numArgs++;
+        delimiters2.push([]);
+      } else if (tok.text === "EOF") {
+        throw new ParseError("Expected a macro definition");
+      } else {
+        delimiters2[numArgs].push(tok.text);
+      }
+    }
+    var {
+      tokens
+    } = parser.gullet.consumeArg();
+    if (insert) {
+      tokens.unshift(insert);
+    }
+    if (funcName === "\\edef" || funcName === "\\xdef") {
+      tokens = parser.gullet.expandTokens(tokens);
+      tokens.reverse();
+    }
+    parser.gullet.macros.set(name, {
+      tokens,
+      numArgs,
+      delimiters: delimiters2
+    }, funcName === globalMap[funcName]);
+    return {
+      type: "internal",
+      mode: parser.mode
+    };
+  }
+});
+defineFunction({
+  type: "internal",
+  names: [
+    "\\let",
+    "\\\\globallet"
+    // can’t be entered directly
+  ],
+  props: {
+    numArgs: 0,
+    allowedInText: true,
+    primitive: true
+  },
+  handler(_ref3) {
+    var {
+      parser,
+      funcName
+    } = _ref3;
+    var name = checkControlSequence(parser.gullet.popToken());
+    parser.gullet.consumeSpaces();
+    var tok = getRHS(parser);
+    letCommand(parser, name, tok, funcName === "\\\\globallet");
+    return {
+      type: "internal",
+      mode: parser.mode
+    };
+  }
+});
+defineFunction({
+  type: "internal",
+  names: [
+    "\\futurelet",
+    "\\\\globalfuture"
+    // can’t be entered directly
+  ],
+  props: {
+    numArgs: 0,
+    allowedInText: true,
+    primitive: true
+  },
+  handler(_ref4) {
+    var {
+      parser,
+      funcName
+    } = _ref4;
+    var name = checkControlSequence(parser.gullet.popToken());
+    var middle = parser.gullet.popToken();
+    var tok = parser.gullet.popToken();
+    letCommand(parser, name, tok, funcName === "\\\\globalfuture");
+    parser.gullet.pushToken(tok);
+    parser.gullet.pushToken(middle);
+    return {
+      type: "internal",
+      mode: parser.mode
+    };
+  }
+});
+var getMetrics = function getMetrics2(symbol, font, mode) {
+  var replace = symbols.math[symbol] && symbols.math[symbol].replace;
+  var metrics = getCharacterMetrics(replace || symbol, font, mode);
+  if (!metrics) {
+    throw new Error("Unsupported symbol " + symbol + " and font size " + font + ".");
+  }
+  return metrics;
+};
+var styleWrap = function styleWrap2(delim, toStyle, options, classes) {
+  var newOptions = options.havingBaseStyle(toStyle);
+  var span = makeSpan(classes.concat(newOptions.sizingClasses(options)), [delim], options);
+  var delimSizeMultiplier = newOptions.sizeMultiplier / options.sizeMultiplier;
+  span.height *= delimSizeMultiplier;
+  span.depth *= delimSizeMultiplier;
+  span.maxFontSize = newOptions.sizeMultiplier;
+  return span;
+};
+var centerSpan = function centerSpan2(span, options, style) {
+  var newOptions = options.havingBaseStyle(style);
+  var shift = (1 - options.sizeMultiplier / newOptions.sizeMultiplier) * options.fontMetrics().axisHeight;
+  span.classes.push("delimcenter");
+  span.style.top = makeEm(shift);
+  span.height -= shift;
+  span.depth += shift;
+};
+var makeSmallDelim = function makeSmallDelim2(delim, style, center, options, mode, classes) {
+  var text2 = makeSymbol(delim, "Main-Regular", mode, options);
+  var span = styleWrap(text2, style, options, classes);
+  if (center) {
+    centerSpan(span, options, style);
+  }
+  return span;
+};
+var mathrmSize = function mathrmSize2(value, size, mode, options) {
+  return makeSymbol(value, "Size" + size + "-Regular", mode, options);
+};
+var makeLargeDelim = function makeLargeDelim2(delim, size, center, options, mode, classes) {
+  var inner2 = mathrmSize(delim, size, mode, options);
+  var span = styleWrap(makeSpan(["delimsizing", "size" + size], [inner2], options), Style$1.TEXT, options, classes);
+  if (center) {
+    centerSpan(span, options, Style$1.TEXT);
+  }
+  return span;
+};
+var makeGlyphSpan = function makeGlyphSpan2(symbol, font, mode) {
+  var sizeClass;
+  if (font === "Size1-Regular") {
+    sizeClass = "delim-size1";
+  } else {
+    sizeClass = "delim-size4";
+  }
+  var corner = makeSpan(["delimsizinginner", sizeClass], [makeSpan([], [makeSymbol(symbol, font, mode)])]);
+  return {
+    type: "elem",
+    elem: corner
+  };
+};
+var makeInner = function makeInner2(ch2, height, options) {
+  var width = fontMetricsData["Size4-Regular"][ch2.charCodeAt(0)] ? fontMetricsData["Size4-Regular"][ch2.charCodeAt(0)][4] : fontMetricsData["Size1-Regular"][ch2.charCodeAt(0)][4];
+  var path2 = new PathNode("inner", innerPath(ch2, Math.round(1e3 * height)));
+  var svgNode = new SvgNode([path2], {
+    "width": makeEm(width),
+    "height": makeEm(height),
+    // Override CSS rule `.katex svg { width: 100% }`
+    "style": "width:" + makeEm(width),
+    "viewBox": "0 0 " + 1e3 * width + " " + Math.round(1e3 * height),
+    "preserveAspectRatio": "xMinYMin"
+  });
+  var span = makeSvgSpan([], [svgNode], options);
+  span.height = height;
+  span.style.height = makeEm(height);
+  span.style.width = makeEm(width);
+  return {
+    type: "elem",
+    elem: span
+  };
+};
+var lapInEms = 8e-3;
+var lap = {
+  type: "kern",
+  size: -1 * lapInEms
+};
+var verts = /* @__PURE__ */ new Set(["|", "\\lvert", "\\rvert", "\\vert"]);
+var doubleVerts = /* @__PURE__ */ new Set(["\\|", "\\lVert", "\\rVert", "\\Vert"]);
+var makeStackedDelim = function makeStackedDelim2(delim, heightTotal, center, options, mode, classes) {
+  var top;
+  var middle;
+  var repeat;
+  var bottom;
+  var svgLabel = "";
+  var viewBoxWidth = 0;
+  top = repeat = bottom = delim;
+  middle = null;
+  var font = "Size1-Regular";
+  if (delim === "\\uparrow") {
+    repeat = bottom = "\u23D0";
+  } else if (delim === "\\Uparrow") {
+    repeat = bottom = "\u2016";
+  } else if (delim === "\\downarrow") {
+    top = repeat = "\u23D0";
+  } else if (delim === "\\Downarrow") {
+    top = repeat = "\u2016";
+  } else if (delim === "\\updownarrow") {
+    top = "\\uparrow";
+    repeat = "\u23D0";
+    bottom = "\\downarrow";
+  } else if (delim === "\\Updownarrow") {
+    top = "\\Uparrow";
+    repeat = "\u2016";
+    bottom = "\\Downarrow";
+  } else if (verts.has(delim)) {
+    repeat = "\u2223";
+    svgLabel = "vert";
+    viewBoxWidth = 333;
+  } else if (doubleVerts.has(delim)) {
+    repeat = "\u2225";
+    svgLabel = "doublevert";
+    viewBoxWidth = 556;
+  } else if (delim === "[" || delim === "\\lbrack") {
+    top = "\u23A1";
+    repeat = "\u23A2";
+    bottom = "\u23A3";
+    font = "Size4-Regular";
+    svgLabel = "lbrack";
+    viewBoxWidth = 667;
+  } else if (delim === "]" || delim === "\\rbrack") {
+    top = "\u23A4";
+    repeat = "\u23A5";
+    bottom = "\u23A6";
+    font = "Size4-Regular";
+    svgLabel = "rbrack";
+    viewBoxWidth = 667;
+  } else if (delim === "\\lfloor" || delim === "\u230A") {
+    repeat = top = "\u23A2";
+    bottom = "\u23A3";
+    font = "Size4-Regular";
+    svgLabel = "lfloor";
+    viewBoxWidth = 667;
+  } else if (delim === "\\lceil" || delim === "\u2308") {
+    top = "\u23A1";
+    repeat = bottom = "\u23A2";
+    font = "Size4-Regular";
+    svgLabel = "lceil";
+    viewBoxWidth = 667;
+  } else if (delim === "\\rfloor" || delim === "\u230B") {
+    repeat = top = "\u23A5";
+    bottom = "\u23A6";
+    font = "Size4-Regular";
+    svgLabel = "rfloor";
+    viewBoxWidth = 667;
+  } else if (delim === "\\rceil" || delim === "\u2309") {
+    top = "\u23A4";
+    repeat = bottom = "\u23A5";
+    font = "Size4-Regular";
+    svgLabel = "rceil";
+    viewBoxWidth = 667;
+  } else if (delim === "(" || delim === "\\lparen") {
+    top = "\u239B";
+    repeat = "\u239C";
+    bottom = "\u239D";
+    font = "Size4-Regular";
+    svgLabel = "lparen";
+    viewBoxWidth = 875;
+  } else if (delim === ")" || delim === "\\rparen") {
+    top = "\u239E";
+    repeat = "\u239F";
+    bottom = "\u23A0";
+    font = "Size4-Regular";
+    svgLabel = "rparen";
+    viewBoxWidth = 875;
+  } else if (delim === "\\{" || delim === "\\lbrace") {
+    top = "\u23A7";
+    middle = "\u23A8";
+    bottom = "\u23A9";
+    repeat = "\u23AA";
+    font = "Size4-Regular";
+  } else if (delim === "\\}" || delim === "\\rbrace") {
+    top = "\u23AB";
+    middle = "\u23AC";
+    bottom = "\u23AD";
+    repeat = "\u23AA";
+    font = "Size4-Regular";
+  } else if (delim === "\\lgroup" || delim === "\u27EE") {
+    top = "\u23A7";
+    bottom = "\u23A9";
+    repeat = "\u23AA";
+    font = "Size4-Regular";
+  } else if (delim === "\\rgroup" || delim === "\u27EF") {
+    top = "\u23AB";
+    bottom = "\u23AD";
+    repeat = "\u23AA";
+    font = "Size4-Regular";
+  } else if (delim === "\\lmoustache" || delim === "\u23B0") {
+    top = "\u23A7";
+    bottom = "\u23AD";
+    repeat = "\u23AA";
+    font = "Size4-Regular";
+  } else if (delim === "\\rmoustache" || delim === "\u23B1") {
+    top = "\u23AB";
+    bottom = "\u23A9";
+    repeat = "\u23AA";
+    font = "Size4-Regular";
+  }
+  var topMetrics = getMetrics(top, font, mode);
+  var topHeightTotal = topMetrics.height + topMetrics.depth;
+  var repeatMetrics = getMetrics(repeat, font, mode);
+  var repeatHeightTotal = repeatMetrics.height + repeatMetrics.depth;
+  var bottomMetrics = getMetrics(bottom, font, mode);
+  var bottomHeightTotal = bottomMetrics.height + bottomMetrics.depth;
+  var middleHeightTotal = 0;
+  var middleFactor = 1;
+  if (middle !== null) {
+    var middleMetrics = getMetrics(middle, font, mode);
+    middleHeightTotal = middleMetrics.height + middleMetrics.depth;
+    middleFactor = 2;
+  }
+  var minHeight = topHeightTotal + bottomHeightTotal + middleHeightTotal;
+  var repeatCount = Math.max(0, Math.ceil((heightTotal - minHeight) / (middleFactor * repeatHeightTotal)));
+  var realHeightTotal = minHeight + repeatCount * middleFactor * repeatHeightTotal;
+  var axisHeight = options.fontMetrics().axisHeight;
+  if (center) {
+    axisHeight *= options.sizeMultiplier;
+  }
+  var depth = realHeightTotal / 2 - axisHeight;
+  var stack = [];
+  if (svgLabel.length > 0) {
+    var midHeight = realHeightTotal - topHeightTotal - bottomHeightTotal;
+    var viewBoxHeight = Math.round(realHeightTotal * 1e3);
+    var pathStr = tallDelim(svgLabel, Math.round(midHeight * 1e3));
+    var path2 = new PathNode(svgLabel, pathStr);
+    var width = (viewBoxWidth / 1e3).toFixed(3) + "em";
+    var height = (viewBoxHeight / 1e3).toFixed(3) + "em";
+    var svg = new SvgNode([path2], {
+      "width": width,
+      "height": height,
+      "viewBox": "0 0 " + viewBoxWidth + " " + viewBoxHeight
+    });
+    var wrapper = makeSvgSpan([], [svg], options);
+    wrapper.height = viewBoxHeight / 1e3;
+    wrapper.style.width = width;
+    wrapper.style.height = height;
+    stack.push({
+      type: "elem",
+      elem: wrapper
+    });
+  } else {
+    stack.push(makeGlyphSpan(bottom, font, mode));
+    stack.push(lap);
+    if (middle === null) {
+      var innerHeight = realHeightTotal - topHeightTotal - bottomHeightTotal + 2 * lapInEms;
+      stack.push(makeInner(repeat, innerHeight, options));
+    } else {
+      var _innerHeight = (realHeightTotal - topHeightTotal - bottomHeightTotal - middleHeightTotal) / 2 + 2 * lapInEms;
+      stack.push(makeInner(repeat, _innerHeight, options));
+      stack.push(lap);
+      stack.push(makeGlyphSpan(middle, font, mode));
+      stack.push(lap);
+      stack.push(makeInner(repeat, _innerHeight, options));
+    }
+    stack.push(lap);
+    stack.push(makeGlyphSpan(top, font, mode));
+  }
+  var newOptions = options.havingBaseStyle(Style$1.TEXT);
+  var inner2 = makeVList({
+    positionType: "bottom",
+    positionData: depth,
+    children: stack
+  });
+  return styleWrap(makeSpan(["delimsizing", "mult"], [inner2], newOptions), Style$1.TEXT, options, classes);
+};
+var vbPad = 80;
+var emPad = 0.08;
+var sqrtSvg = function sqrtSvg2(sqrtName, height, viewBoxHeight, extraVinculum, options) {
+  var path2 = sqrtPath(sqrtName, extraVinculum, viewBoxHeight);
+  var pathNode = new PathNode(sqrtName, path2);
+  var svg = new SvgNode([pathNode], {
+    // Note: 1000:1 ratio of viewBox to document em width.
+    "width": "400em",
+    "height": makeEm(height),
+    "viewBox": "0 0 400000 " + viewBoxHeight,
+    "preserveAspectRatio": "xMinYMin slice"
+  });
+  return makeSvgSpan(["hide-tail"], [svg], options);
+};
+var makeSqrtImage = function makeSqrtImage2(height, options) {
+  var newOptions = options.havingBaseSizing();
+  var delim = traverseSequence("\\surd", height * newOptions.sizeMultiplier, stackLargeDelimiterSequence, newOptions);
+  var sizeMultiplier = newOptions.sizeMultiplier;
+  var extraVinculum = Math.max(0, options.minRuleThickness - options.fontMetrics().sqrtRuleThickness);
+  var span;
+  var spanHeight = 0;
+  var texHeight = 0;
+  var viewBoxHeight = 0;
+  var advanceWidth;
+  if (delim.type === "small") {
+    viewBoxHeight = 1e3 + 1e3 * extraVinculum + vbPad;
+    if (height < 1) {
+      sizeMultiplier = 1;
+    } else if (height < 1.4) {
+      sizeMultiplier = 0.7;
+    }
+    spanHeight = (1 + extraVinculum + emPad) / sizeMultiplier;
+    texHeight = (1 + extraVinculum) / sizeMultiplier;
+    span = sqrtSvg("sqrtMain", spanHeight, viewBoxHeight, extraVinculum, options);
+    span.style.minWidth = "0.853em";
+    advanceWidth = 0.833 / sizeMultiplier;
+  } else if (delim.type === "large") {
+    viewBoxHeight = (1e3 + vbPad) * sizeToMaxHeight[delim.size];
+    texHeight = (sizeToMaxHeight[delim.size] + extraVinculum) / sizeMultiplier;
+    spanHeight = (sizeToMaxHeight[delim.size] + extraVinculum + emPad) / sizeMultiplier;
+    span = sqrtSvg("sqrtSize" + delim.size, spanHeight, viewBoxHeight, extraVinculum, options);
+    span.style.minWidth = "1.02em";
+    advanceWidth = 1 / sizeMultiplier;
+  } else {
+    spanHeight = height + extraVinculum + emPad;
+    texHeight = height + extraVinculum;
+    viewBoxHeight = Math.floor(1e3 * height + extraVinculum) + vbPad;
+    span = sqrtSvg("sqrtTall", spanHeight, viewBoxHeight, extraVinculum, options);
+    span.style.minWidth = "0.742em";
+    advanceWidth = 1.056;
+  }
+  span.height = texHeight;
+  span.style.height = makeEm(spanHeight);
+  return {
+    span,
+    advanceWidth,
+    // Calculate the actual line width.
+    // This actually should depend on the chosen font -- e.g. \boldmath
+    // should use the thicker surd symbols from e.g. KaTeX_Main-Bold, and
+    // have thicker rules.
+    ruleWidth: (options.fontMetrics().sqrtRuleThickness + extraVinculum) * sizeMultiplier
+  };
+};
+var stackLargeDelimiters = /* @__PURE__ */ new Set(["(", "\\lparen", ")", "\\rparen", "[", "\\lbrack", "]", "\\rbrack", "\\{", "\\lbrace", "\\}", "\\rbrace", "\\lfloor", "\\rfloor", "\u230A", "\u230B", "\\lceil", "\\rceil", "\u2308", "\u2309", "\\surd"]);
+var stackAlwaysDelimiters = /* @__PURE__ */ new Set(["\\uparrow", "\\downarrow", "\\updownarrow", "\\Uparrow", "\\Downarrow", "\\Updownarrow", "|", "\\|", "\\vert", "\\Vert", "\\lvert", "\\rvert", "\\lVert", "\\rVert", "\\lgroup", "\\rgroup", "\u27EE", "\u27EF", "\\lmoustache", "\\rmoustache", "\u23B0", "\u23B1"]);
+var stackNeverDelimiters = /* @__PURE__ */ new Set(["<", ">", "\\langle", "\\rangle", "/", "\\backslash", "\\lt", "\\gt"]);
+var sizeToMaxHeight = [0, 1.2, 1.8, 2.4, 3];
+var makeSizedDelim = function makeSizedDelim2(delim, size, options, mode, classes) {
+  if (delim === "<" || delim === "\\lt" || delim === "\u27E8") {
+    delim = "\\langle";
+  } else if (delim === ">" || delim === "\\gt" || delim === "\u27E9") {
+    delim = "\\rangle";
+  }
+  if (stackLargeDelimiters.has(delim) || stackNeverDelimiters.has(delim)) {
+    return makeLargeDelim(delim, size, false, options, mode, classes);
+  } else if (stackAlwaysDelimiters.has(delim)) {
+    return makeStackedDelim(delim, sizeToMaxHeight[size], false, options, mode, classes);
+  } else {
+    throw new ParseError("Illegal delimiter: '" + delim + "'");
+  }
+};
+var stackNeverDelimiterSequence = [{
+  type: "small",
+  style: Style$1.SCRIPTSCRIPT
+}, {
+  type: "small",
+  style: Style$1.SCRIPT
+}, {
+  type: "small",
+  style: Style$1.TEXT
+}, {
+  type: "large",
+  size: 1
+}, {
+  type: "large",
+  size: 2
+}, {
+  type: "large",
+  size: 3
+}, {
+  type: "large",
+  size: 4
+}];
+var stackAlwaysDelimiterSequence = [{
+  type: "small",
+  style: Style$1.SCRIPTSCRIPT
+}, {
+  type: "small",
+  style: Style$1.SCRIPT
+}, {
+  type: "small",
+  style: Style$1.TEXT
+}, {
+  type: "stack"
+}];
+var stackLargeDelimiterSequence = [{
+  type: "small",
+  style: Style$1.SCRIPTSCRIPT
+}, {
+  type: "small",
+  style: Style$1.SCRIPT
+}, {
+  type: "small",
+  style: Style$1.TEXT
+}, {
+  type: "large",
+  size: 1
+}, {
+  type: "large",
+  size: 2
+}, {
+  type: "large",
+  size: 3
+}, {
+  type: "large",
+  size: 4
+}, {
+  type: "stack"
+}];
+var delimTypeToFont = function delimTypeToFont2(type) {
+  if (type.type === "small") {
+    return "Main-Regular";
+  } else if (type.type === "large") {
+    return "Size" + type.size + "-Regular";
+  } else if (type.type === "stack") {
+    return "Size4-Regular";
+  } else {
+    throw new Error("Add support for delim type '" + type.type + "' here.");
+  }
+};
+var traverseSequence = function traverseSequence2(delim, height, sequence, options) {
+  var start = Math.min(2, 3 - options.style.size);
+  for (var i2 = start; i2 < sequence.length; i2++) {
+    if (sequence[i2].type === "stack") {
+      break;
+    }
+    var metrics = getMetrics(delim, delimTypeToFont(sequence[i2]), "math");
+    var heightDepth = metrics.height + metrics.depth;
+    if (sequence[i2].type === "small") {
+      var newOptions = options.havingBaseStyle(sequence[i2].style);
+      heightDepth *= newOptions.sizeMultiplier;
+    }
+    if (heightDepth > height) {
+      return sequence[i2];
+    }
+  }
+  return sequence[sequence.length - 1];
+};
+var makeCustomSizedDelim = function makeCustomSizedDelim2(delim, height, center, options, mode, classes) {
+  if (delim === "<" || delim === "\\lt" || delim === "\u27E8") {
+    delim = "\\langle";
+  } else if (delim === ">" || delim === "\\gt" || delim === "\u27E9") {
+    delim = "\\rangle";
+  }
+  var sequence;
+  if (stackNeverDelimiters.has(delim)) {
+    sequence = stackNeverDelimiterSequence;
+  } else if (stackLargeDelimiters.has(delim)) {
+    sequence = stackLargeDelimiterSequence;
+  } else {
+    sequence = stackAlwaysDelimiterSequence;
+  }
+  var delimType = traverseSequence(delim, height, sequence, options);
+  if (delimType.type === "small") {
+    return makeSmallDelim(delim, delimType.style, center, options, mode, classes);
+  } else if (delimType.type === "large") {
+    return makeLargeDelim(delim, delimType.size, center, options, mode, classes);
+  } else {
+    return makeStackedDelim(delim, height, center, options, mode, classes);
+  }
+};
+var makeLeftRightDelim = function makeLeftRightDelim2(delim, height, depth, options, mode, classes) {
+  var axisHeight = options.fontMetrics().axisHeight * options.sizeMultiplier;
+  var delimiterFactor = 901;
+  var delimiterExtend = 5 / options.fontMetrics().ptPerEm;
+  var maxDistFromAxis = Math.max(height - axisHeight, depth + axisHeight);
+  var totalHeight = Math.max(
+    // In real TeX, calculations are done using integral values which are
+    // 65536 per pt, or 655360 per em. So, the division here truncates in
+    // TeX but doesn't here, producing different results. If we wanted to
+    // exactly match TeX's calculation, we could do
+    //   Math.floor(655360 * maxDistFromAxis / 500) *
+    //    delimiterFactor / 655360
+    // (To see the difference, compare
+    //    x^{x^{\left(\rule{0.1em}{0.68em}\right)}}
+    // in TeX and KaTeX)
+    maxDistFromAxis / 500 * delimiterFactor,
+    2 * maxDistFromAxis - delimiterExtend
+  );
+  return makeCustomSizedDelim(delim, totalHeight, true, options, mode, classes);
+};
+var delimiterSizes = {
+  "\\bigl": {
+    mclass: "mopen",
+    size: 1
+  },
+  "\\Bigl": {
+    mclass: "mopen",
+    size: 2
+  },
+  "\\biggl": {
+    mclass: "mopen",
+    size: 3
+  },
+  "\\Biggl": {
+    mclass: "mopen",
+    size: 4
+  },
+  "\\bigr": {
+    mclass: "mclose",
+    size: 1
+  },
+  "\\Bigr": {
+    mclass: "mclose",
+    size: 2
+  },
+  "\\biggr": {
+    mclass: "mclose",
+    size: 3
+  },
+  "\\Biggr": {
+    mclass: "mclose",
+    size: 4
+  },
+  "\\bigm": {
+    mclass: "mrel",
+    size: 1
+  },
+  "\\Bigm": {
+    mclass: "mrel",
+    size: 2
+  },
+  "\\biggm": {
+    mclass: "mrel",
+    size: 3
+  },
+  "\\Biggm": {
+    mclass: "mrel",
+    size: 4
+  },
+  "\\big": {
+    mclass: "mord",
+    size: 1
+  },
+  "\\Big": {
+    mclass: "mord",
+    size: 2
+  },
+  "\\bigg": {
+    mclass: "mord",
+    size: 3
+  },
+  "\\Bigg": {
+    mclass: "mord",
+    size: 4
+  }
+};
+var delimiters = /* @__PURE__ */ new Set(["(", "\\lparen", ")", "\\rparen", "[", "\\lbrack", "]", "\\rbrack", "\\{", "\\lbrace", "\\}", "\\rbrace", "\\lfloor", "\\rfloor", "\u230A", "\u230B", "\\lceil", "\\rceil", "\u2308", "\u2309", "<", ">", "\\langle", "\u27E8", "\\rangle", "\u27E9", "\\lt", "\\gt", "\\lvert", "\\rvert", "\\lVert", "\\rVert", "\\lgroup", "\\rgroup", "\u27EE", "\u27EF", "\\lmoustache", "\\rmoustache", "\u23B0", "\u23B1", "/", "\\backslash", "|", "\\vert", "\\|", "\\Vert", "\\uparrow", "\\Uparrow", "\\downarrow", "\\Downarrow", "\\updownarrow", "\\Updownarrow", "."]);
+function checkDelimiter(delim, context) {
+  var symDelim = checkSymbolNodeType(delim);
+  if (symDelim && delimiters.has(symDelim.text)) {
+    return symDelim;
+  } else if (symDelim) {
+    throw new ParseError("Invalid delimiter '" + symDelim.text + "' after '" + context.funcName + "'", delim);
+  } else {
+    throw new ParseError("Invalid delimiter type '" + delim.type + "'", delim);
+  }
+}
+defineFunction({
+  type: "delimsizing",
+  names: ["\\bigl", "\\Bigl", "\\biggl", "\\Biggl", "\\bigr", "\\Bigr", "\\biggr", "\\Biggr", "\\bigm", "\\Bigm", "\\biggm", "\\Biggm", "\\big", "\\Big", "\\bigg", "\\Bigg"],
+  props: {
+    numArgs: 1,
+    argTypes: ["primitive"]
+  },
+  handler: (context, args) => {
+    var delim = checkDelimiter(args[0], context);
+    return {
+      type: "delimsizing",
+      mode: context.parser.mode,
+      size: delimiterSizes[context.funcName].size,
+      mclass: delimiterSizes[context.funcName].mclass,
+      delim: delim.text
+    };
+  },
+  htmlBuilder: (group, options) => {
+    if (group.delim === ".") {
+      return makeSpan([group.mclass]);
+    }
+    return makeSizedDelim(group.delim, group.size, options, group.mode, [group.mclass]);
+  },
+  mathmlBuilder: (group) => {
+    var children = [];
+    if (group.delim !== ".") {
+      children.push(makeText(group.delim, group.mode));
+    }
+    var node = new MathNode("mo", children);
+    if (group.mclass === "mopen" || group.mclass === "mclose") {
+      node.setAttribute("fence", "true");
+    } else {
+      node.setAttribute("fence", "false");
+    }
+    node.setAttribute("stretchy", "true");
+    var size = makeEm(sizeToMaxHeight[group.size]);
+    node.setAttribute("minsize", size);
+    node.setAttribute("maxsize", size);
+    return node;
+  }
+});
+function assertParsed(group) {
+  if (!group.body) {
+    throw new Error("Bug: The leftright ParseNode wasn't fully parsed.");
+  }
+}
+defineFunction({
+  type: "leftright-right",
+  names: ["\\right"],
+  props: {
+    numArgs: 1,
+    primitive: true
+  },
+  handler: (context, args) => {
+    var color = context.parser.gullet.macros.get("\\current@color");
+    if (color && typeof color !== "string") {
+      throw new ParseError("\\current@color set to non-string in \\right");
+    }
+    return {
+      type: "leftright-right",
+      mode: context.parser.mode,
+      delim: checkDelimiter(args[0], context).text,
+      color
+      // undefined if not set via \color
+    };
+  }
+});
+defineFunction({
+  type: "leftright",
+  names: ["\\left"],
+  props: {
+    numArgs: 1,
+    primitive: true
+  },
+  handler: (context, args) => {
+    var delim = checkDelimiter(args[0], context);
+    var parser = context.parser;
+    ++parser.leftrightDepth;
+    var body = parser.parseExpression(false);
+    --parser.leftrightDepth;
+    parser.expect("\\right", false);
+    var right = assertNodeType(parser.parseFunction(), "leftright-right");
+    return {
+      type: "leftright",
+      mode: parser.mode,
+      body,
+      left: delim.text,
+      right: right.delim,
+      rightColor: right.color
+    };
+  },
+  htmlBuilder: (group, options) => {
+    assertParsed(group);
+    var inner2 = buildExpression$1(group.body, options, true, ["mopen", "mclose"]);
+    var innerHeight = 0;
+    var innerDepth = 0;
+    var hadMiddle = false;
+    for (var i2 = 0; i2 < inner2.length; i2++) {
+      if (inner2[i2].isMiddle) {
+        hadMiddle = true;
+      } else {
+        innerHeight = Math.max(inner2[i2].height, innerHeight);
+        innerDepth = Math.max(inner2[i2].depth, innerDepth);
+      }
+    }
+    innerHeight *= options.sizeMultiplier;
+    innerDepth *= options.sizeMultiplier;
+    var leftDelim;
+    if (group.left === ".") {
+      leftDelim = makeNullDelimiter(options, ["mopen"]);
+    } else {
+      leftDelim = makeLeftRightDelim(group.left, innerHeight, innerDepth, options, group.mode, ["mopen"]);
+    }
+    inner2.unshift(leftDelim);
+    if (hadMiddle) {
+      for (var _i6 = 1; _i6 < inner2.length; _i6++) {
+        var middleDelim = inner2[_i6];
+        var isMiddle = middleDelim.isMiddle;
+        if (isMiddle) {
+          inner2[_i6] = makeLeftRightDelim(isMiddle.delim, innerHeight, innerDepth, isMiddle.options, group.mode, []);
+        }
+      }
+    }
+    var rightDelim;
+    if (group.right === ".") {
+      rightDelim = makeNullDelimiter(options, ["mclose"]);
+    } else {
+      var colorOptions = group.rightColor ? options.withColor(group.rightColor) : options;
+      rightDelim = makeLeftRightDelim(group.right, innerHeight, innerDepth, colorOptions, group.mode, ["mclose"]);
+    }
+    inner2.push(rightDelim);
+    return makeSpan(["minner"], inner2, options);
+  },
+  mathmlBuilder: (group, options) => {
+    assertParsed(group);
+    var inner2 = buildExpression2(group.body, options);
+    if (group.left !== ".") {
+      var leftNode = new MathNode("mo", [makeText(group.left, group.mode)]);
+      leftNode.setAttribute("fence", "true");
+      inner2.unshift(leftNode);
+    }
+    if (group.right !== ".") {
+      var rightNode = new MathNode("mo", [makeText(group.right, group.mode)]);
+      rightNode.setAttribute("fence", "true");
+      if (group.rightColor) {
+        rightNode.setAttribute("mathcolor", group.rightColor);
+      }
+      inner2.push(rightNode);
+    }
+    return makeRow(inner2);
+  }
+});
+defineFunction({
+  type: "middle",
+  names: ["\\middle"],
+  props: {
+    numArgs: 1,
+    primitive: true
+  },
+  handler: (context, args) => {
+    var delim = checkDelimiter(args[0], context);
+    if (!context.parser.leftrightDepth) {
+      throw new ParseError("\\middle without preceding \\left", delim);
+    }
+    return {
+      type: "middle",
+      mode: context.parser.mode,
+      delim: delim.text
+    };
+  },
+  htmlBuilder: (group, options) => {
+    var middleDelim;
+    if (group.delim === ".") {
+      middleDelim = makeNullDelimiter(options, []);
+    } else {
+      middleDelim = makeSizedDelim(group.delim, 1, options, group.mode, []);
+      var isMiddle = {
+        delim: group.delim,
+        options
+      };
+      middleDelim.isMiddle = isMiddle;
+    }
+    return middleDelim;
+  },
+  mathmlBuilder: (group, options) => {
+    var textNode = group.delim === "\\vert" || group.delim === "|" ? makeText("|", "text") : makeText(group.delim, group.mode);
+    var middleNode = new MathNode("mo", [textNode]);
+    middleNode.setAttribute("fence", "true");
+    middleNode.setAttribute("lspace", "0.05em");
+    middleNode.setAttribute("rspace", "0.05em");
+    return middleNode;
+  }
+});
+var htmlBuilder$7 = (group, options) => {
+  var inner2 = wrapFragment(buildGroup$1(group.body, options), options);
+  var label = group.label.slice(1);
+  var scale = options.sizeMultiplier;
+  var img;
+  var imgShift = 0;
+  var isSingleChar = isCharacterBox(group.body);
+  if (label === "sout") {
+    img = makeSpan(["stretchy", "sout"]);
+    img.height = options.fontMetrics().defaultRuleThickness / scale;
+    imgShift = -0.5 * options.fontMetrics().xHeight;
+  } else if (label === "phase") {
+    var lineWeight = calculateSize({
+      number: 0.6,
+      unit: "pt"
+    }, options);
+    var clearance = calculateSize({
+      number: 0.35,
+      unit: "ex"
+    }, options);
+    var newOptions = options.havingBaseSizing();
+    scale = scale / newOptions.sizeMultiplier;
+    var angleHeight = inner2.height + inner2.depth + lineWeight + clearance;
+    inner2.style.paddingLeft = makeEm(angleHeight / 2 + lineWeight);
+    var viewBoxHeight = Math.floor(1e3 * angleHeight * scale);
+    var path2 = phasePath(viewBoxHeight);
+    var svgNode = new SvgNode([new PathNode("phase", path2)], {
+      "width": "400em",
+      "height": makeEm(viewBoxHeight / 1e3),
+      "viewBox": "0 0 400000 " + viewBoxHeight,
+      "preserveAspectRatio": "xMinYMin slice"
+    });
+    img = makeSvgSpan(["hide-tail"], [svgNode], options);
+    img.style.height = makeEm(angleHeight);
+    imgShift = inner2.depth + lineWeight + clearance;
+  } else {
+    if (/cancel/.test(label)) {
+      if (!isSingleChar) {
+        inner2.classes.push("cancel-pad");
+      }
+    } else if (label === "angl") {
+      inner2.classes.push("anglpad");
+    } else {
+      inner2.classes.push("boxpad");
+    }
+    var topPad = 0;
+    var bottomPad = 0;
+    var ruleThickness = 0;
+    if (/box/.test(label)) {
+      ruleThickness = Math.max(
+        options.fontMetrics().fboxrule,
+        // default
+        options.minRuleThickness
+        // User override.
+      );
+      topPad = options.fontMetrics().fboxsep + (label === "colorbox" ? 0 : ruleThickness);
+      bottomPad = topPad;
+    } else if (label === "angl") {
+      ruleThickness = Math.max(options.fontMetrics().defaultRuleThickness, options.minRuleThickness);
+      topPad = 4 * ruleThickness;
+      bottomPad = Math.max(0, 0.25 - inner2.depth);
+    } else {
+      topPad = isSingleChar ? 0.2 : 0;
+      bottomPad = topPad;
+    }
+    img = stretchyEnclose(inner2, label, topPad, bottomPad, options);
+    if (/fbox|boxed|fcolorbox/.test(label)) {
+      img.style.borderStyle = "solid";
+      img.style.borderWidth = makeEm(ruleThickness);
+    } else if (label === "angl" && ruleThickness !== 0.049) {
+      img.style.borderTopWidth = makeEm(ruleThickness);
+      img.style.borderRightWidth = makeEm(ruleThickness);
+    }
+    imgShift = inner2.depth + bottomPad;
+    if (group.backgroundColor) {
+      img.style.backgroundColor = group.backgroundColor;
+      if (group.borderColor) {
+        img.style.borderColor = group.borderColor;
+      }
+    }
+  }
+  var vlist;
+  if (group.backgroundColor) {
+    vlist = makeVList({
+      positionType: "individualShift",
+      children: [
+        // Put the color background behind inner;
+        {
+          type: "elem",
+          elem: img,
+          shift: imgShift
+        },
+        {
+          type: "elem",
+          elem: inner2,
+          shift: 0
+        }
+      ]
+    });
+  } else {
+    var classes = /cancel|phase/.test(label) ? ["svg-align"] : [];
+    vlist = makeVList({
+      positionType: "individualShift",
+      children: [
+        // Write the \cancel stroke on top of inner.
+        {
+          type: "elem",
+          elem: inner2,
+          shift: 0
+        },
+        {
+          type: "elem",
+          elem: img,
+          shift: imgShift,
+          wrapperClasses: classes
+        }
+      ]
+    });
+  }
+  if (/cancel/.test(label)) {
+    vlist.height = inner2.height;
+    vlist.depth = inner2.depth;
+  }
+  if (/cancel/.test(label) && !isSingleChar) {
+    return makeSpan(["mord", "cancel-lap"], [vlist], options);
+  } else {
+    return makeSpan(["mord"], [vlist], options);
+  }
+};
+var mathmlBuilder$6 = (group, options) => {
+  var fboxsep = 0;
+  var node = new MathNode(group.label.includes("colorbox") ? "mpadded" : "menclose", [buildGroup2(group.body, options)]);
+  switch (group.label) {
+    case "\\cancel":
+      node.setAttribute("notation", "updiagonalstrike");
+      break;
+    case "\\bcancel":
+      node.setAttribute("notation", "downdiagonalstrike");
+      break;
+    case "\\phase":
+      node.setAttribute("notation", "phasorangle");
+      break;
+    case "\\sout":
+      node.setAttribute("notation", "horizontalstrike");
+      break;
+    case "\\fbox":
+      node.setAttribute("notation", "box");
+      break;
+    case "\\angl":
+      node.setAttribute("notation", "actuarial");
+      break;
+    case "\\fcolorbox":
+    case "\\colorbox":
+      fboxsep = options.fontMetrics().fboxsep * options.fontMetrics().ptPerEm;
+      node.setAttribute("width", "+" + 2 * fboxsep + "pt");
+      node.setAttribute("height", "+" + 2 * fboxsep + "pt");
+      node.setAttribute("lspace", fboxsep + "pt");
+      node.setAttribute("voffset", fboxsep + "pt");
+      if (group.label === "\\fcolorbox") {
+        var thk = Math.max(
+          options.fontMetrics().fboxrule,
+          // default
+          options.minRuleThickness
+          // user override
+        );
+        node.setAttribute("style", "border: " + thk + "em solid " + String(group.borderColor));
+      }
+      break;
+    case "\\xcancel":
+      node.setAttribute("notation", "updiagonalstrike downdiagonalstrike");
+      break;
+  }
+  if (group.backgroundColor) {
+    node.setAttribute("mathbackground", group.backgroundColor);
+  }
+  return node;
+};
+defineFunction({
+  type: "enclose",
+  names: ["\\colorbox"],
+  props: {
+    numArgs: 2,
+    allowedInText: true,
+    argTypes: ["color", "text"]
+  },
+  handler(_ref, args, optArgs) {
+    var {
+      parser,
+      funcName
+    } = _ref;
+    var color = assertNodeType(args[0], "color-token").color;
+    var body = args[1];
+    return {
+      type: "enclose",
+      mode: parser.mode,
+      label: funcName,
+      backgroundColor: color,
+      body
+    };
+  },
+  htmlBuilder: htmlBuilder$7,
+  mathmlBuilder: mathmlBuilder$6
+});
+defineFunction({
+  type: "enclose",
+  names: ["\\fcolorbox"],
+  props: {
+    numArgs: 3,
+    allowedInText: true,
+    argTypes: ["color", "color", "text"]
+  },
+  handler(_ref2, args, optArgs) {
+    var {
+      parser,
+      funcName
+    } = _ref2;
+    var borderColor = assertNodeType(args[0], "color-token").color;
+    var backgroundColor = assertNodeType(args[1], "color-token").color;
+    var body = args[2];
+    return {
+      type: "enclose",
+      mode: parser.mode,
+      label: funcName,
+      backgroundColor,
+      borderColor,
+      body
+    };
+  },
+  htmlBuilder: htmlBuilder$7,
+  mathmlBuilder: mathmlBuilder$6
+});
+defineFunction({
+  type: "enclose",
+  names: ["\\fbox"],
+  props: {
+    numArgs: 1,
+    argTypes: ["hbox"],
+    allowedInText: true
+  },
+  handler(_ref3, args) {
+    var {
+      parser
+    } = _ref3;
+    return {
+      type: "enclose",
+      mode: parser.mode,
+      label: "\\fbox",
+      body: args[0]
+    };
+  }
+});
+defineFunction({
+  type: "enclose",
+  names: ["\\cancel", "\\bcancel", "\\xcancel", "\\sout", "\\phase"],
+  props: {
+    numArgs: 1
+  },
+  handler(_ref4, args) {
+    var {
+      parser,
+      funcName
+    } = _ref4;
+    var body = args[0];
+    return {
+      type: "enclose",
+      mode: parser.mode,
+      label: funcName,
+      body
+    };
+  },
+  htmlBuilder: htmlBuilder$7,
+  mathmlBuilder: mathmlBuilder$6
+});
+defineFunction({
+  type: "enclose",
+  names: ["\\angl"],
+  props: {
+    numArgs: 1,
+    argTypes: ["hbox"],
+    allowedInText: false
+  },
+  handler(_ref5, args) {
+    var {
+      parser
+    } = _ref5;
+    return {
+      type: "enclose",
+      mode: parser.mode,
+      label: "\\angl",
+      body: args[0]
+    };
+  }
+});
+var _environments = {};
+function defineEnvironment(_ref) {
+  var {
+    type,
+    names,
+    props,
+    handler,
+    htmlBuilder: htmlBuilder3,
+    mathmlBuilder: mathmlBuilder3
+  } = _ref;
+  var data = {
+    type,
+    numArgs: props.numArgs || 0,
+    allowedInText: false,
+    numOptionalArgs: 0,
+    handler
+  };
+  for (var i2 = 0; i2 < names.length; ++i2) {
+    _environments[names[i2]] = data;
+  }
+  if (htmlBuilder3) {
+    _htmlGroupBuilders[type] = htmlBuilder3;
+  }
+  if (mathmlBuilder3) {
+    _mathmlGroupBuilders[type] = mathmlBuilder3;
+  }
+}
+var _macros = {};
+function defineMacro(name, body) {
+  _macros[name] = body;
+}
+function getHLines(parser) {
+  var hlineInfo = [];
+  parser.consumeSpaces();
+  var nxt = parser.fetch().text;
+  if (nxt === "\\relax") {
+    parser.consume();
+    parser.consumeSpaces();
+    nxt = parser.fetch().text;
+  }
+  while (nxt === "\\hline" || nxt === "\\hdashline") {
+    parser.consume();
+    hlineInfo.push(nxt === "\\hdashline");
+    parser.consumeSpaces();
+    nxt = parser.fetch().text;
+  }
+  return hlineInfo;
+}
+var validateAmsEnvironmentContext = (context) => {
+  var settings = context.parser.settings;
+  if (!settings.displayMode) {
+    throw new ParseError("{" + context.envName + "} can be used only in display mode.");
+  }
+};
+var gatherEnvironments = /* @__PURE__ */ new Set(["gather", "gather*"]);
+function getAutoTag(name) {
+  if (!name.includes("ed")) {
+    return !name.includes("*");
+  }
+}
+function parseArray(parser, _ref, style) {
+  var {
+    hskipBeforeAndAfter,
+    addJot,
+    cols,
+    arraystretch,
+    colSeparationType,
+    autoTag,
+    singleRow,
+    emptySingleRow,
+    maxNumCols,
+    leqno
+  } = _ref;
+  parser.gullet.beginGroup();
+  if (!singleRow) {
+    parser.gullet.macros.set("\\cr", "\\\\\\relax");
+  }
+  if (!arraystretch) {
+    var stretch = parser.gullet.expandMacroAsText("\\arraystretch");
+    if (stretch == null) {
+      arraystretch = 1;
+    } else {
+      arraystretch = parseFloat(stretch);
+      if (!arraystretch || arraystretch < 0) {
+        throw new ParseError("Invalid \\arraystretch: " + stretch);
+      }
+    }
+  }
+  parser.gullet.beginGroup();
+  var row2 = [];
+  var body = [row2];
+  var rowGaps = [];
+  var hLinesBeforeRow = [];
+  var tags = autoTag != null ? [] : void 0;
+  function beginRow() {
+    if (autoTag) {
+      parser.gullet.macros.set("\\@eqnsw", "1", true);
+    }
+  }
+  function endRow() {
+    if (tags) {
+      if (parser.gullet.macros.get("\\df@tag")) {
+        tags.push(parser.subparse([new Token("\\df@tag")]));
+        parser.gullet.macros.set("\\df@tag", void 0, true);
+      } else {
+        tags.push(Boolean(autoTag) && parser.gullet.macros.get("\\@eqnsw") === "1");
+      }
+    }
+  }
+  beginRow();
+  hLinesBeforeRow.push(getHLines(parser));
+  while (true) {
+    var cell = parser.parseExpression(false, singleRow ? "\\end" : "\\\\");
+    parser.gullet.endGroup();
+    parser.gullet.beginGroup();
+    cell = {
+      type: "ordgroup",
+      mode: parser.mode,
+      body: cell
+    };
+    if (style) {
+      cell = {
+        type: "styling",
+        mode: parser.mode,
+        style,
+        body: [cell]
+      };
+    }
+    row2.push(cell);
+    var next = parser.fetch().text;
+    if (next === "&") {
+      if (maxNumCols && row2.length === maxNumCols) {
+        if (singleRow || colSeparationType) {
+          throw new ParseError("Too many tab characters: &", parser.nextToken);
+        } else {
+          parser.settings.reportNonstrict("textEnv", "Too few columns specified in the {array} column argument.");
+        }
+      }
+      parser.consume();
+    } else if (next === "\\end") {
+      endRow();
+      if (row2.length === 1 && cell.type === "styling" && cell.body[0].body.length === 0 && (body.length > 1 || !emptySingleRow)) {
+        body.pop();
+      }
+      if (hLinesBeforeRow.length < body.length + 1) {
+        hLinesBeforeRow.push([]);
+      }
+      break;
+    } else if (next === "\\\\") {
+      parser.consume();
+      var size = void 0;
+      if (parser.gullet.future().text !== " ") {
+        size = parser.parseSizeGroup(true);
+      }
+      rowGaps.push(size ? size.value : null);
+      endRow();
+      hLinesBeforeRow.push(getHLines(parser));
+      row2 = [];
+      body.push(row2);
+      beginRow();
+    } else {
+      throw new ParseError("Expected & or \\\\ or \\cr or \\end", parser.nextToken);
+    }
+  }
+  parser.gullet.endGroup();
+  parser.gullet.endGroup();
+  return {
+    type: "array",
+    mode: parser.mode,
+    addJot,
+    arraystretch,
+    body,
+    cols,
+    rowGaps,
+    hskipBeforeAndAfter,
+    hLinesBeforeRow,
+    colSeparationType,
+    tags,
+    leqno
+  };
+}
+function dCellStyle(envName) {
+  if (envName.slice(0, 1) === "d") {
+    return "display";
+  } else {
+    return "text";
+  }
+}
+var htmlBuilder$6 = function htmlBuilder(group, options) {
+  var r;
+  var c;
+  var nr = group.body.length;
+  var hLinesBeforeRow = group.hLinesBeforeRow;
+  var nc = 0;
+  var body = new Array(nr);
+  var hlines = [];
+  var ruleThickness = Math.max(
+    // From LaTeX \showthe\arrayrulewidth. Equals 0.04 em.
+    options.fontMetrics().arrayRuleWidth,
+    options.minRuleThickness
+    // User override.
+  );
+  var pt = 1 / options.fontMetrics().ptPerEm;
+  var arraycolsep = 5 * pt;
+  if (group.colSeparationType && group.colSeparationType === "small") {
+    var localMultiplier = options.havingStyle(Style$1.SCRIPT).sizeMultiplier;
+    arraycolsep = 0.2778 * (localMultiplier / options.sizeMultiplier);
+  }
+  var baselineskip = group.colSeparationType === "CD" ? calculateSize({
+    number: 3,
+    unit: "ex"
+  }, options) : 12 * pt;
+  var jot = 3 * pt;
+  var arrayskip = group.arraystretch * baselineskip;
+  var arstrutHeight = 0.7 * arrayskip;
+  var arstrutDepth = 0.3 * arrayskip;
+  var totalHeight = 0;
+  function setHLinePos(hlinesInGap) {
+    for (var i2 = 0; i2 < hlinesInGap.length; ++i2) {
+      if (i2 > 0) {
+        totalHeight += 0.25;
+      }
+      hlines.push({
+        pos: totalHeight,
+        isDashed: hlinesInGap[i2]
+      });
+    }
+  }
+  setHLinePos(hLinesBeforeRow[0]);
+  for (r = 0; r < group.body.length; ++r) {
+    var inrow = group.body[r];
+    var height = arstrutHeight;
+    var depth = arstrutDepth;
+    if (nc < inrow.length) {
+      nc = inrow.length;
+    }
+    var outrow = new Array(inrow.length);
+    for (c = 0; c < inrow.length; ++c) {
+      var elt = buildGroup$1(inrow[c], options);
+      if (depth < elt.depth) {
+        depth = elt.depth;
+      }
+      if (height < elt.height) {
+        height = elt.height;
+      }
+      outrow[c] = elt;
+    }
+    var rowGap = group.rowGaps[r];
+    var gap = 0;
+    if (rowGap) {
+      gap = calculateSize(rowGap, options);
+      if (gap > 0) {
+        gap += arstrutDepth;
+        if (depth < gap) {
+          depth = gap;
+        }
+        gap = 0;
+      }
+    }
+    if (group.addJot) {
+      depth += jot;
+    }
+    outrow.height = height;
+    outrow.depth = depth;
+    totalHeight += height;
+    outrow.pos = totalHeight;
+    totalHeight += depth + gap;
+    body[r] = outrow;
+    setHLinePos(hLinesBeforeRow[r + 1]);
+  }
+  var offset = totalHeight / 2 + options.fontMetrics().axisHeight;
+  var colDescriptions = group.cols || [];
+  var cols = [];
+  var colSep;
+  var colDescrNum;
+  var tagSpans = [];
+  if (group.tags && group.tags.some((tag2) => tag2)) {
+    for (r = 0; r < nr; ++r) {
+      var rw = body[r];
+      var shift = rw.pos - offset;
+      var tag = group.tags[r];
+      var tagSpan = void 0;
+      if (tag === true) {
+        tagSpan = makeSpan(["eqn-num"], [], options);
+      } else if (tag === false) {
+        tagSpan = makeSpan([], [], options);
+      } else {
+        tagSpan = makeSpan([], buildExpression$1(tag, options, true), options);
+      }
+      tagSpan.depth = rw.depth;
+      tagSpan.height = rw.height;
+      tagSpans.push({
+        type: "elem",
+        elem: tagSpan,
+        shift
+      });
+    }
+  }
+  for (
+    c = 0, colDescrNum = 0;
+    // Continue while either there are more columns or more column
+    // descriptions, so trailing separators don't get lost.
+    c < nc || colDescrNum < colDescriptions.length;
+    ++c, ++colDescrNum
+  ) {
+    var colDescr = colDescriptions[colDescrNum] || {};
+    var firstSeparator = true;
+    while (colDescr.type === "separator") {
+      if (!firstSeparator) {
+        colSep = makeSpan(["arraycolsep"], []);
+        colSep.style.width = makeEm(options.fontMetrics().doubleRuleSep);
+        cols.push(colSep);
+      }
+      if (colDescr.separator === "|" || colDescr.separator === ":") {
+        var lineType = colDescr.separator === "|" ? "solid" : "dashed";
+        var separator = makeSpan(["vertical-separator"], [], options);
+        separator.style.height = makeEm(totalHeight);
+        separator.style.borderRightWidth = makeEm(ruleThickness);
+        separator.style.borderRightStyle = lineType;
+        separator.style.margin = "0 " + makeEm(-ruleThickness / 2);
+        var _shift = totalHeight - offset;
+        if (_shift) {
+          separator.style.verticalAlign = makeEm(-_shift);
+        }
+        cols.push(separator);
+      } else {
+        throw new ParseError("Invalid separator type: " + colDescr.separator);
+      }
+      colDescrNum++;
+      colDescr = colDescriptions[colDescrNum] || {};
+      firstSeparator = false;
+    }
+    if (c >= nc) {
+      continue;
+    }
+    var sepwidth = void 0;
+    if (c > 0 || group.hskipBeforeAndAfter) {
+      var _colDescr$pregap;
+      sepwidth = (_colDescr$pregap = colDescr.pregap) != null ? _colDescr$pregap : arraycolsep;
+      if (sepwidth !== 0) {
+        colSep = makeSpan(["arraycolsep"], []);
+        colSep.style.width = makeEm(sepwidth);
+        cols.push(colSep);
+      }
+    }
+    var col = [];
+    for (r = 0; r < nr; ++r) {
+      var row2 = body[r];
+      var elem = row2[c];
+      if (!elem) {
+        continue;
+      }
+      var _shift2 = row2.pos - offset;
+      elem.depth = row2.depth;
+      elem.height = row2.height;
+      col.push({
+        type: "elem",
+        elem,
+        shift: _shift2
+      });
+    }
+    col = makeVList({
+      positionType: "individualShift",
+      children: col
+    });
+    col = makeSpan(["col-align-" + (colDescr.align || "c")], [col]);
+    cols.push(col);
+    if (c < nc - 1 || group.hskipBeforeAndAfter) {
+      var _colDescr$postgap;
+      sepwidth = (_colDescr$postgap = colDescr.postgap) != null ? _colDescr$postgap : arraycolsep;
+      if (sepwidth !== 0) {
+        colSep = makeSpan(["arraycolsep"], []);
+        colSep.style.width = makeEm(sepwidth);
+        cols.push(colSep);
+      }
+    }
+  }
+  body = makeSpan(["mtable"], cols);
+  if (hlines.length > 0) {
+    var line = makeLineSpan("hline", options, ruleThickness);
+    var dashes = makeLineSpan("hdashline", options, ruleThickness);
+    var vListElems = [{
+      type: "elem",
+      elem: body,
+      shift: 0
+    }];
+    while (hlines.length > 0) {
+      var hline = hlines.pop();
+      var lineShift = hline.pos - offset;
+      if (hline.isDashed) {
+        vListElems.push({
+          type: "elem",
+          elem: dashes,
+          shift: lineShift
+        });
+      } else {
+        vListElems.push({
+          type: "elem",
+          elem: line,
+          shift: lineShift
+        });
+      }
+    }
+    body = makeVList({
+      positionType: "individualShift",
+      children: vListElems
+    });
+  }
+  if (tagSpans.length === 0) {
+    return makeSpan(["mord"], [body], options);
+  } else {
+    var eqnNumCol = makeVList({
+      positionType: "individualShift",
+      children: tagSpans
+    });
+    eqnNumCol = makeSpan(["tag"], [eqnNumCol], options);
+    return makeFragment([body, eqnNumCol]);
+  }
+};
+var alignMap = {
+  c: "center ",
+  l: "left ",
+  r: "right "
+};
+var mathmlBuilder$5 = function mathmlBuilder(group, options) {
+  var tbl = [];
+  var glue = new MathNode("mtd", [], ["mtr-glue"]);
+  var tag = new MathNode("mtd", [], ["mml-eqn-num"]);
+  for (var i2 = 0; i2 < group.body.length; i2++) {
+    var rw = group.body[i2];
+    var row2 = [];
+    for (var j = 0; j < rw.length; j++) {
+      row2.push(new MathNode("mtd", [buildGroup2(rw[j], options)]));
+    }
+    if (group.tags && group.tags[i2]) {
+      row2.unshift(glue);
+      row2.push(glue);
+      if (group.leqno) {
+        row2.unshift(tag);
+      } else {
+        row2.push(tag);
+      }
+    }
+    tbl.push(new MathNode("mtr", row2));
+  }
+  var table = new MathNode("mtable", tbl);
+  var gap = group.arraystretch === 0.5 ? 0.1 : 0.16 + group.arraystretch - 1 + (group.addJot ? 0.09 : 0);
+  table.setAttribute("rowspacing", makeEm(gap));
+  var menclose = "";
+  var align = "";
+  if (group.cols && group.cols.length > 0) {
+    var cols = group.cols;
+    var columnLines = "";
+    var prevTypeWasAlign = false;
+    var iStart = 0;
+    var iEnd = cols.length;
+    if (cols[0].type === "separator") {
+      menclose += "top ";
+      iStart = 1;
+    }
+    if (cols[cols.length - 1].type === "separator") {
+      menclose += "bottom ";
+      iEnd -= 1;
+    }
+    for (var _i6 = iStart; _i6 < iEnd; _i6++) {
+      if (cols[_i6].type === "align") {
+        align += alignMap[cols[_i6].align];
+        if (prevTypeWasAlign) {
+          columnLines += "none ";
+        }
+        prevTypeWasAlign = true;
+      } else if (cols[_i6].type === "separator") {
+        if (prevTypeWasAlign) {
+          columnLines += cols[_i6].separator === "|" ? "solid " : "dashed ";
+          prevTypeWasAlign = false;
+        }
+      }
+    }
+    table.setAttribute("columnalign", align.trim());
+    if (/[sd]/.test(columnLines)) {
+      table.setAttribute("columnlines", columnLines.trim());
+    }
+  }
+  if (group.colSeparationType === "align") {
+    var _cols = group.cols || [];
+    var spacing2 = "";
+    for (var _i22 = 1; _i22 < _cols.length; _i22++) {
+      spacing2 += _i22 % 2 ? "0em " : "1em ";
+    }
+    table.setAttribute("columnspacing", spacing2.trim());
+  } else if (group.colSeparationType === "alignat" || group.colSeparationType === "gather") {
+    table.setAttribute("columnspacing", "0em");
+  } else if (group.colSeparationType === "small") {
+    table.setAttribute("columnspacing", "0.2778em");
+  } else if (group.colSeparationType === "CD") {
+    table.setAttribute("columnspacing", "0.5em");
+  } else {
+    table.setAttribute("columnspacing", "1em");
+  }
+  var rowLines = "";
+  var hlines = group.hLinesBeforeRow;
+  menclose += hlines[0].length > 0 ? "left " : "";
+  menclose += hlines[hlines.length - 1].length > 0 ? "right " : "";
+  for (var _i32 = 1; _i32 < hlines.length - 1; _i32++) {
+    rowLines += hlines[_i32].length === 0 ? "none " : hlines[_i32][0] ? "dashed " : "solid ";
+  }
+  if (/[sd]/.test(rowLines)) {
+    table.setAttribute("rowlines", rowLines.trim());
+  }
+  if (menclose !== "") {
+    table = new MathNode("menclose", [table]);
+    table.setAttribute("notation", menclose.trim());
+  }
+  if (group.arraystretch && group.arraystretch < 1) {
+    table = new MathNode("mstyle", [table]);
+    table.setAttribute("scriptlevel", "1");
+  }
+  return table;
+};
+var alignedHandler = function alignedHandler2(context, args) {
+  if (!context.envName.includes("ed")) {
+    validateAmsEnvironmentContext(context);
+  }
+  var cols = [];
+  var separationType = context.envName.includes("at") ? "alignat" : "align";
+  var isSplit = context.envName === "split";
+  var res = parseArray(context.parser, {
+    cols,
+    addJot: true,
+    autoTag: isSplit ? void 0 : getAutoTag(context.envName),
+    emptySingleRow: true,
+    colSeparationType: separationType,
+    maxNumCols: isSplit ? 2 : void 0,
+    leqno: context.parser.settings.leqno
+  }, "display");
+  var numMaths;
+  var numCols = 0;
+  var emptyGroup = {
+    type: "ordgroup",
+    mode: context.mode,
+    body: []
+  };
+  if (args[0] && args[0].type === "ordgroup") {
+    var arg0 = "";
+    for (var i2 = 0; i2 < args[0].body.length; i2++) {
+      var textord2 = assertNodeType(args[0].body[i2], "textord");
+      arg0 += textord2.text;
+    }
+    numMaths = Number(arg0);
+    numCols = numMaths * 2;
+  }
+  var isAligned = !numCols;
+  res.body.forEach(function(row2) {
+    for (var _i42 = 1; _i42 < row2.length; _i42 += 2) {
+      var styling = assertNodeType(row2[_i42], "styling");
+      var ordgroup = assertNodeType(styling.body[0], "ordgroup");
+      ordgroup.body.unshift(emptyGroup);
+    }
+    if (!isAligned) {
+      var curMaths = row2.length / 2;
+      if (numMaths < curMaths) {
+        throw new ParseError("Too many math in a row: " + ("expected " + numMaths + ", but got " + curMaths), row2[0]);
+      }
+    } else if (numCols < row2.length) {
+      numCols = row2.length;
+    }
+  });
+  for (var _i52 = 0; _i52 < numCols; ++_i52) {
+    var align = "r";
+    var pregap = 0;
+    if (_i52 % 2 === 1) {
+      align = "l";
+    } else if (_i52 > 0 && isAligned) {
+      pregap = 1;
+    }
+    cols[_i52] = {
+      type: "align",
+      align,
+      pregap,
+      postgap: 0
+    };
+  }
+  res.colSeparationType = isAligned ? "align" : "alignat";
+  return res;
+};
+defineEnvironment({
+  type: "array",
+  names: ["array", "darray"],
+  props: {
+    numArgs: 1
+  },
+  handler(context, args) {
+    var symNode = checkSymbolNodeType(args[0]);
+    var colalign = symNode ? [args[0]] : assertNodeType(args[0], "ordgroup").body;
+    var cols = colalign.map(function(nde) {
+      var node = assertSymbolNodeType(nde);
+      var ca = node.text;
+      if ("lcr".includes(ca)) {
+        return {
+          type: "align",
+          align: ca
+        };
+      } else if (ca === "|") {
+        return {
+          type: "separator",
+          separator: "|"
+        };
+      } else if (ca === ":") {
+        return {
+          type: "separator",
+          separator: ":"
+        };
+      }
+      throw new ParseError("Unknown column alignment: " + ca, nde);
+    });
+    var res = {
+      cols,
+      hskipBeforeAndAfter: true,
+      // \@preamble in lttab.dtx
+      maxNumCols: cols.length
+    };
+    return parseArray(context.parser, res, dCellStyle(context.envName));
+  },
+  htmlBuilder: htmlBuilder$6,
+  mathmlBuilder: mathmlBuilder$5
+});
+defineEnvironment({
+  type: "array",
+  names: ["matrix", "pmatrix", "bmatrix", "Bmatrix", "vmatrix", "Vmatrix", "matrix*", "pmatrix*", "bmatrix*", "Bmatrix*", "vmatrix*", "Vmatrix*"],
+  props: {
+    numArgs: 0
+  },
+  handler(context) {
+    var delimiters2 = {
+      "matrix": null,
+      "pmatrix": ["(", ")"],
+      "bmatrix": ["[", "]"],
+      "Bmatrix": ["\\{", "\\}"],
+      "vmatrix": ["|", "|"],
+      "Vmatrix": ["\\Vert", "\\Vert"]
+    }[context.envName.replace("*", "")];
+    var colAlign = "c";
+    var payload = {
+      hskipBeforeAndAfter: false,
+      cols: [{
+        type: "align",
+        align: colAlign
+      }]
+    };
+    if (context.envName.charAt(context.envName.length - 1) === "*") {
+      var parser = context.parser;
+      parser.consumeSpaces();
+      if (parser.fetch().text === "[") {
+        parser.consume();
+        parser.consumeSpaces();
+        colAlign = parser.fetch().text;
+        if (!"lcr".includes(colAlign)) {
+          throw new ParseError("Expected l or c or r", parser.nextToken);
+        }
+        parser.consume();
+        parser.consumeSpaces();
+        parser.expect("]");
+        parser.consume();
+        payload.cols = [{
+          type: "align",
+          align: colAlign
+        }];
+      }
+    }
+    var res = parseArray(context.parser, payload, dCellStyle(context.envName));
+    var numCols = Math.max(0, ...res.body.map((row2) => row2.length));
+    res.cols = new Array(numCols).fill({
+      type: "align",
+      align: colAlign
+    });
+    return delimiters2 ? {
+      type: "leftright",
+      mode: context.mode,
+      body: [res],
+      left: delimiters2[0],
+      right: delimiters2[1],
+      rightColor: void 0
+      // \right uninfluenced by \color in array
+    } : res;
+  },
+  htmlBuilder: htmlBuilder$6,
+  mathmlBuilder: mathmlBuilder$5
+});
+defineEnvironment({
+  type: "array",
+  names: ["smallmatrix"],
+  props: {
+    numArgs: 0
+  },
+  handler(context) {
+    var payload = {
+      arraystretch: 0.5
+    };
+    var res = parseArray(context.parser, payload, "script");
+    res.colSeparationType = "small";
+    return res;
+  },
+  htmlBuilder: htmlBuilder$6,
+  mathmlBuilder: mathmlBuilder$5
+});
+defineEnvironment({
+  type: "array",
+  names: ["subarray"],
+  props: {
+    numArgs: 1
+  },
+  handler(context, args) {
+    var symNode = checkSymbolNodeType(args[0]);
+    var colalign = symNode ? [args[0]] : assertNodeType(args[0], "ordgroup").body;
+    var cols = colalign.map(function(nde) {
+      var node = assertSymbolNodeType(nde);
+      var ca = node.text;
+      if ("lc".includes(ca)) {
+        return {
+          type: "align",
+          align: ca
+        };
+      }
+      throw new ParseError("Unknown column alignment: " + ca, nde);
+    });
+    if (cols.length > 1) {
+      throw new ParseError("{subarray} can contain only one column");
+    }
+    var res = {
+      cols,
+      hskipBeforeAndAfter: false,
+      arraystretch: 0.5
+    };
+    res = parseArray(context.parser, res, "script");
+    if (res.body.length > 0 && res.body[0].length > 1) {
+      throw new ParseError("{subarray} can contain only one column");
+    }
+    return res;
+  },
+  htmlBuilder: htmlBuilder$6,
+  mathmlBuilder: mathmlBuilder$5
+});
+defineEnvironment({
+  type: "array",
+  names: ["cases", "dcases", "rcases", "drcases"],
+  props: {
+    numArgs: 0
+  },
+  handler(context) {
+    var payload = {
+      arraystretch: 1.2,
+      cols: [{
+        type: "align",
+        align: "l",
+        pregap: 0,
+        // TODO(kevinb) get the current style.
+        // For now we use the metrics for TEXT style which is what we were
+        // doing before.  Before attempting to get the current style we
+        // should look at TeX's behavior especially for \over and matrices.
+        postgap: 1
+        /* 1em quad */
+      }, {
+        type: "align",
+        align: "l",
+        pregap: 0,
+        postgap: 0
+      }]
+    };
+    var res = parseArray(context.parser, payload, dCellStyle(context.envName));
+    return {
+      type: "leftright",
+      mode: context.mode,
+      body: [res],
+      left: context.envName.includes("r") ? "." : "\\{",
+      right: context.envName.includes("r") ? "\\}" : ".",
+      rightColor: void 0
+    };
+  },
+  htmlBuilder: htmlBuilder$6,
+  mathmlBuilder: mathmlBuilder$5
+});
+defineEnvironment({
+  type: "array",
+  names: ["align", "align*", "aligned", "split"],
+  props: {
+    numArgs: 0
+  },
+  handler: alignedHandler,
+  htmlBuilder: htmlBuilder$6,
+  mathmlBuilder: mathmlBuilder$5
+});
+defineEnvironment({
+  type: "array",
+  names: ["gathered", "gather", "gather*"],
+  props: {
+    numArgs: 0
+  },
+  handler(context) {
+    if (gatherEnvironments.has(context.envName)) {
+      validateAmsEnvironmentContext(context);
+    }
+    var res = {
+      cols: [{
+        type: "align",
+        align: "c"
+      }],
+      addJot: true,
+      colSeparationType: "gather",
+      autoTag: getAutoTag(context.envName),
+      emptySingleRow: true,
+      leqno: context.parser.settings.leqno
+    };
+    return parseArray(context.parser, res, "display");
+  },
+  htmlBuilder: htmlBuilder$6,
+  mathmlBuilder: mathmlBuilder$5
+});
+defineEnvironment({
+  type: "array",
+  names: ["alignat", "alignat*", "alignedat"],
+  props: {
+    numArgs: 1
+  },
+  handler: alignedHandler,
+  htmlBuilder: htmlBuilder$6,
+  mathmlBuilder: mathmlBuilder$5
+});
+defineEnvironment({
+  type: "array",
+  names: ["equation", "equation*"],
+  props: {
+    numArgs: 0
+  },
+  handler(context) {
+    validateAmsEnvironmentContext(context);
+    var res = {
+      autoTag: getAutoTag(context.envName),
+      emptySingleRow: true,
+      singleRow: true,
+      maxNumCols: 1,
+      leqno: context.parser.settings.leqno
+    };
+    return parseArray(context.parser, res, "display");
+  },
+  htmlBuilder: htmlBuilder$6,
+  mathmlBuilder: mathmlBuilder$5
+});
+defineEnvironment({
+  type: "array",
+  names: ["CD"],
+  props: {
+    numArgs: 0
+  },
+  handler(context) {
+    validateAmsEnvironmentContext(context);
+    return parseCD(context.parser);
+  },
+  htmlBuilder: htmlBuilder$6,
+  mathmlBuilder: mathmlBuilder$5
+});
+defineMacro("\\nonumber", "\\gdef\\@eqnsw{0}");
+defineMacro("\\notag", "\\nonumber");
+defineFunction({
+  type: "text",
+  // Doesn't matter what this is.
+  names: ["\\hline", "\\hdashline"],
+  props: {
+    numArgs: 0,
+    allowedInText: true,
+    allowedInMath: true
+  },
+  handler(context, args) {
+    throw new ParseError(context.funcName + " valid only within array environment");
+  }
+});
+var environments = _environments;
+defineFunction({
+  type: "environment",
+  names: ["\\begin", "\\end"],
+  props: {
+    numArgs: 1,
+    argTypes: ["text"]
+  },
+  handler(_ref, args) {
+    var {
+      parser,
+      funcName
+    } = _ref;
+    var nameGroup = args[0];
+    if (nameGroup.type !== "ordgroup") {
+      throw new ParseError("Invalid environment name", nameGroup);
+    }
+    var envName = "";
+    for (var i2 = 0; i2 < nameGroup.body.length; ++i2) {
+      envName += assertNodeType(nameGroup.body[i2], "textord").text;
+    }
+    if (funcName === "\\begin") {
+      if (!environments.hasOwnProperty(envName)) {
+        throw new ParseError("No such environment: " + envName, nameGroup);
+      }
+      var env = environments[envName];
+      var {
+        args: _args,
+        optArgs
+      } = parser.parseArguments("\\begin{" + envName + "}", env);
+      var context = {
+        mode: parser.mode,
+        envName,
+        parser
+      };
+      var result = env.handler(context, _args, optArgs);
+      parser.expect("\\end", false);
+      var endNameToken = parser.nextToken;
+      var end = assertNodeType(parser.parseFunction(), "environment");
+      if (end.name !== envName) {
+        throw new ParseError("Mismatch: \\begin{" + envName + "} matched by \\end{" + end.name + "}", endNameToken);
+      }
+      return result;
+    }
+    return {
+      type: "environment",
+      mode: parser.mode,
+      name: envName,
+      nameGroup
+    };
+  }
+});
+var htmlBuilder$5 = (group, options) => {
+  var font = group.font;
+  var newOptions = options.withFont(font);
+  return buildGroup$1(group.body, newOptions);
+};
+var mathmlBuilder$4 = (group, options) => {
+  var font = group.font;
+  var newOptions = options.withFont(font);
+  return buildGroup2(group.body, newOptions);
+};
+var fontAliases = {
+  "\\Bbb": "\\mathbb",
+  "\\bold": "\\mathbf",
+  "\\frak": "\\mathfrak",
+  "\\bm": "\\boldsymbol"
+};
+defineFunction({
+  type: "font",
+  names: [
+    // styles, except \boldsymbol defined below
+    "\\mathrm",
+    "\\mathit",
+    "\\mathbf",
+    "\\mathnormal",
+    "\\mathsfit",
+    // families
+    "\\mathbb",
+    "\\mathcal",
+    "\\mathfrak",
+    "\\mathscr",
+    "\\mathsf",
+    "\\mathtt",
+    // aliases, except \bm defined below
+    "\\Bbb",
+    "\\bold",
+    "\\frak"
+  ],
+  props: {
+    numArgs: 1,
+    allowedInArgument: true
+  },
+  handler: (_ref, args) => {
+    var {
+      parser,
+      funcName
+    } = _ref;
+    var body = normalizeArgument(args[0]);
+    var func = funcName;
+    if (func in fontAliases) {
+      func = fontAliases[func];
+    }
+    return {
+      type: "font",
+      mode: parser.mode,
+      font: func.slice(1),
+      body
+    };
+  },
+  htmlBuilder: htmlBuilder$5,
+  mathmlBuilder: mathmlBuilder$4
+});
+defineFunction({
+  type: "mclass",
+  names: ["\\boldsymbol", "\\bm"],
+  props: {
+    numArgs: 1
+  },
+  handler: (_ref2, args) => {
+    var {
+      parser
+    } = _ref2;
+    var body = args[0];
+    return {
+      type: "mclass",
+      mode: parser.mode,
+      mclass: binrelClass(body),
+      body: [{
+        type: "font",
+        mode: parser.mode,
+        font: "boldsymbol",
+        body
+      }],
+      isCharacterBox: isCharacterBox(body)
+    };
+  }
+});
+defineFunction({
+  type: "font",
+  names: ["\\rm", "\\sf", "\\tt", "\\bf", "\\it", "\\cal"],
+  props: {
+    numArgs: 0,
+    allowedInText: true
+  },
+  handler: (_ref3, args) => {
+    var {
+      parser,
+      funcName,
+      breakOnTokenText
+    } = _ref3;
+    var {
+      mode
+    } = parser;
+    var body = parser.parseExpression(true, breakOnTokenText);
+    var style = "math" + funcName.slice(1);
+    return {
+      type: "font",
+      mode,
+      font: style,
+      body: {
+        type: "ordgroup",
+        mode: parser.mode,
+        body
+      }
+    };
+  },
+  htmlBuilder: htmlBuilder$5,
+  mathmlBuilder: mathmlBuilder$4
+});
+var adjustStyle = (size, originalStyle) => {
+  var style = originalStyle;
+  if (size === "display") {
+    style = style.id >= Style$1.SCRIPT.id ? style.text() : Style$1.DISPLAY;
+  } else if (size === "text" && style.size === Style$1.DISPLAY.size) {
+    style = Style$1.TEXT;
+  } else if (size === "script") {
+    style = Style$1.SCRIPT;
+  } else if (size === "scriptscript") {
+    style = Style$1.SCRIPTSCRIPT;
+  }
+  return style;
+};
+var htmlBuilder$4 = (group, options) => {
+  var style = adjustStyle(group.size, options.style);
+  var nstyle = style.fracNum();
+  var dstyle = style.fracDen();
+  var newOptions;
+  newOptions = options.havingStyle(nstyle);
+  var numerm = buildGroup$1(group.numer, newOptions, options);
+  if (group.continued) {
+    var hStrut = 8.5 / options.fontMetrics().ptPerEm;
+    var dStrut = 3.5 / options.fontMetrics().ptPerEm;
+    numerm.height = numerm.height < hStrut ? hStrut : numerm.height;
+    numerm.depth = numerm.depth < dStrut ? dStrut : numerm.depth;
+  }
+  newOptions = options.havingStyle(dstyle);
+  var denomm = buildGroup$1(group.denom, newOptions, options);
+  var rule;
+  var ruleWidth;
+  var ruleSpacing;
+  if (group.hasBarLine) {
+    if (group.barSize) {
+      ruleWidth = calculateSize(group.barSize, options);
+      rule = makeLineSpan("frac-line", options, ruleWidth);
+    } else {
+      rule = makeLineSpan("frac-line", options);
+    }
+    ruleWidth = rule.height;
+    ruleSpacing = rule.height;
+  } else {
+    rule = null;
+    ruleWidth = 0;
+    ruleSpacing = options.fontMetrics().defaultRuleThickness;
+  }
+  var numShift;
+  var clearance;
+  var denomShift;
+  if (style.size === Style$1.DISPLAY.size || group.size === "display") {
+    numShift = options.fontMetrics().num1;
+    if (ruleWidth > 0) {
+      clearance = 3 * ruleSpacing;
+    } else {
+      clearance = 7 * ruleSpacing;
+    }
+    denomShift = options.fontMetrics().denom1;
+  } else {
+    if (ruleWidth > 0) {
+      numShift = options.fontMetrics().num2;
+      clearance = ruleSpacing;
+    } else {
+      numShift = options.fontMetrics().num3;
+      clearance = 3 * ruleSpacing;
+    }
+    denomShift = options.fontMetrics().denom2;
+  }
+  var frac;
+  if (!rule) {
+    var candidateClearance = numShift - numerm.depth - (denomm.height - denomShift);
+    if (candidateClearance < clearance) {
+      numShift += 0.5 * (clearance - candidateClearance);
+      denomShift += 0.5 * (clearance - candidateClearance);
+    }
+    frac = makeVList({
+      positionType: "individualShift",
+      children: [{
+        type: "elem",
+        elem: denomm,
+        shift: denomShift
+      }, {
+        type: "elem",
+        elem: numerm,
+        shift: -numShift
+      }]
+    });
+  } else {
+    var axisHeight = options.fontMetrics().axisHeight;
+    if (numShift - numerm.depth - (axisHeight + 0.5 * ruleWidth) < clearance) {
+      numShift += clearance - (numShift - numerm.depth - (axisHeight + 0.5 * ruleWidth));
+    }
+    if (axisHeight - 0.5 * ruleWidth - (denomm.height - denomShift) < clearance) {
+      denomShift += clearance - (axisHeight - 0.5 * ruleWidth - (denomm.height - denomShift));
+    }
+    var midShift = -(axisHeight - 0.5 * ruleWidth);
+    frac = makeVList({
+      positionType: "individualShift",
+      children: [{
+        type: "elem",
+        elem: denomm,
+        shift: denomShift
+      }, {
+        type: "elem",
+        elem: rule,
+        shift: midShift
+      }, {
+        type: "elem",
+        elem: numerm,
+        shift: -numShift
+      }]
+    });
+  }
+  newOptions = options.havingStyle(style);
+  frac.height *= newOptions.sizeMultiplier / options.sizeMultiplier;
+  frac.depth *= newOptions.sizeMultiplier / options.sizeMultiplier;
+  var delimSize;
+  if (style.size === Style$1.DISPLAY.size) {
+    delimSize = options.fontMetrics().delim1;
+  } else if (style.size === Style$1.SCRIPTSCRIPT.size) {
+    delimSize = options.havingStyle(Style$1.SCRIPT).fontMetrics().delim2;
+  } else {
+    delimSize = options.fontMetrics().delim2;
+  }
+  var leftDelim;
+  var rightDelim;
+  if (group.leftDelim == null) {
+    leftDelim = makeNullDelimiter(options, ["mopen"]);
+  } else {
+    leftDelim = makeCustomSizedDelim(group.leftDelim, delimSize, true, options.havingStyle(style), group.mode, ["mopen"]);
+  }
+  if (group.continued) {
+    rightDelim = makeSpan([]);
+  } else if (group.rightDelim == null) {
+    rightDelim = makeNullDelimiter(options, ["mclose"]);
+  } else {
+    rightDelim = makeCustomSizedDelim(group.rightDelim, delimSize, true, options.havingStyle(style), group.mode, ["mclose"]);
+  }
+  return makeSpan(["mord"].concat(newOptions.sizingClasses(options)), [leftDelim, makeSpan(["mfrac"], [frac]), rightDelim], options);
+};
+var mathmlBuilder$3 = (group, options) => {
+  var node = new MathNode("mfrac", [buildGroup2(group.numer, options), buildGroup2(group.denom, options)]);
+  if (!group.hasBarLine) {
+    node.setAttribute("linethickness", "0px");
+  } else if (group.barSize) {
+    var ruleWidth = calculateSize(group.barSize, options);
+    node.setAttribute("linethickness", makeEm(ruleWidth));
+  }
+  var style = adjustStyle(group.size, options.style);
+  if (style.size !== options.style.size) {
+    node = new MathNode("mstyle", [node]);
+    var isDisplay = style.size === Style$1.DISPLAY.size ? "true" : "false";
+    node.setAttribute("displaystyle", isDisplay);
+    node.setAttribute("scriptlevel", "0");
+  }
+  if (group.leftDelim != null || group.rightDelim != null) {
+    var withDelims = [];
+    if (group.leftDelim != null) {
+      var leftOp = new MathNode("mo", [new TextNode(group.leftDelim.replace("\\", ""))]);
+      leftOp.setAttribute("fence", "true");
+      withDelims.push(leftOp);
+    }
+    withDelims.push(node);
+    if (group.rightDelim != null) {
+      var rightOp = new MathNode("mo", [new TextNode(group.rightDelim.replace("\\", ""))]);
+      rightOp.setAttribute("fence", "true");
+      withDelims.push(rightOp);
+    }
+    return makeRow(withDelims);
+  }
+  return node;
+};
+defineFunction({
+  type: "genfrac",
+  names: [
+    "\\dfrac",
+    "\\frac",
+    "\\tfrac",
+    "\\dbinom",
+    "\\binom",
+    "\\tbinom",
+    "\\\\atopfrac",
+    // can’t be entered directly
+    "\\\\bracefrac",
+    "\\\\brackfrac"
+    // ditto
+  ],
+  props: {
+    numArgs: 2,
+    allowedInArgument: true
+  },
+  handler: (_ref, args) => {
+    var {
+      parser,
+      funcName
+    } = _ref;
+    var numer = args[0];
+    var denom = args[1];
+    var hasBarLine;
+    var leftDelim = null;
+    var rightDelim = null;
+    var size = "auto";
+    switch (funcName) {
+      case "\\dfrac":
+      case "\\frac":
+      case "\\tfrac":
+        hasBarLine = true;
+        break;
+      case "\\\\atopfrac":
+        hasBarLine = false;
+        break;
+      case "\\dbinom":
+      case "\\binom":
+      case "\\tbinom":
+        hasBarLine = false;
+        leftDelim = "(";
+        rightDelim = ")";
+        break;
+      case "\\\\bracefrac":
+        hasBarLine = false;
+        leftDelim = "\\{";
+        rightDelim = "\\}";
+        break;
+      case "\\\\brackfrac":
+        hasBarLine = false;
+        leftDelim = "[";
+        rightDelim = "]";
+        break;
+      default:
+        throw new Error("Unrecognized genfrac command");
+    }
+    switch (funcName) {
+      case "\\dfrac":
+      case "\\dbinom":
+        size = "display";
+        break;
+      case "\\tfrac":
+      case "\\tbinom":
+        size = "text";
+        break;
+    }
+    return {
+      type: "genfrac",
+      mode: parser.mode,
+      continued: false,
+      numer,
+      denom,
+      hasBarLine,
+      leftDelim,
+      rightDelim,
+      size,
+      barSize: null
+    };
+  },
+  htmlBuilder: htmlBuilder$4,
+  mathmlBuilder: mathmlBuilder$3
+});
+defineFunction({
+  type: "genfrac",
+  names: ["\\cfrac"],
+  props: {
+    numArgs: 2
+  },
+  handler: (_ref2, args) => {
+    var {
+      parser,
+      funcName
+    } = _ref2;
+    var numer = args[0];
+    var denom = args[1];
+    return {
+      type: "genfrac",
+      mode: parser.mode,
+      continued: true,
+      numer,
+      denom,
+      hasBarLine: true,
+      leftDelim: null,
+      rightDelim: null,
+      size: "display",
+      barSize: null
+    };
+  }
+});
+defineFunction({
+  type: "infix",
+  names: ["\\over", "\\choose", "\\atop", "\\brace", "\\brack"],
+  props: {
+    numArgs: 0,
+    infix: true
+  },
+  handler(_ref3) {
+    var {
+      parser,
+      funcName,
+      token
+    } = _ref3;
+    var replaceWith;
+    switch (funcName) {
+      case "\\over":
+        replaceWith = "\\frac";
+        break;
+      case "\\choose":
+        replaceWith = "\\binom";
+        break;
+      case "\\atop":
+        replaceWith = "\\\\atopfrac";
+        break;
+      case "\\brace":
+        replaceWith = "\\\\bracefrac";
+        break;
+      case "\\brack":
+        replaceWith = "\\\\brackfrac";
+        break;
+      default:
+        throw new Error("Unrecognized infix genfrac command");
+    }
+    return {
+      type: "infix",
+      mode: parser.mode,
+      replaceWith,
+      token
+    };
+  }
+});
+var stylArray = ["display", "text", "script", "scriptscript"];
+var delimFromValue = function delimFromValue2(delimString) {
+  var delim = null;
+  if (delimString.length > 0) {
+    delim = delimString;
+    delim = delim === "." ? null : delim;
+  }
+  return delim;
+};
+defineFunction({
+  type: "genfrac",
+  names: ["\\genfrac"],
+  props: {
+    numArgs: 6,
+    allowedInArgument: true,
+    argTypes: ["math", "math", "size", "text", "math", "math"]
+  },
+  handler(_ref4, args) {
+    var {
+      parser
+    } = _ref4;
+    var numer = args[4];
+    var denom = args[5];
+    var leftNode = normalizeArgument(args[0]);
+    var leftDelim = leftNode.type === "atom" && leftNode.family === "open" ? delimFromValue(leftNode.text) : null;
+    var rightNode = normalizeArgument(args[1]);
+    var rightDelim = rightNode.type === "atom" && rightNode.family === "close" ? delimFromValue(rightNode.text) : null;
+    var barNode = assertNodeType(args[2], "size");
+    var hasBarLine;
+    var barSize = null;
+    if (barNode.isBlank) {
+      hasBarLine = true;
+    } else {
+      barSize = barNode.value;
+      hasBarLine = barSize.number > 0;
+    }
+    var size = "auto";
+    var styl = args[3];
+    if (styl.type === "ordgroup") {
+      if (styl.body.length > 0) {
+        var textOrd = assertNodeType(styl.body[0], "textord");
+        size = stylArray[Number(textOrd.text)];
+      }
+    } else {
+      styl = assertNodeType(styl, "textord");
+      size = stylArray[Number(styl.text)];
+    }
+    return {
+      type: "genfrac",
+      mode: parser.mode,
+      numer,
+      denom,
+      continued: false,
+      hasBarLine,
+      barSize,
+      leftDelim,
+      rightDelim,
+      size
+    };
+  },
+  htmlBuilder: htmlBuilder$4,
+  mathmlBuilder: mathmlBuilder$3
+});
+defineFunction({
+  type: "infix",
+  names: ["\\above"],
+  props: {
+    numArgs: 1,
+    argTypes: ["size"],
+    infix: true
+  },
+  handler(_ref5, args) {
+    var {
+      parser,
+      funcName,
+      token
+    } = _ref5;
+    return {
+      type: "infix",
+      mode: parser.mode,
+      replaceWith: "\\\\abovefrac",
+      size: assertNodeType(args[0], "size").value,
+      token
+    };
+  }
+});
+defineFunction({
+  type: "genfrac",
+  names: ["\\\\abovefrac"],
+  props: {
+    numArgs: 3,
+    argTypes: ["math", "size", "math"]
+  },
+  handler: (_ref6, args) => {
+    var {
+      parser,
+      funcName
+    } = _ref6;
+    var numer = args[0];
+    var barSize = assertNodeType(args[1], "infix").size;
+    if (!barSize) {
+      throw new Error("\\\\abovefrac expected size, but got " + String(barSize));
+    }
+    var denom = args[2];
+    var hasBarLine = barSize.number > 0;
+    return {
+      type: "genfrac",
+      mode: parser.mode,
+      numer,
+      denom,
+      continued: false,
+      hasBarLine,
+      barSize,
+      leftDelim: null,
+      rightDelim: null,
+      size: "auto"
+    };
+  },
+  htmlBuilder: htmlBuilder$4,
+  mathmlBuilder: mathmlBuilder$3
+});
+var htmlBuilder$3 = (grp, options) => {
+  var style = options.style;
+  var supSubGroup;
+  var group;
+  if (grp.type === "supsub") {
+    supSubGroup = grp.sup ? buildGroup$1(grp.sup, options.havingStyle(style.sup()), options) : buildGroup$1(grp.sub, options.havingStyle(style.sub()), options);
+    group = assertNodeType(grp.base, "horizBrace");
+  } else {
+    group = assertNodeType(grp, "horizBrace");
+  }
+  var body = buildGroup$1(group.base, options.havingBaseStyle(Style$1.DISPLAY));
+  var braceBody = stretchySvg(group, options);
+  var vlist;
+  if (group.isOver) {
+    vlist = makeVList({
+      positionType: "firstBaseline",
+      children: [{
+        type: "elem",
+        elem: body
+      }, {
+        type: "kern",
+        size: 0.1
+      }, {
+        type: "elem",
+        elem: braceBody
+      }]
+    });
+    vlist.children[0].children[0].children[1].classes.push("svg-align");
+  } else {
+    vlist = makeVList({
+      positionType: "bottom",
+      positionData: body.depth + 0.1 + braceBody.height,
+      children: [{
+        type: "elem",
+        elem: braceBody
+      }, {
+        type: "kern",
+        size: 0.1
+      }, {
+        type: "elem",
+        elem: body
+      }]
+    });
+    vlist.children[0].children[0].children[0].classes.push("svg-align");
+  }
+  if (supSubGroup) {
+    var vSpan = makeSpan(["mord", group.isOver ? "mover" : "munder"], [vlist], options);
+    if (group.isOver) {
+      vlist = makeVList({
+        positionType: "firstBaseline",
+        children: [{
+          type: "elem",
+          elem: vSpan
+        }, {
+          type: "kern",
+          size: 0.2
+        }, {
+          type: "elem",
+          elem: supSubGroup
+        }]
+      });
+    } else {
+      vlist = makeVList({
+        positionType: "bottom",
+        positionData: vSpan.depth + 0.2 + supSubGroup.height + supSubGroup.depth,
+        children: [{
+          type: "elem",
+          elem: supSubGroup
+        }, {
+          type: "kern",
+          size: 0.2
+        }, {
+          type: "elem",
+          elem: vSpan
+        }]
+      });
+    }
+  }
+  return makeSpan(["mord", group.isOver ? "mover" : "munder"], [vlist], options);
+};
+var mathmlBuilder$2 = (group, options) => {
+  var accentNode = stretchyMathML(group.label);
+  return new MathNode(group.isOver ? "mover" : "munder", [buildGroup2(group.base, options), accentNode]);
+};
+defineFunction({
+  type: "horizBrace",
+  names: ["\\overbrace", "\\underbrace"],
+  props: {
+    numArgs: 1
+  },
+  handler(_ref, args) {
+    var {
+      parser,
+      funcName
+    } = _ref;
+    return {
+      type: "horizBrace",
+      mode: parser.mode,
+      label: funcName,
+      isOver: /^\\over/.test(funcName),
+      base: args[0]
+    };
+  },
+  htmlBuilder: htmlBuilder$3,
+  mathmlBuilder: mathmlBuilder$2
+});
+defineFunction({
+  type: "href",
+  names: ["\\href"],
+  props: {
+    numArgs: 2,
+    argTypes: ["url", "original"],
+    allowedInText: true
+  },
+  handler: (_ref, args) => {
+    var {
+      parser
+    } = _ref;
+    var body = args[1];
+    var href = assertNodeType(args[0], "url").url;
+    if (!parser.settings.isTrusted({
+      command: "\\href",
+      url: href
+    })) {
+      return parser.formatUnsupportedCmd("\\href");
+    }
+    return {
+      type: "href",
+      mode: parser.mode,
+      href,
+      body: ordargument(body)
+    };
+  },
+  htmlBuilder: (group, options) => {
+    var elements = buildExpression$1(group.body, options, false);
+    return makeAnchor(group.href, [], elements, options);
+  },
+  mathmlBuilder: (group, options) => {
+    var math2 = buildExpressionRow(group.body, options);
+    if (!(math2 instanceof MathNode)) {
+      math2 = new MathNode("mrow", [math2]);
+    }
+    math2.setAttribute("href", group.href);
+    return math2;
+  }
+});
+defineFunction({
+  type: "href",
+  names: ["\\url"],
+  props: {
+    numArgs: 1,
+    argTypes: ["url"],
+    allowedInText: true
+  },
+  handler: (_ref2, args) => {
+    var {
+      parser
+    } = _ref2;
+    var href = assertNodeType(args[0], "url").url;
+    if (!parser.settings.isTrusted({
+      command: "\\url",
+      url: href
+    })) {
+      return parser.formatUnsupportedCmd("\\url");
+    }
+    var chars = [];
+    for (var i2 = 0; i2 < href.length; i2++) {
+      var c = href[i2];
+      if (c === "~") {
+        c = "\\textasciitilde";
+      }
+      chars.push({
+        type: "textord",
+        mode: "text",
+        text: c
+      });
+    }
+    var body = {
+      type: "text",
+      mode: parser.mode,
+      font: "\\texttt",
+      body: chars
+    };
+    return {
+      type: "href",
+      mode: parser.mode,
+      href,
+      body: ordargument(body)
+    };
+  }
+});
+defineFunction({
+  type: "hbox",
+  names: ["\\hbox"],
+  props: {
+    numArgs: 1,
+    argTypes: ["text"],
+    allowedInText: true,
+    primitive: true
+  },
+  handler(_ref, args) {
+    var {
+      parser
+    } = _ref;
+    return {
+      type: "hbox",
+      mode: parser.mode,
+      body: ordargument(args[0])
+    };
+  },
+  htmlBuilder(group, options) {
+    var elements = buildExpression$1(group.body, options, false);
+    return makeFragment(elements);
+  },
+  mathmlBuilder(group, options) {
+    return new MathNode("mrow", buildExpression2(group.body, options));
+  }
+});
+defineFunction({
+  type: "html",
+  names: ["\\htmlClass", "\\htmlId", "\\htmlStyle", "\\htmlData"],
+  props: {
+    numArgs: 2,
+    argTypes: ["raw", "original"],
+    allowedInText: true
+  },
+  handler: (_ref, args) => {
+    var {
+      parser,
+      funcName,
+      token
+    } = _ref;
+    var value = assertNodeType(args[0], "raw").string;
+    var body = args[1];
+    if (parser.settings.strict) {
+      parser.settings.reportNonstrict("htmlExtension", "HTML extension is disabled on strict mode");
+    }
+    var trustContext;
+    var attributes = {};
+    switch (funcName) {
+      case "\\htmlClass":
+        attributes.class = value;
+        trustContext = {
+          command: "\\htmlClass",
+          class: value
+        };
+        break;
+      case "\\htmlId":
+        attributes.id = value;
+        trustContext = {
+          command: "\\htmlId",
+          id: value
+        };
+        break;
+      case "\\htmlStyle":
+        attributes.style = value;
+        trustContext = {
+          command: "\\htmlStyle",
+          style: value
+        };
+        break;
+      case "\\htmlData": {
+        var data = value.split(",");
+        for (var i2 = 0; i2 < data.length; i2++) {
+          var item2 = data[i2];
+          var firstEquals = item2.indexOf("=");
+          if (firstEquals < 0) {
+            throw new ParseError("\\htmlData key/value '" + item2 + "' missing equals sign");
+          }
+          var key = item2.slice(0, firstEquals);
+          var _value = item2.slice(firstEquals + 1);
+          attributes["data-" + key.trim()] = _value;
+        }
+        trustContext = {
+          command: "\\htmlData",
+          attributes
+        };
+        break;
+      }
+      default:
+        throw new Error("Unrecognized html command");
+    }
+    if (!parser.settings.isTrusted(trustContext)) {
+      return parser.formatUnsupportedCmd(funcName);
+    }
+    return {
+      type: "html",
+      mode: parser.mode,
+      attributes,
+      body: ordargument(body)
+    };
+  },
+  htmlBuilder: (group, options) => {
+    var elements = buildExpression$1(group.body, options, false);
+    var classes = ["enclosing"];
+    if (group.attributes.class) {
+      classes.push(...group.attributes.class.trim().split(/\s+/));
+    }
+    var span = makeSpan(classes, elements, options);
+    for (var attr in group.attributes) {
+      if (attr !== "class" && group.attributes.hasOwnProperty(attr)) {
+        span.setAttribute(attr, group.attributes[attr]);
+      }
+    }
+    return span;
+  },
+  mathmlBuilder: (group, options) => {
+    return buildExpressionRow(group.body, options);
+  }
+});
+defineFunction({
+  type: "htmlmathml",
+  names: ["\\html@mathml"],
+  props: {
+    numArgs: 2,
+    allowedInArgument: true,
+    allowedInText: true
+  },
+  handler: (_ref, args) => {
+    var {
+      parser
+    } = _ref;
+    return {
+      type: "htmlmathml",
+      mode: parser.mode,
+      html: ordargument(args[0]),
+      mathml: ordargument(args[1])
+    };
+  },
+  htmlBuilder: (group, options) => {
+    var elements = buildExpression$1(group.html, options, false);
+    return makeFragment(elements);
+  },
+  mathmlBuilder: (group, options) => {
+    return buildExpressionRow(group.mathml, options);
+  }
+});
+var sizeData = function sizeData2(str) {
+  if (/^[-+]? *(\d+(\.\d*)?|\.\d+)$/.test(str)) {
+    return {
+      number: +str,
+      unit: "bp"
+    };
+  } else {
+    var match = /([-+]?) *(\d+(?:\.\d*)?|\.\d+) *([a-z]{2})/.exec(str);
+    if (!match) {
+      throw new ParseError("Invalid size: '" + str + "' in \\includegraphics");
+    }
+    var data = {
+      number: +(match[1] + match[2]),
+      // sign + magnitude, cast to number
+      unit: match[3]
+    };
+    if (!validUnit(data)) {
+      throw new ParseError("Invalid unit: '" + data.unit + "' in \\includegraphics.");
+    }
+    return data;
+  }
+};
+defineFunction({
+  type: "includegraphics",
+  names: ["\\includegraphics"],
+  props: {
+    numArgs: 1,
+    numOptionalArgs: 1,
+    argTypes: ["raw", "url"],
+    allowedInText: false
+  },
+  handler: (_ref, args, optArgs) => {
+    var {
+      parser
+    } = _ref;
+    var width = {
+      number: 0,
+      unit: "em"
+    };
+    var height = {
+      number: 0.9,
+      unit: "em"
+    };
+    var totalheight = {
+      number: 0,
+      unit: "em"
+    };
+    var alt = "";
+    if (optArgs[0]) {
+      var attributeStr = assertNodeType(optArgs[0], "raw").string;
+      var attributes = attributeStr.split(",");
+      for (var i2 = 0; i2 < attributes.length; i2++) {
+        var keyVal = attributes[i2].split("=");
+        if (keyVal.length === 2) {
+          var str = keyVal[1].trim();
+          switch (keyVal[0].trim()) {
+            case "alt":
+              alt = str;
+              break;
+            case "width":
+              width = sizeData(str);
+              break;
+            case "height":
+              height = sizeData(str);
+              break;
+            case "totalheight":
+              totalheight = sizeData(str);
+              break;
+            default:
+              throw new ParseError("Invalid key: '" + keyVal[0] + "' in \\includegraphics.");
+          }
+        }
+      }
+    }
+    var src = assertNodeType(args[0], "url").url;
+    if (alt === "") {
+      alt = src;
+      alt = alt.replace(/^.*[\\/]/, "");
+      alt = alt.substring(0, alt.lastIndexOf("."));
+    }
+    if (!parser.settings.isTrusted({
+      command: "\\includegraphics",
+      url: src
+    })) {
+      return parser.formatUnsupportedCmd("\\includegraphics");
+    }
+    return {
+      type: "includegraphics",
+      mode: parser.mode,
+      alt,
+      width,
+      height,
+      totalheight,
+      src
+    };
+  },
+  htmlBuilder: (group, options) => {
+    var height = calculateSize(group.height, options);
+    var depth = 0;
+    if (group.totalheight.number > 0) {
+      depth = calculateSize(group.totalheight, options) - height;
+    }
+    var width = 0;
+    if (group.width.number > 0) {
+      width = calculateSize(group.width, options);
+    }
+    var style = {
+      height: makeEm(height + depth)
+    };
+    if (width > 0) {
+      style.width = makeEm(width);
+    }
+    if (depth > 0) {
+      style.verticalAlign = makeEm(-depth);
+    }
+    var node = new Img(group.src, group.alt, style);
+    node.height = height;
+    node.depth = depth;
+    return node;
+  },
+  mathmlBuilder: (group, options) => {
+    var node = new MathNode("mglyph", []);
+    node.setAttribute("alt", group.alt);
+    var height = calculateSize(group.height, options);
+    var depth = 0;
+    if (group.totalheight.number > 0) {
+      depth = calculateSize(group.totalheight, options) - height;
+      node.setAttribute("valign", makeEm(-depth));
+    }
+    node.setAttribute("height", makeEm(height + depth));
+    if (group.width.number > 0) {
+      var width = calculateSize(group.width, options);
+      node.setAttribute("width", makeEm(width));
+    }
+    node.setAttribute("src", group.src);
+    return node;
+  }
+});
+defineFunction({
+  type: "kern",
+  names: ["\\kern", "\\mkern", "\\hskip", "\\mskip"],
+  props: {
+    numArgs: 1,
+    argTypes: ["size"],
+    primitive: true,
+    allowedInText: true
+  },
+  handler(_ref, args) {
+    var {
+      parser,
+      funcName
+    } = _ref;
+    var size = assertNodeType(args[0], "size");
+    if (parser.settings.strict) {
+      var mathFunction = funcName[1] === "m";
+      var muUnit = size.value.unit === "mu";
+      if (mathFunction) {
+        if (!muUnit) {
+          parser.settings.reportNonstrict("mathVsTextUnits", "LaTeX's " + funcName + " supports only mu units, " + ("not " + size.value.unit + " units"));
+        }
+        if (parser.mode !== "math") {
+          parser.settings.reportNonstrict("mathVsTextUnits", "LaTeX's " + funcName + " works only in math mode");
+        }
+      } else {
+        if (muUnit) {
+          parser.settings.reportNonstrict("mathVsTextUnits", "LaTeX's " + funcName + " doesn't support mu units");
+        }
+      }
+    }
+    return {
+      type: "kern",
+      mode: parser.mode,
+      dimension: size.value
+    };
+  },
+  htmlBuilder(group, options) {
+    return makeGlue(group.dimension, options);
+  },
+  mathmlBuilder(group, options) {
+    var dimension = calculateSize(group.dimension, options);
+    return new SpaceNode(dimension);
+  }
+});
+defineFunction({
+  type: "lap",
+  names: ["\\mathllap", "\\mathrlap", "\\mathclap"],
+  props: {
+    numArgs: 1,
+    allowedInText: true
+  },
+  handler: (_ref, args) => {
+    var {
+      parser,
+      funcName
+    } = _ref;
+    var body = args[0];
+    return {
+      type: "lap",
+      mode: parser.mode,
+      alignment: funcName.slice(5),
+      body
+    };
+  },
+  htmlBuilder: (group, options) => {
+    var inner2;
+    if (group.alignment === "clap") {
+      inner2 = makeSpan([], [buildGroup$1(group.body, options)]);
+      inner2 = makeSpan(["inner"], [inner2], options);
+    } else {
+      inner2 = makeSpan(["inner"], [buildGroup$1(group.body, options)]);
+    }
+    var fix = makeSpan(["fix"], []);
+    var node = makeSpan([group.alignment], [inner2, fix], options);
+    var strut = makeSpan(["strut"]);
+    strut.style.height = makeEm(node.height + node.depth);
+    if (node.depth) {
+      strut.style.verticalAlign = makeEm(-node.depth);
+    }
+    node.children.unshift(strut);
+    node = makeSpan(["thinbox"], [node], options);
+    return makeSpan(["mord", "vbox"], [node], options);
+  },
+  mathmlBuilder: (group, options) => {
+    var node = new MathNode("mpadded", [buildGroup2(group.body, options)]);
+    if (group.alignment !== "rlap") {
+      var offset = group.alignment === "llap" ? "-1" : "-0.5";
+      node.setAttribute("lspace", offset + "width");
+    }
+    node.setAttribute("width", "0px");
+    return node;
+  }
+});
+defineFunction({
+  type: "styling",
+  names: ["\\(", "$"],
+  props: {
+    numArgs: 0,
+    allowedInText: true,
+    allowedInMath: false
+  },
+  handler(_ref, args) {
+    var {
+      funcName,
+      parser
+    } = _ref;
+    var outerMode = parser.mode;
+    parser.switchMode("math");
+    var close2 = funcName === "\\(" ? "\\)" : "$";
+    var body = parser.parseExpression(false, close2);
+    parser.expect(close2);
+    parser.switchMode(outerMode);
+    return {
+      type: "styling",
+      mode: parser.mode,
+      style: "text",
+      body
+    };
+  }
+});
+defineFunction({
+  type: "text",
+  // Doesn't matter what this is.
+  names: ["\\)", "\\]"],
+  props: {
+    numArgs: 0,
+    allowedInText: true,
+    allowedInMath: false
+  },
+  handler(context, args) {
+    throw new ParseError("Mismatched " + context.funcName);
+  }
+});
+var chooseMathStyle = (group, options) => {
+  switch (options.style.size) {
+    case Style$1.DISPLAY.size:
+      return group.display;
+    case Style$1.TEXT.size:
+      return group.text;
+    case Style$1.SCRIPT.size:
+      return group.script;
+    case Style$1.SCRIPTSCRIPT.size:
+      return group.scriptscript;
+    default:
+      return group.text;
+  }
+};
+defineFunction({
+  type: "mathchoice",
+  names: ["\\mathchoice"],
+  props: {
+    numArgs: 4,
+    primitive: true
+  },
+  handler: (_ref, args) => {
+    var {
+      parser
+    } = _ref;
+    return {
+      type: "mathchoice",
+      mode: parser.mode,
+      display: ordargument(args[0]),
+      text: ordargument(args[1]),
+      script: ordargument(args[2]),
+      scriptscript: ordargument(args[3])
+    };
+  },
+  htmlBuilder: (group, options) => {
+    var body = chooseMathStyle(group, options);
+    var elements = buildExpression$1(body, options, false);
+    return makeFragment(elements);
+  },
+  mathmlBuilder: (group, options) => {
+    var body = chooseMathStyle(group, options);
+    return buildExpressionRow(body, options);
+  }
+});
+var assembleSupSub = (base, supGroup, subGroup, options, style, slant, baseShift) => {
+  base = makeSpan([], [base]);
+  var subIsSingleCharacter = subGroup && isCharacterBox(subGroup);
+  var sub2;
+  var sup2;
+  if (supGroup) {
+    var elem = buildGroup$1(supGroup, options.havingStyle(style.sup()), options);
+    sup2 = {
+      elem,
+      kern: Math.max(options.fontMetrics().bigOpSpacing1, options.fontMetrics().bigOpSpacing3 - elem.depth)
+    };
+  }
+  if (subGroup) {
+    var _elem = buildGroup$1(subGroup, options.havingStyle(style.sub()), options);
+    sub2 = {
+      elem: _elem,
+      kern: Math.max(options.fontMetrics().bigOpSpacing2, options.fontMetrics().bigOpSpacing4 - _elem.height)
+    };
+  }
+  var finalGroup;
+  if (sup2 && sub2) {
+    var bottom = options.fontMetrics().bigOpSpacing5 + sub2.elem.height + sub2.elem.depth + sub2.kern + base.depth + baseShift;
+    finalGroup = makeVList({
+      positionType: "bottom",
+      positionData: bottom,
+      children: [{
+        type: "kern",
+        size: options.fontMetrics().bigOpSpacing5
+      }, {
+        type: "elem",
+        elem: sub2.elem,
+        marginLeft: makeEm(-slant)
+      }, {
+        type: "kern",
+        size: sub2.kern
+      }, {
+        type: "elem",
+        elem: base
+      }, {
+        type: "kern",
+        size: sup2.kern
+      }, {
+        type: "elem",
+        elem: sup2.elem,
+        marginLeft: makeEm(slant)
+      }, {
+        type: "kern",
+        size: options.fontMetrics().bigOpSpacing5
+      }]
+    });
+  } else if (sub2) {
+    var top = base.height - baseShift;
+    finalGroup = makeVList({
+      positionType: "top",
+      positionData: top,
+      children: [{
+        type: "kern",
+        size: options.fontMetrics().bigOpSpacing5
+      }, {
+        type: "elem",
+        elem: sub2.elem,
+        marginLeft: makeEm(-slant)
+      }, {
+        type: "kern",
+        size: sub2.kern
+      }, {
+        type: "elem",
+        elem: base
+      }]
+    });
+  } else if (sup2) {
+    var _bottom = base.depth + baseShift;
+    finalGroup = makeVList({
+      positionType: "bottom",
+      positionData: _bottom,
+      children: [{
+        type: "elem",
+        elem: base
+      }, {
+        type: "kern",
+        size: sup2.kern
+      }, {
+        type: "elem",
+        elem: sup2.elem,
+        marginLeft: makeEm(slant)
+      }, {
+        type: "kern",
+        size: options.fontMetrics().bigOpSpacing5
+      }]
+    });
+  } else {
+    return base;
+  }
+  var parts = [finalGroup];
+  if (sub2 && slant !== 0 && !subIsSingleCharacter) {
+    var spacer = makeSpan(["mspace"], [], options);
+    spacer.style.marginRight = makeEm(slant);
+    parts.unshift(spacer);
+  }
+  return makeSpan(["mop", "op-limits"], parts, options);
+};
+var noSuccessor = /* @__PURE__ */ new Set(["\\smallint"]);
+var htmlBuilder$2 = (grp, options) => {
+  var supGroup;
+  var subGroup;
+  var hasLimits = false;
+  var group;
+  if (grp.type === "supsub") {
+    supGroup = grp.sup;
+    subGroup = grp.sub;
+    group = assertNodeType(grp.base, "op");
+    hasLimits = true;
+  } else {
+    group = assertNodeType(grp, "op");
+  }
+  var style = options.style;
+  var large = false;
+  if (style.size === Style$1.DISPLAY.size && group.symbol && !noSuccessor.has(group.name)) {
+    large = true;
+  }
+  var base;
+  if (group.symbol) {
+    var fontName = large ? "Size2-Regular" : "Size1-Regular";
+    var stash = "";
+    if (group.name === "\\oiint" || group.name === "\\oiiint") {
+      stash = group.name.slice(1);
+      group.name = stash === "oiint" ? "\\iint" : "\\iiint";
+    }
+    base = makeSymbol(group.name, fontName, "math", options, ["mop", "op-symbol", large ? "large-op" : "small-op"]);
+    if (stash.length > 0) {
+      var italic = base.italic;
+      var oval = staticSvg(stash + "Size" + (large ? "2" : "1"), options);
+      base = makeVList({
+        positionType: "individualShift",
+        children: [{
+          type: "elem",
+          elem: base,
+          shift: 0
+        }, {
+          type: "elem",
+          elem: oval,
+          shift: large ? 0.08 : 0
+        }]
+      });
+      group.name = "\\" + stash;
+      base.classes.unshift("mop");
+      base.italic = italic;
+    }
+  } else if (group.body) {
+    var inner2 = buildExpression$1(group.body, options, true);
+    if (inner2.length === 1 && inner2[0] instanceof SymbolNode) {
+      base = inner2[0];
+      base.classes[0] = "mop";
+    } else {
+      base = makeSpan(["mop"], inner2, options);
+    }
+  } else {
+    var output = [];
+    for (var i2 = 1; i2 < group.name.length; i2++) {
+      output.push(mathsym(group.name[i2], group.mode, options));
+    }
+    base = makeSpan(["mop"], output, options);
+  }
+  var baseShift = 0;
+  var slant = 0;
+  if ((base instanceof SymbolNode || group.name === "\\oiint" || group.name === "\\oiiint") && !group.suppressBaseShift) {
+    baseShift = (base.height - base.depth) / 2 - options.fontMetrics().axisHeight;
+    slant = base.italic;
+  }
+  if (hasLimits) {
+    return assembleSupSub(base, supGroup, subGroup, options, style, slant, baseShift);
+  } else {
+    if (baseShift) {
+      base.style.position = "relative";
+      base.style.top = makeEm(baseShift);
+    }
+    return base;
+  }
+};
+var mathmlBuilder$1 = (group, options) => {
+  var node;
+  if (group.symbol) {
+    node = new MathNode("mo", [makeText(group.name, group.mode)]);
+    if (noSuccessor.has(group.name)) {
+      node.setAttribute("largeop", "false");
+    }
+  } else if (group.body) {
+    node = new MathNode("mo", buildExpression2(group.body, options));
+  } else {
+    node = new MathNode("mi", [new TextNode(group.name.slice(1))]);
+    var operator = new MathNode("mo", [makeText("\u2061", "text")]);
+    if (group.parentIsSupSub) {
+      node = new MathNode("mrow", [node, operator]);
+    } else {
+      node = newDocumentFragment([node, operator]);
+    }
+  }
+  return node;
+};
+var singleCharBigOps = {
+  "\u220F": "\\prod",
+  "\u2210": "\\coprod",
+  "\u2211": "\\sum",
+  "\u22C0": "\\bigwedge",
+  "\u22C1": "\\bigvee",
+  "\u22C2": "\\bigcap",
+  "\u22C3": "\\bigcup",
+  "\u2A00": "\\bigodot",
+  "\u2A01": "\\bigoplus",
+  "\u2A02": "\\bigotimes",
+  "\u2A04": "\\biguplus",
+  "\u2A06": "\\bigsqcup"
+};
+defineFunction({
+  type: "op",
+  names: ["\\coprod", "\\bigvee", "\\bigwedge", "\\biguplus", "\\bigcap", "\\bigcup", "\\intop", "\\prod", "\\sum", "\\bigotimes", "\\bigoplus", "\\bigodot", "\\bigsqcup", "\\smallint", "\u220F", "\u2210", "\u2211", "\u22C0", "\u22C1", "\u22C2", "\u22C3", "\u2A00", "\u2A01", "\u2A02", "\u2A04", "\u2A06"],
+  props: {
+    numArgs: 0
+  },
+  handler: (_ref, args) => {
+    var {
+      parser,
+      funcName
+    } = _ref;
+    var fName = funcName;
+    if (fName.length === 1) {
+      fName = singleCharBigOps[fName];
+    }
+    return {
+      type: "op",
+      mode: parser.mode,
+      limits: true,
+      parentIsSupSub: false,
+      symbol: true,
+      name: fName
+    };
+  },
+  htmlBuilder: htmlBuilder$2,
+  mathmlBuilder: mathmlBuilder$1
+});
+defineFunction({
+  type: "op",
+  names: ["\\mathop"],
+  props: {
+    numArgs: 1,
+    primitive: true
+  },
+  handler: (_ref2, args) => {
+    var {
+      parser
+    } = _ref2;
+    var body = args[0];
+    return {
+      type: "op",
+      mode: parser.mode,
+      limits: false,
+      parentIsSupSub: false,
+      symbol: false,
+      body: ordargument(body)
+    };
+  },
+  htmlBuilder: htmlBuilder$2,
+  mathmlBuilder: mathmlBuilder$1
+});
+var singleCharIntegrals = {
+  "\u222B": "\\int",
+  "\u222C": "\\iint",
+  "\u222D": "\\iiint",
+  "\u222E": "\\oint",
+  "\u222F": "\\oiint",
+  "\u2230": "\\oiiint"
+};
+defineFunction({
+  type: "op",
+  names: ["\\arcsin", "\\arccos", "\\arctan", "\\arctg", "\\arcctg", "\\arg", "\\ch", "\\cos", "\\cosec", "\\cosh", "\\cot", "\\cotg", "\\coth", "\\csc", "\\ctg", "\\cth", "\\deg", "\\dim", "\\exp", "\\hom", "\\ker", "\\lg", "\\ln", "\\log", "\\sec", "\\sin", "\\sinh", "\\sh", "\\tan", "\\tanh", "\\tg", "\\th"],
+  props: {
+    numArgs: 0
+  },
+  handler(_ref3) {
+    var {
+      parser,
+      funcName
+    } = _ref3;
+    return {
+      type: "op",
+      mode: parser.mode,
+      limits: false,
+      parentIsSupSub: false,
+      symbol: false,
+      name: funcName
+    };
+  },
+  htmlBuilder: htmlBuilder$2,
+  mathmlBuilder: mathmlBuilder$1
+});
+defineFunction({
+  type: "op",
+  names: ["\\det", "\\gcd", "\\inf", "\\lim", "\\max", "\\min", "\\Pr", "\\sup"],
+  props: {
+    numArgs: 0
+  },
+  handler(_ref4) {
+    var {
+      parser,
+      funcName
+    } = _ref4;
+    return {
+      type: "op",
+      mode: parser.mode,
+      limits: true,
+      parentIsSupSub: false,
+      symbol: false,
+      name: funcName
+    };
+  },
+  htmlBuilder: htmlBuilder$2,
+  mathmlBuilder: mathmlBuilder$1
+});
+defineFunction({
+  type: "op",
+  names: ["\\int", "\\iint", "\\iiint", "\\oint", "\\oiint", "\\oiiint", "\u222B", "\u222C", "\u222D", "\u222E", "\u222F", "\u2230"],
+  props: {
+    numArgs: 0,
+    allowedInArgument: true
+  },
+  handler(_ref5) {
+    var {
+      parser,
+      funcName
+    } = _ref5;
+    var fName = funcName;
+    if (fName.length === 1) {
+      fName = singleCharIntegrals[fName];
+    }
+    return {
+      type: "op",
+      mode: parser.mode,
+      limits: false,
+      parentIsSupSub: false,
+      symbol: true,
+      name: fName
+    };
+  },
+  htmlBuilder: htmlBuilder$2,
+  mathmlBuilder: mathmlBuilder$1
+});
+var htmlBuilder$1 = (grp, options) => {
+  var supGroup;
+  var subGroup;
+  var hasLimits = false;
+  var group;
+  if (grp.type === "supsub") {
+    supGroup = grp.sup;
+    subGroup = grp.sub;
+    group = assertNodeType(grp.base, "operatorname");
+    hasLimits = true;
+  } else {
+    group = assertNodeType(grp, "operatorname");
+  }
+  var base;
+  if (group.body.length > 0) {
+    var body = group.body.map((child2) => {
+      var childText = child2.text;
+      if (typeof childText === "string") {
+        return {
+          type: "textord",
+          mode: child2.mode,
+          text: childText
+        };
+      } else {
+        return child2;
+      }
+    });
+    var expression = buildExpression$1(body, options.withFont("mathrm"), true);
+    for (var i2 = 0; i2 < expression.length; i2++) {
+      var child = expression[i2];
+      if (child instanceof SymbolNode) {
+        child.text = child.text.replace(/\u2212/, "-").replace(/\u2217/, "*");
+      }
+    }
+    base = makeSpan(["mop"], expression, options);
+  } else {
+    base = makeSpan(["mop"], [], options);
+  }
+  if (hasLimits) {
+    return assembleSupSub(base, supGroup, subGroup, options, options.style, 0, 0);
+  } else {
+    return base;
+  }
+};
+var mathmlBuilder2 = (group, options) => {
+  var expression = buildExpression2(group.body, options.withFont("mathrm"));
+  var isAllString = true;
+  for (var i2 = 0; i2 < expression.length; i2++) {
+    var node = expression[i2];
+    if (node instanceof SpaceNode) ;
+    else if (node instanceof MathNode) {
+      switch (node.type) {
+        case "mi":
+        case "mn":
+        case "ms":
+        case "mspace":
+        case "mtext":
+          break;
+        // Do nothing yet.
+        case "mo": {
+          var child = node.children[0];
+          if (node.children.length === 1 && child instanceof TextNode) {
+            child.text = child.text.replace(/\u2212/, "-").replace(/\u2217/, "*");
+          } else {
+            isAllString = false;
+          }
+          break;
+        }
+        default:
+          isAllString = false;
+      }
+    } else {
+      isAllString = false;
+    }
+  }
+  if (isAllString) {
+    var word = expression.map((node2) => node2.toText()).join("");
+    expression = [new TextNode(word)];
+  }
+  var identifier = new MathNode("mi", expression);
+  identifier.setAttribute("mathvariant", "normal");
+  var operator = new MathNode("mo", [makeText("\u2061", "text")]);
+  if (group.parentIsSupSub) {
+    return new MathNode("mrow", [identifier, operator]);
+  } else {
+    return newDocumentFragment([identifier, operator]);
+  }
+};
+defineFunction({
+  type: "operatorname",
+  names: ["\\operatorname@", "\\operatornamewithlimits"],
+  props: {
+    numArgs: 1
+  },
+  handler: (_ref, args) => {
+    var {
+      parser,
+      funcName
+    } = _ref;
+    var body = args[0];
+    return {
+      type: "operatorname",
+      mode: parser.mode,
+      body: ordargument(body),
+      alwaysHandleSupSub: funcName === "\\operatornamewithlimits",
+      limits: false,
+      parentIsSupSub: false
+    };
+  },
+  htmlBuilder: htmlBuilder$1,
+  mathmlBuilder: mathmlBuilder2
+});
+defineMacro("\\operatorname", "\\@ifstar\\operatornamewithlimits\\operatorname@");
+defineFunctionBuilders({
+  type: "ordgroup",
+  htmlBuilder(group, options) {
+    if (group.semisimple) {
+      return makeFragment(buildExpression$1(group.body, options, false));
+    }
+    return makeSpan(["mord"], buildExpression$1(group.body, options, true), options);
+  },
+  mathmlBuilder(group, options) {
+    return buildExpressionRow(group.body, options, true);
+  }
+});
+defineFunction({
+  type: "overline",
+  names: ["\\overline"],
+  props: {
+    numArgs: 1
+  },
+  handler(_ref, args) {
+    var {
+      parser
+    } = _ref;
+    var body = args[0];
+    return {
+      type: "overline",
+      mode: parser.mode,
+      body
+    };
+  },
+  htmlBuilder(group, options) {
+    var innerGroup = buildGroup$1(group.body, options.havingCrampedStyle());
+    var line = makeLineSpan("overline-line", options);
+    var defaultRuleThickness = options.fontMetrics().defaultRuleThickness;
+    var vlist = makeVList({
+      positionType: "firstBaseline",
+      children: [{
+        type: "elem",
+        elem: innerGroup
+      }, {
+        type: "kern",
+        size: 3 * defaultRuleThickness
+      }, {
+        type: "elem",
+        elem: line
+      }, {
+        type: "kern",
+        size: defaultRuleThickness
+      }]
+    });
+    return makeSpan(["mord", "overline"], [vlist], options);
+  },
+  mathmlBuilder(group, options) {
+    var operator = new MathNode("mo", [new TextNode("\u203E")]);
+    operator.setAttribute("stretchy", "true");
+    var node = new MathNode("mover", [buildGroup2(group.body, options), operator]);
+    node.setAttribute("accent", "true");
+    return node;
+  }
+});
+defineFunction({
+  type: "phantom",
+  names: ["\\phantom"],
+  props: {
+    numArgs: 1,
+    allowedInText: true
+  },
+  handler: (_ref, args) => {
+    var {
+      parser
+    } = _ref;
+    var body = args[0];
+    return {
+      type: "phantom",
+      mode: parser.mode,
+      body: ordargument(body)
+    };
+  },
+  htmlBuilder: (group, options) => {
+    var elements = buildExpression$1(group.body, options.withPhantom(), false);
+    return makeFragment(elements);
+  },
+  mathmlBuilder: (group, options) => {
+    var inner2 = buildExpression2(group.body, options);
+    return new MathNode("mphantom", inner2);
+  }
+});
+defineFunction({
+  type: "hphantom",
+  names: ["\\hphantom"],
+  props: {
+    numArgs: 1,
+    allowedInText: true
+  },
+  handler: (_ref2, args) => {
+    var {
+      parser
+    } = _ref2;
+    var body = args[0];
+    return {
+      type: "hphantom",
+      mode: parser.mode,
+      body
+    };
+  },
+  htmlBuilder: (group, options) => {
+    var node = makeSpan([], [buildGroup$1(group.body, options.withPhantom())]);
+    node.height = 0;
+    node.depth = 0;
+    if (node.children) {
+      for (var i2 = 0; i2 < node.children.length; i2++) {
+        node.children[i2].height = 0;
+        node.children[i2].depth = 0;
+      }
+    }
+    node = makeVList({
+      positionType: "firstBaseline",
+      children: [{
+        type: "elem",
+        elem: node
+      }]
+    });
+    return makeSpan(["mord"], [node], options);
+  },
+  mathmlBuilder: (group, options) => {
+    var inner2 = buildExpression2(ordargument(group.body), options);
+    var phantom = new MathNode("mphantom", inner2);
+    var node = new MathNode("mpadded", [phantom]);
+    node.setAttribute("height", "0px");
+    node.setAttribute("depth", "0px");
+    return node;
+  }
+});
+defineFunction({
+  type: "vphantom",
+  names: ["\\vphantom"],
+  props: {
+    numArgs: 1,
+    allowedInText: true
+  },
+  handler: (_ref3, args) => {
+    var {
+      parser
+    } = _ref3;
+    var body = args[0];
+    return {
+      type: "vphantom",
+      mode: parser.mode,
+      body
+    };
+  },
+  htmlBuilder: (group, options) => {
+    var inner2 = makeSpan(["inner"], [buildGroup$1(group.body, options.withPhantom())]);
+    var fix = makeSpan(["fix"], []);
+    return makeSpan(["mord", "rlap"], [inner2, fix], options);
+  },
+  mathmlBuilder: (group, options) => {
+    var inner2 = buildExpression2(ordargument(group.body), options);
+    var phantom = new MathNode("mphantom", inner2);
+    var node = new MathNode("mpadded", [phantom]);
+    node.setAttribute("width", "0px");
+    return node;
+  }
+});
+defineFunction({
+  type: "raisebox",
+  names: ["\\raisebox"],
+  props: {
+    numArgs: 2,
+    argTypes: ["size", "hbox"],
+    allowedInText: true
+  },
+  handler(_ref, args) {
+    var {
+      parser
+    } = _ref;
+    var amount = assertNodeType(args[0], "size").value;
+    var body = args[1];
+    return {
+      type: "raisebox",
+      mode: parser.mode,
+      dy: amount,
+      body
+    };
+  },
+  htmlBuilder(group, options) {
+    var body = buildGroup$1(group.body, options);
+    var dy = calculateSize(group.dy, options);
+    return makeVList({
+      positionType: "shift",
+      positionData: -dy,
+      children: [{
+        type: "elem",
+        elem: body
+      }]
+    });
+  },
+  mathmlBuilder(group, options) {
+    var node = new MathNode("mpadded", [buildGroup2(group.body, options)]);
+    var dy = group.dy.number + group.dy.unit;
+    node.setAttribute("voffset", dy);
+    return node;
+  }
+});
+defineFunction({
+  type: "internal",
+  names: ["\\relax"],
+  props: {
+    numArgs: 0,
+    allowedInText: true,
+    allowedInArgument: true
+  },
+  handler(_ref) {
+    var {
+      parser
+    } = _ref;
+    return {
+      type: "internal",
+      mode: parser.mode
+    };
+  }
+});
+defineFunction({
+  type: "rule",
+  names: ["\\rule"],
+  props: {
+    numArgs: 2,
+    numOptionalArgs: 1,
+    allowedInText: true,
+    allowedInMath: true,
+    argTypes: ["size", "size", "size"]
+  },
+  handler(_ref, args, optArgs) {
+    var {
+      parser
+    } = _ref;
+    var shift = optArgs[0];
+    var width = assertNodeType(args[0], "size");
+    var height = assertNodeType(args[1], "size");
+    return {
+      type: "rule",
+      mode: parser.mode,
+      shift: shift && assertNodeType(shift, "size").value,
+      width: width.value,
+      height: height.value
+    };
+  },
+  htmlBuilder(group, options) {
+    var rule = makeSpan(["mord", "rule"], [], options);
+    var width = calculateSize(group.width, options);
+    var height = calculateSize(group.height, options);
+    var shift = group.shift ? calculateSize(group.shift, options) : 0;
+    rule.style.borderRightWidth = makeEm(width);
+    rule.style.borderTopWidth = makeEm(height);
+    rule.style.bottom = makeEm(shift);
+    rule.width = width;
+    rule.height = height + shift;
+    rule.depth = -shift;
+    rule.maxFontSize = height * 1.125 * options.sizeMultiplier;
+    return rule;
+  },
+  mathmlBuilder(group, options) {
+    var width = calculateSize(group.width, options);
+    var height = calculateSize(group.height, options);
+    var shift = group.shift ? calculateSize(group.shift, options) : 0;
+    var color = options.color && options.getColor() || "black";
+    var rule = new MathNode("mspace");
+    rule.setAttribute("mathbackground", color);
+    rule.setAttribute("width", makeEm(width));
+    rule.setAttribute("height", makeEm(height));
+    var wrapper = new MathNode("mpadded", [rule]);
+    if (shift >= 0) {
+      wrapper.setAttribute("height", makeEm(shift));
+    } else {
+      wrapper.setAttribute("height", makeEm(shift));
+      wrapper.setAttribute("depth", makeEm(-shift));
+    }
+    wrapper.setAttribute("voffset", makeEm(shift));
+    return wrapper;
+  }
+});
+function sizingGroup(value, options, baseOptions) {
+  var inner2 = buildExpression$1(value, options, false);
+  var multiplier = options.sizeMultiplier / baseOptions.sizeMultiplier;
+  for (var i2 = 0; i2 < inner2.length; i2++) {
+    var pos = inner2[i2].classes.indexOf("sizing");
+    if (pos < 0) {
+      Array.prototype.push.apply(inner2[i2].classes, options.sizingClasses(baseOptions));
+    } else if (inner2[i2].classes[pos + 1] === "reset-size" + options.size) {
+      inner2[i2].classes[pos + 1] = "reset-size" + baseOptions.size;
+    }
+    inner2[i2].height *= multiplier;
+    inner2[i2].depth *= multiplier;
+  }
+  return makeFragment(inner2);
+}
+var sizeFuncs = ["\\tiny", "\\sixptsize", "\\scriptsize", "\\footnotesize", "\\small", "\\normalsize", "\\large", "\\Large", "\\LARGE", "\\huge", "\\Huge"];
+var htmlBuilder2 = (group, options) => {
+  var newOptions = options.havingSize(group.size);
+  return sizingGroup(group.body, newOptions, options);
+};
+defineFunction({
+  type: "sizing",
+  names: sizeFuncs,
+  props: {
+    numArgs: 0,
+    allowedInText: true
+  },
+  handler: (_ref, args) => {
+    var {
+      breakOnTokenText,
+      funcName,
+      parser
+    } = _ref;
+    var body = parser.parseExpression(false, breakOnTokenText);
+    return {
+      type: "sizing",
+      mode: parser.mode,
+      // Figure out what size to use based on the list of functions above
+      size: sizeFuncs.indexOf(funcName) + 1,
+      body
+    };
+  },
+  htmlBuilder: htmlBuilder2,
+  mathmlBuilder: (group, options) => {
+    var newOptions = options.havingSize(group.size);
+    var inner2 = buildExpression2(group.body, newOptions);
+    var node = new MathNode("mstyle", inner2);
+    node.setAttribute("mathsize", makeEm(newOptions.sizeMultiplier));
+    return node;
+  }
+});
+defineFunction({
+  type: "smash",
+  names: ["\\smash"],
+  props: {
+    numArgs: 1,
+    numOptionalArgs: 1,
+    allowedInText: true
+  },
+  handler: (_ref, args, optArgs) => {
+    var {
+      parser
+    } = _ref;
+    var smashHeight = false;
+    var smashDepth = false;
+    var tbArg = optArgs[0] && assertNodeType(optArgs[0], "ordgroup");
+    if (tbArg) {
+      var letter = "";
+      for (var i2 = 0; i2 < tbArg.body.length; ++i2) {
+        var node = tbArg.body[i2];
+        letter = node.text;
+        if (letter === "t") {
+          smashHeight = true;
+        } else if (letter === "b") {
+          smashDepth = true;
+        } else {
+          smashHeight = false;
+          smashDepth = false;
+          break;
+        }
+      }
+    } else {
+      smashHeight = true;
+      smashDepth = true;
+    }
+    var body = args[0];
+    return {
+      type: "smash",
+      mode: parser.mode,
+      body,
+      smashHeight,
+      smashDepth
+    };
+  },
+  htmlBuilder: (group, options) => {
+    var node = makeSpan([], [buildGroup$1(group.body, options)]);
+    if (!group.smashHeight && !group.smashDepth) {
+      return node;
+    }
+    if (group.smashHeight) {
+      node.height = 0;
+      if (node.children) {
+        for (var i2 = 0; i2 < node.children.length; i2++) {
+          node.children[i2].height = 0;
+        }
+      }
+    }
+    if (group.smashDepth) {
+      node.depth = 0;
+      if (node.children) {
+        for (var _i6 = 0; _i6 < node.children.length; _i6++) {
+          node.children[_i6].depth = 0;
+        }
+      }
+    }
+    var smashedNode = makeVList({
+      positionType: "firstBaseline",
+      children: [{
+        type: "elem",
+        elem: node
+      }]
+    });
+    return makeSpan(["mord"], [smashedNode], options);
+  },
+  mathmlBuilder: (group, options) => {
+    var node = new MathNode("mpadded", [buildGroup2(group.body, options)]);
+    if (group.smashHeight) {
+      node.setAttribute("height", "0px");
+    }
+    if (group.smashDepth) {
+      node.setAttribute("depth", "0px");
+    }
+    return node;
+  }
+});
+defineFunction({
+  type: "sqrt",
+  names: ["\\sqrt"],
+  props: {
+    numArgs: 1,
+    numOptionalArgs: 1
+  },
+  handler(_ref, args, optArgs) {
+    var {
+      parser
+    } = _ref;
+    var index = optArgs[0];
+    var body = args[0];
+    return {
+      type: "sqrt",
+      mode: parser.mode,
+      body,
+      index
+    };
+  },
+  htmlBuilder(group, options) {
+    var inner2 = buildGroup$1(group.body, options.havingCrampedStyle());
+    if (inner2.height === 0) {
+      inner2.height = options.fontMetrics().xHeight;
+    }
+    inner2 = wrapFragment(inner2, options);
+    var metrics = options.fontMetrics();
+    var theta = metrics.defaultRuleThickness;
+    var phi = theta;
+    if (options.style.id < Style$1.TEXT.id) {
+      phi = options.fontMetrics().xHeight;
+    }
+    var lineClearance = theta + phi / 4;
+    var minDelimiterHeight = inner2.height + inner2.depth + lineClearance + theta;
+    var {
+      span: img,
+      ruleWidth,
+      advanceWidth
+    } = makeSqrtImage(minDelimiterHeight, options);
+    var delimDepth = img.height - ruleWidth;
+    if (delimDepth > inner2.height + inner2.depth + lineClearance) {
+      lineClearance = (lineClearance + delimDepth - inner2.height - inner2.depth) / 2;
+    }
+    var imgShift = img.height - inner2.height - lineClearance - ruleWidth;
+    inner2.style.paddingLeft = makeEm(advanceWidth);
+    var body = makeVList({
+      positionType: "firstBaseline",
+      children: [{
+        type: "elem",
+        elem: inner2,
+        wrapperClasses: ["svg-align"]
+      }, {
+        type: "kern",
+        size: -(inner2.height + imgShift)
+      }, {
+        type: "elem",
+        elem: img
+      }, {
+        type: "kern",
+        size: ruleWidth
+      }]
+    });
+    if (!group.index) {
+      return makeSpan(["mord", "sqrt"], [body], options);
+    } else {
+      var newOptions = options.havingStyle(Style$1.SCRIPTSCRIPT);
+      var rootm = buildGroup$1(group.index, newOptions, options);
+      var toShift = 0.6 * (body.height - body.depth);
+      var rootVList = makeVList({
+        positionType: "shift",
+        positionData: -toShift,
+        children: [{
+          type: "elem",
+          elem: rootm
+        }]
+      });
+      var rootVListWrap = makeSpan(["root"], [rootVList]);
+      return makeSpan(["mord", "sqrt"], [rootVListWrap, body], options);
+    }
+  },
+  mathmlBuilder(group, options) {
+    var {
+      body,
+      index
+    } = group;
+    return index ? new MathNode("mroot", [buildGroup2(body, options), buildGroup2(index, options)]) : new MathNode("msqrt", [buildGroup2(body, options)]);
+  }
+});
+var styleMap = {
+  "display": Style$1.DISPLAY,
+  "text": Style$1.TEXT,
+  "script": Style$1.SCRIPT,
+  "scriptscript": Style$1.SCRIPTSCRIPT
+};
+defineFunction({
+  type: "styling",
+  names: ["\\displaystyle", "\\textstyle", "\\scriptstyle", "\\scriptscriptstyle"],
+  props: {
+    numArgs: 0,
+    allowedInText: true,
+    primitive: true
+  },
+  handler(_ref, args) {
+    var {
+      breakOnTokenText,
+      funcName,
+      parser
+    } = _ref;
+    var body = parser.parseExpression(true, breakOnTokenText);
+    var style = funcName.slice(1, funcName.length - 5);
+    return {
+      type: "styling",
+      mode: parser.mode,
+      // Figure out what style to use by pulling out the style from
+      // the function name
+      style,
+      body
+    };
+  },
+  htmlBuilder(group, options) {
+    var newStyle = styleMap[group.style];
+    var newOptions = options.havingStyle(newStyle).withFont("");
+    return sizingGroup(group.body, newOptions, options);
+  },
+  mathmlBuilder(group, options) {
+    var newStyle = styleMap[group.style];
+    var newOptions = options.havingStyle(newStyle);
+    var inner2 = buildExpression2(group.body, newOptions);
+    var node = new MathNode("mstyle", inner2);
+    var styleAttributes = {
+      "display": ["0", "true"],
+      "text": ["0", "false"],
+      "script": ["1", "false"],
+      "scriptscript": ["2", "false"]
+    };
+    var attr = styleAttributes[group.style];
+    node.setAttribute("scriptlevel", attr[0]);
+    node.setAttribute("displaystyle", attr[1]);
+    return node;
+  }
+});
+var htmlBuilderDelegate = function htmlBuilderDelegate2(group, options) {
+  var base = group.base;
+  if (!base) {
+    return null;
+  } else if (base.type === "op") {
+    var delegate = base.limits && (options.style.size === Style$1.DISPLAY.size || base.alwaysHandleSupSub);
+    return delegate ? htmlBuilder$2 : null;
+  } else if (base.type === "operatorname") {
+    var _delegate = base.alwaysHandleSupSub && (options.style.size === Style$1.DISPLAY.size || base.limits);
+    return _delegate ? htmlBuilder$1 : null;
+  } else if (base.type === "accent") {
+    return isCharacterBox(base.base) ? htmlBuilder$a : null;
+  } else if (base.type === "horizBrace") {
+    var isSup = !group.sub;
+    return isSup === base.isOver ? htmlBuilder$3 : null;
+  } else {
+    return null;
+  }
+};
+defineFunctionBuilders({
+  type: "supsub",
+  htmlBuilder(group, options) {
+    var builderDelegate = htmlBuilderDelegate(group, options);
+    if (builderDelegate) {
+      return builderDelegate(group, options);
+    }
+    var {
+      base: valueBase,
+      sup: valueSup,
+      sub: valueSub
+    } = group;
+    var base = buildGroup$1(valueBase, options);
+    var supm;
+    var subm;
+    var metrics = options.fontMetrics();
+    var supShift = 0;
+    var subShift = 0;
+    var isCharBox = valueBase && isCharacterBox(valueBase);
+    if (valueSup) {
+      var newOptions = options.havingStyle(options.style.sup());
+      supm = buildGroup$1(valueSup, newOptions, options);
+      if (!isCharBox) {
+        supShift = base.height - newOptions.fontMetrics().supDrop * newOptions.sizeMultiplier / options.sizeMultiplier;
+      }
+    }
+    if (valueSub) {
+      var _newOptions = options.havingStyle(options.style.sub());
+      subm = buildGroup$1(valueSub, _newOptions, options);
+      if (!isCharBox) {
+        subShift = base.depth + _newOptions.fontMetrics().subDrop * _newOptions.sizeMultiplier / options.sizeMultiplier;
+      }
+    }
+    var minSupShift;
+    if (options.style === Style$1.DISPLAY) {
+      minSupShift = metrics.sup1;
+    } else if (options.style.cramped) {
+      minSupShift = metrics.sup3;
+    } else {
+      minSupShift = metrics.sup2;
+    }
+    var multiplier = options.sizeMultiplier;
+    var marginRight = makeEm(0.5 / metrics.ptPerEm / multiplier);
+    var marginLeft = null;
+    if (subm) {
+      var isOiint = group.base && group.base.type === "op" && group.base.name && (group.base.name === "\\oiint" || group.base.name === "\\oiiint");
+      if (base instanceof SymbolNode || isOiint) {
+        marginLeft = makeEm(-base.italic);
+      }
+    }
+    var supsub;
+    if (supm && subm) {
+      supShift = Math.max(supShift, minSupShift, supm.depth + 0.25 * metrics.xHeight);
+      subShift = Math.max(subShift, metrics.sub2);
+      var ruleWidth = metrics.defaultRuleThickness;
+      var maxWidth = 4 * ruleWidth;
+      if (supShift - supm.depth - (subm.height - subShift) < maxWidth) {
+        subShift = maxWidth - (supShift - supm.depth) + subm.height;
+        var psi = 0.8 * metrics.xHeight - (supShift - supm.depth);
+        if (psi > 0) {
+          supShift += psi;
+          subShift -= psi;
+        }
+      }
+      var vlistElem = [{
+        type: "elem",
+        elem: subm,
+        shift: subShift,
+        marginRight,
+        marginLeft
+      }, {
+        type: "elem",
+        elem: supm,
+        shift: -supShift,
+        marginRight
+      }];
+      supsub = makeVList({
+        positionType: "individualShift",
+        children: vlistElem
+      });
+    } else if (subm) {
+      subShift = Math.max(subShift, metrics.sub1, subm.height - 0.8 * metrics.xHeight);
+      var _vlistElem = [{
+        type: "elem",
+        elem: subm,
+        marginLeft,
+        marginRight
+      }];
+      supsub = makeVList({
+        positionType: "shift",
+        positionData: subShift,
+        children: _vlistElem
+      });
+    } else if (supm) {
+      supShift = Math.max(supShift, minSupShift, supm.depth + 0.25 * metrics.xHeight);
+      supsub = makeVList({
+        positionType: "shift",
+        positionData: -supShift,
+        children: [{
+          type: "elem",
+          elem: supm,
+          marginRight
+        }]
+      });
+    } else {
+      throw new Error("supsub must have either sup or sub.");
+    }
+    var mclass = getTypeOfDomTree(base, "right") || "mord";
+    return makeSpan([mclass], [base, makeSpan(["msupsub"], [supsub])], options);
+  },
+  mathmlBuilder(group, options) {
+    var isBrace = false;
+    var isOver;
+    var isSup;
+    if (group.base && group.base.type === "horizBrace") {
+      isSup = !!group.sup;
+      if (isSup === group.base.isOver) {
+        isBrace = true;
+        isOver = group.base.isOver;
+      }
+    }
+    if (group.base && (group.base.type === "op" || group.base.type === "operatorname")) {
+      group.base.parentIsSupSub = true;
+    }
+    var children = [buildGroup2(group.base, options)];
+    if (group.sub) {
+      children.push(buildGroup2(group.sub, options));
+    }
+    if (group.sup) {
+      children.push(buildGroup2(group.sup, options));
+    }
+    var nodeType;
+    if (isBrace) {
+      nodeType = isOver ? "mover" : "munder";
+    } else if (!group.sub) {
+      var base = group.base;
+      if (base && base.type === "op" && base.limits && (options.style === Style$1.DISPLAY || base.alwaysHandleSupSub)) {
+        nodeType = "mover";
+      } else if (base && base.type === "operatorname" && base.alwaysHandleSupSub && (base.limits || options.style === Style$1.DISPLAY)) {
+        nodeType = "mover";
+      } else {
+        nodeType = "msup";
+      }
+    } else if (!group.sup) {
+      var _base = group.base;
+      if (_base && _base.type === "op" && _base.limits && (options.style === Style$1.DISPLAY || _base.alwaysHandleSupSub)) {
+        nodeType = "munder";
+      } else if (_base && _base.type === "operatorname" && _base.alwaysHandleSupSub && (_base.limits || options.style === Style$1.DISPLAY)) {
+        nodeType = "munder";
+      } else {
+        nodeType = "msub";
+      }
+    } else {
+      var _base2 = group.base;
+      if (_base2 && _base2.type === "op" && _base2.limits && options.style === Style$1.DISPLAY) {
+        nodeType = "munderover";
+      } else if (_base2 && _base2.type === "operatorname" && _base2.alwaysHandleSupSub && (options.style === Style$1.DISPLAY || _base2.limits)) {
+        nodeType = "munderover";
+      } else {
+        nodeType = "msubsup";
+      }
+    }
+    return new MathNode(nodeType, children);
+  }
+});
+defineFunctionBuilders({
+  type: "atom",
+  htmlBuilder(group, options) {
+    return mathsym(group.text, group.mode, options, ["m" + group.family]);
+  },
+  mathmlBuilder(group, options) {
+    var node = new MathNode("mo", [makeText(group.text, group.mode)]);
+    if (group.family === "bin") {
+      var variant = getVariant(group, options);
+      if (variant === "bold-italic") {
+        node.setAttribute("mathvariant", variant);
+      }
+    } else if (group.family === "punct") {
+      node.setAttribute("separator", "true");
+    } else if (group.family === "open" || group.family === "close") {
+      node.setAttribute("stretchy", "false");
+    }
+    return node;
+  }
+});
+var defaultVariant = {
+  "mi": "italic",
+  "mn": "normal",
+  "mtext": "normal"
+};
+defineFunctionBuilders({
+  type: "mathord",
+  htmlBuilder(group, options) {
+    return makeOrd(group, options, "mathord");
+  },
+  mathmlBuilder(group, options) {
+    var node = new MathNode("mi", [makeText(group.text, group.mode, options)]);
+    var variant = getVariant(group, options) || "italic";
+    if (variant !== defaultVariant[node.type]) {
+      node.setAttribute("mathvariant", variant);
+    }
+    return node;
+  }
+});
+defineFunctionBuilders({
+  type: "textord",
+  htmlBuilder(group, options) {
+    return makeOrd(group, options, "textord");
+  },
+  mathmlBuilder(group, options) {
+    var text2 = makeText(group.text, group.mode, options);
+    var variant = getVariant(group, options) || "normal";
+    var node;
+    if (group.mode === "text") {
+      node = new MathNode("mtext", [text2]);
+    } else if (/[0-9]/.test(group.text)) {
+      node = new MathNode("mn", [text2]);
+    } else if (group.text === "\\prime") {
+      node = new MathNode("mo", [text2]);
+    } else {
+      node = new MathNode("mi", [text2]);
+    }
+    if (variant !== defaultVariant[node.type]) {
+      node.setAttribute("mathvariant", variant);
+    }
+    return node;
+  }
+});
+var cssSpace = {
+  "\\nobreak": "nobreak",
+  "\\allowbreak": "allowbreak"
+};
+var regularSpace = {
+  " ": {},
+  "\\ ": {},
+  "~": {
+    className: "nobreak"
+  },
+  "\\space": {},
+  "\\nobreakspace": {
+    className: "nobreak"
+  }
+};
+defineFunctionBuilders({
+  type: "spacing",
+  htmlBuilder(group, options) {
+    if (regularSpace.hasOwnProperty(group.text)) {
+      var className = regularSpace[group.text].className || "";
+      if (group.mode === "text") {
+        var ord = makeOrd(group, options, "textord");
+        ord.classes.push(className);
+        return ord;
+      } else {
+        return makeSpan(["mspace", className], [mathsym(group.text, group.mode, options)], options);
+      }
+    } else if (cssSpace.hasOwnProperty(group.text)) {
+      return makeSpan(["mspace", cssSpace[group.text]], [], options);
+    } else {
+      throw new ParseError('Unknown type of space "' + group.text + '"');
+    }
+  },
+  mathmlBuilder(group, options) {
+    var node;
+    if (regularSpace.hasOwnProperty(group.text)) {
+      node = new MathNode("mtext", [new TextNode("\xA0")]);
+    } else if (cssSpace.hasOwnProperty(group.text)) {
+      return new MathNode("mspace");
+    } else {
+      throw new ParseError('Unknown type of space "' + group.text + '"');
+    }
+    return node;
+  }
+});
+var pad = () => {
+  var padNode = new MathNode("mtd", []);
+  padNode.setAttribute("width", "50%");
+  return padNode;
+};
+defineFunctionBuilders({
+  type: "tag",
+  mathmlBuilder(group, options) {
+    var table = new MathNode("mtable", [new MathNode("mtr", [pad(), new MathNode("mtd", [buildExpressionRow(group.body, options)]), pad(), new MathNode("mtd", [buildExpressionRow(group.tag, options)])])]);
+    table.setAttribute("width", "100%");
+    return table;
+  }
+});
+var textFontFamilies = {
+  "\\text": void 0,
+  "\\textrm": "textrm",
+  "\\textsf": "textsf",
+  "\\texttt": "texttt",
+  "\\textnormal": "textrm"
+};
+var textFontWeights = {
+  "\\textbf": "textbf",
+  "\\textmd": "textmd"
+};
+var textFontShapes = {
+  "\\textit": "textit",
+  "\\textup": "textup"
+};
+var optionsWithFont = (group, options) => {
+  var font = group.font;
+  if (!font) {
+    return options;
+  } else if (textFontFamilies[font]) {
+    return options.withTextFontFamily(textFontFamilies[font]);
+  } else if (textFontWeights[font]) {
+    return options.withTextFontWeight(textFontWeights[font]);
+  } else if (font === "\\emph") {
+    return options.fontShape === "textit" ? options.withTextFontShape("textup") : options.withTextFontShape("textit");
+  }
+  return options.withTextFontShape(textFontShapes[font]);
+};
+defineFunction({
+  type: "text",
+  names: [
+    // Font families
+    "\\text",
+    "\\textrm",
+    "\\textsf",
+    "\\texttt",
+    "\\textnormal",
+    // Font weights
+    "\\textbf",
+    "\\textmd",
+    // Font Shapes
+    "\\textit",
+    "\\textup",
+    "\\emph"
+  ],
+  props: {
+    numArgs: 1,
+    argTypes: ["text"],
+    allowedInArgument: true,
+    allowedInText: true
+  },
+  handler(_ref, args) {
+    var {
+      parser,
+      funcName
+    } = _ref;
+    var body = args[0];
+    return {
+      type: "text",
+      mode: parser.mode,
+      body: ordargument(body),
+      font: funcName
+    };
+  },
+  htmlBuilder(group, options) {
+    var newOptions = optionsWithFont(group, options);
+    var inner2 = buildExpression$1(group.body, newOptions, true);
+    return makeSpan(["mord", "text"], inner2, newOptions);
+  },
+  mathmlBuilder(group, options) {
+    var newOptions = optionsWithFont(group, options);
+    return buildExpressionRow(group.body, newOptions);
+  }
+});
+defineFunction({
+  type: "underline",
+  names: ["\\underline"],
+  props: {
+    numArgs: 1,
+    allowedInText: true
+  },
+  handler(_ref, args) {
+    var {
+      parser
+    } = _ref;
+    return {
+      type: "underline",
+      mode: parser.mode,
+      body: args[0]
+    };
+  },
+  htmlBuilder(group, options) {
+    var innerGroup = buildGroup$1(group.body, options);
+    var line = makeLineSpan("underline-line", options);
+    var defaultRuleThickness = options.fontMetrics().defaultRuleThickness;
+    var vlist = makeVList({
+      positionType: "top",
+      positionData: innerGroup.height,
+      children: [{
+        type: "kern",
+        size: defaultRuleThickness
+      }, {
+        type: "elem",
+        elem: line
+      }, {
+        type: "kern",
+        size: 3 * defaultRuleThickness
+      }, {
+        type: "elem",
+        elem: innerGroup
+      }]
+    });
+    return makeSpan(["mord", "underline"], [vlist], options);
+  },
+  mathmlBuilder(group, options) {
+    var operator = new MathNode("mo", [new TextNode("\u203E")]);
+    operator.setAttribute("stretchy", "true");
+    var node = new MathNode("munder", [buildGroup2(group.body, options), operator]);
+    node.setAttribute("accentunder", "true");
+    return node;
+  }
+});
+defineFunction({
+  type: "vcenter",
+  names: ["\\vcenter"],
+  props: {
+    numArgs: 1,
+    argTypes: ["original"],
+    // In LaTeX, \vcenter can act only on a box.
+    allowedInText: false
+  },
+  handler(_ref, args) {
+    var {
+      parser
+    } = _ref;
+    return {
+      type: "vcenter",
+      mode: parser.mode,
+      body: args[0]
+    };
+  },
+  htmlBuilder(group, options) {
+    var body = buildGroup$1(group.body, options);
+    var axisHeight = options.fontMetrics().axisHeight;
+    var dy = 0.5 * (body.height - axisHeight - (body.depth + axisHeight));
+    return makeVList({
+      positionType: "shift",
+      positionData: dy,
+      children: [{
+        type: "elem",
+        elem: body
+      }]
+    });
+  },
+  mathmlBuilder(group, options) {
+    return new MathNode("mpadded", [buildGroup2(group.body, options)], ["vcenter"]);
+  }
+});
+defineFunction({
+  type: "verb",
+  names: ["\\verb"],
+  props: {
+    numArgs: 0,
+    allowedInText: true
+  },
+  handler(context, args, optArgs) {
+    throw new ParseError("\\verb ended by end of line instead of matching delimiter");
+  },
+  htmlBuilder(group, options) {
+    var text2 = makeVerb(group);
+    var body = [];
+    var newOptions = options.havingStyle(options.style.text());
+    for (var i2 = 0; i2 < text2.length; i2++) {
+      var c = text2[i2];
+      if (c === "~") {
+        c = "\\textasciitilde";
+      }
+      body.push(makeSymbol(c, "Typewriter-Regular", group.mode, newOptions, ["mord", "texttt"]));
+    }
+    return makeSpan(["mord", "text"].concat(newOptions.sizingClasses(options)), tryCombineChars(body), newOptions);
+  },
+  mathmlBuilder(group, options) {
+    var text2 = new TextNode(makeVerb(group));
+    var node = new MathNode("mtext", [text2]);
+    node.setAttribute("mathvariant", "monospace");
+    return node;
+  }
+});
+var makeVerb = (group) => group.body.replace(/ /g, group.star ? "\u2423" : "\xA0");
+var functions = _functions;
+var spaceRegexString = "[ \r\n	]";
+var controlWordRegexString = "\\\\[a-zA-Z@]+";
+var controlSymbolRegexString = "\\\\[^\uD800-\uDFFF]";
+var controlWordWhitespaceRegexString = "(" + controlWordRegexString + ")" + spaceRegexString + "*";
+var controlSpaceRegexString = "\\\\(\n|[ \r	]+\n?)[ \r	]*";
+var combiningDiacriticalMarkString = "[\u0300-\u036F]";
+var combiningDiacriticalMarksEndRegex = new RegExp(combiningDiacriticalMarkString + "+$");
+var tokenRegexString = "(" + spaceRegexString + "+)|" + // whitespace
+(controlSpaceRegexString + "|") + // \whitespace
+"([!-\\[\\]-\u2027\u202A-\uD7FF\uF900-\uFFFF]" + // single codepoint
+(combiningDiacriticalMarkString + "*") + // ...plus accents
+"|[\uD800-\uDBFF][\uDC00-\uDFFF]" + // surrogate pair
+(combiningDiacriticalMarkString + "*") + // ...plus accents
+"|\\\\verb\\*([^]).*?\\4|\\\\verb([^*a-zA-Z]).*?\\5" + // \verb unstarred
+("|" + controlWordWhitespaceRegexString) + // \macroName + spaces
+("|" + controlSymbolRegexString + ")");
+var Lexer = class {
+  // Category codes. The lexer only supports comment characters (14) for now.
+  // MacroExpander additionally distinguishes active (13).
+  constructor(input, settings) {
+    this.input = void 0;
+    this.settings = void 0;
+    this.tokenRegex = void 0;
+    this.catcodes = void 0;
+    this.input = input;
+    this.settings = settings;
+    this.tokenRegex = new RegExp(tokenRegexString, "g");
+    this.catcodes = {
+      "%": 14,
+      // comment character
+      "~": 13
+      // active character
+    };
+  }
+  setCatcode(char, code) {
+    this.catcodes[char] = code;
+  }
+  /**
+   * This function lexes a single token.
+   */
+  lex() {
+    var input = this.input;
+    var pos = this.tokenRegex.lastIndex;
+    if (pos === input.length) {
+      return new Token("EOF", new SourceLocation(this, pos, pos));
+    }
+    var match = this.tokenRegex.exec(input);
+    if (match === null || match.index !== pos) {
+      throw new ParseError("Unexpected character: '" + input[pos] + "'", new Token(input[pos], new SourceLocation(this, pos, pos + 1)));
+    }
+    var text2 = match[6] || match[3] || (match[2] ? "\\ " : " ");
+    if (this.catcodes[text2] === 14) {
+      var nlIndex = input.indexOf("\n", this.tokenRegex.lastIndex);
+      if (nlIndex === -1) {
+        this.tokenRegex.lastIndex = input.length;
+        this.settings.reportNonstrict("commentAtEnd", "% comment has no terminating newline; LaTeX would fail because of commenting the end of math mode (e.g. $)");
+      } else {
+        this.tokenRegex.lastIndex = nlIndex + 1;
+      }
+      return this.lex();
+    }
+    return new Token(text2, new SourceLocation(this, pos, this.tokenRegex.lastIndex));
+  }
+};
+var Namespace = class {
+  /**
+   * Both arguments are optional.  The first argument is an object of
+   * built-in mappings which never change.  The second argument is an object
+   * of initial (global-level) mappings, which will constantly change
+   * according to any global/top-level `set`s done.
+   */
+  constructor(builtins, globalMacros) {
+    if (builtins === void 0) {
+      builtins = {};
+    }
+    if (globalMacros === void 0) {
+      globalMacros = {};
+    }
+    this.current = void 0;
+    this.builtins = void 0;
+    this.undefStack = void 0;
+    this.current = globalMacros;
+    this.builtins = builtins;
+    this.undefStack = [];
+  }
+  /**
+   * Start a new nested group, affecting future local `set`s.
+   */
+  beginGroup() {
+    this.undefStack.push({});
+  }
+  /**
+   * End current nested group, restoring values before the group began.
+   */
+  endGroup() {
+    if (this.undefStack.length === 0) {
+      throw new ParseError("Unbalanced namespace destruction: attempt to pop global namespace; please report this as a bug");
+    }
+    var undefs = this.undefStack.pop();
+    for (var undef in undefs) {
+      if (undefs.hasOwnProperty(undef)) {
+        if (undefs[undef] == null) {
+          delete this.current[undef];
+        } else {
+          this.current[undef] = undefs[undef];
+        }
+      }
+    }
+  }
+  /**
+   * Ends all currently nested groups (if any), restoring values before the
+   * groups began.  Useful in case of an error in the middle of parsing.
+   */
+  endGroups() {
+    while (this.undefStack.length > 0) {
+      this.endGroup();
+    }
+  }
+  /**
+   * Detect whether `name` has a definition.  Equivalent to
+   * `get(name) != null`.
+   */
+  has(name) {
+    return this.current.hasOwnProperty(name) || this.builtins.hasOwnProperty(name);
+  }
+  /**
+   * Get the current value of a name, or `undefined` if there is no value.
+   *
+   * Note: Do not use `if (namespace.get(...))` to detect whether a macro
+   * is defined, as the definition may be the empty string which evaluates
+   * to `false` in JavaScript.  Use `if (namespace.get(...) != null)` or
+   * `if (namespace.has(...))`.
+   */
+  get(name) {
+    if (this.current.hasOwnProperty(name)) {
+      return this.current[name];
+    } else {
+      return this.builtins[name];
+    }
+  }
+  /**
+   * Set the current value of a name, and optionally set it globally too.
+   * Local set() sets the current value and (when appropriate) adds an undo
+   * operation to the undo stack.  Global set() may change the undo
+   * operation at every level, so takes time linear in their number.
+   * A value of undefined means to delete existing definitions.
+   */
+  set(name, value, global) {
+    if (global === void 0) {
+      global = false;
+    }
+    if (global) {
+      for (var i2 = 0; i2 < this.undefStack.length; i2++) {
+        delete this.undefStack[i2][name];
+      }
+      if (this.undefStack.length > 0) {
+        this.undefStack[this.undefStack.length - 1][name] = value;
+      }
+    } else {
+      var top = this.undefStack[this.undefStack.length - 1];
+      if (top && !top.hasOwnProperty(name)) {
+        top[name] = this.current[name];
+      }
+    }
+    if (value == null) {
+      delete this.current[name];
+    } else {
+      this.current[name] = value;
+    }
+  }
+};
+var macros = _macros;
+defineMacro("\\noexpand", function(context) {
+  var t = context.popToken();
+  if (context.isExpandable(t.text)) {
+    t.noexpand = true;
+    t.treatAsRelax = true;
+  }
+  return {
+    tokens: [t],
+    numArgs: 0
+  };
+});
+defineMacro("\\expandafter", function(context) {
+  var t = context.popToken();
+  context.expandOnce(true);
+  return {
+    tokens: [t],
+    numArgs: 0
+  };
+});
+defineMacro("\\@firstoftwo", function(context) {
+  var args = context.consumeArgs(2);
+  return {
+    tokens: args[0],
+    numArgs: 0
+  };
+});
+defineMacro("\\@secondoftwo", function(context) {
+  var args = context.consumeArgs(2);
+  return {
+    tokens: args[1],
+    numArgs: 0
+  };
+});
+defineMacro("\\@ifnextchar", function(context) {
+  var args = context.consumeArgs(3);
+  context.consumeSpaces();
+  var nextToken = context.future();
+  if (args[0].length === 1 && args[0][0].text === nextToken.text) {
+    return {
+      tokens: args[1],
+      numArgs: 0
+    };
+  } else {
+    return {
+      tokens: args[2],
+      numArgs: 0
+    };
+  }
+});
+defineMacro("\\@ifstar", "\\@ifnextchar *{\\@firstoftwo{#1}}");
+defineMacro("\\TextOrMath", function(context) {
+  var args = context.consumeArgs(2);
+  if (context.mode === "text") {
+    return {
+      tokens: args[0],
+      numArgs: 0
+    };
+  } else {
+    return {
+      tokens: args[1],
+      numArgs: 0
+    };
+  }
+});
+var digitToNumber = {
+  "0": 0,
+  "1": 1,
+  "2": 2,
+  "3": 3,
+  "4": 4,
+  "5": 5,
+  "6": 6,
+  "7": 7,
+  "8": 8,
+  "9": 9,
+  "a": 10,
+  "A": 10,
+  "b": 11,
+  "B": 11,
+  "c": 12,
+  "C": 12,
+  "d": 13,
+  "D": 13,
+  "e": 14,
+  "E": 14,
+  "f": 15,
+  "F": 15
+};
+defineMacro("\\char", function(context) {
+  var token = context.popToken();
+  var base;
+  var number = "";
+  if (token.text === "'") {
+    base = 8;
+    token = context.popToken();
+  } else if (token.text === '"') {
+    base = 16;
+    token = context.popToken();
+  } else if (token.text === "`") {
+    token = context.popToken();
+    if (token.text[0] === "\\") {
+      number = token.text.charCodeAt(1);
+    } else if (token.text === "EOF") {
+      throw new ParseError("\\char` missing argument");
+    } else {
+      number = token.text.charCodeAt(0);
+    }
+  } else {
+    base = 10;
+  }
+  if (base) {
+    number = digitToNumber[token.text];
+    if (number == null || number >= base) {
+      throw new ParseError("Invalid base-" + base + " digit " + token.text);
+    }
+    var digit;
+    while ((digit = digitToNumber[context.future().text]) != null && digit < base) {
+      number *= base;
+      number += digit;
+      context.popToken();
+    }
+  }
+  return "\\@char{" + number + "}";
+});
+var newcommand = (context, existsOK, nonexistsOK, skipIfExists) => {
+  var arg = context.consumeArg().tokens;
+  if (arg.length !== 1) {
+    throw new ParseError("\\newcommand's first argument must be a macro name");
+  }
+  var name = arg[0].text;
+  var exists = context.isDefined(name);
+  if (exists && !existsOK) {
+    throw new ParseError("\\newcommand{" + name + "} attempting to redefine " + (name + "; use \\renewcommand"));
+  }
+  if (!exists && !nonexistsOK) {
+    throw new ParseError("\\renewcommand{" + name + "} when command " + name + " does not yet exist; use \\newcommand");
+  }
+  var numArgs = 0;
+  arg = context.consumeArg().tokens;
+  if (arg.length === 1 && arg[0].text === "[") {
+    var argText = "";
+    var token = context.expandNextToken();
+    while (token.text !== "]" && token.text !== "EOF") {
+      argText += token.text;
+      token = context.expandNextToken();
+    }
+    if (!argText.match(/^\s*[0-9]+\s*$/)) {
+      throw new ParseError("Invalid number of arguments: " + argText);
+    }
+    numArgs = parseInt(argText);
+    arg = context.consumeArg().tokens;
+  }
+  if (!(exists && skipIfExists)) {
+    context.macros.set(name, {
+      tokens: arg,
+      numArgs
+    });
+  }
+  return "";
+};
+defineMacro("\\newcommand", (context) => newcommand(context, false, true, false));
+defineMacro("\\renewcommand", (context) => newcommand(context, true, false, false));
+defineMacro("\\providecommand", (context) => newcommand(context, true, true, true));
+defineMacro("\\message", (context) => {
+  var arg = context.consumeArgs(1)[0];
+  console.log(arg.reverse().map((token) => token.text).join(""));
+  return "";
+});
+defineMacro("\\errmessage", (context) => {
+  var arg = context.consumeArgs(1)[0];
+  console.error(arg.reverse().map((token) => token.text).join(""));
+  return "";
+});
+defineMacro("\\show", (context) => {
+  var tok = context.popToken();
+  var name = tok.text;
+  console.log(tok, context.macros.get(name), functions[name], symbols.math[name], symbols.text[name]);
+  return "";
+});
+defineMacro("\\bgroup", "{");
+defineMacro("\\egroup", "}");
+defineMacro("~", "\\nobreakspace");
+defineMacro("\\lq", "`");
+defineMacro("\\rq", "'");
+defineMacro("\\aa", "\\r a");
+defineMacro("\\AA", "\\r A");
+defineMacro("\\textcopyright", "\\html@mathml{\\textcircled{c}}{\\char`\xA9}");
+defineMacro("\\copyright", "\\TextOrMath{\\textcopyright}{\\text{\\textcopyright}}");
+defineMacro("\\textregistered", "\\html@mathml{\\textcircled{\\scriptsize R}}{\\char`\xAE}");
+defineMacro("\u212C", "\\mathscr{B}");
+defineMacro("\u2130", "\\mathscr{E}");
+defineMacro("\u2131", "\\mathscr{F}");
+defineMacro("\u210B", "\\mathscr{H}");
+defineMacro("\u2110", "\\mathscr{I}");
+defineMacro("\u2112", "\\mathscr{L}");
+defineMacro("\u2133", "\\mathscr{M}");
+defineMacro("\u211B", "\\mathscr{R}");
+defineMacro("\u212D", "\\mathfrak{C}");
+defineMacro("\u210C", "\\mathfrak{H}");
+defineMacro("\u2128", "\\mathfrak{Z}");
+defineMacro("\\Bbbk", "\\Bbb{k}");
+defineMacro("\xB7", "\\cdotp");
+defineMacro("\\llap", "\\mathllap{\\textrm{#1}}");
+defineMacro("\\rlap", "\\mathrlap{\\textrm{#1}}");
+defineMacro("\\clap", "\\mathclap{\\textrm{#1}}");
+defineMacro("\\mathstrut", "\\vphantom{(}");
+defineMacro("\\underbar", "\\underline{\\text{#1}}");
+defineMacro("\\not", '\\html@mathml{\\mathrel{\\mathrlap\\@not}}{\\char"338}');
+defineMacro("\\neq", "\\html@mathml{\\mathrel{\\not=}}{\\mathrel{\\char`\u2260}}");
+defineMacro("\\ne", "\\neq");
+defineMacro("\u2260", "\\neq");
+defineMacro("\\notin", "\\html@mathml{\\mathrel{{\\in}\\mathllap{/\\mskip1mu}}}{\\mathrel{\\char`\u2209}}");
+defineMacro("\u2209", "\\notin");
+defineMacro("\u2258", "\\html@mathml{\\mathrel{=\\kern{-1em}\\raisebox{0.4em}{$\\scriptsize\\frown$}}}{\\mathrel{\\char`\u2258}}");
+defineMacro("\u2259", "\\html@mathml{\\stackrel{\\tiny\\wedge}{=}}{\\mathrel{\\char`\u2258}}");
+defineMacro("\u225A", "\\html@mathml{\\stackrel{\\tiny\\vee}{=}}{\\mathrel{\\char`\u225A}}");
+defineMacro("\u225B", "\\html@mathml{\\stackrel{\\scriptsize\\star}{=}}{\\mathrel{\\char`\u225B}}");
+defineMacro("\u225D", "\\html@mathml{\\stackrel{\\tiny\\mathrm{def}}{=}}{\\mathrel{\\char`\u225D}}");
+defineMacro("\u225E", "\\html@mathml{\\stackrel{\\tiny\\mathrm{m}}{=}}{\\mathrel{\\char`\u225E}}");
+defineMacro("\u225F", "\\html@mathml{\\stackrel{\\tiny?}{=}}{\\mathrel{\\char`\u225F}}");
+defineMacro("\u27C2", "\\perp");
+defineMacro("\u203C", "\\mathclose{!\\mkern-0.8mu!}");
+defineMacro("\u220C", "\\notni");
+defineMacro("\u231C", "\\ulcorner");
+defineMacro("\u231D", "\\urcorner");
+defineMacro("\u231E", "\\llcorner");
+defineMacro("\u231F", "\\lrcorner");
+defineMacro("\xA9", "\\copyright");
+defineMacro("\xAE", "\\textregistered");
+defineMacro("\uFE0F", "\\textregistered");
+defineMacro("\\ulcorner", '\\html@mathml{\\@ulcorner}{\\mathop{\\char"231c}}');
+defineMacro("\\urcorner", '\\html@mathml{\\@urcorner}{\\mathop{\\char"231d}}');
+defineMacro("\\llcorner", '\\html@mathml{\\@llcorner}{\\mathop{\\char"231e}}');
+defineMacro("\\lrcorner", '\\html@mathml{\\@lrcorner}{\\mathop{\\char"231f}}');
+defineMacro("\\vdots", "{\\varvdots\\rule{0pt}{15pt}}");
+defineMacro("\u22EE", "\\vdots");
+defineMacro("\\varGamma", "\\mathit{\\Gamma}");
+defineMacro("\\varDelta", "\\mathit{\\Delta}");
+defineMacro("\\varTheta", "\\mathit{\\Theta}");
+defineMacro("\\varLambda", "\\mathit{\\Lambda}");
+defineMacro("\\varXi", "\\mathit{\\Xi}");
+defineMacro("\\varPi", "\\mathit{\\Pi}");
+defineMacro("\\varSigma", "\\mathit{\\Sigma}");
+defineMacro("\\varUpsilon", "\\mathit{\\Upsilon}");
+defineMacro("\\varPhi", "\\mathit{\\Phi}");
+defineMacro("\\varPsi", "\\mathit{\\Psi}");
+defineMacro("\\varOmega", "\\mathit{\\Omega}");
+defineMacro("\\substack", "\\begin{subarray}{c}#1\\end{subarray}");
+defineMacro("\\colon", "\\nobreak\\mskip2mu\\mathpunct{}\\mathchoice{\\mkern-3mu}{\\mkern-3mu}{}{}{:}\\mskip6mu\\relax");
+defineMacro("\\boxed", "\\fbox{$\\displaystyle{#1}$}");
+defineMacro("\\iff", "\\DOTSB\\;\\Longleftrightarrow\\;");
+defineMacro("\\implies", "\\DOTSB\\;\\Longrightarrow\\;");
+defineMacro("\\impliedby", "\\DOTSB\\;\\Longleftarrow\\;");
+defineMacro("\\dddot", "{\\overset{\\raisebox{-0.1ex}{\\normalsize ...}}{#1}}");
+defineMacro("\\ddddot", "{\\overset{\\raisebox{-0.1ex}{\\normalsize ....}}{#1}}");
+var dotsByToken = {
+  ",": "\\dotsc",
+  "\\not": "\\dotsb",
+  // \keybin@ checks for the following:
+  "+": "\\dotsb",
+  "=": "\\dotsb",
+  "<": "\\dotsb",
+  ">": "\\dotsb",
+  "-": "\\dotsb",
+  "*": "\\dotsb",
+  ":": "\\dotsb",
+  // Symbols whose definition starts with \DOTSB:
+  "\\DOTSB": "\\dotsb",
+  "\\coprod": "\\dotsb",
+  "\\bigvee": "\\dotsb",
+  "\\bigwedge": "\\dotsb",
+  "\\biguplus": "\\dotsb",
+  "\\bigcap": "\\dotsb",
+  "\\bigcup": "\\dotsb",
+  "\\prod": "\\dotsb",
+  "\\sum": "\\dotsb",
+  "\\bigotimes": "\\dotsb",
+  "\\bigoplus": "\\dotsb",
+  "\\bigodot": "\\dotsb",
+  "\\bigsqcup": "\\dotsb",
+  "\\And": "\\dotsb",
+  "\\longrightarrow": "\\dotsb",
+  "\\Longrightarrow": "\\dotsb",
+  "\\longleftarrow": "\\dotsb",
+  "\\Longleftarrow": "\\dotsb",
+  "\\longleftrightarrow": "\\dotsb",
+  "\\Longleftrightarrow": "\\dotsb",
+  "\\mapsto": "\\dotsb",
+  "\\longmapsto": "\\dotsb",
+  "\\hookrightarrow": "\\dotsb",
+  "\\doteq": "\\dotsb",
+  // Symbols whose definition starts with \mathbin:
+  "\\mathbin": "\\dotsb",
+  // Symbols whose definition starts with \mathrel:
+  "\\mathrel": "\\dotsb",
+  "\\relbar": "\\dotsb",
+  "\\Relbar": "\\dotsb",
+  "\\xrightarrow": "\\dotsb",
+  "\\xleftarrow": "\\dotsb",
+  // Symbols whose definition starts with \DOTSI:
+  "\\DOTSI": "\\dotsi",
+  "\\int": "\\dotsi",
+  "\\oint": "\\dotsi",
+  "\\iint": "\\dotsi",
+  "\\iiint": "\\dotsi",
+  "\\iiiint": "\\dotsi",
+  "\\idotsint": "\\dotsi",
+  // Symbols whose definition starts with \DOTSX:
+  "\\DOTSX": "\\dotsx"
+};
+var dotsbGroups = /* @__PURE__ */ new Set(["bin", "rel"]);
+defineMacro("\\dots", function(context) {
+  var thedots = "\\dotso";
+  var next = context.expandAfterFuture().text;
+  if (next in dotsByToken) {
+    thedots = dotsByToken[next];
+  } else if (next.slice(0, 4) === "\\not") {
+    thedots = "\\dotsb";
+  } else if (next in symbols.math) {
+    if (dotsbGroups.has(symbols.math[next].group)) {
+      thedots = "\\dotsb";
+    }
+  }
+  return thedots;
+});
+var spaceAfterDots = {
+  // \rightdelim@ checks for the following:
+  ")": true,
+  "]": true,
+  "\\rbrack": true,
+  "\\}": true,
+  "\\rbrace": true,
+  "\\rangle": true,
+  "\\rceil": true,
+  "\\rfloor": true,
+  "\\rgroup": true,
+  "\\rmoustache": true,
+  "\\right": true,
+  "\\bigr": true,
+  "\\biggr": true,
+  "\\Bigr": true,
+  "\\Biggr": true,
+  // \extra@ also tests for the following:
+  "$": true,
+  // \extrap@ checks for the following:
+  ";": true,
+  ".": true,
+  ",": true
+};
+defineMacro("\\dotso", function(context) {
+  var next = context.future().text;
+  if (next in spaceAfterDots) {
+    return "\\ldots\\,";
+  } else {
+    return "\\ldots";
+  }
+});
+defineMacro("\\dotsc", function(context) {
+  var next = context.future().text;
+  if (next in spaceAfterDots && next !== ",") {
+    return "\\ldots\\,";
+  } else {
+    return "\\ldots";
+  }
+});
+defineMacro("\\cdots", function(context) {
+  var next = context.future().text;
+  if (next in spaceAfterDots) {
+    return "\\@cdots\\,";
+  } else {
+    return "\\@cdots";
+  }
+});
+defineMacro("\\dotsb", "\\cdots");
+defineMacro("\\dotsm", "\\cdots");
+defineMacro("\\dotsi", "\\!\\cdots");
+defineMacro("\\dotsx", "\\ldots\\,");
+defineMacro("\\DOTSI", "\\relax");
+defineMacro("\\DOTSB", "\\relax");
+defineMacro("\\DOTSX", "\\relax");
+defineMacro("\\tmspace", "\\TextOrMath{\\kern#1#3}{\\mskip#1#2}\\relax");
+defineMacro("\\,", "\\tmspace+{3mu}{.1667em}");
+defineMacro("\\thinspace", "\\,");
+defineMacro("\\>", "\\mskip{4mu}");
+defineMacro("\\:", "\\tmspace+{4mu}{.2222em}");
+defineMacro("\\medspace", "\\:");
+defineMacro("\\;", "\\tmspace+{5mu}{.2777em}");
+defineMacro("\\thickspace", "\\;");
+defineMacro("\\!", "\\tmspace-{3mu}{.1667em}");
+defineMacro("\\negthinspace", "\\!");
+defineMacro("\\negmedspace", "\\tmspace-{4mu}{.2222em}");
+defineMacro("\\negthickspace", "\\tmspace-{5mu}{.277em}");
+defineMacro("\\enspace", "\\kern.5em ");
+defineMacro("\\enskip", "\\hskip.5em\\relax");
+defineMacro("\\quad", "\\hskip1em\\relax");
+defineMacro("\\qquad", "\\hskip2em\\relax");
+defineMacro("\\tag", "\\@ifstar\\tag@literal\\tag@paren");
+defineMacro("\\tag@paren", "\\tag@literal{({#1})}");
+defineMacro("\\tag@literal", (context) => {
+  if (context.macros.get("\\df@tag")) {
+    throw new ParseError("Multiple \\tag");
+  }
+  return "\\gdef\\df@tag{\\text{#1}}";
+});
+defineMacro("\\bmod", "\\mathchoice{\\mskip1mu}{\\mskip1mu}{\\mskip5mu}{\\mskip5mu}\\mathbin{\\rm mod}\\mathchoice{\\mskip1mu}{\\mskip1mu}{\\mskip5mu}{\\mskip5mu}");
+defineMacro("\\pod", "\\allowbreak\\mathchoice{\\mkern18mu}{\\mkern8mu}{\\mkern8mu}{\\mkern8mu}(#1)");
+defineMacro("\\pmod", "\\pod{{\\rm mod}\\mkern6mu#1}");
+defineMacro("\\mod", "\\allowbreak\\mathchoice{\\mkern18mu}{\\mkern12mu}{\\mkern12mu}{\\mkern12mu}{\\rm mod}\\,\\,#1");
+defineMacro("\\newline", "\\\\\\relax");
+defineMacro("\\TeX", "\\textrm{\\html@mathml{T\\kern-.1667em\\raisebox{-.5ex}{E}\\kern-.125emX}{TeX}}");
+var latexRaiseA = makeEm(fontMetricsData["Main-Regular"]["T".charCodeAt(0)][1] - 0.7 * fontMetricsData["Main-Regular"]["A".charCodeAt(0)][1]);
+defineMacro("\\LaTeX", "\\textrm{\\html@mathml{" + ("L\\kern-.36em\\raisebox{" + latexRaiseA + "}{\\scriptstyle A}") + "\\kern-.15em\\TeX}{LaTeX}}");
+defineMacro("\\KaTeX", "\\textrm{\\html@mathml{" + ("K\\kern-.17em\\raisebox{" + latexRaiseA + "}{\\scriptstyle A}") + "\\kern-.15em\\TeX}{KaTeX}}");
+defineMacro("\\hspace", "\\@ifstar\\@hspacer\\@hspace");
+defineMacro("\\@hspace", "\\hskip #1\\relax");
+defineMacro("\\@hspacer", "\\rule{0pt}{0pt}\\hskip #1\\relax");
+defineMacro("\\ordinarycolon", ":");
+defineMacro("\\vcentcolon", "\\mathrel{\\mathop\\ordinarycolon}");
+defineMacro("\\dblcolon", '\\html@mathml{\\mathrel{\\vcentcolon\\mathrel{\\mkern-.9mu}\\vcentcolon}}{\\mathop{\\char"2237}}');
+defineMacro("\\coloneqq", '\\html@mathml{\\mathrel{\\vcentcolon\\mathrel{\\mkern-1.2mu}=}}{\\mathop{\\char"2254}}');
+defineMacro("\\Coloneqq", '\\html@mathml{\\mathrel{\\dblcolon\\mathrel{\\mkern-1.2mu}=}}{\\mathop{\\char"2237\\char"3d}}');
+defineMacro("\\coloneq", '\\html@mathml{\\mathrel{\\vcentcolon\\mathrel{\\mkern-1.2mu}\\mathrel{-}}}{\\mathop{\\char"3a\\char"2212}}');
+defineMacro("\\Coloneq", '\\html@mathml{\\mathrel{\\dblcolon\\mathrel{\\mkern-1.2mu}\\mathrel{-}}}{\\mathop{\\char"2237\\char"2212}}');
+defineMacro("\\eqqcolon", '\\html@mathml{\\mathrel{=\\mathrel{\\mkern-1.2mu}\\vcentcolon}}{\\mathop{\\char"2255}}');
+defineMacro("\\Eqqcolon", '\\html@mathml{\\mathrel{=\\mathrel{\\mkern-1.2mu}\\dblcolon}}{\\mathop{\\char"3d\\char"2237}}');
+defineMacro("\\eqcolon", '\\html@mathml{\\mathrel{\\mathrel{-}\\mathrel{\\mkern-1.2mu}\\vcentcolon}}{\\mathop{\\char"2239}}');
+defineMacro("\\Eqcolon", '\\html@mathml{\\mathrel{\\mathrel{-}\\mathrel{\\mkern-1.2mu}\\dblcolon}}{\\mathop{\\char"2212\\char"2237}}');
+defineMacro("\\colonapprox", '\\html@mathml{\\mathrel{\\vcentcolon\\mathrel{\\mkern-1.2mu}\\approx}}{\\mathop{\\char"3a\\char"2248}}');
+defineMacro("\\Colonapprox", '\\html@mathml{\\mathrel{\\dblcolon\\mathrel{\\mkern-1.2mu}\\approx}}{\\mathop{\\char"2237\\char"2248}}');
+defineMacro("\\colonsim", '\\html@mathml{\\mathrel{\\vcentcolon\\mathrel{\\mkern-1.2mu}\\sim}}{\\mathop{\\char"3a\\char"223c}}');
+defineMacro("\\Colonsim", '\\html@mathml{\\mathrel{\\dblcolon\\mathrel{\\mkern-1.2mu}\\sim}}{\\mathop{\\char"2237\\char"223c}}');
+defineMacro("\u2237", "\\dblcolon");
+defineMacro("\u2239", "\\eqcolon");
+defineMacro("\u2254", "\\coloneqq");
+defineMacro("\u2255", "\\eqqcolon");
+defineMacro("\u2A74", "\\Coloneqq");
+defineMacro("\\ratio", "\\vcentcolon");
+defineMacro("\\coloncolon", "\\dblcolon");
+defineMacro("\\colonequals", "\\coloneqq");
+defineMacro("\\coloncolonequals", "\\Coloneqq");
+defineMacro("\\equalscolon", "\\eqqcolon");
+defineMacro("\\equalscoloncolon", "\\Eqqcolon");
+defineMacro("\\colonminus", "\\coloneq");
+defineMacro("\\coloncolonminus", "\\Coloneq");
+defineMacro("\\minuscolon", "\\eqcolon");
+defineMacro("\\minuscoloncolon", "\\Eqcolon");
+defineMacro("\\coloncolonapprox", "\\Colonapprox");
+defineMacro("\\coloncolonsim", "\\Colonsim");
+defineMacro("\\simcolon", "\\mathrel{\\sim\\mathrel{\\mkern-1.2mu}\\vcentcolon}");
+defineMacro("\\simcoloncolon", "\\mathrel{\\sim\\mathrel{\\mkern-1.2mu}\\dblcolon}");
+defineMacro("\\approxcolon", "\\mathrel{\\approx\\mathrel{\\mkern-1.2mu}\\vcentcolon}");
+defineMacro("\\approxcoloncolon", "\\mathrel{\\approx\\mathrel{\\mkern-1.2mu}\\dblcolon}");
+defineMacro("\\notni", "\\html@mathml{\\not\\ni}{\\mathrel{\\char`\u220C}}");
+defineMacro("\\limsup", "\\DOTSB\\operatorname*{lim\\,sup}");
+defineMacro("\\liminf", "\\DOTSB\\operatorname*{lim\\,inf}");
+defineMacro("\\injlim", "\\DOTSB\\operatorname*{inj\\,lim}");
+defineMacro("\\projlim", "\\DOTSB\\operatorname*{proj\\,lim}");
+defineMacro("\\varlimsup", "\\DOTSB\\operatorname*{\\overline{lim}}");
+defineMacro("\\varliminf", "\\DOTSB\\operatorname*{\\underline{lim}}");
+defineMacro("\\varinjlim", "\\DOTSB\\operatorname*{\\underrightarrow{lim}}");
+defineMacro("\\varprojlim", "\\DOTSB\\operatorname*{\\underleftarrow{lim}}");
+defineMacro("\\gvertneqq", "\\html@mathml{\\@gvertneqq}{\u2269}");
+defineMacro("\\lvertneqq", "\\html@mathml{\\@lvertneqq}{\u2268}");
+defineMacro("\\ngeqq", "\\html@mathml{\\@ngeqq}{\u2271}");
+defineMacro("\\ngeqslant", "\\html@mathml{\\@ngeqslant}{\u2271}");
+defineMacro("\\nleqq", "\\html@mathml{\\@nleqq}{\u2270}");
+defineMacro("\\nleqslant", "\\html@mathml{\\@nleqslant}{\u2270}");
+defineMacro("\\nshortmid", "\\html@mathml{\\@nshortmid}{\u2224}");
+defineMacro("\\nshortparallel", "\\html@mathml{\\@nshortparallel}{\u2226}");
+defineMacro("\\nsubseteqq", "\\html@mathml{\\@nsubseteqq}{\u2288}");
+defineMacro("\\nsupseteqq", "\\html@mathml{\\@nsupseteqq}{\u2289}");
+defineMacro("\\varsubsetneq", "\\html@mathml{\\@varsubsetneq}{\u228A}");
+defineMacro("\\varsubsetneqq", "\\html@mathml{\\@varsubsetneqq}{\u2ACB}");
+defineMacro("\\varsupsetneq", "\\html@mathml{\\@varsupsetneq}{\u228B}");
+defineMacro("\\varsupsetneqq", "\\html@mathml{\\@varsupsetneqq}{\u2ACC}");
+defineMacro("\\imath", "\\html@mathml{\\@imath}{\u0131}");
+defineMacro("\\jmath", "\\html@mathml{\\@jmath}{\u0237}");
+defineMacro("\\llbracket", "\\html@mathml{\\mathopen{[\\mkern-3.2mu[}}{\\mathopen{\\char`\u27E6}}");
+defineMacro("\\rrbracket", "\\html@mathml{\\mathclose{]\\mkern-3.2mu]}}{\\mathclose{\\char`\u27E7}}");
+defineMacro("\u27E6", "\\llbracket");
+defineMacro("\u27E7", "\\rrbracket");
+defineMacro("\\lBrace", "\\html@mathml{\\mathopen{\\{\\mkern-3.2mu[}}{\\mathopen{\\char`\u2983}}");
+defineMacro("\\rBrace", "\\html@mathml{\\mathclose{]\\mkern-3.2mu\\}}}{\\mathclose{\\char`\u2984}}");
+defineMacro("\u2983", "\\lBrace");
+defineMacro("\u2984", "\\rBrace");
+defineMacro("\\minuso", "\\mathbin{\\html@mathml{{\\mathrlap{\\mathchoice{\\kern{0.145em}}{\\kern{0.145em}}{\\kern{0.1015em}}{\\kern{0.0725em}}\\circ}{-}}}{\\char`\u29B5}}");
+defineMacro("\u29B5", "\\minuso");
+defineMacro("\\darr", "\\downarrow");
+defineMacro("\\dArr", "\\Downarrow");
+defineMacro("\\Darr", "\\Downarrow");
+defineMacro("\\lang", "\\langle");
+defineMacro("\\rang", "\\rangle");
+defineMacro("\\uarr", "\\uparrow");
+defineMacro("\\uArr", "\\Uparrow");
+defineMacro("\\Uarr", "\\Uparrow");
+defineMacro("\\N", "\\mathbb{N}");
+defineMacro("\\R", "\\mathbb{R}");
+defineMacro("\\Z", "\\mathbb{Z}");
+defineMacro("\\alef", "\\aleph");
+defineMacro("\\alefsym", "\\aleph");
+defineMacro("\\Alpha", "\\mathrm{A}");
+defineMacro("\\Beta", "\\mathrm{B}");
+defineMacro("\\bull", "\\bullet");
+defineMacro("\\Chi", "\\mathrm{X}");
+defineMacro("\\clubs", "\\clubsuit");
+defineMacro("\\cnums", "\\mathbb{C}");
+defineMacro("\\Complex", "\\mathbb{C}");
+defineMacro("\\Dagger", "\\ddagger");
+defineMacro("\\diamonds", "\\diamondsuit");
+defineMacro("\\empty", "\\emptyset");
+defineMacro("\\Epsilon", "\\mathrm{E}");
+defineMacro("\\Eta", "\\mathrm{H}");
+defineMacro("\\exist", "\\exists");
+defineMacro("\\harr", "\\leftrightarrow");
+defineMacro("\\hArr", "\\Leftrightarrow");
+defineMacro("\\Harr", "\\Leftrightarrow");
+defineMacro("\\hearts", "\\heartsuit");
+defineMacro("\\image", "\\Im");
+defineMacro("\\infin", "\\infty");
+defineMacro("\\Iota", "\\mathrm{I}");
+defineMacro("\\isin", "\\in");
+defineMacro("\\Kappa", "\\mathrm{K}");
+defineMacro("\\larr", "\\leftarrow");
+defineMacro("\\lArr", "\\Leftarrow");
+defineMacro("\\Larr", "\\Leftarrow");
+defineMacro("\\lrarr", "\\leftrightarrow");
+defineMacro("\\lrArr", "\\Leftrightarrow");
+defineMacro("\\Lrarr", "\\Leftrightarrow");
+defineMacro("\\Mu", "\\mathrm{M}");
+defineMacro("\\natnums", "\\mathbb{N}");
+defineMacro("\\Nu", "\\mathrm{N}");
+defineMacro("\\Omicron", "\\mathrm{O}");
+defineMacro("\\plusmn", "\\pm");
+defineMacro("\\rarr", "\\rightarrow");
+defineMacro("\\rArr", "\\Rightarrow");
+defineMacro("\\Rarr", "\\Rightarrow");
+defineMacro("\\real", "\\Re");
+defineMacro("\\reals", "\\mathbb{R}");
+defineMacro("\\Reals", "\\mathbb{R}");
+defineMacro("\\Rho", "\\mathrm{P}");
+defineMacro("\\sdot", "\\cdot");
+defineMacro("\\sect", "\\S");
+defineMacro("\\spades", "\\spadesuit");
+defineMacro("\\sub", "\\subset");
+defineMacro("\\sube", "\\subseteq");
+defineMacro("\\supe", "\\supseteq");
+defineMacro("\\Tau", "\\mathrm{T}");
+defineMacro("\\thetasym", "\\vartheta");
+defineMacro("\\weierp", "\\wp");
+defineMacro("\\Zeta", "\\mathrm{Z}");
+defineMacro("\\argmin", "\\DOTSB\\operatorname*{arg\\,min}");
+defineMacro("\\argmax", "\\DOTSB\\operatorname*{arg\\,max}");
+defineMacro("\\plim", "\\DOTSB\\mathop{\\operatorname{plim}}\\limits");
+defineMacro("\\bra", "\\mathinner{\\langle{#1}|}");
+defineMacro("\\ket", "\\mathinner{|{#1}\\rangle}");
+defineMacro("\\braket", "\\mathinner{\\langle{#1}\\rangle}");
+defineMacro("\\Bra", "\\left\\langle#1\\right|");
+defineMacro("\\Ket", "\\left|#1\\right\\rangle");
+var braketHelper = (one) => (context) => {
+  var left = context.consumeArg().tokens;
+  var middle = context.consumeArg().tokens;
+  var middleDouble = context.consumeArg().tokens;
+  var right = context.consumeArg().tokens;
+  var oldMiddle = context.macros.get("|");
+  var oldMiddleDouble = context.macros.get("\\|");
+  context.macros.beginGroup();
+  var midMacro = (double) => (context2) => {
+    if (one) {
+      context2.macros.set("|", oldMiddle);
+      if (middleDouble.length) {
+        context2.macros.set("\\|", oldMiddleDouble);
+      }
+    }
+    var doubled = double;
+    if (!double && middleDouble.length) {
+      var nextToken = context2.future();
+      if (nextToken.text === "|") {
+        context2.popToken();
+        doubled = true;
+      }
+    }
+    return {
+      tokens: doubled ? middleDouble : middle,
+      numArgs: 0
+    };
+  };
+  context.macros.set("|", midMacro(false));
+  if (middleDouble.length) {
+    context.macros.set("\\|", midMacro(true));
+  }
+  var arg = context.consumeArg().tokens;
+  var expanded = context.expandTokens([
+    ...right,
+    ...arg,
+    ...left
+    // reversed
+  ]);
+  context.macros.endGroup();
+  return {
+    tokens: expanded.reverse(),
+    numArgs: 0
+  };
+};
+defineMacro("\\bra@ket", braketHelper(false));
+defineMacro("\\bra@set", braketHelper(true));
+defineMacro("\\Braket", "\\bra@ket{\\left\\langle}{\\,\\middle\\vert\\,}{\\,\\middle\\vert\\,}{\\right\\rangle}");
+defineMacro("\\Set", "\\bra@set{\\left\\{\\:}{\\;\\middle\\vert\\;}{\\;\\middle\\Vert\\;}{\\:\\right\\}}");
+defineMacro("\\set", "\\bra@set{\\{\\,}{\\mid}{}{\\,\\}}");
+defineMacro("\\angln", "{\\angl n}");
+defineMacro("\\blue", "\\textcolor{##6495ed}{#1}");
+defineMacro("\\orange", "\\textcolor{##ffa500}{#1}");
+defineMacro("\\pink", "\\textcolor{##ff00af}{#1}");
+defineMacro("\\red", "\\textcolor{##df0030}{#1}");
+defineMacro("\\green", "\\textcolor{##28ae7b}{#1}");
+defineMacro("\\gray", "\\textcolor{gray}{#1}");
+defineMacro("\\purple", "\\textcolor{##9d38bd}{#1}");
+defineMacro("\\blueA", "\\textcolor{##ccfaff}{#1}");
+defineMacro("\\blueB", "\\textcolor{##80f6ff}{#1}");
+defineMacro("\\blueC", "\\textcolor{##63d9ea}{#1}");
+defineMacro("\\blueD", "\\textcolor{##11accd}{#1}");
+defineMacro("\\blueE", "\\textcolor{##0c7f99}{#1}");
+defineMacro("\\tealA", "\\textcolor{##94fff5}{#1}");
+defineMacro("\\tealB", "\\textcolor{##26edd5}{#1}");
+defineMacro("\\tealC", "\\textcolor{##01d1c1}{#1}");
+defineMacro("\\tealD", "\\textcolor{##01a995}{#1}");
+defineMacro("\\tealE", "\\textcolor{##208170}{#1}");
+defineMacro("\\greenA", "\\textcolor{##b6ffb0}{#1}");
+defineMacro("\\greenB", "\\textcolor{##8af281}{#1}");
+defineMacro("\\greenC", "\\textcolor{##74cf70}{#1}");
+defineMacro("\\greenD", "\\textcolor{##1fab54}{#1}");
+defineMacro("\\greenE", "\\textcolor{##0d923f}{#1}");
+defineMacro("\\goldA", "\\textcolor{##ffd0a9}{#1}");
+defineMacro("\\goldB", "\\textcolor{##ffbb71}{#1}");
+defineMacro("\\goldC", "\\textcolor{##ff9c39}{#1}");
+defineMacro("\\goldD", "\\textcolor{##e07d10}{#1}");
+defineMacro("\\goldE", "\\textcolor{##a75a05}{#1}");
+defineMacro("\\redA", "\\textcolor{##fca9a9}{#1}");
+defineMacro("\\redB", "\\textcolor{##ff8482}{#1}");
+defineMacro("\\redC", "\\textcolor{##f9685d}{#1}");
+defineMacro("\\redD", "\\textcolor{##e84d39}{#1}");
+defineMacro("\\redE", "\\textcolor{##bc2612}{#1}");
+defineMacro("\\maroonA", "\\textcolor{##ffbde0}{#1}");
+defineMacro("\\maroonB", "\\textcolor{##ff92c6}{#1}");
+defineMacro("\\maroonC", "\\textcolor{##ed5fa6}{#1}");
+defineMacro("\\maroonD", "\\textcolor{##ca337c}{#1}");
+defineMacro("\\maroonE", "\\textcolor{##9e034e}{#1}");
+defineMacro("\\purpleA", "\\textcolor{##ddd7ff}{#1}");
+defineMacro("\\purpleB", "\\textcolor{##c6b9fc}{#1}");
+defineMacro("\\purpleC", "\\textcolor{##aa87ff}{#1}");
+defineMacro("\\purpleD", "\\textcolor{##7854ab}{#1}");
+defineMacro("\\purpleE", "\\textcolor{##543b78}{#1}");
+defineMacro("\\mintA", "\\textcolor{##f5f9e8}{#1}");
+defineMacro("\\mintB", "\\textcolor{##edf2df}{#1}");
+defineMacro("\\mintC", "\\textcolor{##e0e5cc}{#1}");
+defineMacro("\\grayA", "\\textcolor{##f6f7f7}{#1}");
+defineMacro("\\grayB", "\\textcolor{##f0f1f2}{#1}");
+defineMacro("\\grayC", "\\textcolor{##e3e5e6}{#1}");
+defineMacro("\\grayD", "\\textcolor{##d6d8da}{#1}");
+defineMacro("\\grayE", "\\textcolor{##babec2}{#1}");
+defineMacro("\\grayF", "\\textcolor{##888d93}{#1}");
+defineMacro("\\grayG", "\\textcolor{##626569}{#1}");
+defineMacro("\\grayH", "\\textcolor{##3b3e40}{#1}");
+defineMacro("\\grayI", "\\textcolor{##21242c}{#1}");
+defineMacro("\\kaBlue", "\\textcolor{##314453}{#1}");
+defineMacro("\\kaGreen", "\\textcolor{##71B307}{#1}");
+var implicitCommands = {
+  "^": true,
+  // Parser.js
+  "_": true,
+  // Parser.js
+  "\\limits": true,
+  // Parser.js
+  "\\nolimits": true
+  // Parser.js
+};
+var MacroExpander = class {
+  constructor(input, settings, mode) {
+    this.settings = void 0;
+    this.expansionCount = void 0;
+    this.lexer = void 0;
+    this.macros = void 0;
+    this.stack = void 0;
+    this.mode = void 0;
+    this.settings = settings;
+    this.expansionCount = 0;
+    this.feed(input);
+    this.macros = new Namespace(macros, settings.macros);
+    this.mode = mode;
+    this.stack = [];
+  }
+  /**
+   * Feed a new input string to the same MacroExpander
+   * (with existing macros etc.).
+   */
+  feed(input) {
+    this.lexer = new Lexer(input, this.settings);
+  }
+  /**
+   * Switches between "text" and "math" modes.
+   */
+  switchMode(newMode) {
+    this.mode = newMode;
+  }
+  /**
+   * Start a new group nesting within all namespaces.
+   */
+  beginGroup() {
+    this.macros.beginGroup();
+  }
+  /**
+   * End current group nesting within all namespaces.
+   */
+  endGroup() {
+    this.macros.endGroup();
+  }
+  /**
+   * Ends all currently nested groups (if any), restoring values before the
+   * groups began.  Useful in case of an error in the middle of parsing.
+   */
+  endGroups() {
+    this.macros.endGroups();
+  }
+  /**
+   * Returns the topmost token on the stack, without expanding it.
+   * Similar in behavior to TeX's `\futurelet`.
+   */
+  future() {
+    if (this.stack.length === 0) {
+      this.pushToken(this.lexer.lex());
+    }
+    return this.stack[this.stack.length - 1];
+  }
+  /**
+   * Remove and return the next unexpanded token.
+   */
+  popToken() {
+    this.future();
+    return this.stack.pop();
+  }
+  /**
+   * Add a given token to the token stack.  In particular, this get be used
+   * to put back a token returned from one of the other methods.
+   */
+  pushToken(token) {
+    this.stack.push(token);
+  }
+  /**
+   * Append an array of tokens to the token stack.
+   */
+  pushTokens(tokens) {
+    this.stack.push(...tokens);
+  }
+  /**
+   * Find an macro argument without expanding tokens and append the array of
+   * tokens to the token stack. Uses Token as a container for the result.
+   */
+  scanArgument(isOptional) {
+    var start;
+    var end;
+    var tokens;
+    if (isOptional) {
+      this.consumeSpaces();
+      if (this.future().text !== "[") {
+        return null;
+      }
+      start = this.popToken();
+      ({
+        tokens,
+        end
+      } = this.consumeArg(["]"]));
+    } else {
+      ({
+        tokens,
+        start,
+        end
+      } = this.consumeArg());
+    }
+    this.pushToken(new Token("EOF", end.loc));
+    this.pushTokens(tokens);
+    return new Token("", SourceLocation.range(start, end));
+  }
+  /**
+   * Consume all following space tokens, without expansion.
+   */
+  consumeSpaces() {
+    for (; ; ) {
+      var token = this.future();
+      if (token.text === " ") {
+        this.stack.pop();
+      } else {
+        break;
+      }
+    }
+  }
+  /**
+   * Consume an argument from the token stream, and return the resulting array
+   * of tokens and start/end token.
+   */
+  consumeArg(delims) {
+    var tokens = [];
+    var isDelimited = delims && delims.length > 0;
+    if (!isDelimited) {
+      this.consumeSpaces();
+    }
+    var start = this.future();
+    var tok;
+    var depth = 0;
+    var match = 0;
+    do {
+      tok = this.popToken();
+      tokens.push(tok);
+      if (tok.text === "{") {
+        ++depth;
+      } else if (tok.text === "}") {
+        --depth;
+        if (depth === -1) {
+          throw new ParseError("Extra }", tok);
+        }
+      } else if (tok.text === "EOF") {
+        throw new ParseError("Unexpected end of input in a macro argument, expected '" + (delims && isDelimited ? delims[match] : "}") + "'", tok);
+      }
+      if (delims && isDelimited) {
+        if ((depth === 0 || depth === 1 && delims[match] === "{") && tok.text === delims[match]) {
+          ++match;
+          if (match === delims.length) {
+            tokens.splice(-match, match);
+            break;
+          }
+        } else {
+          match = 0;
+        }
+      }
+    } while (depth !== 0 || isDelimited);
+    if (start.text === "{" && tokens[tokens.length - 1].text === "}") {
+      tokens.pop();
+      tokens.shift();
+    }
+    tokens.reverse();
+    return {
+      tokens,
+      start,
+      end: tok
+    };
+  }
+  /**
+   * Consume the specified number of (delimited) arguments from the token
+   * stream and return the resulting array of arguments.
+   */
+  consumeArgs(numArgs, delimiters2) {
+    if (delimiters2) {
+      if (delimiters2.length !== numArgs + 1) {
+        throw new ParseError("The length of delimiters doesn't match the number of args!");
+      }
+      var delims = delimiters2[0];
+      for (var i2 = 0; i2 < delims.length; i2++) {
+        var tok = this.popToken();
+        if (delims[i2] !== tok.text) {
+          throw new ParseError("Use of the macro doesn't match its definition", tok);
+        }
+      }
+    }
+    var args = [];
+    for (var _i6 = 0; _i6 < numArgs; _i6++) {
+      args.push(this.consumeArg(delimiters2 && delimiters2[_i6 + 1]).tokens);
+    }
+    return args;
+  }
+  /**
+   * Increment `expansionCount` by the specified amount.
+   * Throw an error if it exceeds `maxExpand`.
+   */
+  countExpansion(amount) {
+    this.expansionCount += amount;
+    if (this.expansionCount > this.settings.maxExpand) {
+      throw new ParseError("Too many expansions: infinite loop or need to increase maxExpand setting");
+    }
+  }
+  /**
+   * Expand the next token only once if possible.
+   *
+   * If the token is expanded, the resulting tokens will be pushed onto
+   * the stack in reverse order, and the number of such tokens will be
+   * returned.  This number might be zero or positive.
+   *
+   * If not, the return value is `false`, and the next token remains at the
+   * top of the stack.
+   *
+   * In either case, the next token will be on the top of the stack,
+   * or the stack will be empty (in case of empty expansion
+   * and no other tokens).
+   *
+   * Used to implement `expandAfterFuture` and `expandNextToken`.
+   *
+   * If expandableOnly, only expandable tokens are expanded and
+   * an undefined control sequence results in an error.
+   */
+  expandOnce(expandableOnly) {
+    var topToken = this.popToken();
+    var name = topToken.text;
+    var expansion = !topToken.noexpand ? this._getExpansion(name) : null;
+    if (expansion == null || expandableOnly && expansion.unexpandable) {
+      if (expandableOnly && expansion == null && name[0] === "\\" && !this.isDefined(name)) {
+        throw new ParseError("Undefined control sequence: " + name);
+      }
+      this.pushToken(topToken);
+      return false;
+    }
+    this.countExpansion(1);
+    var tokens = expansion.tokens;
+    var args = this.consumeArgs(expansion.numArgs, expansion.delimiters);
+    if (expansion.numArgs) {
+      tokens = tokens.slice();
+      for (var i2 = tokens.length - 1; i2 >= 0; --i2) {
+        var tok = tokens[i2];
+        if (tok.text === "#") {
+          if (i2 === 0) {
+            throw new ParseError("Incomplete placeholder at end of macro body", tok);
+          }
+          tok = tokens[--i2];
+          if (tok.text === "#") {
+            tokens.splice(i2 + 1, 1);
+          } else if (/^[1-9]$/.test(tok.text)) {
+            tokens.splice(i2, 2, ...args[+tok.text - 1]);
+          } else {
+            throw new ParseError("Not a valid argument number", tok);
+          }
+        }
+      }
+    }
+    this.pushTokens(tokens);
+    return tokens.length;
+  }
+  /**
+   * Expand the next token only once (if possible), and return the resulting
+   * top token on the stack (without removing anything from the stack).
+   * Similar in behavior to TeX's `\expandafter\futurelet`.
+   * Equivalent to expandOnce() followed by future().
+   */
+  expandAfterFuture() {
+    this.expandOnce();
+    return this.future();
+  }
+  /**
+   * Recursively expand first token, then return first non-expandable token.
+   */
+  expandNextToken() {
+    for (; ; ) {
+      if (this.expandOnce() === false) {
+        var token = this.stack.pop();
+        if (token.treatAsRelax) {
+          token.text = "\\relax";
+        }
+        return token;
+      }
+    }
+    throw new Error();
+  }
+  /**
+   * Fully expand the given macro name and return the resulting list of
+   * tokens, or return `undefined` if no such macro is defined.
+   */
+  expandMacro(name) {
+    return this.macros.has(name) ? this.expandTokens([new Token(name)]) : void 0;
+  }
+  /**
+   * Fully expand the given token stream and return the resulting list of
+   * tokens.  Note that the input tokens are in reverse order, but the
+   * output tokens are in forward order.
+   */
+  expandTokens(tokens) {
+    var output = [];
+    var oldStackLength = this.stack.length;
+    this.pushTokens(tokens);
+    while (this.stack.length > oldStackLength) {
+      if (this.expandOnce(true) === false) {
+        var token = this.stack.pop();
+        if (token.treatAsRelax) {
+          token.noexpand = false;
+          token.treatAsRelax = false;
+        }
+        output.push(token);
+      }
+    }
+    this.countExpansion(output.length);
+    return output;
+  }
+  /**
+   * Fully expand the given macro name and return the result as a string,
+   * or return `undefined` if no such macro is defined.
+   */
+  expandMacroAsText(name) {
+    var tokens = this.expandMacro(name);
+    if (tokens) {
+      return tokens.map((token) => token.text).join("");
+    } else {
+      return tokens;
+    }
+  }
+  /**
+   * Returns the expanded macro as a reversed array of tokens and a macro
+   * argument count.  Or returns `null` if no such macro.
+   */
+  _getExpansion(name) {
+    var definition = this.macros.get(name);
+    if (definition == null) {
+      return definition;
+    }
+    if (name.length === 1) {
+      var catcode = this.lexer.catcodes[name];
+      if (catcode != null && catcode !== 13) {
+        return;
+      }
+    }
+    var expansion = typeof definition === "function" ? definition(this) : definition;
+    if (typeof expansion === "string") {
+      var numArgs = 0;
+      if (expansion.includes("#")) {
+        var stripped = expansion.replace(/##/g, "");
+        while (stripped.includes("#" + (numArgs + 1))) {
+          ++numArgs;
+        }
+      }
+      var bodyLexer = new Lexer(expansion, this.settings);
+      var tokens = [];
+      var tok = bodyLexer.lex();
+      while (tok.text !== "EOF") {
+        tokens.push(tok);
+        tok = bodyLexer.lex();
+      }
+      tokens.reverse();
+      var expanded = {
+        tokens,
+        numArgs
+      };
+      return expanded;
+    }
+    return expansion;
+  }
+  /**
+   * Determine whether a command is currently "defined" (has some
+   * functionality), meaning that it's a macro (in the current group),
+   * a function, a symbol, or one of the special commands listed in
+   * `implicitCommands`.
+   */
+  isDefined(name) {
+    return this.macros.has(name) || functions.hasOwnProperty(name) || symbols.math.hasOwnProperty(name) || symbols.text.hasOwnProperty(name) || implicitCommands.hasOwnProperty(name);
+  }
+  /**
+   * Determine whether a command is expandable.
+   */
+  isExpandable(name) {
+    var macro = this.macros.get(name);
+    return macro != null ? typeof macro === "string" || typeof macro === "function" || !macro.unexpandable : functions.hasOwnProperty(name) && !functions[name].primitive;
+  }
+};
+var unicodeSubRegEx = /^[₊₋₌₍₎₀₁₂₃₄₅₆₇₈₉ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓᵦᵧᵨᵩᵪ]/;
+var uSubsAndSups = Object.freeze({
+  "\u208A": "+",
+  "\u208B": "-",
+  "\u208C": "=",
+  "\u208D": "(",
+  "\u208E": ")",
+  "\u2080": "0",
+  "\u2081": "1",
+  "\u2082": "2",
+  "\u2083": "3",
+  "\u2084": "4",
+  "\u2085": "5",
+  "\u2086": "6",
+  "\u2087": "7",
+  "\u2088": "8",
+  "\u2089": "9",
+  "\u2090": "a",
+  "\u2091": "e",
+  "\u2095": "h",
+  "\u1D62": "i",
+  "\u2C7C": "j",
+  "\u2096": "k",
+  "\u2097": "l",
+  "\u2098": "m",
+  "\u2099": "n",
+  "\u2092": "o",
+  "\u209A": "p",
+  "\u1D63": "r",
+  "\u209B": "s",
+  "\u209C": "t",
+  "\u1D64": "u",
+  "\u1D65": "v",
+  "\u2093": "x",
+  "\u1D66": "\u03B2",
+  "\u1D67": "\u03B3",
+  "\u1D68": "\u03C1",
+  "\u1D69": "\u03D5",
+  "\u1D6A": "\u03C7",
+  "\u207A": "+",
+  "\u207B": "-",
+  "\u207C": "=",
+  "\u207D": "(",
+  "\u207E": ")",
+  "\u2070": "0",
+  "\xB9": "1",
+  "\xB2": "2",
+  "\xB3": "3",
+  "\u2074": "4",
+  "\u2075": "5",
+  "\u2076": "6",
+  "\u2077": "7",
+  "\u2078": "8",
+  "\u2079": "9",
+  "\u1D2C": "A",
+  "\u1D2E": "B",
+  "\u1D30": "D",
+  "\u1D31": "E",
+  "\u1D33": "G",
+  "\u1D34": "H",
+  "\u1D35": "I",
+  "\u1D36": "J",
+  "\u1D37": "K",
+  "\u1D38": "L",
+  "\u1D39": "M",
+  "\u1D3A": "N",
+  "\u1D3C": "O",
+  "\u1D3E": "P",
+  "\u1D3F": "R",
+  "\u1D40": "T",
+  "\u1D41": "U",
+  "\u2C7D": "V",
+  "\u1D42": "W",
+  "\u1D43": "a",
+  "\u1D47": "b",
+  "\u1D9C": "c",
+  "\u1D48": "d",
+  "\u1D49": "e",
+  "\u1DA0": "f",
+  "\u1D4D": "g",
+  "\u02B0": "h",
+  "\u2071": "i",
+  "\u02B2": "j",
+  "\u1D4F": "k",
+  "\u02E1": "l",
+  "\u1D50": "m",
+  "\u207F": "n",
+  "\u1D52": "o",
+  "\u1D56": "p",
+  "\u02B3": "r",
+  "\u02E2": "s",
+  "\u1D57": "t",
+  "\u1D58": "u",
+  "\u1D5B": "v",
+  "\u02B7": "w",
+  "\u02E3": "x",
+  "\u02B8": "y",
+  "\u1DBB": "z",
+  "\u1D5D": "\u03B2",
+  "\u1D5E": "\u03B3",
+  "\u1D5F": "\u03B4",
+  "\u1D60": "\u03D5",
+  "\u1D61": "\u03C7",
+  "\u1DBF": "\u03B8"
+});
+var unicodeAccents = {
+  "\u0301": {
+    "text": "\\'",
+    "math": "\\acute"
+  },
+  "\u0300": {
+    "text": "\\`",
+    "math": "\\grave"
+  },
+  "\u0308": {
+    "text": '\\"',
+    "math": "\\ddot"
+  },
+  "\u0303": {
+    "text": "\\~",
+    "math": "\\tilde"
+  },
+  "\u0304": {
+    "text": "\\=",
+    "math": "\\bar"
+  },
+  "\u0306": {
+    "text": "\\u",
+    "math": "\\breve"
+  },
+  "\u030C": {
+    "text": "\\v",
+    "math": "\\check"
+  },
+  "\u0302": {
+    "text": "\\^",
+    "math": "\\hat"
+  },
+  "\u0307": {
+    "text": "\\.",
+    "math": "\\dot"
+  },
+  "\u030A": {
+    "text": "\\r",
+    "math": "\\mathring"
+  },
+  "\u030B": {
+    "text": "\\H"
+  },
+  "\u0327": {
+    "text": "\\c"
+  }
+};
+var unicodeSymbols = {
+  "\xE1": "a\u0301",
+  "\xE0": "a\u0300",
+  "\xE4": "a\u0308",
+  "\u01DF": "a\u0308\u0304",
+  "\xE3": "a\u0303",
+  "\u0101": "a\u0304",
+  "\u0103": "a\u0306",
+  "\u1EAF": "a\u0306\u0301",
+  "\u1EB1": "a\u0306\u0300",
+  "\u1EB5": "a\u0306\u0303",
+  "\u01CE": "a\u030C",
+  "\xE2": "a\u0302",
+  "\u1EA5": "a\u0302\u0301",
+  "\u1EA7": "a\u0302\u0300",
+  "\u1EAB": "a\u0302\u0303",
+  "\u0227": "a\u0307",
+  "\u01E1": "a\u0307\u0304",
+  "\xE5": "a\u030A",
+  "\u01FB": "a\u030A\u0301",
+  "\u1E03": "b\u0307",
+  "\u0107": "c\u0301",
+  "\u1E09": "c\u0327\u0301",
+  "\u010D": "c\u030C",
+  "\u0109": "c\u0302",
+  "\u010B": "c\u0307",
+  "\xE7": "c\u0327",
+  "\u010F": "d\u030C",
+  "\u1E0B": "d\u0307",
+  "\u1E11": "d\u0327",
+  "\xE9": "e\u0301",
+  "\xE8": "e\u0300",
+  "\xEB": "e\u0308",
+  "\u1EBD": "e\u0303",
+  "\u0113": "e\u0304",
+  "\u1E17": "e\u0304\u0301",
+  "\u1E15": "e\u0304\u0300",
+  "\u0115": "e\u0306",
+  "\u1E1D": "e\u0327\u0306",
+  "\u011B": "e\u030C",
+  "\xEA": "e\u0302",
+  "\u1EBF": "e\u0302\u0301",
+  "\u1EC1": "e\u0302\u0300",
+  "\u1EC5": "e\u0302\u0303",
+  "\u0117": "e\u0307",
+  "\u0229": "e\u0327",
+  "\u1E1F": "f\u0307",
+  "\u01F5": "g\u0301",
+  "\u1E21": "g\u0304",
+  "\u011F": "g\u0306",
+  "\u01E7": "g\u030C",
+  "\u011D": "g\u0302",
+  "\u0121": "g\u0307",
+  "\u0123": "g\u0327",
+  "\u1E27": "h\u0308",
+  "\u021F": "h\u030C",
+  "\u0125": "h\u0302",
+  "\u1E23": "h\u0307",
+  "\u1E29": "h\u0327",
+  "\xED": "i\u0301",
+  "\xEC": "i\u0300",
+  "\xEF": "i\u0308",
+  "\u1E2F": "i\u0308\u0301",
+  "\u0129": "i\u0303",
+  "\u012B": "i\u0304",
+  "\u012D": "i\u0306",
+  "\u01D0": "i\u030C",
+  "\xEE": "i\u0302",
+  "\u01F0": "j\u030C",
+  "\u0135": "j\u0302",
+  "\u1E31": "k\u0301",
+  "\u01E9": "k\u030C",
+  "\u0137": "k\u0327",
+  "\u013A": "l\u0301",
+  "\u013E": "l\u030C",
+  "\u013C": "l\u0327",
+  "\u1E3F": "m\u0301",
+  "\u1E41": "m\u0307",
+  "\u0144": "n\u0301",
+  "\u01F9": "n\u0300",
+  "\xF1": "n\u0303",
+  "\u0148": "n\u030C",
+  "\u1E45": "n\u0307",
+  "\u0146": "n\u0327",
+  "\xF3": "o\u0301",
+  "\xF2": "o\u0300",
+  "\xF6": "o\u0308",
+  "\u022B": "o\u0308\u0304",
+  "\xF5": "o\u0303",
+  "\u1E4D": "o\u0303\u0301",
+  "\u1E4F": "o\u0303\u0308",
+  "\u022D": "o\u0303\u0304",
+  "\u014D": "o\u0304",
+  "\u1E53": "o\u0304\u0301",
+  "\u1E51": "o\u0304\u0300",
+  "\u014F": "o\u0306",
+  "\u01D2": "o\u030C",
+  "\xF4": "o\u0302",
+  "\u1ED1": "o\u0302\u0301",
+  "\u1ED3": "o\u0302\u0300",
+  "\u1ED7": "o\u0302\u0303",
+  "\u022F": "o\u0307",
+  "\u0231": "o\u0307\u0304",
+  "\u0151": "o\u030B",
+  "\u1E55": "p\u0301",
+  "\u1E57": "p\u0307",
+  "\u0155": "r\u0301",
+  "\u0159": "r\u030C",
+  "\u1E59": "r\u0307",
+  "\u0157": "r\u0327",
+  "\u015B": "s\u0301",
+  "\u1E65": "s\u0301\u0307",
+  "\u0161": "s\u030C",
+  "\u1E67": "s\u030C\u0307",
+  "\u015D": "s\u0302",
+  "\u1E61": "s\u0307",
+  "\u015F": "s\u0327",
+  "\u1E97": "t\u0308",
+  "\u0165": "t\u030C",
+  "\u1E6B": "t\u0307",
+  "\u0163": "t\u0327",
+  "\xFA": "u\u0301",
+  "\xF9": "u\u0300",
+  "\xFC": "u\u0308",
+  "\u01D8": "u\u0308\u0301",
+  "\u01DC": "u\u0308\u0300",
+  "\u01D6": "u\u0308\u0304",
+  "\u01DA": "u\u0308\u030C",
+  "\u0169": "u\u0303",
+  "\u1E79": "u\u0303\u0301",
+  "\u016B": "u\u0304",
+  "\u1E7B": "u\u0304\u0308",
+  "\u016D": "u\u0306",
+  "\u01D4": "u\u030C",
+  "\xFB": "u\u0302",
+  "\u016F": "u\u030A",
+  "\u0171": "u\u030B",
+  "\u1E7D": "v\u0303",
+  "\u1E83": "w\u0301",
+  "\u1E81": "w\u0300",
+  "\u1E85": "w\u0308",
+  "\u0175": "w\u0302",
+  "\u1E87": "w\u0307",
+  "\u1E98": "w\u030A",
+  "\u1E8D": "x\u0308",
+  "\u1E8B": "x\u0307",
+  "\xFD": "y\u0301",
+  "\u1EF3": "y\u0300",
+  "\xFF": "y\u0308",
+  "\u1EF9": "y\u0303",
+  "\u0233": "y\u0304",
+  "\u0177": "y\u0302",
+  "\u1E8F": "y\u0307",
+  "\u1E99": "y\u030A",
+  "\u017A": "z\u0301",
+  "\u017E": "z\u030C",
+  "\u1E91": "z\u0302",
+  "\u017C": "z\u0307",
+  "\xC1": "A\u0301",
+  "\xC0": "A\u0300",
+  "\xC4": "A\u0308",
+  "\u01DE": "A\u0308\u0304",
+  "\xC3": "A\u0303",
+  "\u0100": "A\u0304",
+  "\u0102": "A\u0306",
+  "\u1EAE": "A\u0306\u0301",
+  "\u1EB0": "A\u0306\u0300",
+  "\u1EB4": "A\u0306\u0303",
+  "\u01CD": "A\u030C",
+  "\xC2": "A\u0302",
+  "\u1EA4": "A\u0302\u0301",
+  "\u1EA6": "A\u0302\u0300",
+  "\u1EAA": "A\u0302\u0303",
+  "\u0226": "A\u0307",
+  "\u01E0": "A\u0307\u0304",
+  "\xC5": "A\u030A",
+  "\u01FA": "A\u030A\u0301",
+  "\u1E02": "B\u0307",
+  "\u0106": "C\u0301",
+  "\u1E08": "C\u0327\u0301",
+  "\u010C": "C\u030C",
+  "\u0108": "C\u0302",
+  "\u010A": "C\u0307",
+  "\xC7": "C\u0327",
+  "\u010E": "D\u030C",
+  "\u1E0A": "D\u0307",
+  "\u1E10": "D\u0327",
+  "\xC9": "E\u0301",
+  "\xC8": "E\u0300",
+  "\xCB": "E\u0308",
+  "\u1EBC": "E\u0303",
+  "\u0112": "E\u0304",
+  "\u1E16": "E\u0304\u0301",
+  "\u1E14": "E\u0304\u0300",
+  "\u0114": "E\u0306",
+  "\u1E1C": "E\u0327\u0306",
+  "\u011A": "E\u030C",
+  "\xCA": "E\u0302",
+  "\u1EBE": "E\u0302\u0301",
+  "\u1EC0": "E\u0302\u0300",
+  "\u1EC4": "E\u0302\u0303",
+  "\u0116": "E\u0307",
+  "\u0228": "E\u0327",
+  "\u1E1E": "F\u0307",
+  "\u01F4": "G\u0301",
+  "\u1E20": "G\u0304",
+  "\u011E": "G\u0306",
+  "\u01E6": "G\u030C",
+  "\u011C": "G\u0302",
+  "\u0120": "G\u0307",
+  "\u0122": "G\u0327",
+  "\u1E26": "H\u0308",
+  "\u021E": "H\u030C",
+  "\u0124": "H\u0302",
+  "\u1E22": "H\u0307",
+  "\u1E28": "H\u0327",
+  "\xCD": "I\u0301",
+  "\xCC": "I\u0300",
+  "\xCF": "I\u0308",
+  "\u1E2E": "I\u0308\u0301",
+  "\u0128": "I\u0303",
+  "\u012A": "I\u0304",
+  "\u012C": "I\u0306",
+  "\u01CF": "I\u030C",
+  "\xCE": "I\u0302",
+  "\u0130": "I\u0307",
+  "\u0134": "J\u0302",
+  "\u1E30": "K\u0301",
+  "\u01E8": "K\u030C",
+  "\u0136": "K\u0327",
+  "\u0139": "L\u0301",
+  "\u013D": "L\u030C",
+  "\u013B": "L\u0327",
+  "\u1E3E": "M\u0301",
+  "\u1E40": "M\u0307",
+  "\u0143": "N\u0301",
+  "\u01F8": "N\u0300",
+  "\xD1": "N\u0303",
+  "\u0147": "N\u030C",
+  "\u1E44": "N\u0307",
+  "\u0145": "N\u0327",
+  "\xD3": "O\u0301",
+  "\xD2": "O\u0300",
+  "\xD6": "O\u0308",
+  "\u022A": "O\u0308\u0304",
+  "\xD5": "O\u0303",
+  "\u1E4C": "O\u0303\u0301",
+  "\u1E4E": "O\u0303\u0308",
+  "\u022C": "O\u0303\u0304",
+  "\u014C": "O\u0304",
+  "\u1E52": "O\u0304\u0301",
+  "\u1E50": "O\u0304\u0300",
+  "\u014E": "O\u0306",
+  "\u01D1": "O\u030C",
+  "\xD4": "O\u0302",
+  "\u1ED0": "O\u0302\u0301",
+  "\u1ED2": "O\u0302\u0300",
+  "\u1ED6": "O\u0302\u0303",
+  "\u022E": "O\u0307",
+  "\u0230": "O\u0307\u0304",
+  "\u0150": "O\u030B",
+  "\u1E54": "P\u0301",
+  "\u1E56": "P\u0307",
+  "\u0154": "R\u0301",
+  "\u0158": "R\u030C",
+  "\u1E58": "R\u0307",
+  "\u0156": "R\u0327",
+  "\u015A": "S\u0301",
+  "\u1E64": "S\u0301\u0307",
+  "\u0160": "S\u030C",
+  "\u1E66": "S\u030C\u0307",
+  "\u015C": "S\u0302",
+  "\u1E60": "S\u0307",
+  "\u015E": "S\u0327",
+  "\u0164": "T\u030C",
+  "\u1E6A": "T\u0307",
+  "\u0162": "T\u0327",
+  "\xDA": "U\u0301",
+  "\xD9": "U\u0300",
+  "\xDC": "U\u0308",
+  "\u01D7": "U\u0308\u0301",
+  "\u01DB": "U\u0308\u0300",
+  "\u01D5": "U\u0308\u0304",
+  "\u01D9": "U\u0308\u030C",
+  "\u0168": "U\u0303",
+  "\u1E78": "U\u0303\u0301",
+  "\u016A": "U\u0304",
+  "\u1E7A": "U\u0304\u0308",
+  "\u016C": "U\u0306",
+  "\u01D3": "U\u030C",
+  "\xDB": "U\u0302",
+  "\u016E": "U\u030A",
+  "\u0170": "U\u030B",
+  "\u1E7C": "V\u0303",
+  "\u1E82": "W\u0301",
+  "\u1E80": "W\u0300",
+  "\u1E84": "W\u0308",
+  "\u0174": "W\u0302",
+  "\u1E86": "W\u0307",
+  "\u1E8C": "X\u0308",
+  "\u1E8A": "X\u0307",
+  "\xDD": "Y\u0301",
+  "\u1EF2": "Y\u0300",
+  "\u0178": "Y\u0308",
+  "\u1EF8": "Y\u0303",
+  "\u0232": "Y\u0304",
+  "\u0176": "Y\u0302",
+  "\u1E8E": "Y\u0307",
+  "\u0179": "Z\u0301",
+  "\u017D": "Z\u030C",
+  "\u1E90": "Z\u0302",
+  "\u017B": "Z\u0307",
+  "\u03AC": "\u03B1\u0301",
+  "\u1F70": "\u03B1\u0300",
+  "\u1FB1": "\u03B1\u0304",
+  "\u1FB0": "\u03B1\u0306",
+  "\u03AD": "\u03B5\u0301",
+  "\u1F72": "\u03B5\u0300",
+  "\u03AE": "\u03B7\u0301",
+  "\u1F74": "\u03B7\u0300",
+  "\u03AF": "\u03B9\u0301",
+  "\u1F76": "\u03B9\u0300",
+  "\u03CA": "\u03B9\u0308",
+  "\u0390": "\u03B9\u0308\u0301",
+  "\u1FD2": "\u03B9\u0308\u0300",
+  "\u1FD1": "\u03B9\u0304",
+  "\u1FD0": "\u03B9\u0306",
+  "\u03CC": "\u03BF\u0301",
+  "\u1F78": "\u03BF\u0300",
+  "\u03CD": "\u03C5\u0301",
+  "\u1F7A": "\u03C5\u0300",
+  "\u03CB": "\u03C5\u0308",
+  "\u03B0": "\u03C5\u0308\u0301",
+  "\u1FE2": "\u03C5\u0308\u0300",
+  "\u1FE1": "\u03C5\u0304",
+  "\u1FE0": "\u03C5\u0306",
+  "\u03CE": "\u03C9\u0301",
+  "\u1F7C": "\u03C9\u0300",
+  "\u038E": "\u03A5\u0301",
+  "\u1FEA": "\u03A5\u0300",
+  "\u03AB": "\u03A5\u0308",
+  "\u1FE9": "\u03A5\u0304",
+  "\u1FE8": "\u03A5\u0306",
+  "\u038F": "\u03A9\u0301",
+  "\u1FFA": "\u03A9\u0300"
+};
+var Parser = class _Parser {
+  constructor(input, settings) {
+    this.mode = void 0;
+    this.gullet = void 0;
+    this.settings = void 0;
+    this.leftrightDepth = void 0;
+    this.nextToken = void 0;
+    this.mode = "math";
+    this.gullet = new MacroExpander(input, settings, this.mode);
+    this.settings = settings;
+    this.leftrightDepth = 0;
+  }
+  /**
+   * Checks a result to make sure it has the right type, and throws an
+   * appropriate error otherwise.
+   */
+  expect(text2, consume) {
+    if (consume === void 0) {
+      consume = true;
+    }
+    if (this.fetch().text !== text2) {
+      throw new ParseError("Expected '" + text2 + "', got '" + this.fetch().text + "'", this.fetch());
+    }
+    if (consume) {
+      this.consume();
+    }
+  }
+  /**
+   * Discards the current lookahead token, considering it consumed.
+   */
+  consume() {
+    this.nextToken = null;
+  }
+  /**
+   * Return the current lookahead token, or if there isn't one (at the
+   * beginning, or if the previous lookahead token was consume()d),
+   * fetch the next token as the new lookahead token and return it.
+   */
+  fetch() {
+    if (this.nextToken == null) {
+      this.nextToken = this.gullet.expandNextToken();
+    }
+    return this.nextToken;
+  }
+  /**
+   * Switches between "text" and "math" modes.
+   */
+  switchMode(newMode) {
+    this.mode = newMode;
+    this.gullet.switchMode(newMode);
+  }
+  /**
+   * Main parsing function, which parses an entire input.
+   */
+  parse() {
+    if (!this.settings.globalGroup) {
+      this.gullet.beginGroup();
+    }
+    if (this.settings.colorIsTextColor) {
+      this.gullet.macros.set("\\color", "\\textcolor");
+    }
+    try {
+      var parse = this.parseExpression(false);
+      this.expect("EOF");
+      if (!this.settings.globalGroup) {
+        this.gullet.endGroup();
+      }
+      return parse;
+    } finally {
+      this.gullet.endGroups();
+    }
+  }
+  /**
+   * Fully parse a separate sequence of tokens as a separate job.
+   * Tokens should be specified in reverse order, as in a MacroDefinition.
+   */
+  subparse(tokens) {
+    var oldToken = this.nextToken;
+    this.consume();
+    this.gullet.pushToken(new Token("}"));
+    this.gullet.pushTokens(tokens);
+    var parse = this.parseExpression(false);
+    this.expect("}");
+    this.nextToken = oldToken;
+    return parse;
+  }
+  /**
+   * Parses an "expression", which is a list of atoms.
+   *
+   * `breakOnInfix`: Should the parsing stop when we hit infix nodes? This
+   *                 happens when functions have higher precedence than infix
+   *                 nodes in implicit parses.
+   *
+   * `breakOnTokenText`: The text of the token that the expression should end
+   *                     with, or `null` if something else should end the
+   *                     expression.
+   */
+  parseExpression(breakOnInfix, breakOnTokenText) {
+    var body = [];
+    while (true) {
+      if (this.mode === "math") {
+        this.consumeSpaces();
+      }
+      var lex = this.fetch();
+      if (_Parser.endOfExpression.has(lex.text)) {
+        break;
+      }
+      if (breakOnTokenText && lex.text === breakOnTokenText) {
+        break;
+      }
+      if (breakOnInfix && functions[lex.text] && functions[lex.text].infix) {
+        break;
+      }
+      var atom = this.parseAtom(breakOnTokenText);
+      if (!atom) {
+        break;
+      } else if (atom.type === "internal") {
+        continue;
+      }
+      body.push(atom);
+    }
+    if (this.mode === "text") {
+      this.formLigatures(body);
+    }
+    return this.handleInfixNodes(body);
+  }
+  /**
+   * Rewrites infix operators such as \over with corresponding commands such
+   * as \frac.
+   *
+   * There can only be one infix operator per group.  If there's more than one
+   * then the expression is ambiguous.  This can be resolved by adding {}.
+   */
+  handleInfixNodes(body) {
+    var overIndex = -1;
+    var funcName;
+    for (var i2 = 0; i2 < body.length; i2++) {
+      if (body[i2].type === "infix") {
+        if (overIndex !== -1) {
+          throw new ParseError("only one infix operator per group", body[i2].token);
+        }
+        overIndex = i2;
+        funcName = body[i2].replaceWith;
+      }
+    }
+    if (overIndex !== -1 && funcName) {
+      var numerNode;
+      var denomNode;
+      var numerBody = body.slice(0, overIndex);
+      var denomBody = body.slice(overIndex + 1);
+      if (numerBody.length === 1 && numerBody[0].type === "ordgroup") {
+        numerNode = numerBody[0];
+      } else {
+        numerNode = {
+          type: "ordgroup",
+          mode: this.mode,
+          body: numerBody
+        };
+      }
+      if (denomBody.length === 1 && denomBody[0].type === "ordgroup") {
+        denomNode = denomBody[0];
+      } else {
+        denomNode = {
+          type: "ordgroup",
+          mode: this.mode,
+          body: denomBody
+        };
+      }
+      var node;
+      if (funcName === "\\\\abovefrac") {
+        node = this.callFunction(funcName, [numerNode, body[overIndex], denomNode], []);
+      } else {
+        node = this.callFunction(funcName, [numerNode, denomNode], []);
+      }
+      return [node];
+    } else {
+      return body;
+    }
+  }
+  /**
+   * Handle a subscript or superscript with nice errors.
+   */
+  handleSupSubscript(name) {
+    var symbolToken = this.fetch();
+    var symbol = symbolToken.text;
+    this.consume();
+    this.consumeSpaces();
+    var group;
+    do {
+      var _group;
+      group = this.parseGroup(name);
+    } while (((_group = group) == null ? void 0 : _group.type) === "internal");
+    if (!group) {
+      throw new ParseError("Expected group after '" + symbol + "'", symbolToken);
+    }
+    return group;
+  }
+  /**
+   * Converts the textual input of an unsupported command into a text node
+   * contained within a color node whose color is determined by errorColor
+   */
+  formatUnsupportedCmd(text2) {
+    var textordArray = [];
+    for (var i2 = 0; i2 < text2.length; i2++) {
+      textordArray.push({
+        type: "textord",
+        mode: "text",
+        text: text2[i2]
+      });
+    }
+    var textNode = {
+      type: "text",
+      mode: this.mode,
+      body: textordArray
+    };
+    var colorNode = {
+      type: "color",
+      mode: this.mode,
+      color: this.settings.errorColor,
+      body: [textNode]
+    };
+    return colorNode;
+  }
+  /**
+   * Parses a group with optional super/subscripts.
+   */
+  parseAtom(breakOnTokenText) {
+    var base = this.parseGroup("atom", breakOnTokenText);
+    if ((base == null ? void 0 : base.type) === "internal") {
+      return base;
+    }
+    if (this.mode === "text") {
+      return base;
+    }
+    var superscript;
+    var subscript;
+    while (true) {
+      this.consumeSpaces();
+      var lex = this.fetch();
+      if (lex.text === "\\limits" || lex.text === "\\nolimits") {
+        if (base && base.type === "op") {
+          var limits = lex.text === "\\limits";
+          base.limits = limits;
+          base.alwaysHandleSupSub = true;
+        } else if (base && base.type === "operatorname") {
+          if (base.alwaysHandleSupSub) {
+            base.limits = lex.text === "\\limits";
+          }
+        } else {
+          throw new ParseError("Limit controls must follow a math operator", lex);
+        }
+        this.consume();
+      } else if (lex.text === "^") {
+        if (superscript) {
+          throw new ParseError("Double superscript", lex);
+        }
+        superscript = this.handleSupSubscript("superscript");
+      } else if (lex.text === "_") {
+        if (subscript) {
+          throw new ParseError("Double subscript", lex);
+        }
+        subscript = this.handleSupSubscript("subscript");
+      } else if (lex.text === "'") {
+        if (superscript) {
+          throw new ParseError("Double superscript", lex);
+        }
+        var prime = {
+          type: "textord",
+          mode: this.mode,
+          text: "\\prime"
+        };
+        var primes = [prime];
+        this.consume();
+        while (this.fetch().text === "'") {
+          primes.push(prime);
+          this.consume();
+        }
+        if (this.fetch().text === "^") {
+          primes.push(this.handleSupSubscript("superscript"));
+        }
+        superscript = {
+          type: "ordgroup",
+          mode: this.mode,
+          body: primes
+        };
+      } else if (uSubsAndSups[lex.text]) {
+        var isSub = unicodeSubRegEx.test(lex.text);
+        var subsupTokens = [];
+        subsupTokens.push(new Token(uSubsAndSups[lex.text]));
+        this.consume();
+        while (true) {
+          var token = this.fetch().text;
+          if (!uSubsAndSups[token]) {
+            break;
+          }
+          if (unicodeSubRegEx.test(token) !== isSub) {
+            break;
+          }
+          subsupTokens.unshift(new Token(uSubsAndSups[token]));
+          this.consume();
+        }
+        var body = this.subparse(subsupTokens);
+        if (isSub) {
+          subscript = {
+            type: "ordgroup",
+            mode: "math",
+            body
+          };
+        } else {
+          superscript = {
+            type: "ordgroup",
+            mode: "math",
+            body
+          };
+        }
+      } else {
+        break;
+      }
+    }
+    if (superscript || subscript) {
+      return {
+        type: "supsub",
+        mode: this.mode,
+        base,
+        sup: superscript,
+        sub: subscript
+      };
+    } else {
+      return base;
+    }
+  }
+  /**
+   * Parses an entire function, including its base and all of its arguments.
+   */
+  parseFunction(breakOnTokenText, name) {
+    var token = this.fetch();
+    var func = token.text;
+    var funcData = functions[func];
+    if (!funcData) {
+      return null;
+    }
+    this.consume();
+    if (name && name !== "atom" && !funcData.allowedInArgument) {
+      throw new ParseError("Got function '" + func + "' with no arguments" + (name ? " as " + name : ""), token);
+    } else if (this.mode === "text" && !funcData.allowedInText) {
+      throw new ParseError("Can't use function '" + func + "' in text mode", token);
+    } else if (this.mode === "math" && funcData.allowedInMath === false) {
+      throw new ParseError("Can't use function '" + func + "' in math mode", token);
+    }
+    var {
+      args,
+      optArgs
+    } = this.parseArguments(func, funcData);
+    return this.callFunction(func, args, optArgs, token, breakOnTokenText);
+  }
+  /**
+   * Call a function handler with a suitable context and arguments.
+   */
+  callFunction(name, args, optArgs, token, breakOnTokenText) {
+    var context = {
+      funcName: name,
+      parser: this,
+      token,
+      breakOnTokenText
+    };
+    var func = functions[name];
+    if (func && func.handler) {
+      return func.handler(context, args, optArgs);
+    } else {
+      throw new ParseError("No function handler for " + name);
+    }
+  }
+  /**
+   * Parses the arguments of a function or environment
+   */
+  parseArguments(func, funcData) {
+    var totalArgs = funcData.numArgs + funcData.numOptionalArgs;
+    if (totalArgs === 0) {
+      return {
+        args: [],
+        optArgs: []
+      };
+    }
+    var args = [];
+    var optArgs = [];
+    for (var i2 = 0; i2 < totalArgs; i2++) {
+      var argType = funcData.argTypes && funcData.argTypes[i2];
+      var isOptional = i2 < funcData.numOptionalArgs;
+      if (funcData.primitive && argType == null || // \sqrt expands into primitive if optional argument doesn't exist
+      funcData.type === "sqrt" && i2 === 1 && optArgs[0] == null) {
+        argType = "primitive";
+      }
+      var arg = this.parseGroupOfType("argument to '" + func + "'", argType, isOptional);
+      if (isOptional) {
+        optArgs.push(arg);
+      } else if (arg != null) {
+        args.push(arg);
+      } else {
+        throw new ParseError("Null argument, please report this as a bug");
+      }
+    }
+    return {
+      args,
+      optArgs
+    };
+  }
+  /**
+   * Parses a group when the mode is changing.
+   */
+  parseGroupOfType(name, type, optional) {
+    switch (type) {
+      case "color":
+        return this.parseColorGroup(optional);
+      case "size":
+        return this.parseSizeGroup(optional);
+      case "url":
+        return this.parseUrlGroup(optional);
+      case "math":
+      case "text":
+        return this.parseArgumentGroup(optional, type);
+      case "hbox": {
+        var group = this.parseArgumentGroup(optional, "text");
+        return group != null ? {
+          type: "styling",
+          mode: group.mode,
+          body: [group],
+          style: "text"
+          // simulate \textstyle
+        } : null;
+      }
+      case "raw": {
+        var token = this.parseStringGroup("raw", optional);
+        return token != null ? {
+          type: "raw",
+          mode: "text",
+          string: token.text
+        } : null;
+      }
+      case "primitive": {
+        if (optional) {
+          throw new ParseError("A primitive argument cannot be optional");
+        }
+        var _group2 = this.parseGroup(name);
+        if (_group2 == null) {
+          throw new ParseError("Expected group as " + name, this.fetch());
+        }
+        return _group2;
+      }
+      case "original":
+      case null:
+      case void 0:
+        return this.parseArgumentGroup(optional);
+      default:
+        throw new ParseError("Unknown group type as " + name, this.fetch());
+    }
+  }
+  /**
+   * Discard any space tokens, fetching the next non-space token.
+   */
+  consumeSpaces() {
+    while (this.fetch().text === " ") {
+      this.consume();
+    }
+  }
+  /**
+   * Parses a group, essentially returning the string formed by the
+   * brace-enclosed tokens plus some position information.
+   */
+  parseStringGroup(modeName, optional) {
+    var argToken = this.gullet.scanArgument(optional);
+    if (argToken == null) {
+      return null;
+    }
+    var str = "";
+    var nextToken;
+    while ((nextToken = this.fetch()).text !== "EOF") {
+      str += nextToken.text;
+      this.consume();
+    }
+    this.consume();
+    argToken.text = str;
+    return argToken;
+  }
+  /**
+   * Parses a regex-delimited group: the largest sequence of tokens
+   * whose concatenated strings match `regex`. Returns the string
+   * formed by the tokens plus some position information.
+   */
+  parseRegexGroup(regex, modeName) {
+    var firstToken = this.fetch();
+    var lastToken = firstToken;
+    var str = "";
+    var nextToken;
+    while ((nextToken = this.fetch()).text !== "EOF" && regex.test(str + nextToken.text)) {
+      lastToken = nextToken;
+      str += lastToken.text;
+      this.consume();
+    }
+    if (str === "") {
+      throw new ParseError("Invalid " + modeName + ": '" + firstToken.text + "'", firstToken);
+    }
+    return firstToken.range(lastToken, str);
+  }
+  /**
+   * Parses a color description.
+   */
+  parseColorGroup(optional) {
+    var res = this.parseStringGroup("color", optional);
+    if (res == null) {
+      return null;
+    }
+    var match = /^(#[a-f0-9]{3,4}|#[a-f0-9]{6}|#[a-f0-9]{8}|[a-f0-9]{6}|[a-z]+)$/i.exec(res.text);
+    if (!match) {
+      throw new ParseError("Invalid color: '" + res.text + "'", res);
+    }
+    var color = match[0];
+    if (/^[0-9a-f]{6}$/i.test(color)) {
+      color = "#" + color;
+    }
+    return {
+      type: "color-token",
+      mode: this.mode,
+      color
+    };
+  }
+  /**
+   * Parses a size specification, consisting of magnitude and unit.
+   */
+  parseSizeGroup(optional) {
+    var res;
+    var isBlank = false;
+    this.gullet.consumeSpaces();
+    if (!optional && this.gullet.future().text !== "{") {
+      res = this.parseRegexGroup(/^[-+]? *(?:$|\d+|\d+\.\d*|\.\d*) *[a-z]{0,2} *$/, "size");
+    } else {
+      res = this.parseStringGroup("size", optional);
+    }
+    if (!res) {
+      return null;
+    }
+    if (!optional && res.text.length === 0) {
+      res.text = "0pt";
+      isBlank = true;
+    }
+    var match = /([-+]?) *(\d+(?:\.\d*)?|\.\d+) *([a-z]{2})/.exec(res.text);
+    if (!match) {
+      throw new ParseError("Invalid size: '" + res.text + "'", res);
+    }
+    var data = {
+      number: +(match[1] + match[2]),
+      // sign + magnitude, cast to number
+      unit: match[3]
+    };
+    if (!validUnit(data)) {
+      throw new ParseError("Invalid unit: '" + data.unit + "'", res);
+    }
+    return {
+      type: "size",
+      mode: this.mode,
+      value: data,
+      isBlank
+    };
+  }
+  /**
+   * Parses an URL, checking escaped letters and allowed protocols,
+   * and setting the catcode of % as an active character (as in \hyperref).
+   */
+  parseUrlGroup(optional) {
+    this.gullet.lexer.setCatcode("%", 13);
+    this.gullet.lexer.setCatcode("~", 12);
+    var res = this.parseStringGroup("url", optional);
+    this.gullet.lexer.setCatcode("%", 14);
+    this.gullet.lexer.setCatcode("~", 13);
+    if (res == null) {
+      return null;
+    }
+    var url = res.text.replace(/\\([#$%&~_^{}])/g, "$1");
+    return {
+      type: "url",
+      mode: this.mode,
+      url
+    };
+  }
+  /**
+   * Parses an argument with the mode specified.
+   */
+  parseArgumentGroup(optional, mode) {
+    var argToken = this.gullet.scanArgument(optional);
+    if (argToken == null) {
+      return null;
+    }
+    var outerMode = this.mode;
+    if (mode) {
+      this.switchMode(mode);
+    }
+    this.gullet.beginGroup();
+    var expression = this.parseExpression(false, "EOF");
+    this.expect("EOF");
+    this.gullet.endGroup();
+    var result = {
+      type: "ordgroup",
+      mode: this.mode,
+      loc: argToken.loc,
+      body: expression
+    };
+    if (mode) {
+      this.switchMode(outerMode);
+    }
+    return result;
+  }
+  /**
+   * Parses an ordinary group, which is either a single nucleus (like "x")
+   * or an expression in braces (like "{x+y}") or an implicit group, a group
+   * that starts at the current position, and ends right before a higher explicit
+   * group ends, or at EOF.
+   */
+  parseGroup(name, breakOnTokenText) {
+    var firstToken = this.fetch();
+    var text2 = firstToken.text;
+    var result;
+    if (text2 === "{" || text2 === "\\begingroup") {
+      this.consume();
+      var groupEnd = text2 === "{" ? "}" : "\\endgroup";
+      this.gullet.beginGroup();
+      var expression = this.parseExpression(false, groupEnd);
+      var lastToken = this.fetch();
+      this.expect(groupEnd);
+      this.gullet.endGroup();
+      result = {
+        type: "ordgroup",
+        mode: this.mode,
+        loc: SourceLocation.range(firstToken, lastToken),
+        body: expression,
+        // A group formed by \begingroup...\endgroup is a semi-simple group
+        // which doesn't affect spacing in math mode, i.e., is transparent.
+        // https://tex.stackexchange.com/questions/1930/when-should-one-
+        // use-begingroup-instead-of-bgroup
+        semisimple: text2 === "\\begingroup" || void 0
+      };
+    } else {
+      result = this.parseFunction(breakOnTokenText, name) || this.parseSymbol();
+      if (result == null && text2[0] === "\\" && !implicitCommands.hasOwnProperty(text2)) {
+        if (this.settings.throwOnError) {
+          throw new ParseError("Undefined control sequence: " + text2, firstToken);
+        }
+        result = this.formatUnsupportedCmd(text2);
+        this.consume();
+      }
+    }
+    return result;
+  }
+  /**
+   * Form ligature-like combinations of characters for text mode.
+   * This includes inputs like "--", "---", "``" and "''".
+   * The result will simply replace multiple textord nodes with a single
+   * character in each value by a single textord node having multiple
+   * characters in its value.  The representation is still ASCII source.
+   * The group will be modified in place.
+   */
+  formLigatures(group) {
+    var n = group.length - 1;
+    for (var i2 = 0; i2 < n; ++i2) {
+      var a = group[i2];
+      var v = a.text;
+      if (v === "-" && group[i2 + 1].text === "-") {
+        if (i2 + 1 < n && group[i2 + 2].text === "-") {
+          group.splice(i2, 3, {
+            type: "textord",
+            mode: "text",
+            loc: SourceLocation.range(a, group[i2 + 2]),
+            text: "---"
+          });
+          n -= 2;
+        } else {
+          group.splice(i2, 2, {
+            type: "textord",
+            mode: "text",
+            loc: SourceLocation.range(a, group[i2 + 1]),
+            text: "--"
+          });
+          n -= 1;
+        }
+      }
+      if ((v === "'" || v === "`") && group[i2 + 1].text === v) {
+        group.splice(i2, 2, {
+          type: "textord",
+          mode: "text",
+          loc: SourceLocation.range(a, group[i2 + 1]),
+          text: v + v
+        });
+        n -= 1;
+      }
+    }
+  }
+  /**
+   * Parse a single symbol out of the string. Here, we handle single character
+   * symbols and special functions like \verb.
+   */
+  parseSymbol() {
+    var nucleus = this.fetch();
+    var text2 = nucleus.text;
+    if (/^\\verb[^a-zA-Z]/.test(text2)) {
+      this.consume();
+      var arg = text2.slice(5);
+      var star = arg.charAt(0) === "*";
+      if (star) {
+        arg = arg.slice(1);
+      }
+      if (arg.length < 2 || arg.charAt(0) !== arg.slice(-1)) {
+        throw new ParseError("\\verb assertion failed --\n                    please report what input caused this bug");
+      }
+      arg = arg.slice(1, -1);
+      return {
+        type: "verb",
+        mode: "text",
+        body: arg,
+        star
+      };
+    }
+    if (unicodeSymbols.hasOwnProperty(text2[0]) && !symbols[this.mode][text2[0]]) {
+      if (this.settings.strict && this.mode === "math") {
+        this.settings.reportNonstrict("unicodeTextInMathMode", 'Accented Unicode text character "' + text2[0] + '" used in math mode', nucleus);
+      }
+      text2 = unicodeSymbols[text2[0]] + text2.slice(1);
+    }
+    var match = combiningDiacriticalMarksEndRegex.exec(text2);
+    if (match) {
+      text2 = text2.substring(0, match.index);
+      if (text2 === "i") {
+        text2 = "\u0131";
+      } else if (text2 === "j") {
+        text2 = "\u0237";
+      }
+    }
+    var symbol;
+    if (symbols[this.mode][text2]) {
+      if (this.settings.strict && this.mode === "math" && extraLatin.includes(text2)) {
+        this.settings.reportNonstrict("unicodeTextInMathMode", 'Latin-1/Unicode text character "' + text2[0] + '" used in math mode', nucleus);
+      }
+      var group = symbols[this.mode][text2].group;
+      var loc = SourceLocation.range(nucleus);
+      var s;
+      if (ATOMS.hasOwnProperty(group)) {
+        var family = group;
+        s = {
+          type: "atom",
+          mode: this.mode,
+          family,
+          loc,
+          text: text2
+        };
+      } else {
+        s = {
+          type: group,
+          mode: this.mode,
+          loc,
+          text: text2
+        };
+      }
+      symbol = s;
+    } else if (text2.charCodeAt(0) >= 128) {
+      if (this.settings.strict) {
+        if (!supportedCodepoint(text2.charCodeAt(0))) {
+          this.settings.reportNonstrict("unknownSymbol", 'Unrecognized Unicode character "' + text2[0] + '"' + (" (" + text2.charCodeAt(0) + ")"), nucleus);
+        } else if (this.mode === "math") {
+          this.settings.reportNonstrict("unicodeTextInMathMode", 'Unicode text character "' + text2[0] + '" used in math mode', nucleus);
+        }
+      }
+      symbol = {
+        type: "textord",
+        mode: "text",
+        loc: SourceLocation.range(nucleus),
+        text: text2
+      };
+    } else {
+      return null;
+    }
+    this.consume();
+    if (match) {
+      for (var i2 = 0; i2 < match[0].length; i2++) {
+        var accent2 = match[0][i2];
+        if (!unicodeAccents[accent2]) {
+          throw new ParseError("Unknown accent ' " + accent2 + "'", nucleus);
+        }
+        var command = unicodeAccents[accent2][this.mode] || unicodeAccents[accent2].text;
+        if (!command) {
+          throw new ParseError("Accent " + accent2 + " unsupported in " + this.mode + " mode", nucleus);
+        }
+        symbol = {
+          type: "accent",
+          mode: this.mode,
+          loc: SourceLocation.range(nucleus),
+          label: command,
+          isStretchy: false,
+          isShifty: true,
+          // $FlowFixMe
+          base: symbol
+        };
+      }
+    }
+    return symbol;
+  }
+};
+Parser.endOfExpression = /* @__PURE__ */ new Set(["}", "\\endgroup", "\\end", "\\right", "&"]);
+var parseTree = function parseTree2(toParse, settings) {
+  if (!(typeof toParse === "string" || toParse instanceof String)) {
+    throw new TypeError("KaTeX can only parse string typed expression");
+  }
+  var parser = new Parser(toParse, settings);
+  delete parser.gullet.macros.current["\\df@tag"];
+  var tree = parser.parse();
+  delete parser.gullet.macros.current["\\current@color"];
+  delete parser.gullet.macros.current["\\color"];
+  if (parser.gullet.macros.get("\\df@tag")) {
+    if (!settings.displayMode) {
+      throw new ParseError("\\tag works only in display equations");
+    }
+    tree = [{
+      type: "tag",
+      mode: "text",
+      body: tree,
+      tag: parser.subparse([new Token("\\df@tag")])
+    }];
+  }
+  return tree;
+};
+var render = function render2(expression, baseNode, options) {
+  baseNode.textContent = "";
+  var node = renderToDomTree(expression, options).toNode();
+  baseNode.appendChild(node);
+};
+if (typeof document !== "undefined") {
+  if (document.compatMode !== "CSS1Compat") {
+    typeof console !== "undefined" && console.warn("Warning: KaTeX doesn't work in quirks mode. Make sure your website has a suitable doctype.");
+    render = function render6() {
+      throw new ParseError("KaTeX doesn't work in quirks mode.");
+    };
+  }
+}
+var renderToString = function renderToString2(expression, options) {
+  var markup = renderToDomTree(expression, options).toMarkup();
+  return markup;
+};
+var generateParseTree = function generateParseTree2(expression, options) {
+  var settings = new Settings(options);
+  return parseTree(expression, settings);
+};
+var renderError = function renderError2(error, expression, options) {
+  if (options.throwOnError || !(error instanceof ParseError)) {
+    throw error;
+  }
+  var node = makeSpan(["katex-error"], [new SymbolNode(expression)]);
+  node.setAttribute("title", error.toString());
+  node.setAttribute("style", "color:" + options.errorColor);
+  return node;
+};
+var renderToDomTree = function renderToDomTree2(expression, options) {
+  var settings = new Settings(options);
+  try {
+    var tree = parseTree(expression, settings);
+    return buildTree(tree, expression, settings);
+  } catch (error) {
+    return renderError(error, expression, settings);
+  }
+};
+var renderToHTMLTree = function renderToHTMLTree2(expression, options) {
+  var settings = new Settings(options);
+  try {
+    var tree = parseTree(expression, settings);
+    return buildHTMLTree(tree, expression, settings);
+  } catch (error) {
+    return renderError(error, expression, settings);
+  }
+};
+var version = "0.16.29";
+var __domTree = {
+  Span,
+  Anchor,
+  SymbolNode,
+  SvgNode,
+  PathNode,
+  LineNode
+};
+var katex = {
+  /**
+   * Current KaTeX version
+   */
+  version,
+  /**
+   * Renders the given LaTeX into an HTML+MathML combination, and adds
+   * it as a child to the specified DOM node.
+   */
+  render,
+  /**
+   * Renders the given LaTeX into an HTML+MathML combination string,
+   * for sending to the client.
+   */
+  renderToString,
+  /**
+   * KaTeX error, usually during parsing.
+   */
+  ParseError,
+  /**
+   * The schema of Settings
+   */
+  SETTINGS_SCHEMA,
+  /**
+   * Parses the given LaTeX into KaTeX's internal parse tree structure,
+   * without rendering to HTML or MathML.
+   *
+   * NOTE: This method is not currently recommended for public use.
+   * The internal tree representation is unstable and is very likely
+   * to change. Use at your own risk.
+   */
+  __parse: generateParseTree,
+  /**
+   * Renders the given LaTeX into an HTML+MathML internal DOM tree
+   * representation, without flattening that representation to a string.
+   *
+   * NOTE: This method is not currently recommended for public use.
+   * The internal tree representation is unstable and is very likely
+   * to change. Use at your own risk.
+   */
+  __renderToDomTree: renderToDomTree,
+  /**
+   * Renders the given LaTeX into an HTML internal DOM tree representation,
+   * without MathML and without flattening that representation to a string.
+   *
+   * NOTE: This method is not currently recommended for public use.
+   * The internal tree representation is unstable and is very likely
+   * to change. Use at your own risk.
+   */
+  __renderToHTMLTree: renderToHTMLTree,
+  /**
+   * extends internal font metrics object with a new object
+   * each key in the new object represents a font name
+  */
+  __setFontMetrics: setFontMetrics,
+  /**
+   * adds a new symbol to builtin symbols table
+   */
+  __defineSymbol: defineSymbol,
+  /**
+   * adds a new function to builtin function list,
+   * which directly produce parse tree elements
+   * and have their own html/mathml builders
+   */
+  __defineFunction: defineFunction,
+  /**
+   * adds a new macro to builtin macro list
+   */
+  __defineMacro: defineMacro,
+  /**
+   * Expose the dom tree node types, which can be useful for type checking nodes.
+   *
+   * NOTE: These methods are not currently recommended for public use.
+   * The internal tree representation is unstable and is very likely
+   * to change. Use at your own risk.
+   */
+  __domTree
+};
+
+// public/math.mjs
+var esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+var MATH = /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|\$([^$\n]+?)\$/g;
+function render3(tex, displayMode) {
+  try {
+    return katex.renderToString(tex, { displayMode, throwOnError: false, output: "html", trust: false, strict: "ignore" });
+  } catch {
+    return esc(displayMode ? `$$${tex}$$` : `$${tex}$`);
+  }
+}
+function mathText(text2) {
+  const s = String(text2 ?? "");
+  let out = "";
+  let last = 0;
+  for (const m of s.matchAll(MATH)) {
+    const inline = m[4];
+    if (inline !== void 0 && /^\s|\s$/.test(inline)) continue;
+    out += esc(s.slice(last, m.index));
+    out += m[1] !== void 0 ? render3(m[1], true) : m[2] !== void 0 ? render3(m[2], true) : render3(m[3] !== void 0 ? m[3] : inline, false);
+    last = m.index + m[0].length;
+  }
+  return out + esc(s.slice(last));
+}
+function mathBlock(tex) {
+  return tex && String(tex).trim() ? render3(String(tex).trim(), true) : "";
+}
+
 // lib/languages.mjs
 var LANGUAGE_CATALOGUE = [
   {
@@ -356,16 +14847,16 @@ function proxyValue(textarea, editor) {
     configurable: true,
     get: () => editor.getValue(),
     set: (next) => {
-      const text = String(next ?? "");
-      if (editor.getValue() !== text) editor.setValue(text);
+      const text2 = String(next ?? "");
+      if (editor.getValue() !== text2) editor.setValue(text2);
     }
   });
 }
 function forwardKeys(textarea, container, signal) {
-  const inner = container.querySelector("textarea.inputarea");
-  if (!inner) return;
+  const inner2 = container.querySelector("textarea.inputarea");
+  if (!inner2) return;
   for (const type of ["keydown", "keyup"]) {
-    inner.addEventListener(type, (event) => {
+    inner2.addEventListener(type, (event) => {
       const replay = new KeyboardEvent(type, {
         key: event.key,
         code: event.code,
@@ -585,7 +15076,7 @@ function offlineNow() {
 function noteReachability(got) {
   if (got === reachable) return;
   reachable = got;
-  render();
+  render4();
   if (got) flushQueue();
   else recheckSoon();
 }
@@ -615,7 +15106,7 @@ function save() {
 }
 function changed() {
   save();
-  render();
+  render4();
   for (const watcher of watchers) {
     try {
       watcher(snapshot());
@@ -672,7 +15163,7 @@ function strip() {
   }
   return el;
 }
-function render() {
+function render4() {
   if (typeof document === "undefined" || !document.body) return;
   const el = strip();
   const offline = offlineNow();
@@ -714,11 +15205,11 @@ function initOffline({ sender } = {}) {
   send = sender || null;
   window.addEventListener("online", () => {
     reachable = true;
-    render();
+    render4();
     flushQueue();
   });
-  window.addEventListener("offline", render);
-  render();
+  window.addEventListener("offline", render4);
+  render4();
   flushQueue();
   probe();
   if ("serviceWorker" in navigator && location.protocol !== "file:") {
@@ -746,7 +15237,7 @@ function gradeFor(pct, { passMark = PASS_MARK } = {}) {
 var gradeBand = (pct) => gradeFor(pct);
 var SEGMENT_COLOURS = ["#0f3e37", "#dfb76c", "#148376", "#cad8d4", "#6ee7b7", "#9a6b4f", "#8ba09d"];
 var ENTITIES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-var esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ENTITIES[c]);
+var esc2 = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ENTITIES[c]);
 var roleLabel = (r) => ({ SUPER_ADMIN: "Super Admin", HOD: "Department Head (HoD)", FACULTY: "Faculty", STUDENT: "Student", EXTERNAL_EXAMINER: "External Examiner", MANAGEMENT: "Management" })[r] || r;
 function normaliseUser(user) {
   if (!user) return user;
@@ -784,14 +15275,14 @@ function trendPill(trend) {
   if (!trend) return "";
   if (trend.comparable && typeof trend.pct === "number") {
     const up = trend.pct > 0, down = trend.pct < 0;
-    return `<span class="trend-pill" title="${esc(trend.explain)}" style="${down ? "background:#fef2f2;color:#b91c1c" : up ? "" : "background:#f1f5f9;color:#475569"}">${up ? "\u2191 " : down ? "\u2193 " : ""}${esc(trend.text)}</span>`;
+    return `<span class="trend-pill" title="${esc2(trend.explain)}" style="${down ? "background:#fef2f2;color:#b91c1c" : up ? "" : "background:#f1f5f9;color:#475569"}">${up ? "\u2191 " : down ? "\u2193 " : ""}${esc2(trend.text)}</span>`;
   }
-  return `<span class="trend-pill" title="${esc(trend.explain || "")}"
-    style="background:#f1f5f9;color:#475569;font-weight:600">${esc(trend.text)}</span>`;
+  return `<span class="trend-pill" title="${esc2(trend.explain || "")}"
+    style="background:#f1f5f9;color:#475569;font-weight:600">${esc2(trend.text)}</span>`;
 }
 function trendLine(trend) {
   if (!trend || !trend.explain) return "";
-  return `<div style="font-size:11px;color:var(--muted);margin-top:8px;line-height:1.45">${esc(trend.explain)}</div>`;
+  return `<div style="font-size:11px;color:var(--muted);margin-top:8px;line-height:1.45">${esc2(trend.explain)}</div>`;
 }
 function donutMarkup(outcomes) {
   if (!outcomes || !outcomes.hasData || !outcomes.arcs || !outcomes.arcs.length) {
@@ -802,7 +15293,7 @@ function donutMarkup(outcomes) {
       <div style="width:140px;height:140px;position:relative;flex:0 0 auto">
         <svg viewBox="0 0 100 100" style="width:100%;height:100%;transform:rotate(-90deg)">
           <circle cx="50" cy="50" r="38" fill="none" stroke="#eef4f2" stroke-width="12"/>
-          ${outcomes.arcs.map((a, i) => `<circle cx="50" cy="50" r="38" fill="none" stroke="${SEGMENT_COLOURS[i % SEGMENT_COLOURS.length]}" stroke-width="12" stroke-dasharray="${a.dash}" stroke-dashoffset="${a.offset}"/>`).join("")}
+          ${outcomes.arcs.map((a, i2) => `<circle cx="50" cy="50" r="38" fill="none" stroke="${SEGMENT_COLOURS[i2 % SEGMENT_COLOURS.length]}" stroke-width="12" stroke-dasharray="${a.dash}" stroke-dashoffset="${a.offset}"/>`).join("")}
         </svg>
         <div class="donut-center-text">
           <strong>${outcomes.total.toLocaleString()}</strong>
@@ -810,9 +15301,9 @@ function donutMarkup(outcomes) {
         </div>
       </div>
       <div class="donut-legend">
-        ${outcomes.arcs.map((a, i) => `
+        ${outcomes.arcs.map((a, i2) => `
           <div class="legend-item">
-            <span class="legend-label"><i class="legend-dot" style="background:${SEGMENT_COLOURS[i % SEGMENT_COLOURS.length]}"></i> ${esc(a.label)}</span>
+            <span class="legend-label"><i class="legend-dot" style="background:${SEGMENT_COLOURS[i2 % SEGMENT_COLOURS.length]}"></i> ${esc2(a.label)}</span>
             <span class="legend-val">${a.count} &middot; ${a.pct}%</span>
           </div>
         `).join("")}
@@ -821,42 +15312,42 @@ function donutMarkup(outcomes) {
 }
 function activityChartMarkup(chart) {
   const series = chart && chart.series;
-  const path = chart && chart.path;
-  if (!series || !series.hasData || !path) {
+  const path2 = chart && chart.path;
+  if (!series || !series.hasData || !path2) {
     const undated = series && series.undated ? ` ${series.undated} record${series.undated === 1 ? "" : "s"} carry no date at all.` : "";
     const outside = series && series.outside ? ` ${series.outside} fall outside this window.` : "";
     return `<div class="empty" style="margin:0">
-      Nothing was submitted in the last ${series ? series.days : 30} days, so there is no activity to chart.${esc(outside)}${esc(undated)}
+      Nothing was submitted in the last ${series ? series.days : 30} days, so there is no activity to chart.${esc2(outside)}${esc2(undated)}
     </div>`;
   }
-  const labelEvery = Math.max(1, Math.round(path.coords.length / 6));
-  const labels = path.coords.filter((_, i) => i % labelEvery === 0 || i === path.coords.length - 1);
+  const labelEvery = Math.max(1, Math.round(path2.coords.length / 6));
+  const labels = path2.coords.filter((_, i2) => i2 % labelEvery === 0 || i2 === path2.coords.length - 1);
   return `
     <div style="position:relative;width:100%;height:190px">
-      <svg viewBox="0 0 ${path.width} ${path.height}" preserveAspectRatio="none" style="width:100%;height:100%">
+      <svg viewBox="0 0 ${path2.width} ${path2.height}" preserveAspectRatio="none" style="width:100%;height:100%">
         <defs>
           <linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
             <stop offset="0%" stop-color="#148376" stop-opacity="0.32"/>
             <stop offset="100%" stop-color="#148376" stop-opacity="0.0"/>
           </linearGradient>
         </defs>
-        ${[0.25, 0.5, 0.75].map((f) => `<line x1="0" y1="${(path.height * f).toFixed(1)}" x2="${path.width}" y2="${(path.height * f).toFixed(1)}" stroke="#f0f4f3" stroke-width="1"/>`).join("")}
-        <path d="${path.area}" fill="url(#areaGrad)"/>
-        <path d="${path.line}" fill="none" stroke="#0d6b61" stroke-width="2.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+        ${[0.25, 0.5, 0.75].map((f) => `<line x1="0" y1="${(path2.height * f).toFixed(1)}" x2="${path2.width}" y2="${(path2.height * f).toFixed(1)}" stroke="#f0f4f3" stroke-width="1"/>`).join("")}
+        <path d="${path2.area}" fill="url(#areaGrad)"/>
+        <path d="${path2.line}" fill="none" stroke="#0d6b61" stroke-width="2.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
       </svg>
     </div>
     <div style="display:flex;justify-content:space-between;font-size:11px;color:#8ba09d;margin-top:8px">
-      ${labels.map((c) => `<span>${esc(c.label)}</span>`).join("")}
+      ${labels.map((c) => `<span>${esc2(c.label)}</span>`).join("")}
     </div>
     <p style="font-size:12px;color:var(--muted);margin:10px 0 0">
       ${series.total} submission${series.total === 1 ? "" : "s"} over ${series.days} days.
-      Busiest day: ${esc(series.peak.label)}, with ${series.peak.count}.
-      ${series.undated ? esc(`${series.undated} submissions carry no date and are not counted here.`) : ""}
+      Busiest day: ${esc2(series.peak.label)}, with ${series.peak.count}.
+      ${series.undated ? esc2(`${series.undated} submissions carry no date and are not counted here.`) : ""}
     </p>`;
 }
 function figure(value, { suffix = "", absent = "\u2014", format } = {}) {
-  if (!Number.isFinite(value)) return `<span style="color:var(--muted)">${esc(absent)}</span>`;
-  return esc((format ? format(value) : String(value)) + suffix);
+  if (!Number.isFinite(value)) return `<span style="color:var(--muted)">${esc2(absent)}</span>`;
+  return esc2((format ? format(value) : String(value)) + suffix);
 }
 function ratioPct(part, whole) {
   if (!Number.isFinite(part) || !Number.isFinite(whole) || whole <= 0) return null;
@@ -874,9 +15365,9 @@ function plural(n, singular, pluralForm = singular + "s") {
   return `${n} ${n === 1 ? singular : pluralForm}`;
 }
 function nameText(value, absent = "Not recorded") {
-  const text = String(value ?? "").trim();
-  if (text) return esc(text);
-  return `<span style="color:var(--muted)">${esc(absent)}</span>`;
+  const text2 = String(value ?? "").trim();
+  if (text2) return esc2(text2);
+  return `<span style="color:var(--muted)">${esc2(absent)}</span>`;
 }
 function timeText(iso, { absent = "No time set" } = {}) {
   if (!iso) return absent;
@@ -1014,9 +15505,9 @@ function greeting(date = /* @__PURE__ */ new Date()) {
   const h = date.getHours();
   return h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening";
 }
-function scorePct(sub) {
-  if (!sub || !Number.isFinite(sub.score) || !Number.isFinite(sub.maxScore) || sub.maxScore <= 0) return null;
-  return Math.max(0, Math.min(100, Math.round(sub.score / sub.maxScore * 100)));
+function scorePct(sub2) {
+  if (!sub2 || !Number.isFinite(sub2.score) || !Number.isFinite(sub2.maxScore) || sub2.maxScore <= 0) return null;
+  return Math.max(0, Math.min(100, Math.round(sub2.score / sub2.maxScore * 100)));
 }
 function averageScore(submissions = []) {
   const marks = submissions.map(scorePct).filter((v) => v !== null);
@@ -1029,19 +15520,19 @@ function submissionSeries(submissions = [], { period: period2 = "monthly", now =
   const end = new Date(now);
   const buckets = [];
   if (period2 === "monthly") {
-    for (let i = 11; i >= 0; i--) {
-      const d = new Date(end.getFullYear(), end.getMonth() - i, 1);
+    for (let i2 = 11; i2 >= 0; i2--) {
+      const d = new Date(end.getFullYear(), end.getMonth() - i2, 1);
       buckets.push({ label: MONTHS[d.getMonth()], from: d.getTime(), to: new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime() });
     }
   } else if (period2 === "weekly") {
-    for (let i = 6; i >= 0; i--) {
-      const d = new Date(end.getFullYear(), end.getMonth(), end.getDate() - i);
+    for (let i2 = 6; i2 >= 0; i2--) {
+      const d = new Date(end.getFullYear(), end.getMonth(), end.getDate() - i2);
       buckets.push({ label: DAYS[d.getDay()], from: d.getTime(), to: new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime() });
     }
   } else {
     const today = new Date(end.getFullYear(), end.getMonth(), end.getDate() + 1).getTime();
-    for (let i = 13; i >= 0; i--) {
-      const to = today - i * 7 * 864e5;
+    for (let i2 = 13; i2 >= 0; i2--) {
+      const to = today - i2 * 7 * 864e5;
       buckets.push({ label: "", from: to - 7 * 864e5, to });
     }
   }
@@ -1057,11 +15548,11 @@ var DIFFICULTIES = ["Easy", "Medium", "Hard"];
 function resultsByCourseDifficulty(submissions = [], questions = []) {
   const byId = new Map(questions.map((q) => [q.id, q]));
   const courses = /* @__PURE__ */ new Map();
-  for (const sub of submissions) {
-    const pct = scorePct(sub);
+  for (const sub2 of submissions) {
+    const pct = scorePct(sub2);
     if (pct === null) continue;
-    const q = byId.get(sub.questionId);
-    const course = sub.courseTitle || q?.courseTitle || "Other";
+    const q = byId.get(sub2.questionId);
+    const course = sub2.courseTitle || q?.courseTitle || "Other";
     const level = DIFFICULTIES.find((d) => d.toLowerCase() === String(q?.difficulty || "").toLowerCase());
     if (!level) continue;
     if (!courses.has(course)) courses.set(course, Object.fromEntries(DIFFICULTIES.map((d) => [d, []])));
@@ -1081,7 +15572,7 @@ function ringMarkup(pct, { size = 92, label = "", dark = false } = {}) {
   const on = pct === null ? 0 : Math.max(0, Math.min(100, pct)) / 100 * c;
   const mid = size / 2;
   const [track, fill, ink] = dark ? ["rgba(255,255,255,0.18)", "#b79dff", "#ffffff"] : ["#efedf7", "#7c5ce0", "#1f1d2b"];
-  return `<svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" role="img" aria-label="${esc(label || (pct === null ? "No marked work yet" : pct + "%"))}">
+  return `<svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" role="img" aria-label="${esc2(label || (pct === null ? "No marked work yet" : pct + "%"))}">
     <circle cx="${mid}" cy="${mid}" r="${r}" fill="none" stroke="${track}" stroke-width="8"></circle>
     ${on ? `<circle cx="${mid}" cy="${mid}" r="${r}" fill="none" stroke="${fill}" stroke-width="8" stroke-linecap="round" stroke-dasharray="${on.toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 ${mid} ${mid})"></circle>` : ""}
     <text x="${mid}" y="${mid + 5}" text-anchor="middle" font-family="Inter, sans-serif" font-size="16" font-weight="600" fill="${ink}">${pct === null ? "\u2014" : pct + "%"}</text>
@@ -1094,22 +15585,22 @@ function lineChartMarkup(points = [], { label = "" } = {}) {
   const max = Math.max(4, Math.ceil(peak / step) * step);
   const n = points.length;
   const x0 = 40, x1 = 410, top = 8, bottom = 160;
-  const px = (i) => n > 1 ? x0 + i * (x1 - x0) / (n - 1) : (x0 + x1) / 2;
+  const px = (i2) => n > 1 ? x0 + i2 * (x1 - x0) / (n - 1) : (x0 + x1) / 2;
   const py = (v) => bottom - v / max * (bottom - top);
-  const grid = [0, 1, 2, 3, 4].map((i) => {
-    const y = bottom - i * (bottom - top) / 4;
-    const v = max / 4 * i;
+  const grid = [0, 1, 2, 3, 4].map((i2) => {
+    const y = bottom - i2 * (bottom - top) / 4;
+    const v = max / 4 * i2;
     return `<line x1="30" x2="420" y1="${y}" y2="${y}" stroke="#efedf7"></line><text x="22" y="${y + 3}" text-anchor="end" font-size="10" fill="#6b6880" font-family="Inter, sans-serif">${Number.isInteger(v) ? v : v.toFixed(1)}</text>`;
   }).join("");
-  const cols = points.map((p, i) => `<rect x="${px(i) - 7}" y="${py(p.value) - 10}" width="14" height="${bottom - py(p.value) + 10}" rx="3" fill="#ece7fb"></rect><text x="${px(i)}" y="176" text-anchor="middle" font-size="10" fill="#6b6880" font-family="Inter, sans-serif">${esc(p.label)}</text>`).join("");
-  const line = points.map((p, i) => (i ? "L" : "M") + px(i).toFixed(1) + " " + py(p.value).toFixed(1)).join(" ");
-  const dots = points.map((p, i) => `<circle cx="${px(i).toFixed(1)}" cy="${py(p.value).toFixed(1)}" r="3.5" fill="#ffffff" stroke="#7c5ce0" stroke-width="2"><title>${esc(p.label)}: ${p.value}</title></circle>`).join("");
-  return `<svg viewBox="0 0 420 180" width="100%" height="180" role="img" aria-label="${esc(label)}" style="margin-top:10px;overflow:visible">${grid}${cols}<path d="${line}" fill="none" stroke="#7c5ce0" stroke-width="2.5" stroke-linejoin="round"></path>${dots}</svg>`;
+  const cols = points.map((p, i2) => `<rect x="${px(i2) - 7}" y="${py(p.value) - 10}" width="14" height="${bottom - py(p.value) + 10}" rx="3" fill="#ece7fb"></rect><text x="${px(i2)}" y="176" text-anchor="middle" font-size="10" fill="#6b6880" font-family="Inter, sans-serif">${esc2(p.label)}</text>`).join("");
+  const line = points.map((p, i2) => (i2 ? "L" : "M") + px(i2).toFixed(1) + " " + py(p.value).toFixed(1)).join(" ");
+  const dots = points.map((p, i2) => `<circle cx="${px(i2).toFixed(1)}" cy="${py(p.value).toFixed(1)}" r="3.5" fill="#ffffff" stroke="#7c5ce0" stroke-width="2"><title>${esc2(p.label)}: ${p.value}</title></circle>`).join("");
+  return `<svg viewBox="0 0 420 180" width="100%" height="180" role="img" aria-label="${esc2(label)}" style="margin-top:10px;overflow:visible">${grid}${cols}<path d="${line}" fill="none" stroke="#7c5ce0" stroke-width="2.5" stroke-linejoin="round"></path>${dots}</svg>`;
 }
 var TILES = ["#7c5ce0", "#5b8cff", "#f06292", "#e8842f", "#2ec4b6", "#9b6dff", "#f2a33a"];
 function tileColour(key = "") {
   let h = 0;
-  for (const ch of String(key)) h = h * 31 + ch.codePointAt(0) >>> 0;
+  for (const ch2 of String(key)) h = h * 31 + ch2.codePointAt(0) >>> 0;
   return TILES[h % TILES.length];
 }
 function abbreviation(name = "") {
@@ -1129,19 +15620,19 @@ function topicWeeks(submissions = [], questions = [], { weeks = 12, now = Date.n
   const end = new Date(now);
   const tomorrow = new Date(end.getFullYear(), end.getMonth(), end.getDate() + 1).getTime();
   const topics = /* @__PURE__ */ new Map();
-  for (const sub of submissions) {
-    const pct = scorePct(sub);
-    const topic = byId.get(sub?.questionId)?.topic;
+  for (const sub2 of submissions) {
+    const pct = scorePct(sub2);
+    const topic = byId.get(sub2?.questionId)?.topic;
     if (pct === null || !topic) continue;
     if (!topics.has(topic)) topics.set(topic, { cells: Array(weeks).fill(null), all: [] });
     const row2 = topics.get(topic);
     row2.all.push(pct);
-    const t = Date.parse(sub.submittedAt);
+    const t = Date.parse(sub2.submittedAt);
     if (!Number.isFinite(t)) continue;
     const back = Math.floor((tomorrow - 1 - t) / (7 * 864e5));
     if (back >= 0 && back < weeks) {
-      const i = weeks - 1 - back;
-      row2.cells[i] = Math.max(row2.cells[i] ?? 0, pct);
+      const i2 = weeks - 1 - back;
+      row2.cells[i2] = Math.max(row2.cells[i2] ?? 0, pct);
     }
   }
   return [...topics.entries()].map(([topic, r]) => ({ topic, cells: r.cells, avg: Math.round(r.all.reduce((a, b) => a + b, 0) / r.all.length), count: r.all.length })).sort((a, b) => a.topic.localeCompare(b.topic));
@@ -1157,15 +15648,15 @@ function attemptGrowth(submissions = []) {
   const buckets = [[], [], []];
   for (const list of byQuestion.values()) {
     list.sort((a, b) => String(a.submittedAt || "").localeCompare(String(b.submittedAt || "")));
-    list.forEach((s, i) => {
+    list.forEach((s, i2) => {
       const pct = scorePct(s);
-      if (pct !== null) buckets[Math.min(i, 2)].push(pct);
+      if (pct !== null) buckets[Math.min(i2, 2)].push(pct);
     });
   }
-  return ["First attempt", "Second attempt", "Third or later"].map((label, i) => ({
+  return ["First attempt", "Second attempt", "Third or later"].map((label, i2) => ({
     label,
-    avg: buckets[i].length ? Math.round(buckets[i].reduce((a, b) => a + b, 0) / buckets[i].length) : null,
-    count: buckets[i].length
+    avg: buckets[i2].length ? Math.round(buckets[i2].reduce((a, b) => a + b, 0) / buckets[i2].length) : null,
+    count: buckets[i2].length
   }));
 }
 function heatColour(pct) {
@@ -1184,10 +15675,10 @@ function initials(name = "") {
 function sectionBars(sections = []) {
   const values = sections.map((s) => Number.isFinite(s?.avgScore) ? Math.round(s.avgScore) : null);
   const peak = Math.max(0, ...values.filter((v) => v !== null));
-  return sections.map((s, i) => ({
+  return sections.map((s, i2) => ({
     label: String(s?.section ?? ""),
-    value: values[i],
-    height: values[i] === null || !peak ? 0 : Math.max(4, Math.round(values[i] / peak * 100)),
+    value: values[i2],
+    height: values[i2] === null || !peak ? 0 : Math.max(4, Math.round(values[i2] / peak * 100)),
     students: Number.isFinite(s?.students) ? s.students : null
   }));
 }
@@ -1209,25 +15700,25 @@ var page = (html) => {
 };
 var state = () => w().state;
 var fail = (title, err) => page(`
-  <div class="welcome"><div><h1 class="h1">${esc(title)}</h1></div></div>
+  <div class="welcome"><div><h1 class="h1">${esc2(title)}</h1></div></div>
   <div class="panel"><p style="color:var(--muted);margin:0">
-    ${esc(err?.message || "Something went wrong loading this.")}
+    ${esc2(err?.message || "Something went wrong loading this.")}
   </p></div>
 `);
-var empty = (text) => `<div class="empty">${esc(text)}</div>`;
-var header = (eyebrow, title, sub, action = "") => `
+var empty = (text2) => `<div class="empty">${esc2(text2)}</div>`;
+var header = (eyebrow, title, sub2, action = "") => `
   <div class="welcome">
     <div>
-      <div class="eyebrow">${esc(eyebrow)}</div>
-      <h1 class="h1">${esc(title)}</h1>
-      <p class="sub">${esc(sub)}</p>
+      <div class="eyebrow">${esc2(eyebrow)}</div>
+      <h1 class="h1">${esc2(title)}</h1>
+      <p class="sub">${esc2(sub2)}</p>
     </div>
     ${action}
   </div>
 `;
-var note = (text) => `
+var note = (text2) => `
   <div class="panel" style="background:#f4f8f8;border:1px solid #e1ebed">
-    <p style="margin:0;font-size:13px;line-height:1.6;color:var(--ink)">${text}</p>
+    <p style="margin:0;font-size:13px;line-height:1.6;color:var(--ink)">${text2}</p>
   </div>
 `;
 var when = (iso) => {
@@ -1249,7 +15740,7 @@ async function renderPlacement() {
       "Each track is the kind of round a particular sort of company actually sets."
     )}
 
-      ${data.meaning ? note(esc(data.meaning)) : ""}
+      ${data.meaning ? note(esc2(data.meaning)) : ""}
 
       ${tracks.length ? `
         <div class="cards" style="grid-template-columns:repeat(auto-fit,minmax(300px,1fr))">
@@ -1257,28 +15748,28 @@ async function renderPlacement() {
       const pct = Math.max(0, Math.min(100, Math.round(t.coveragePct ?? 0)));
       return `
               <article class="panel">
-                <span class="pill ${pct === 100 ? "green" : "blue"}">${esc(pct)}% covered</span>
-                <h2 style="font:700 17px Manrope;margin:12px 0 6px">${esc(t.name)}</h2>
+                <span class="pill ${pct === 100 ? "green" : "blue"}">${esc2(pct)}% covered</span>
+                <h2 style="font:700 17px Manrope;margin:12px 0 6px">${esc2(t.name)}</h2>
                 <p style="color:var(--muted);font-size:12.5px;margin:0 0 14px;line-height:1.6">
-                  ${esc(t.blurb || "")}
+                  ${esc2(t.blurb || "")}
                 </p>
                 <div style="height:6px;background:#eef2f3;border-radius:999px;overflow:hidden">
                   <div style="height:100%;width:${pct}%;background:var(--teal-primary,#0d7a6f)"></div>
                 </div>
                 <div style="font-size:12px;color:var(--muted);margin-top:8px">
-                  ${esc(t.coveredAreas ?? 0)} of ${esc(t.totalAreas ?? 0)} areas covered
+                  ${esc2(t.coveredAreas ?? 0)} of ${esc2(t.totalAreas ?? 0)} areas covered
                 </div>
                 ${t.nextArea ? `
                   <p style="font-size:12.5px;margin:12px 0 0;line-height:1.5">
-                    Next: <strong>${esc(t.nextArea.name)}</strong>
-                    <span style="color:var(--muted)">(${esc(t.nextArea.level)})</span>
+                    Next: <strong>${esc2(t.nextArea.name)}</strong>
+                    <span style="color:var(--muted)">(${esc2(t.nextArea.level)})</span>
                   </p>
                 ` : `
                   <p style="font-size:12.5px;margin:12px 0 0;color:var(--muted)">
                     Nothing left to cover in this track.
                   </p>
                 `}
-                <button class="btn btn-sm track-open" data-id="${esc(t.id)}" style="margin-top:12px">Practise this</button>
+                <button class="btn btn-sm track-open" data-id="${esc2(t.id)}" style="margin-top:12px">Practise this</button>
               </article>
             `;
     }).join("")}
@@ -1312,7 +15803,7 @@ async function renderStudentVivas() {
       "A short conversation about code you wrote. Every word of it is here."
     )}
 
-      ${note(esc(data.disclaimer || "A viva is not a mark. Nothing is recorded against you until a lecturer confirms it."))}
+      ${note(esc2(data.disclaimer || "A viva is not a mark. Nothing is recorded against you until a lecturer confirms it."))}
 
       ${vivas.length ? vivas.map((v) => {
       const [colour, words2] = VIVA_WORDS[v.summary?.outcome] || ["blue", "Not finished"];
@@ -1320,26 +15811,26 @@ async function renderStudentVivas() {
           <div class="panel">
             <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
               <div>
-                <div style="font:700 15px Manrope">${esc(when(v.startedAt))}</div>
+                <div style="font:700 15px Manrope">${esc2(when(v.startedAt))}</div>
                 <div style="color:var(--muted);font-size:12.5px;margin-top:2px">
-                  ${esc({ en: "English", te: "Telugu", hi: "Hindi" }[v.language] || v.language)} \xB7
-                  ${esc(v.answers?.length || 0)} of ${esc(v.questions?.length || 0)} answered
+                  ${esc2({ en: "English", te: "Telugu", hi: "Hindi" }[v.language] || v.language)} \xB7
+                  ${esc2(v.answers?.length || 0)} of ${esc2(v.questions?.length || 0)} answered
                 </div>
               </div>
-              <span class="pill ${colour}">${esc(v.confirmed ? "Confirmed: " + v.confirmed.outcome : words2)}</span>
+              <span class="pill ${colour}">${esc2(v.confirmed ? "Confirmed: " + v.confirmed.outcome : words2)}</span>
             </div>
 
             ${v.confirmed ? `
               <p style="font-size:13px;margin:12px 0 0;line-height:1.6">
-                Confirmed by <strong>${esc(v.confirmed.lecturerName || "a lecturer")}</strong>.
+                Confirmed by <strong>${esc2(v.confirmed.lecturerName || "a lecturer")}</strong>.
                 ${v.confirmed.differsFromProvisional ? `
                   They came to a different conclusion from the viva itself, and gave this reason:
-                  <em>\u201C${esc(v.confirmed.note)}\u201D</em>
+                  <em>\u201C${esc2(v.confirmed.note)}\u201D</em>
                 ` : ""}
               </p>
             ` : `
               <p style="font-size:13px;margin:12px 0 0;line-height:1.6;color:var(--muted)">
-                ${esc(v.summary?.meaning || "This viva has not finished yet.")}
+                ${esc2(v.summary?.meaning || "This viva has not finished yet.")}
                 ${v.summary ? " A lecturer has not confirmed this." : ""}
               </p>
             `}
@@ -1353,9 +15844,9 @@ async function renderStudentVivas() {
         const a = (v.answers || []).find((x) => x.questionId === q.id);
         return `
                     <div style="padding:10px 0;border-top:1px solid #eef2f3">
-                      <div style="font-size:13px;font-weight:700">${q.order || ""}. ${esc(q.text)}</div>
+                      <div style="font-size:13px;font-weight:700">${q.order || ""}. ${esc2(q.text)}</div>
                       <div style="font-size:12.5px;color:var(--muted);margin-top:4px">
-                        ${a ? esc(a.text || "(nothing was heard)") : "(not answered)"}
+                        ${a ? esc2(a.text || "(nothing was heard)") : "(not answered)"}
                       </div>
                     </div>
                   `;
@@ -1386,24 +15877,24 @@ async function renderFacultyVivas() {
         <div class="panel">
           <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
             <div>
-              <div style="font:700 15px Manrope">${esc(v.studentName || v.studentId)}</div>
+              <div style="font:700 15px Manrope">${esc2(v.studentName || v.studentId)}</div>
               <div style="color:var(--muted);font-size:12.5px;margin-top:2px">
-                ${esc(when(v.startedAt))} \xB7
-                ${esc({ en: "English", te: "Telugu", hi: "Hindi" }[v.language] || v.language)} \xB7
-                ${esc(v.answers?.filter((a) => a.answered).length || 0)} of ${esc(v.questions?.length || 0)} answered
+                ${esc2(when(v.startedAt))} \xB7
+                ${esc2({ en: "English", te: "Telugu", hi: "Hindi" }[v.language] || v.language)} \xB7
+                ${esc2(v.answers?.filter((a) => a.answered).length || 0)} of ${esc2(v.questions?.length || 0)} answered
               </div>
             </div>
-            <span class="pill ${colour}">${esc(v.confirmed ? "Confirmed: " + v.confirmed.outcome : words2)}</span>
+            <span class="pill ${colour}">${esc2(v.confirmed ? "Confirmed: " + v.confirmed.outcome : words2)}</span>
           </div>
 
           <p style="font-size:13px;margin:12px 0 0;line-height:1.6">
-            ${esc(v.summary?.meaning || "Not finished.")}
+            ${esc2(v.summary?.meaning || "Not finished.")}
           </p>
 
           ${(v.summary?.signals || []).length ? `
             <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
               ${v.summary.signals.map((s) => `
-                <span class="pill blue" style="font-weight:600">${esc(s.name.replace(/-/g, " "))}: ${esc(s.value)}</span>
+                <span class="pill blue" style="font-weight:600">${esc2(s.name.replace(/-/g, " "))}: ${esc2(s.value)}</span>
               `).join("")}
             </div>
           ` : ""}
@@ -1411,16 +15902,16 @@ async function renderFacultyVivas() {
           ${!v.confirmed && v.summary ? `
             <div style="margin-top:14px;padding-top:14px;border-top:1px solid #eef2f3">
               <div style="font-size:12.5px;font-weight:700;margin-bottom:8px">Your decision</div>
-              <select class="viva-outcome" data-id="${esc(v.id)}"
+              <select class="viva-outcome" data-id="${esc2(v.id)}"
                       style="padding:8px;border:1px solid #d9e3e5;border-radius:8px;font-size:13px;width:100%;max-width:280px">
                 ${Object.keys(VIVA_WORDS).map((o) => `
-                  <option value="${esc(o)}" ${o === v.summary.outcome ? "selected" : ""}>${esc(VIVA_WORDS[o][1])}</option>
+                  <option value="${esc2(o)}" ${o === v.summary.outcome ? "selected" : ""}>${esc2(VIVA_WORDS[o][1])}</option>
                 `).join("")}
               </select>
-              <textarea class="viva-note" data-id="${esc(v.id)}" rows="2"
+              <textarea class="viva-note" data-id="${esc2(v.id)}" rows="2"
                         placeholder="If you disagree with the viva, say why. This is what the student is shown if they ask."
                         style="width:100%;margin-top:8px;padding:8px;border:1px solid #d9e3e5;border-radius:8px;font-size:13px"></textarea>
-              <button class="btn btn-sm viva-confirm" data-id="${esc(v.id)}" style="margin-top:8px">Confirm</button>
+              <button class="btn btn-sm viva-confirm" data-id="${esc2(v.id)}" style="margin-top:8px">Confirm</button>
             </div>
           ` : ""}
         </div>
@@ -1432,7 +15923,7 @@ async function renderFacultyVivas() {
       "Vivas",
       "Nothing here is recorded against a student until you confirm it."
     )}
-      ${note(esc(data.disclaimer || "") + " A nervous student and a student who did not write the code sound the same in a transcript, so the machine does not decide which it is.")}
+      ${note(esc2(data.disclaimer || "") + " A nervous student and a student who did not write the code sound the same in a transcript, so the machine does not decide which it is.")}
 
       <h2 style="font:700 16px Manrope;margin:18px 0 10px">
         Waiting on you${waiting.length ? ` (${waiting.length})` : ""}
@@ -1494,21 +15985,21 @@ async function renderStudentGuardians() {
         <div class="panel">
           <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
             <div>
-              <div style="font:700 15px Manrope">${esc(l.guardianName)} <span style="font-weight:400;color:var(--muted)">(${esc(l.relationship)})</span></div>
+              <div style="font:700 15px Manrope">${esc2(l.guardianName)} <span style="font-weight:400;color:var(--muted)">(${esc2(l.relationship)})</span></div>
               <div style="color:var(--muted);font-size:12.5px;margin-top:2px">
-                ${esc(l.channel)} \xB7 ${esc(l.sendTo)} \xB7
-                ${esc({ en: "English", te: "Telugu", hi: "Hindi" }[l.language] || l.language)}
+                ${esc2(l.channel)} \xB7 ${esc2(l.sendTo)} \xB7
+                ${esc2({ en: "English", te: "Telugu", hi: "Hindi" }[l.language] || l.language)}
               </div>
             </div>
             <span class="pill ${LINK_PILL[l.state?.toUpperCase?.()] || "blue"}">
-              ${esc(LINK_WORDS[l.state?.toUpperCase?.()] || l.state)}
+              ${esc2(LINK_WORDS[l.state?.toUpperCase?.()] || l.state)}
             </span>
           </div>
 
           <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
             ${["active", "paused", "revoked"].filter((s) => s !== String(l.state).toLowerCase()).map((s) => `
               <button class="btn btn-sm ${s === "revoked" ? "" : "btn-light"} guardian-state"
-                      data-id="${esc(l.id)}" data-state="${s}">
+                      data-id="${esc2(l.id)}" data-state="${s}">
                 ${s === "active" ? "Start these again" : s === "paused" ? "Pause for now" : "Stop these"}
               </button>
             `).join("")}
@@ -1527,11 +16018,11 @@ async function renderStudentGuardians() {
       ${(messages.messages || []).length ? (messages.messages || []).map((m) => `
         <div class="panel">
           <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:12.5px;color:var(--muted)">
-            <span>To ${esc(m.guardianName)} \xB7 ${esc(m.channel)} \xB7 ${esc(when(m.at))}</span>
+            <span>To ${esc2(m.guardianName)} \xB7 ${esc2(m.channel)} \xB7 ${esc2(when(m.at))}</span>
             <span class="pill ${m.delivered ? "green" : "orange"}">${m.delivered ? "Delivered" : "Not delivered"}</span>
           </div>
-          <pre style="margin:10px 0 0;white-space:pre-wrap;font:400 13px/1.7 Manrope;color:var(--ink)">${esc(m.body)}</pre>
-          ${m.error ? `<p style="font-size:12px;color:#b45309;margin:8px 0 0">${esc(m.error)}</p>` : ""}
+          <pre style="margin:10px 0 0;white-space:pre-wrap;font:400 13px/1.7 Manrope;color:var(--ink)">${esc2(m.body)}</pre>
+          ${m.error ? `<p style="font-size:12px;color:#b45309;margin:8px 0 0">${esc2(m.error)}</p>` : ""}
         </div>
       `).join("") : empty("Nothing has been sent about you.")}
     `);
@@ -1575,7 +16066,7 @@ async function renderFacultyGuardians() {
         <div class="panel" style="background:#fff8ec;border:1px solid #f3dfb8">
           <p style="margin:0;font-size:13px;line-height:1.6">
             Not every channel is set up on this server:
-            ${Object.entries(run.channelsReady).map(([k, v]) => `<strong>${esc(k)}</strong> ${v ? "ready" : "not configured"}`).join(", ")}.
+            ${Object.entries(run.channelsReady).map(([k, v]) => `<strong>${esc2(k)}</strong> ${v ? "ready" : "not configured"}`).join(", ")}.
             A run will say what it could not send rather than reporting success.
           </p>
         </div>
@@ -1586,9 +16077,9 @@ async function renderFacultyGuardians() {
         ${run.outbox.map((o) => `
           <div class="panel">
             <div style="font-size:12.5px;color:var(--muted)">
-              To ${esc(o.guardianName)} about ${esc(o.studentName || o.studentId)} \xB7 ${esc(o.channel)} \xB7 ${esc(o.language)}
+              To ${esc2(o.guardianName)} about ${esc2(o.studentName || o.studentId)} \xB7 ${esc2(o.channel)} \xB7 ${esc2(o.language)}
             </div>
-            <pre style="margin:10px 0 0;white-space:pre-wrap;font:400 13px/1.7 Manrope">${esc(o.body)}</pre>
+            <pre style="margin:10px 0 0;white-space:pre-wrap;font:400 13px/1.7 Manrope">${esc2(o.body)}</pre>
           </div>
         `).join("")}
         <button class="btn" id="guardian-run" style="margin-bottom:18px">Send these now</button>
@@ -1599,8 +16090,8 @@ async function renderFacultyGuardians() {
         <div class="panel">
           ${run.held.map((h) => `
             <div style="padding:8px 0;border-top:1px solid #eef2f3;font-size:13px">
-              <strong>${esc(h.studentName || h.studentId)}</strong>
-              <span style="color:var(--muted)"> \u2014 ${esc(h.reason)}</span>
+              <strong>${esc2(h.studentName || h.studentId)}</strong>
+              <span style="color:var(--muted)"> \u2014 ${esc2(h.reason)}</span>
             </div>
           `).join("")}
         </div>
@@ -1612,11 +16103,11 @@ async function renderFacultyGuardians() {
           ${links.map((l) => `
             <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 0;border-top:1px solid #eef2f3">
               <div style="font-size:13px">
-                <strong>${esc(l.guardianName)}</strong>
-                <span style="color:var(--muted)"> \u2014 ${esc(l.relationship)} of ${esc(l.studentName || l.studentId)} \xB7 ${esc(l.sendTo)}</span>
+                <strong>${esc2(l.guardianName)}</strong>
+                <span style="color:var(--muted)"> \u2014 ${esc2(l.relationship)} of ${esc2(l.studentName || l.studentId)} \xB7 ${esc2(l.sendTo)}</span>
               </div>
               <span class="pill ${LINK_PILL[l.state?.toUpperCase?.()] || "blue"}">
-                ${esc(LINK_WORDS[l.state?.toUpperCase?.()] || l.state)}
+                ${esc2(LINK_WORDS[l.state?.toUpperCase?.()] || l.state)}
               </span>
             </div>
           `).join("")}
@@ -1682,10 +16173,10 @@ function openAddGuardian() {
       w().closeModal();
       w().showModal("Send them this link", `
         <p style="font-size:13px;line-height:1.6">
-          ${esc(body.guardianName)} has been added, but will receive nothing until they open this:
+          ${esc2(body.guardianName)} has been added, but will receive nothing until they open this:
         </p>
         <pre style="white-space:pre-wrap;word-break:break-all;background:#f4f8f8;padding:12px;
-                    border-radius:8px;font:400 12px/1.6 monospace">${esc(out.confirmUrl)}</pre>
+                    border-radius:8px;font:400 12px/1.6 monospace">${esc2(out.confirmUrl)}</pre>
         <p style="font-size:12px;color:var(--muted);line-height:1.5">
           Send it however the college already contacts them. It works once.
         </p>
@@ -1736,9 +16227,9 @@ async function renderFacultyLiveLab(labId) {
         const tile2 = tileColour(l.code || l.name);
         return `
                 <article class="lv-tile-card">
-                  <div class="lv-tile" style="height:90px;background:${tile2}"><span class="lv-abbr" style="color:${tile2}">${esc(abbreviation(l.name || l.code))}</span></div>
-                  <div class="lv-tile-head"><h2>${esc(l.name)}</h2>${l.code ? `<span class="pill purple">${esc(l.code)}</span>` : ""}</div>
-                  <button class="btn btn-sm lab-open" data-id="${esc(l.id)}">Open the live view</button>
+                  <div class="lv-tile" style="height:90px;background:${tile2}"><span class="lv-abbr" style="color:${tile2}">${esc2(abbreviation(l.name || l.code))}</span></div>
+                  <div class="lv-tile-head"><h2>${esc2(l.name)}</h2>${l.code ? `<span class="pill purple">${esc2(l.code)}</span>` : ""}</div>
+                  <button class="btn btn-sm lab-open" data-id="${esc2(l.id)}">Open the live view</button>
                 </article>`;
       }).join("")}
             </div>
@@ -1763,7 +16254,7 @@ async function renderFacultyLiveLab(labId) {
           <div class="lv-home-head">
             <div>
               <h1 class="lv-title">Live monitor</h1>
-              <p class="lv-sub">${esc(room.labName || "Live lab")}</p>
+              <p class="lv-sub">${esc2(room.labName || "Live lab")}</p>
             </div>
             <button class="btn btn-sm btn-light" id="lab-back">Other labs</button>
           </div>
@@ -1772,15 +16263,15 @@ async function renderFacultyLiveLab(labId) {
             ${ringMarkup(pct, { size: 80, dark: true, label: pct === null ? "Nobody enrolled" : pct + "% passing or finished" })}
             <div class="lv-deep-body">
               <p class="lv-deep-tag">LIVE NOW</p>
-              <p class="lv-deep-title">${esc(room.labName || "Live lab")}</p>
-              <p class="lv-deep-meta">${esc(room.headline || "")}</p>
-              <p class="lv-deep-meta">${esc(plural(total, "student"))} \xB7 ${esc(String(ahead))} passing or finished \xB7 refreshes every 20 seconds</p>
+              <p class="lv-deep-title">${esc2(room.labName || "Live lab")}</p>
+              <p class="lv-deep-meta">${esc2(room.headline || "")}</p>
+              <p class="lv-deep-meta">${esc2(plural(total, "student"))} \xB7 ${esc2(String(ahead))} passing or finished \xB7 refreshes every 20 seconds</p>
             </div>
           </article>
 
           <div class="lv-states">
             ${order.map((st) => `
-              <div class="lv-card lv-state"><i class="lv-state-dot ${st}"></i><span>${esc(LAB_WORDS[st])}</span><strong>${esc(c[st] ?? 0)}</strong></div>
+              <div class="lv-card lv-state"><i class="lv-state-dot ${st}"></i><span>${esc2(LAB_WORDS[st])}</span><strong>${esc2(c[st] ?? 0)}</strong></div>
             `).join("")}
           </div>
 
@@ -1789,18 +16280,18 @@ async function renderFacultyLiveLab(labId) {
             ${total ? `
               <div class="lv-seats">
                 ${[...students].sort((x, y) => order.indexOf(x.state) - order.indexOf(y.state)).map((r) => `
-                  <div class="lv-seat ${esc(r.state)}" title="${esc(r.because || "")}">
-                    <div class="lv-seat-top"><span class="lv-initials">${esc(initials(r.name))}</span><span class="pill ${LAB_PILL[r.state] || "blue"}">${esc(LAB_WORDS[r.state] || r.state)}</span></div>
-                    <strong>${esc(r.name)}</strong>
-                    <small>${esc([r.rollNumber, r.bestTests ? `${r.bestTests.passed} of ${r.bestTests.of} tests` : null].filter(Boolean).join(" \xB7 "))}</small>
-                    <p>${esc(r.because || "")}</p>
+                  <div class="lv-seat ${esc2(r.state)}" title="${esc2(r.because || "")}">
+                    <div class="lv-seat-top"><span class="lv-initials">${esc2(initials(r.name))}</span><span class="pill ${LAB_PILL[r.state] || "blue"}">${esc2(LAB_WORDS[r.state] || r.state)}</span></div>
+                    <strong>${esc2(r.name)}</strong>
+                    <small>${esc2([r.rollNumber, r.bestTests ? `${r.bestTests.passed} of ${r.bestTests.of} tests` : null].filter(Boolean).join(" \xB7 "))}</small>
+                    <p>${esc2(r.because || "")}</p>
                   </div>
                 `).join("")}
               </div>
             ` : empty("Nobody is enrolled in this lab.")}
           </article>
 
-          ${note("<strong>What your students are told:</strong> " + esc(room.studentsAreToldThis || "") + "<br><br>This view covers work since " + esc(when(room.sessionFrom)) + ". Earlier work is not part of this session.")}
+          ${note("<strong>What your students are told:</strong> " + esc2(room.studentsAreToldThis || "") + "<br><br>This view covers work since " + esc2(when(room.sessionFrom)) + ". Earlier work is not part of this session.")}
         </div>
       `);
       const back = w().$("#lab-back");
@@ -1833,9 +16324,9 @@ async function labObservationBanner(labId) {
     return `
       <div class="panel" style="background:#f4f8f8;border:1px solid #e1ebed;margin-bottom:14px">
         <p style="margin:0;font-size:12.5px;line-height:1.6">
-          <strong>This lab is being watched.</strong> ${esc(out.notice)}
-          ${out.row ? `<br>Right now you are shown as <strong>${esc(LAB_WORDS[out.row.state] || out.row.state)}</strong>
-            \u2014 ${esc(out.row.because.replace(/^Has not/, "you have not"))}` : ""}
+          <strong>This lab is being watched.</strong> ${esc2(out.notice)}
+          ${out.row ? `<br>Right now you are shown as <strong>${esc2(LAB_WORDS[out.row.state] || out.row.state)}</strong>
+            \u2014 ${esc2(out.row.because.replace(/^Has not/, "you have not"))}` : ""}
         </p>
       </div>
     `;
@@ -1878,8 +16369,8 @@ async function readPdf(file, onProgress) {
     onProgress(`Reading page ${n} of ${pdf.numPages}\u2026`);
     const page2 = await pdf.getPage(n);
     const content = await page2.getTextContent();
-    let text = content.items.map((i) => i.str + (i.hasEOL ? "\n" : " ")).join("").replace(/[ ]+\n/g, "\n");
-    if (text.replace(/\s/g, "").length < 40) {
+    let text2 = content.items.map((i2) => i2.str + (i2.hasEOL ? "\n" : " ")).join("").replace(/[ ]+\n/g, "\n");
+    if (text2.replace(/\s/g, "").length < 40) {
       onProgress(`Page ${n} looks scanned. Recognising its text\u2026`);
       const viewport = page2.getViewport({ scale: 1.6 });
       const canvas = document.createElement("canvas");
@@ -1890,10 +16381,10 @@ async function readPdf(file, onProgress) {
         method: "POST",
         body: JSON.stringify({ image: canvas.toDataURL("image/jpeg", 0.8) })
       });
-      text = ocr || "";
+      text2 = ocr || "";
       ocrUsed = true;
     }
-    pages.push(text);
+    pages.push(text2);
   }
   return { pages, ocrUsed };
 }
@@ -1918,7 +16409,7 @@ async function renderFacultySyllabus() {
       <div class="panel" style="display:grid;gap:12px">
         <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end">
           <label style="display:grid;gap:4px;font-size:12.5px">Lab
-            <select id="syl-lab">${labs.map((l) => `<option value="${esc(l.id)}" ${l.id === current ? "selected" : ""}>${esc(l.code || "")} ${esc(l.name || l.id)}</option>`).join("")}</select>
+            <select id="syl-lab">${labs.map((l) => `<option value="${esc2(l.id)}" ${l.id === current ? "selected" : ""}>${esc2(l.code || "")} ${esc2(l.name || l.id)}</option>`).join("")}</select>
           </label>
           <label style="display:grid;gap:4px;font-size:12.5px">University
             <select id="syl-uni"><option>JNTUK</option><option>Deemed university</option></select>
@@ -1975,7 +16466,7 @@ async function loadList(labId) {
     box.innerHTML = syllabi.length ? syllabi.map(card).join("") : '<div class="panel"><p style="margin:0;color:var(--muted)">No syllabus uploaded for this lab yet.</p></div>';
     for (const s of syllabi.filter((x) => x.status === "REVIEW")) wire(s, labId);
   } catch (err) {
-    box.innerHTML = `<div class="panel"><p style="margin:0;color:var(--muted)">${esc(err.message)}</p></div>`;
+    box.innerHTML = `<div class="panel"><p style="margin:0;color:var(--muted)">${esc2(err.message)}</p></div>`;
   }
 }
 function card(s) {
@@ -1983,45 +16474,45 @@ function card(s) {
   const editable = s.status === "REVIEW";
   const flagged = s.experiments.filter((e) => !e.verbatim || e.reviewReasons?.length).length;
   return `
-    <div class="panel" data-syl="${esc(s.id)}">
+    <div class="panel" data-syl="${esc2(s.id)}">
       <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:flex-start">
         <div>
-          <div style="font:700 15px Manrope">${esc(s.fileName)}</div>
+          <div style="font:700 15px Manrope">${esc2(s.fileName)}</div>
           <div style="color:var(--muted);font-size:12.5px;margin-top:2px">
-            ${esc(s.university)}${s.regulation ? " \xB7 " + esc(s.regulation) : ""} \xB7 ${esc(s.experiments.length)} experiments${s.ocrUsed ? " \xB7 scanned pages recognised" : ""}${flagged ? ` \xB7 <strong style="color:#b45309">${flagged} to check</strong>` : ""}
+            ${esc2(s.university)}${s.regulation ? " \xB7 " + esc2(s.regulation) : ""} \xB7 ${esc2(s.experiments.length)} experiments${s.ocrUsed ? " \xB7 scanned pages recognised" : ""}${flagged ? ` \xB7 <strong style="color:#b45309">${flagged} to check</strong>` : ""}
           </div>
         </div>
-        <span class="pill ${colour}">${esc(words2)}</span>
+        <span class="pill ${colour}">${esc2(words2)}</span>
       </div>
-      ${(s.warnings || []).map((wn) => `<div style="margin-top:10px;font-size:12.5px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:8px 10px">${esc(wn)}</div>`).join("")}
+      ${(s.warnings || []).map((wn) => `<div style="margin-top:10px;font-size:12.5px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:8px 10px">${esc2(wn)}</div>`).join("")}
       <ol class="syl-items" style="margin:14px 0 0;padding-left:20px;display:grid;gap:10px">
-        ${s.experiments.map((e, i) => item(e, i, editable)).join("")}
+        ${s.experiments.map((e, i2) => item(e, i2, editable)).join("")}
       </ol>
       ${editable ? `
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px">
           <button class="btn btn-sm btn-light syl-add">\uFF0B Add an experiment</button>
           <button class="btn btn-sm btn-light syl-save">Save changes</button>
-          <button class="btn btn-sm syl-confirm">Confirm ${esc(s.experiments.length)} experiments</button>
+          <button class="btn btn-sm syl-confirm">Confirm ${esc2(s.experiments.length)} experiments</button>
         </div>` : ""}
     </div>`;
 }
-function item(e, i, editable) {
+function item(e, i2, editable) {
   const flag = !e.verbatim || e.reviewReasons?.length;
-  const body = editable ? `<textarea class="syl-text" rows="${Math.min(8, 2 + e.statement.split("\n").length + (e.parts?.length || 0))}" style="width:100%;font:13px/1.5 inherit">${esc(e.statement)}</textarea>` : `<div style="white-space:pre-wrap;font-size:13px;line-height:1.5">${esc(e.statement)}</div>`;
+  const body = editable ? `<textarea class="syl-text" rows="${Math.min(8, 2 + e.statement.split("\n").length + (e.parts?.length || 0))}" style="width:100%;font:13px/1.5 inherit">${esc2(e.statement)}</textarea>` : `<div style="white-space:pre-wrap;font-size:13px;line-height:1.5">${esc2(e.statement)}</div>`;
   return `
-    <li data-key="${esc(e.key)}" data-label="${esc(e.label || "")}" data-parts="${esc(JSON.stringify(e.parts || []))}" data-latex="${esc(e.latex || "")}" style="${flag ? "background:#fffbeb;border-radius:8px;padding:6px 8px" : ""}">
+    <li data-key="${esc2(e.key)}" data-label="${esc2(e.label || "")}" data-parts="${esc2(JSON.stringify(e.parts || []))}" data-latex="${esc2(e.latex || "")}" style="${flag ? "background:#fffbeb;border-radius:8px;padding:6px 8px" : ""}">
       <div style="display:flex;gap:8px;align-items:center;font-size:12px;color:var(--muted);margin-bottom:4px">
-        ${e.label ? `<span>${esc(e.label)}</span>` : ""}
+        ${e.label ? `<span>${esc2(e.label)}</span>` : ""}
         ${flag ? '<span class="pill orange" style="font-size:10.5px">Check against the PDF</span>' : '<span class="pill green" style="font-size:10.5px">Word for word</span>'}
         ${e.editedByFaculty ? '<span class="pill blue" style="font-size:10.5px">Edited by you</span>' : ""}
         ${editable ? `<span style="margin-left:auto;display:flex;gap:4px">
-          <button class="btn btn-sm btn-light syl-up" ${i === 0 ? "disabled" : ""} title="Move up">\u2191</button>
+          <button class="btn btn-sm btn-light syl-up" ${i2 === 0 ? "disabled" : ""} title="Move up">\u2191</button>
           <button class="btn btn-sm btn-light syl-down" title="Move down">\u2193</button>
           <button class="btn btn-sm btn-light syl-remove" title="Remove">\u2715</button>
         </span>` : ""}
       </div>
       ${body}
-      ${(e.reviewReasons || []).map((r) => `<div style="font-size:11.5px;color:#92400e;margin-top:4px">${esc(r)}</div>`).join("")}
+      ${(e.reviewReasons || []).map((r) => `<div style="font-size:11.5px;color:#92400e;margin-top:4px">${esc2(r)}</div>`).join("")}
     </li>`;
 }
 function collect(panel) {
@@ -2104,16 +16595,16 @@ function exampleTimetable(batchNames) {
     "batch,day,start,end"
   ];
   const week = DAYS2.flatMap((day) => LAB_BLOCKS.slice(0, 2).map((block) => ({ day, block })));
-  names.forEach((name, i) => {
-    const { day, block } = week[i % week.length];
+  names.forEach((name, i2) => {
+    const { day, block } = week[i2 % week.length];
     const t = blockTimes(block);
     lines.push(`${name},${day},${t.start},${t.end}`);
   });
   return lines.join("\n") + "\n";
 }
-function periodStrip(esc2 = (s) => s) {
+function periodStrip(esc3 = (s) => s) {
   const box = "display:grid;gap:2px;padding:4px 8px;border:1px solid rgba(127,127,127,.35);border-radius:6px;text-align:center";
-  return `<div style="display:flex;gap:6px;flex-wrap:wrap">${PERIODS.map((p) => `<div style="${box}"><b>P${p.n}</b><span>${esc2(p.start)}-${esc2(p.end)}</span></div>`).join("")}</div>`;
+  return `<div style="display:flex;gap:6px;flex-wrap:wrap">${PERIODS.map((p) => `<div style="${box}"><b>P${p.n}</b><span>${esc3(p.start)}-${esc3(p.end)}</span></div>`).join("")}</div>`;
 }
 
 // public/lab-record-screen.mjs
@@ -2126,7 +16617,7 @@ var IMAGE = /^data:image\/(png|jpeg);base64,[A-Za-z0-9+/]+=*$/;
 var dateBoxes = (iso) => {
   const d = new Date(iso);
   const parts = isNaN(d) ? ["", "", ""] : [String(d.getDate()).padStart(2, "0"), String(d.getMonth() + 1).padStart(2, "0"), String(d.getFullYear()).slice(2)];
-  return `<span class="boxes">${parts.map((p) => `<span class="box sm">${esc(p)}</span>`).join("")}</span>`;
+  return `<span class="boxes">${parts.map((p) => `<span class="box sm">${esc2(p)}</span>`).join("")}</span>`;
 };
 var dmy = (iso) => {
   const d = new Date(iso);
@@ -2156,15 +16647,15 @@ function recordHtml(r) {
   const sheet = ({ expNo = "", date = "", pageNo = "", body }) => `
     <section class="sheet">
       <div class="top">
-        <span>Register No. : <span class="box wide">${esc(r.student.rollNumber)}</span></span>
-        <span>Experiment No. : <span class="box">${esc(expNo)}</span></span>
+        <span>Register No. : <span class="box wide">${esc2(r.student.rollNumber)}</span></span>
+        <span>Experiment No. : <span class="box">${esc2(expNo)}</span></span>
         <span>Date : ${date ? dateBoxes(date) : dateBoxes("")}</span>
       </div>
       <div class="frame"><div class="inner">${body}</div></div>
       <div class="bottom">
-        <span class="college">${img(c.logo, "logo")}<b>${esc(c.college || "")}</b></span>
-        <span class="dept">Department of<br><b>${esc(dept.toUpperCase())}</b></span>
-        <span class="pageno">Page No. <span class="box">${esc(pageNo)}</span></span>
+        <span class="college">${img(c.logo, "logo")}<b>${esc2(c.college || "")}</b></span>
+        <span class="dept">Department of<br><b>${esc2(dept.toUpperCase())}</b></span>
+        <span class="pageno">Page No. <span class="box">${esc2(pageNo)}</span></span>
       </div>
     </section>`;
   const ROMAN = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"];
@@ -2175,21 +16666,21 @@ function recordHtml(r) {
     const rm = t.toUpperCase().match(/\b(VIII|VII|VI|IV|V|III|II|I|IX|X)\b/);
     return rm ? ROMAN.indexOf(rm[1]) : 0;
   })();
-  const fill = (v, w15 = 30) => `<span class="fill" style="min-width:${w15}mm">${esc(v || "")}</span>`;
+  const fill = (v, w15 = 30) => `<span class="fill" style="min-width:${w15}mm">${esc2(v || "")}</span>`;
   const [fromYear, toYear] = String(c.academicYear || "").split(/\s*[-–/]\s*/);
   const corner = (pos) => `<span class="orn ${pos}"></span>`;
   const cover = `
     <section class="sheet certsheet">
       <div class="cframe">${corner("tl")}${corner("tr")}${corner("bl")}${corner("br")}<div class="cinner">
-        <div class="chead">${img(c.logo, "coverlogo")}<div class="ctitle">${esc(c.college || "")}</div>${img(c.badges, "badges")}</div>
-        ${dept ? `<div class="cdept">Department of<br><b>${esc(dept.toUpperCase())}</b></div>` : ""}
+        <div class="chead">${img(c.logo, "coverlogo")}<div class="ctitle">${esc2(c.college || "")}</div>${img(c.badges, "badges")}</div>
+        ${dept ? `<div class="cdept">Department of<br><b>${esc2(dept.toUpperCase())}</b></div>` : ""}
         <div class="cert">CERTIFICATE</div>
         <p class="certtext">This is to certify that Mr./Ms. ${fill(r.student.name, 60)} bearing Regd. No. ${fill(r.student.rollNumber, 45)}
           is a student of ${fill(semNo ? ROMAN[Math.ceil(semNo / 2)] : "", 12)} B.Tech./M.Tech. ${fill(semNo ? ROMAN[2 - semNo % 2] : "", 12)} Semester
           has successfully completed ${fill(String(done.length), 12)} experiments in ${fill(String(r.lab.name || "").replace(/\s*(lab|laboratory)\s*$/i, ""), 55)} Lab
           during the academic Year ${fill(fromYear, 14)} - ${fill(toYear, 14)}.</p>
         <div class="csign">${img(fac.signature, "sig")}<span class="sigline">Faculty Incharge</span>
-          ${fac.name ? `<small>${esc(fac.name)}${fac.employeeId ? ` (${esc(fac.employeeId)})` : ""}</small>` : ""}</div>
+          ${fac.name ? `<small>${esc2(fac.name)}${fac.employeeId ? ` (${esc2(fac.employeeId)})` : ""}</small>` : ""}</div>
       </div></div>
     </section>`;
   const total = (e) => e.evaluation.every((x) => x.scored !== null) ? e.evaluation.reduce((t, x) => t + x.scored, 0) : "";
@@ -2198,41 +16689,41 @@ function recordHtml(r) {
     <table class="index">
       <thead><tr><th>S.No.</th><th>Date</th><th>Name of the Experiment</th><th>Page No.</th><th>Marks (20)</th><th>Faculty Signature</th></tr></thead>
       <tbody>${r.entries.map((e) => `<tr>
-        <td>${esc(e.number)}</td>
-        <td>${e.inRecord ? esc(dmy(e.program.submittedAt)) : ""}</td>
-        <td>${esc(e.title)}</td>
-        <td>${pageOf.has(e) ? esc(pageOf.get(e)) : ""}</td>
-        <td>${e.inRecord ? esc(total(e)) : ""}</td>
+        <td>${esc2(e.number)}</td>
+        <td>${e.inRecord ? esc2(dmy(e.program.submittedAt)) : ""}</td>
+        <td>${esc2(e.title)}</td>
+        <td>${pageOf.has(e) ? esc2(pageOf.get(e)) : ""}</td>
+        <td>${e.inRecord ? esc2(total(e)) : ""}</td>
         <td>${e.inRecord && e.status === "COMPLETED" ? img(fac.signature, "sig small") : ""}</td></tr>`).join("")}</tbody>
     </table>` });
   const evalBox = (e) => `
     <table class="eval">
       <tr><th colspan="4" class="evhead">LABORATORY CONTINUOUS EVALUATION</th></tr>
       <tr><th>S.No.</th><th>PROGRAM</th><th class="n">Max.Marks</th><th class="n">Marks Scored</th></tr>
-      ${e.evaluation.map((x, i) => `<tr><td>${i + 1}.</td><td>${esc(x.label)}</td><td class="n">${esc(x.max)}</td><td class="n">${x.scored === null ? "" : esc(x.scored)}</td></tr>`).join("")}
-      <tr><td></td><td><b>TOTAL</b></td><td class="n"><b>${esc(e.evaluation.reduce((t, x) => t + x.max, 0))}</b></td><td class="n"><b>${esc(total(e))}</b></td></tr>
-      <tr><td colspan="4" class="sigcell">${e.status === "COMPLETED" ? `${img(fac.signature, "sig")}<small>${esc(dmy(e.program.submittedAt))}</small>` : ""}<span>Faculty Signature with Date</span></td></tr>
+      ${e.evaluation.map((x, i2) => `<tr><td>${i2 + 1}.</td><td>${esc2(x.label)}</td><td class="n">${esc2(x.max)}</td><td class="n">${x.scored === null ? "" : esc2(x.scored)}</td></tr>`).join("")}
+      <tr><td></td><td><b>TOTAL</b></td><td class="n"><b>${esc2(e.evaluation.reduce((t, x) => t + x.max, 0))}</b></td><td class="n"><b>${esc2(total(e))}</b></td></tr>
+      <tr><td colspan="4" class="sigcell">${e.status === "COMPLETED" ? `${img(fac.signature, "sig")}<small>${esc2(dmy(e.program.submittedAt))}</small>` : ""}<span>Faculty Signature with Date</span></td></tr>
     </table>`;
   const sheets = done.map((e) => sheet({ expNo: e.number, date: e.program.submittedAt, pageNo: pageOf.get(e), body: `
     ${evalBox(e)}
-    <p class="question"><b>${esc(e.number)}. ${esc(e.question)}</b></p>
+    <p class="question"><b>${esc2(e.number)}. ${esc2(e.question)}</b></p>
     <p class="h">Aim:</p>
-    <p class="indent">${esc(aimOf(e))}</p>
+    <p class="indent">${esc2(aimOf(e))}</p>
     <p class="h">Description:</p>
-    <p class="indent">${e.writeup ? esc(e.writeup.description) : "<i>Being written. Open the record again in a minute.</i>"}</p>
+    <p class="indent">${e.writeup ? esc2(e.writeup.description) : "<i>Being written. Open the record again in a minute.</i>"}</p>
     <p class="h">Algorithm:</p>
-    ${e.writeup ? `<ol class="algo">${e.writeup.algorithm.map((step) => `<li>${esc(step)}</li>`).join("")}</ol>` : '<p class="indent"><i>Being written. Open the record again in a minute.</i></p>'}
-    <p class="h clear">Program (${esc(e.program.language)}):</p>
-    <pre>${esc(e.program.code)}</pre>
+    ${e.writeup ? `<ol class="algo">${e.writeup.algorithm.map((step) => `<li>${esc2(step)}</li>`).join("")}</ol>` : '<p class="indent"><i>Being written. Open the record again in a minute.</i></p>'}
+    <p class="h clear">Program (${esc2(e.program.language)}):</p>
+    <pre>${esc2(e.program.code)}</pre>
     <p class="h">Result:</p>
-    <p class="indent">${Number(e.program.scorePct) === 100 ? "The program was executed successfully and all test cases passed." : `The program was executed and ${esc(e.program.scorePct)}% of test cases passed.`}
-      Status: <b>${esc(STATUS[e.status] || e.status)}</b>.</p>
+    <p class="indent">${Number(e.program.scorePct) === 100 ? "The program was executed successfully and all test cases passed." : `The program was executed and ${esc2(e.program.scorePct)}% of test cases passed.`}
+      Status: <b>${esc2(STATUS[e.status] || e.status)}</b>.</p>
     <p class="h">Output:</p>
-    ${(e.program.outputs || []).length ? e.program.outputs.map((o, i) => `<div class="out">
-      ${e.program.outputs.length > 1 ? `<div class="outh">Test case ${i + 1}</div>` : ""}
-      ${String(o.input || "").trim() ? `<div class="outl">Input:</div><pre>${esc(o.input)}</pre>` : ""}
-      <div class="outl">Output:</div><pre>${esc(o.output)}</pre></div>`).join("") : '<p class="indent"><i>The output was not saved for this run.</i></p>'}` })).join("");
-  return `<!doctype html><html><head><meta charset="utf-8"><title>Lab record ${esc(r.student.rollNumber)}</title>
+    ${(e.program.outputs || []).length ? e.program.outputs.map((o, i2) => `<div class="out">
+      ${e.program.outputs.length > 1 ? `<div class="outh">Test case ${i2 + 1}</div>` : ""}
+      ${String(o.input || "").trim() ? `<div class="outl">Input:</div><pre>${esc2(o.input)}</pre>` : ""}
+      <div class="outl">Output:</div><pre>${esc2(o.output)}</pre></div>`).join("") : '<p class="indent"><i>The output was not saved for this run.</i></p>'}` })).join("");
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Lab record ${esc2(r.student.rollNumber)}</title>
 <style>
   @page{size:A4 portrait;margin:8mm}
   *{box-sizing:border-box}
@@ -2330,14 +16821,14 @@ function splitLine(r) {
   const parts = [`experiments ${l.dayToDay.experiments}`, l.dayToDay.viva && `viva ${l.dayToDay.viva}`, l.dayToDay.record && `record ${l.dayToDay.record}`, `internal exam ${l.internalExam}`].filter(Boolean);
   return `Internal ${l.internal} (${parts.join(", ")}) + external ${l.external} = ${l.internal + l.external}. ${l.internalExams} internal exam${l.internalExams === 1 ? "" : "s"}${l.internalExams > 1 ? `, ${COMBINE[l.internalCombine].toLowerCase()}` : ""}. Pass: ${l.pass.externalMinPct}% of external and ${l.pass.totalMinPct}% overall.`;
 }
-var num = (id, label, v, max = 200) => `<label style="display:grid;gap:4px;font-size:12.5px">${esc(label)}<input id="${id}" type="number" min="0" max="${max}" value="${esc(v)}" style="width:90px"></label>`;
+var num = (id, label, v, max = 200) => `<label style="display:grid;gap:4px;font-size:12.5px">${esc2(label)}<input id="${id}" type="number" min="0" max="${max}" value="${esc2(v)}" style="width:90px"></label>`;
 function form(r, editing) {
   const l = r.lab;
   return `<div class="panel" style="display:grid;gap:12px" id="rg-form">
-    <div class="panel-title">${editing ? `Change ${esc(r.name)}` : "New regulation"}</div>
+    <div class="panel-title">${editing ? `Change ${esc2(r.name)}` : "New regulation"}</div>
     <div style="display:flex;gap:10px;flex-wrap:wrap">
-      <label style="display:grid;gap:4px;font-size:12.5px">Name<input id="rg-name" value="${esc(editing ? r.name : "")}" placeholder="For example R23" maxlength="80"></label>
-      <label style="display:grid;gap:4px;font-size:12.5px">University<input id="rg-univ" value="${esc(r.university || "")}" maxlength="120"></label>
+      <label style="display:grid;gap:4px;font-size:12.5px">Name<input id="rg-name" value="${esc2(editing ? r.name : "")}" placeholder="For example R23" maxlength="80"></label>
+      <label style="display:grid;gap:4px;font-size:12.5px">University<input id="rg-univ" value="${esc2(r.university || "")}" maxlength="120"></label>
     </div>
     <strong style="font-size:13px">Lab course marks</strong>
     <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
@@ -2350,21 +16841,21 @@ function form(r, editing) {
     <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
       ${num("rg-iexams", "Number of internal exams", l.internalExams, 5)}
       <label style="display:grid;gap:4px;font-size:12.5px">If more than one
-        <select id="rg-combine">${Object.entries(COMBINE).map(([k, v]) => `<option value="${k}"${k === l.internalCombine ? " selected" : ""}>${esc(v)}</option>`).join("")}</select>
+        <select id="rg-combine">${Object.entries(COMBINE).map(([k, v]) => `<option value="${k}"${k === l.internalCombine ? " selected" : ""}>${esc2(v)}</option>`).join("")}</select>
       </label>
       ${num("rg-pass-ext", "Pass: % of external", l.pass.externalMinPct, 100)}${num("rg-pass-total", "Pass: % overall", l.pass.totalMinPct, 100)}
     </div>
     <strong style="font-size:13px">Grades</strong>
     <div id="rg-grades" style="display:grid;gap:6px">${r.grades.map(gradeRow).join("")}</div>
     <div><button class="btn btn-sm btn-light" id="rg-add-grade">Add a grade</button></div>
-    <div style="display:flex;gap:8px"><button class="btn" id="rg-save" data-id="${esc(editing ? r.id : "")}">Save</button><button class="btn btn-light" id="rg-cancel">Cancel</button></div>
+    <div style="display:flex;gap:8px"><button class="btn" id="rg-save" data-id="${esc2(editing ? r.id : "")}">Save</button><button class="btn btn-light" id="rg-cancel">Cancel</button></div>
   </div>`;
 }
 function gradeRow(g = { grade: "", min: "", points: "" }) {
   return `<div class="rg-grade" style="display:flex;gap:8px;align-items:center;font-size:12.5px">
-    Grade <input class="rg-g" value="${esc(g.grade)}" maxlength="4" style="width:60px">
-    from <input class="rg-min" type="number" min="0" max="100" value="${esc(g.min)}" style="width:70px">%
-    points <input class="rg-pts" type="number" min="0" max="100" step="0.5" value="${esc(g.points)}" style="width:70px">
+    Grade <input class="rg-g" value="${esc2(g.grade)}" maxlength="4" style="width:60px">
+    from <input class="rg-min" type="number" min="0" max="100" value="${esc2(g.min)}" style="width:70px">%
+    points <input class="rg-pts" type="number" min="0" max="100" step="0.5" value="${esc2(g.points)}" style="width:70px">
     <button class="btn btn-sm btn-light rg-del-grade" aria-label="Remove grade">Remove</button>
   </div>`;
 }
@@ -2396,18 +16887,18 @@ async function renderRegulations(tenantId = null) {
   const tenant = data.tenantId;
   const card2 = (r) => `<div style="border-top:1px solid var(--line);padding-top:10px;display:grid;gap:6px">
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-      <strong>${esc(r.name)}</strong>
-      ${r.university ? `<small style="color:var(--muted)">${esc(r.university)}</small>` : ""}
+      <strong>${esc2(r.name)}</strong>
+      ${r.university ? `<small style="color:var(--muted)">${esc2(r.university)}</small>` : ""}
       ${r.preset ? '<span class="pill">Built in</span>' : ""}
       ${r.id === data.defaultId ? '<span class="pill green">Default for your labs</span>' : ""}
       ${r.inUse ? '<span class="pill blue">In use</span>' : ""}
     </div>
-    <small style="color:var(--muted)">${esc(splitLine(r))} Grades: ${r.grades.map((g) => `${esc(g.grade)} from ${esc(g.min)}%`).join(", ")}.</small>
+    <small style="color:var(--muted)">${esc2(splitLine(r))} Grades: ${r.grades.map((g) => `${esc2(g.grade)} from ${esc2(g.min)}%`).join(", ")}.</small>
     <div style="display:flex;gap:6px;flex-wrap:wrap">
-      ${r.id === data.defaultId ? "" : `<button class="btn btn-sm btn-light rg-default" data-id="${esc(r.id)}">Make default</button>`}
-      <button class="btn btn-sm btn-light rg-copy" data-id="${esc(r.id)}">Copy and change</button>
-      ${r.preset ? "" : `<button class="btn btn-sm btn-light rg-edit" data-id="${esc(r.id)}">Change</button>`}
-      ${r.preset || r.inUse ? "" : `<button class="btn btn-sm btn-light rg-delete" data-id="${esc(r.id)}">Remove</button>`}
+      ${r.id === data.defaultId ? "" : `<button class="btn btn-sm btn-light rg-default" data-id="${esc2(r.id)}">Make default</button>`}
+      <button class="btn btn-sm btn-light rg-copy" data-id="${esc2(r.id)}">Copy and change</button>
+      ${r.preset ? "" : `<button class="btn btn-sm btn-light rg-edit" data-id="${esc2(r.id)}">Change</button>`}
+      ${r.preset || r.inUse ? "" : `<button class="btn btn-sm btn-light rg-delete" data-id="${esc2(r.id)}">Remove</button>`}
     </div>
   </div>`;
   $2("#page").innerHTML = `
@@ -2417,7 +16908,7 @@ async function renderRegulations(tenantId = null) {
       <p>How lab marks are split, passed and graded. JNTUK R20 and R23 are built in. For another university, copy one and change it. Each lab follows the default unless its faculty choose another on the lab page.</p>
     </div></div>
     ${data.tenants.length ? `<div class="panel"><label style="display:grid;gap:4px;font-size:12.5px;max-width:320px">University
-      <select id="rg-tenant">${data.tenants.map((t) => `<option value="${esc(t.id)}"${t.id === tenant ? " selected" : ""}>${esc(t.name)}</option>`).join("")}</select></label></div>` : ""}
+      <select id="rg-tenant">${data.tenants.map((t) => `<option value="${esc2(t.id)}"${t.id === tenant ? " selected" : ""}>${esc2(t.name)}</option>`).join("")}</select></label></div>` : ""}
     <div id="rg-form-box"></div>
     <div class="panel" style="display:grid;gap:10px">
       <div class="panel-title">Regulations</div>
@@ -2505,7 +16996,7 @@ var REASON_TEXT = {
   MULTIPLE_ANSWERS: "More than one output can be correct for this experiment, so automatic checking needs your confirmation.",
   NOTHING_RAN: "None of the answer programs could run. Ask the AI to try again."
 };
-var pre = (t) => `<pre style="margin:0;white-space:pre-wrap;font-size:12px">${esc(t ?? "(no output)")}</pre>`;
+var pre = (t) => `<pre style="margin:0;white-space:pre-wrap;font-size:12px">${esc2(t ?? "(no output)")}</pre>`;
 var EVENT_TEXT = { TAB_SWITCH: "left the exam tab", PASTE_ATTEMPT: "tried to paste", FULLSCREEN_EXIT: "left full screen", COPY_ATTEMPT: "tried to copy" };
 var LEVEL_NAMES = { EASY: "Easy", MEDIUM: "Intermediate", HARD: "Expert" };
 var DAYS3 = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -2514,11 +17005,11 @@ function boardTable(board) {
   if (!board.rows.length) return '<p style="margin:0;color:var(--muted)">Nobody has entered yet.</p>';
   const ids = board.questionIds;
   const college = board.rows.some((r) => "college" in r);
-  return `<div style="overflow-x:auto"><table class="table" style="width:100%"><thead><tr><th>Rank</th><th>Student</th>${college ? "<th>College</th>" : ""}<th>Solved</th><th>Penalty</th>${ids.map((_, i) => `<th>P${i + 1}</th>`).join("")}</tr></thead><tbody>
-    ${board.rows.map((r) => `<tr><td>${esc(r.rank)}</td><td>${r.rollNumber ? `${esc(r.rollNumber)} ` : ""}${esc(r.name)}</td>${college ? `<td>${esc(r.college)}</td>` : ""}<td>${esc(r.solved)}</td><td>${esc(r.penalty)}</td>
+  return `<div style="overflow-x:auto"><table class="table" style="width:100%"><thead><tr><th>Rank</th><th>Student</th>${college ? "<th>College</th>" : ""}<th>Solved</th><th>Penalty</th>${ids.map((_, i2) => `<th>P${i2 + 1}</th>`).join("")}</tr></thead><tbody>
+    ${board.rows.map((r) => `<tr><td>${esc2(r.rank)}</td><td>${r.rollNumber ? `${esc2(r.rollNumber)} ` : ""}${esc2(r.name)}</td>${college ? `<td>${esc2(r.college)}</td>` : ""}<td>${esc2(r.solved)}</td><td>${esc2(r.penalty)}</td>
       ${ids.map((id) => {
     const p = r.problems[id];
-    return `<td>${p?.solved ? `<span class="pill green">\u2713 ${esc(p.atMinute)}\u2032${p.wrongBefore ? ` (+${esc(p.wrongBefore)})` : ""}</span>` : p?.attempts ? `<span class="pill orange">\u2212${esc(p.attempts)}</span>` : ""}</td>`;
+    return `<td>${p?.solved ? `<span class="pill green">\u2713 ${esc2(p.atMinute)}\u2032${p.wrongBefore ? ` (+${esc2(p.wrongBefore)})` : ""}</span>` : p?.attempts ? `<span class="pill orange">\u2212${esc2(p.attempts)}</span>` : ""}</td>`;
   }).join("")}</tr>`).join("")}
   </tbody></table></div>${board.frozen ? '<small style="color:var(--muted)">The leaderboard is frozen for the last minutes. Your own results still update.</small>' : ""}`;
 }
@@ -2528,42 +17019,42 @@ function challengePanel(c, experiments) {
   const editable = cur && Date.parse(cur.startsAt) > Date.now();
   const [pill, label] = cur ? STATE_TEXT[cur.state] || ["", cur.state] : ["", ""];
   const problem = (p) => `<div style="border-top:1px solid var(--line);padding-top:8px;display:grid;gap:6px">
-    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="pill ${p.difficulty === "EASY" ? "green" : p.difficulty === "MEDIUM" ? "blue" : "orange"}">${esc(LEVEL_NAMES[p.difficulty] || p.difficulty)}</span>
-      <strong>${esc(p.title || "Being written")}</strong><small style="color:var(--muted)">from ${esc(expTitle[p.experimentId] || "an experiment")}</small>
-      ${p.status === "READY" ? "" : `<span class="pill orange">${esc(p.error || "Waiting for the AI")}</span>`}</div>
-    ${p.statement ? `<details><summary style="cursor:pointer;font-size:12.5px">Read the problem</summary><p style="white-space:pre-wrap;font-size:12.5px">${esc(p.statement)}</p>
-      <small>Input: ${esc(p.inputFormat)}<br>Output: ${esc(p.outputFormat)}</small></details>` : ""}
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="pill ${p.difficulty === "EASY" ? "green" : p.difficulty === "MEDIUM" ? "blue" : "orange"}">${esc2(LEVEL_NAMES[p.difficulty] || p.difficulty)}</span>
+      <strong>${esc2(p.title || "Being written")}</strong><small style="color:var(--muted)">from ${esc2(expTitle[p.experimentId] || "an experiment")}</small>
+      ${p.status === "READY" ? "" : `<span class="pill orange">${esc2(p.error || "Waiting for the AI")}</span>`}</div>
+    ${p.statement ? `<details><summary style="cursor:pointer;font-size:12.5px">Read the problem</summary><p style="white-space:pre-wrap;font-size:12.5px">${mathText(p.statement)}</p>
+      <small>Input: ${esc2(p.inputFormat)}<br>Output: ${esc2(p.outputFormat)}</small></details>` : ""}
     ${editable ? `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12.5px">Swap for a new problem from
-      <select class="wc-swap-exp" data-id="${esc(p.id)}">${c.covered.map((e) => `<option value="${esc(e.id)}" ${e.id === p.experimentId ? "selected" : ""}>${esc(e.number)}. ${esc(e.title)}</option>`).join("")}</select>
-      <button class="btn btn-sm btn-light wc-swap" data-challenge="${esc(cur.id)}" data-id="${esc(p.id)}">Swap</button></div>` : ""}
+      <select class="wc-swap-exp" data-id="${esc2(p.id)}">${c.covered.map((e) => `<option value="${esc2(e.id)}" ${e.id === p.experimentId ? "selected" : ""}>${esc2(e.number)}. ${esc2(e.title)}</option>`).join("")}</select>
+      <button class="btn btn-sm btn-light wc-swap" data-challenge="${esc2(cur.id)}" data-id="${esc2(p.id)}">Swap</button></div>` : ""}
   </div>`;
   return `<div class="panel" style="display:grid;gap:12px">
     <div class="panel-title">Weekly coding challenge</div>
     <p style="margin:0;font-size:12.5px;color:var(--muted)">Once a week, like CodeChef: the AI writes three problems from experiments the class has already done, with hidden test cases. Easy is like the lab exercises, Intermediate is like HackerRank, HackerEarth or LeetCode, and Expert is placement preparation, like company written tests. Students enter, solve, and see a live leaderboard (frozen for the last 15 minutes). It builds skill and is not part of marks. It is prepared by itself every Monday.</p>
     <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
-      <label style="display:grid;gap:4px;font-size:12.5px">Day <select id="wc-day">${DAYS3.map((d, i) => `<option value="${i}" ${c.slot.day === i ? "selected" : ""}>${d}</option>`).join("")}</select></label>
-      <label style="display:grid;gap:4px;font-size:12.5px">Starts (India time) <input id="wc-time" type="time" value="${esc(c.slot.time)}"></label>
+      <label style="display:grid;gap:4px;font-size:12.5px">Day <select id="wc-day">${DAYS3.map((d, i2) => `<option value="${i2}" ${c.slot.day === i2 ? "selected" : ""}>${d}</option>`).join("")}</select></label>
+      <label style="display:grid;gap:4px;font-size:12.5px">Starts (India time) <input id="wc-time" type="time" value="${esc2(c.slot.time)}"></label>
       <label style="display:grid;gap:4px;font-size:12.5px">Length <select id="wc-len">${[60, 90, 120, 180].map((m) => `<option value="${m}" ${c.slot.minutes === m ? "selected" : ""}>${m} minutes</option>`).join("")}</select></label>
       <button class="btn btn-sm btn-light" id="wc-slot-save">Save time</button>
     </div>
-    ${cur ? `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>This week</strong><span class="pill ${pill}">${esc(label)}</span>
-        <small style="color:var(--muted)">${esc(when2(cur.startsAt))} \xB7 ${esc(cur.entrantCount)} entered</small>
+    ${cur ? `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>This week</strong><span class="pill ${pill}">${esc2(label)}</span>
+        <small style="color:var(--muted)">${esc2(when2(cur.startsAt))} \xB7 ${esc2(cur.entrantCount)} entered</small>
         ${cur.state === "DRAFT" ? '<button class="btn btn-sm" id="wc-prepare">Try writing the problems again</button>' : ""}
-        <button class="btn btn-sm btn-light" id="wc-board" data-id="${esc(cur.id)}">Show leaderboard</button></div>
+        <button class="btn btn-sm btn-light" id="wc-board" data-id="${esc2(cur.id)}">Show leaderboard</button></div>
       ${cur.problems.map(problem).join("")}
-      <div id="wc-board-box"></div>` : c.covered.length ? `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><small style="color:var(--muted)">This week's challenge (${esc(when2(c.window.startsAt))}) is not prepared yet.</small>
+      <div id="wc-board-box"></div>` : c.covered.length ? `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><small style="color:var(--muted)">This week's challenge (${esc2(when2(c.window.startsAt))}) is not prepared yet.</small>
           ${Date.parse(c.window.endsAt) > Date.now() ? '<button class="btn btn-sm" id="wc-prepare">Prepare it now</button>' : ""}</div>` : '<p style="margin:0;color:var(--muted)">The first challenge is prepared after the first lab session has finished.</p>'}
     ${c.aiReady ? "" : '<small style="color:var(--muted)">The AI is not set up on this server yet, so problems cannot be written.</small>'}
-    ${c.past.length ? `<small style="color:var(--muted)">Earlier: ${c.past.map((x) => `${esc(x.weekKey)} (${esc(x.entrantCount)} entered)`).join(", ")}</small>` : ""}
+    ${c.past.length ? `<small style="color:var(--muted)">Earlier: ${c.past.map((x) => `${esc2(x.weekKey)} (${esc2(x.entrantCount)} entered)`).join(", ")}</small>` : ""}
   </div>`;
 }
 function similarList(r) {
   const found = r.experiments.filter((e) => e.pairs.length);
-  if (!found.length) return `<p style="margin:0;color:var(--muted)">No pairs at ${esc(r.threshold)}% or more. Compared ${esc(r.experiments.reduce((t, e) => t + e.compared, 0))} pieces of lab work.</p>`;
-  const who = (x) => `${esc(x.rollNumber || "")} ${esc(x.name || "")}`.trim();
+  if (!found.length) return `<p style="margin:0;color:var(--muted)">No pairs at ${esc2(r.threshold)}% or more. Compared ${esc2(r.experiments.reduce((t, e) => t + e.compared, 0))} pieces of lab work.</p>`;
+  const who = (x) => `${esc2(x.rollNumber || "")} ${esc2(x.name || "")}`.trim();
   return found.map((e) => `<div style="border-top:1px solid var(--line);padding-top:8px;display:grid;gap:6px">
-    <strong style="font-size:13px">${esc(e.number)}. ${esc(e.title)}</strong>
-    ${e.pairs.map((p) => `<details><summary style="cursor:pointer;font-size:12.5px"><span class="pill ${p.similarityPct >= 95 ? "orange" : "blue"}">${esc(p.similarityPct)}% alike</span> ${who(p.left)} and ${who(p.right)}</summary>
+    <strong style="font-size:13px">${esc2(e.number)}. ${esc2(e.title)}</strong>
+    ${e.pairs.map((p) => `<details><summary style="cursor:pointer;font-size:12.5px"><span class="pill ${p.similarityPct >= 95 ? "orange" : "blue"}">${esc2(p.similarityPct)}% alike</span> ${who(p.left)} and ${who(p.right)}</summary>
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px;margin-top:6px">
         ${[p.left, p.right].map((x) => `<div><small>${who(x)}</small>${pre(x.code)}</div>`).join("")}
       </div></details>`).join("")}
@@ -2571,68 +17062,68 @@ function similarList(r) {
 }
 function examinerPicker(x, choices) {
   if (x.kind !== "EXTERNAL") return "";
-  const named = x.examiners.length ? x.examiners.map((e) => esc(e.name)).join(", ") : "none yet";
+  const named = x.examiners.length ? x.examiners.map((e) => esc2(e.name)).join(", ") : "none yet";
   if (x.finalizedAt) return `<small>External examiner: ${named}. <span class="pill green">Marks finalised</span></small>`;
   if (!choices.length) return `<small style="color:var(--muted)">External examiner: ${named}. Ask your HOD to add an External Examiner account first.</small>`;
   const ids = new Set(x.examiners.map((e) => e.id));
   return `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:12.5px"><span>External examiner:</span>
-    ${choices.map((c) => `<label style="display:flex;gap:4px;align-items:center"><input type="checkbox" class="ex-examiner" data-exam="${esc(x.id)}" value="${esc(c.id)}" ${ids.has(c.id) ? "checked" : ""}> ${esc(c.name)}</label>`).join("")}
-    <button class="btn btn-sm btn-light ex-examiners-save" data-id="${esc(x.id)}">Save examiners</button></div>`;
+    ${choices.map((c) => `<label style="display:flex;gap:4px;align-items:center"><input type="checkbox" class="ex-examiner" data-exam="${esc2(x.id)}" value="${esc2(c.id)}" ${ids.has(c.id) ? "checked" : ""}> ${esc2(c.name)}</label>`).join("")}
+    <button class="btn btn-sm btn-light ex-examiners-save" data-id="${esc2(x.id)}">Save examiners</button></div>`;
 }
 function examBlock(x, choices = []) {
   const future = Date.parse(x.startsAt) > Date.now();
   const rows = x.results.map((r) => {
     const events = Object.entries(r.events).map(([k, n]) => `${n}\xD7 ${EVENT_TEXT[k] || k}`).join(", ");
-    const mark = `<strong>${esc(r.mark)}/${esc(r.outOf)}</strong>${r.moderated ? ` <span class="pill blue" title="${esc(r.moderationReason || "")}">examiner changed from ${esc(r.autoMark)}</span>` : ""}`;
-    return `<tr><td>${esc(r.rollNumber)} ${esc(r.name)}</td><td>${esc(r.experiment)}</td><td>${esc(r.bestPct)}%</td><td>${mark}</td><td>${events ? `<span class="pill orange">${esc(events)}</span>` : '<small style="color:var(--muted)">none</small>'}</td></tr>`;
+    const mark = `<strong>${esc2(r.mark)}/${esc2(r.outOf)}</strong>${r.moderated ? ` <span class="pill blue" title="${esc2(r.moderationReason || "")}">examiner changed from ${esc2(r.autoMark)}</span>` : ""}`;
+    return `<tr><td>${esc2(r.rollNumber)} ${esc2(r.name)}</td><td>${esc2(r.experiment)}</td><td>${esc2(r.bestPct)}%</td><td>${mark}</td><td>${events ? `<span class="pill orange">${esc2(events)}</span>` : '<small style="color:var(--muted)">none</small>'}</td></tr>`;
   }).join("");
   return `<div style="border-top:1px solid var(--line);padding-top:10px;display:grid;gap:8px">
-    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${x.kind === "INTERNAL" ? "Internal" : "External"} exam${x.className ? ` \xB7 ${esc(x.className)}` : ""}</strong>
-      <small style="color:var(--muted)">${esc(when2(x.startsAt))} \xB7 ${esc(x.durationMinutes)} minutes \xB7 ${esc(x.marks)} marks${x.partialMarks ? ", partial marks" : ", all or nothing"}</small>
-      ${future ? `<button class="btn btn-sm btn-light ex-cancel" data-id="${esc(x.id)}">Cancel</button>` : ""}</div>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${x.kind === "INTERNAL" ? "Internal" : "External"} exam${x.className ? ` \xB7 ${esc2(x.className)}` : ""}</strong>
+      <small style="color:var(--muted)">${esc2(when2(x.startsAt))} \xB7 ${esc2(x.durationMinutes)} minutes \xB7 ${esc2(x.marks)} marks${x.partialMarks ? ", partial marks" : ", all or nothing"}</small>
+      ${future ? `<button class="btn btn-sm btn-light ex-cancel" data-id="${esc2(x.id)}">Cancel</button>` : ""}</div>
     ${examinerPicker(x, choices)}
     ${x.results.length ? `<div style="overflow-x:auto"><table class="table" style="width:100%"><thead><tr><th>Student</th><th>Experiment drawn</th><th>Best run</th><th>Mark</th><th>Proctoring</th></tr></thead><tbody>${rows}</tbody></table></div>` : ""}
   </div>`;
 }
 function vivaRow(v) {
-  const status = v.mark ? `<span class="pill green">Confirmed ${esc(v.mark.value)}/5</span>` : v.suggestedMark !== null ? `<span class="pill orange">Suggested ${esc(v.suggestedMark)}/5</span>` : '<span class="pill orange">Needs your mark</span>';
-  const edit = v.mark ? "" : `<input type="number" class="vv-mark" data-id="${esc(v.id)}" min="0" max="5" step="0.5" value="${v.suggestedMark ?? ""}" style="width:60px">
-      <input class="vv-note" data-id="${esc(v.id)}" placeholder="Reason, if you change the mark" style="width:220px">
-      <button class="btn btn-sm btn-light vv-save" data-id="${esc(v.id)}">Confirm</button>`;
+  const status = v.mark ? `<span class="pill green">Confirmed ${esc2(v.mark.value)}/5</span>` : v.suggestedMark !== null ? `<span class="pill orange">Suggested ${esc2(v.suggestedMark)}/5</span>` : '<span class="pill orange">Needs your mark</span>';
+  const edit = v.mark ? "" : `<input type="number" class="vv-mark" data-id="${esc2(v.id)}" min="0" max="5" step="0.5" value="${v.suggestedMark ?? ""}" style="width:60px">
+      <input class="vv-note" data-id="${esc2(v.id)}" placeholder="Reason, if you change the mark" style="width:220px">
+      <button class="btn btn-sm btn-light vv-save" data-id="${esc2(v.id)}">Confirm</button>`;
   return `<details style="border-top:1px solid var(--line);padding-top:8px">
-    <summary style="cursor:pointer;display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${esc(v.rollNumber)} ${esc(v.name)}</strong><small style="color:var(--muted)">${esc(v.experiment)} \xB7 ${v.answered} of ${v.asked} answered</small>${status}</summary>
+    <summary style="cursor:pointer;display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${esc2(v.rollNumber)} ${esc2(v.name)}</strong><small style="color:var(--muted)">${esc2(v.experiment)} \xB7 ${v.answered} of ${v.asked} answered</small>${status}</summary>
     <div style="display:grid;gap:8px;margin-top:8px">
-      ${v.feedback ? `<p style="margin:0;font-size:12.5px"><em>${esc(v.feedback)}</em></p>` : ""}
-      ${v.transcript.map((t, i) => `<div style="font-size:12.5px"><strong>${i + 1}. ${esc(t.q)}</strong>${t.score !== void 0 ? ` <span class="pill">${esc(t.score)}</span>` : ""}<div style="color:var(--muted)">${esc(t.a || "(no answer)")}</div></div>`).join("")}
+      ${v.feedback ? `<p style="margin:0;font-size:12.5px"><em>${esc2(v.feedback)}</em></p>` : ""}
+      ${v.transcript.map((t, i2) => `<div style="font-size:12.5px"><strong>${i2 + 1}. ${esc2(t.q)}</strong>${t.score !== void 0 ? ` <span class="pill">${esc2(t.score)}</span>` : ""}<div style="color:var(--muted)">${esc2(t.a || "(no answer)")}</div></div>`).join("")}
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${edit}</div>
     </div>
   </details>`;
 }
 function kindPick(e, kinds) {
   if (!kinds.length) return "";
-  return `<select class="ak-kind" data-id="${esc(e.id)}" title="How this experiment is checked" style="font-size:12.5px">${kinds.map((x) => `<option value="${esc(x.id)}" ${x.id === e.kind ? "selected" : ""}>${esc(x.label)}</option>`).join("")}</select>`;
+  return `<select class="ak-kind" data-id="${esc2(e.id)}" title="How this experiment is checked" style="font-size:12.5px">${kinds.map((x) => `<option value="${esc2(x.id)}" ${x.id === e.kind ? "selected" : ""}>${esc2(x.label)}</option>`).join("")}</select>`;
 }
 function keyRow(e, kinds = []) {
   const k = e.key;
   if (e.kind === "MANUAL") {
-    return `<div style="border-top:1px solid var(--line);padding-top:10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${esc(e.number)}. ${esc(e.title)}</strong>${kindPick(e, kinds)}<small style="color:var(--muted)">No test cases. Students submit their work and you mark it Completed or Re-practice.</small></div>`;
+    return `<div style="border-top:1px solid var(--line);padding-top:10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${esc2(e.number)}. ${esc2(e.title)}</strong>${kindPick(e, kinds)}<small style="color:var(--muted)">No test cases. Students submit their work and you mark it Completed or Re-practice.</small></div>`;
   }
   const pill = { READY: "green", NEEDS_FACULTY: "orange", FAILED: "red" }[k.status] || "";
-  const build = ["NOT_STARTED", "FAILED"].includes(k.status) ? `<button class="btn btn-sm btn-light ak-build" data-id="${esc(e.id)}">Prepare now</button>` : "";
+  const build = ["NOT_STARTED", "FAILED"].includes(k.status) ? `<button class="btn btn-sm btn-light ak-build" data-id="${esc2(e.id)}">Prepare now</button>` : "";
   const ready = k.status === "READY" ? `<small style="color:var(--muted)">${k.caseCount} test cases \xB7 ${k.studentsAssigned} student${k.studentsAssigned === 1 ? "" : "s"} ha${k.studentsAssigned === 1 ? "s" : "ve"} theirs</small>` : "";
-  const head = `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${esc(e.number)}. ${esc(e.title)}</strong>${kindPick(e, kinds)}<span class="pill ${pill}">${esc(KEY_TEXT[k.status] || k.status)}</span>${ready}${build}</div>`;
+  const head = `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${esc2(e.number)}. ${esc2(e.title)}</strong>${kindPick(e, kinds)}<span class="pill ${pill}">${esc2(KEY_TEXT[k.status] || k.status)}</span>${ready}${build}</div>`;
   if (k.status !== "NEEDS_FACULTY") {
-    return `<div style="border-top:1px solid var(--line);padding-top:10px">${head}${k.error ? `<small style="color:var(--muted)">${esc(k.error)}</small>` : ""}</div>`;
+    return `<div style="border-top:1px solid var(--line);padding-top:10px">${head}${k.error ? `<small style="color:var(--muted)">${esc2(k.error)}</small>` : ""}</div>`;
   }
   const versions = [0, 1, 2];
   const table = k.examples.length ? `<div style="overflow-x:auto"><table class="table" style="width:100%"><thead><tr><th>Input</th>${versions.map((v) => `<th>Output ${v + 1}</th>`).join("")}</tr></thead><tbody>
       ${k.examples.map((x) => `<tr><td>${pre(x.input)}</td>${versions.map((v) => `<td>${pre(x.outputs[v])}</td>`).join("")}</tr>`).join("")}
     </tbody></table></div>` : "";
-  const picks = k.reason !== "NOTHING_RAN" ? versions.map((v) => `<button class="btn btn-sm ak-choose" data-id="${esc(e.id)}" data-version="${v}">Output ${v + 1} is right</button>`).join("") : "";
+  const picks = k.reason !== "NOTHING_RAN" ? versions.map((v) => `<button class="btn btn-sm ak-choose" data-id="${esc2(e.id)}" data-version="${v}">Output ${v + 1} is right</button>`).join("") : "";
   return `<div style="border-top:1px solid var(--line);padding-top:10px;display:grid;gap:8px">${head}
-    <small>${esc(REASON_TEXT[k.reason] || "")}</small>
+    <small>${esc2(REASON_TEXT[k.reason] || "")}</small>
     ${table}
-    <div style="display:flex;gap:8px;flex-wrap:wrap">${picks}<button class="btn btn-sm btn-light ak-choose" data-id="${esc(e.id)}" data-version="retry">None is right, try again</button></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">${picks}<button class="btn btn-sm btn-light ak-choose" data-id="${esc2(e.id)}" data-version="retry">None is right, try again</button></div>
   </div>`;
 }
 var when2 = (t) => new Date(t).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
@@ -2655,7 +17146,7 @@ async function renderFacultyLabSessions() {
     ${labs.length ? `
       <div class="panel" style="margin-bottom:14px">
         <label style="display:grid;gap:4px;font-size:12.5px;max-width:360px">Lab
-          <select id="ls-lab">${labs.map((l) => `<option value="${esc(l.id)}" ${l.id === current ? "selected" : ""}>${esc(l.code || "")} ${esc(l.name || l.id)}</option>`).join("")}</select>
+          <select id="ls-lab">${labs.map((l) => `<option value="${esc2(l.id)}" ${l.id === current ? "selected" : ""}>${esc2(l.code || "")} ${esc2(l.name || l.id)}</option>`).join("")}</select>
         </label>
       </div>
       <div id="ls-body" style="display:grid;gap:14px"></div>
@@ -2681,7 +17172,7 @@ async function load2(labId) {
       request5(`/api/faculty/labs/${encodeURIComponent(labId)}/challenge`)
     ]);
   } catch (err) {
-    box.innerHTML = `<div class="panel"><p style="margin:0;color:var(--muted)">${esc(err.message)}</p></div>`;
+    box.innerHTML = `<div class="panel"><p style="margin:0;color:var(--muted)">${esc2(err.message)}</p></div>`;
     return;
   }
   if (!info.experiments.length) {
@@ -2691,7 +17182,7 @@ async function load2(labId) {
   const expTitle = Object.fromEntries(info.experiments.map((e) => [e.id, `${e.number}. ${e.title}`]));
   const className = Object.fromEntries(info.classes.map((c) => [c.id, c.name]));
   const now = Date.now();
-  const slotRows = info.timetable ? info.timetable.slots.map((g) => `<tr><td>${esc(g.day)}</td><td>${esc(g.start)} to ${esc(g.end)}</td><td>${g.batches.map(esc).join(", ")}</td></tr>`).join("") : "";
+  const slotRows = info.timetable ? info.timetable.slots.map((g) => `<tr><td>${esc2(g.day)}</td><td>${esc2(g.start)} to ${esc2(g.end)}</td><td>${g.batches.map(esc2).join(", ")}</td></tr>`).join("") : "";
   box.innerHTML = `
     <div class="panel" style="display:grid;gap:10px">
       <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><div class="panel-title" style="margin:0">Ready for lab day?</div>
@@ -2702,22 +17193,22 @@ async function load2(labId) {
 
     <div class="panel" style="display:grid;gap:12px">
       <div class="panel-title">Lab timetable</div>
-      <p style="margin:0;font-size:12.5px;color:var(--muted)">Paste the lab timetable, one row per batch and weekly slot: <code>batch, day, start, end</code>. Each batch gets one session per experiment at its own slots, so the lab opens only for the batches timetabled at that time. Batches: ${info.classes.map((c) => esc(c.name)).join(", ") || "none enrolled yet"}.</p>
+      <p style="margin:0;font-size:12.5px;color:var(--muted)">Paste the lab timetable, one row per batch and weekly slot: <code>batch, day, start, end</code>. Each batch gets one session per experiment at its own slots, so the lab opens only for the batches timetabled at that time. Batches: ${info.classes.map((c) => esc2(c.name)).join(", ") || "none enrolled yet"}.</p>
       ${slotRows ? `<table class="table" style="width:100%"><thead><tr><th>Day</th><th>Time</th><th>Batches</th></tr></thead><tbody>${slotRows}</tbody></table>` : ""}
       <details style="font-size:12.5px">
         <summary style="cursor:pointer;font-weight:600">How to fill it in: an example week of 8 periods</summary>
         <div style="display:grid;gap:8px;margin-top:8px">
           <p style="margin:0;color:var(--muted)">Write one row for each batch and each lab it has in the week. A lab is usually 3 periods back to back: its start is the first period's start, its end is the last period's end (for periods 1 to 3, <code>09:00</code> to <code>11:40</code>). A batch with two labs a week has two rows. Days are Mon to Sat, no Sundays. Times can be <code>13:20</code> or <code>1:20 PM</code>. Lines starting with <code>#</code> are notes and are skipped.</p>
-          ${periodStrip(esc)}
+          ${periodStrip(esc2)}
           <small style="color:var(--muted)">Break 10:40 to 10:50, lunch 12:30 to 13:20. Use your college's own period times if they differ.</small>
-          <pre id="tt-example" style="margin:0;padding:8px;border:1px solid rgba(127,127,127,.35);border-radius:6px;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere">${esc(exampleTimetable(info.classes.map((c) => c.name)))}</pre>
+          <pre id="tt-example" style="margin:0;padding:8px;border:1px solid rgba(127,127,127,.35);border-radius:6px;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere">${esc2(exampleTimetable(info.classes.map((c) => c.name)))}</pre>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <button class="btn btn-sm btn-light" id="tt-use-example" type="button">Use this example</button>
             <button class="btn btn-sm btn-light" id="tt-download-example" type="button">Download example CSV</button>
           </div>
         </div>
       </details>
-      <textarea id="tt-csv" rows="5" style="width:100%;font-family:monospace;font-size:12.5px" placeholder="batch,day,start,end&#10;${esc(info.classes[0]?.name || "Batch 1")},Mon,09:00,12:00&#10;${esc(info.classes[1]?.name || "Batch 2")},Mon,13:00,16:00"></textarea>
+      <textarea id="tt-csv" rows="5" style="width:100%;font-family:monospace;font-size:12.5px" placeholder="batch,day,start,end&#10;${esc2(info.classes[0]?.name || "Batch 1")},Mon,09:00,12:00&#10;${esc2(info.classes[1]?.name || "Batch 2")},Mon,13:00,16:00"></textarea>
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
         <label style="display:grid;gap:4px;font-size:12.5px">Sessions start from <input id="tt-from" type="date"></label>
         <label class="btn btn-sm btn-light" style="cursor:pointer">Load CSV file<input id="tt-file" type="file" accept=".csv,text/csv" style="display:none"></label>
@@ -2736,10 +17227,10 @@ async function load2(labId) {
           </select>
         </label>
         <label style="display:grid;gap:4px;font-size:12.5px" id="ls-class-wrap">Class
-          <select id="ls-class">${info.classes.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("")}</select>
+          <select id="ls-class">${info.classes.map((c) => `<option value="${esc2(c.id)}">${esc2(c.name)}</option>`).join("")}</select>
         </label>
         <label style="display:grid;gap:4px;font-size:12.5px" id="ls-exp-wrap">Experiment
-          <select id="ls-exp">${info.experiments.map((e) => `<option value="${esc(e.id)}">${esc(expTitle[e.id])}</option>`).join("")}</select>
+          <select id="ls-exp">${info.experiments.map((e) => `<option value="${esc2(e.id)}">${esc2(expTitle[e.id])}</option>`).join("")}</select>
         </label>
         <label style="display:grid;gap:4px;font-size:12.5px">Starts
           <input id="ls-start" type="datetime-local">
@@ -2750,14 +17241,14 @@ async function load2(labId) {
         <button class="btn" id="ls-add">Add to timetable</button>
       </div>
       <label id="ls-students-wrap" style="display:grid;gap:4px;font-size:12.5px">Students (hold Ctrl to pick several)
-        <select id="ls-students" multiple size="6">${info.students.map((s) => `<option value="${esc(s.id)}">${esc(s.rollNumber)} ${esc(s.name)}</option>`).join("")}</select>
+        <select id="ls-students" multiple size="6">${info.students.map((s) => `<option value="${esc2(s.id)}">${esc2(s.rollNumber)} ${esc2(s.name)}</option>`).join("")}</select>
       </label>
       ${Object.keys(info.missed || {}).length ? `<div style="display:grid;gap:6px;border-top:1px solid var(--line);padding-top:10px">
         <strong style="font-size:13px">Students who missed a session</strong>
         <small style="color:var(--muted)">They did not work on the experiment in its lab session and have no make-up yet. Plan one: their names are picked for you, then choose a time.</small>
         ${Object.entries(info.missed).map(([expId, ids]) => `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:12.5px">
-          <span>${esc(expTitle[expId] || "Experiment")}: ${ids.length} student${ids.length === 1 ? "" : "s"} (${esc(ids.map((id) => info.students.find((x) => x.id === id)?.rollNumber || "").filter(Boolean).join(", "))})</span>
-          <button class="btn btn-sm btn-light ls-plan-makeup" data-exp="${esc(expId)}" data-ids="${esc(ids.join(","))}">Plan make-up</button></div>`).join("")}
+          <span>${esc2(expTitle[expId] || "Experiment")}: ${ids.length} student${ids.length === 1 ? "" : "s"} (${esc2(ids.map((id) => info.students.find((x) => x.id === id)?.rollNumber || "").filter(Boolean).join(", "))})</span>
+          <button class="btn btn-sm btn-light ls-plan-makeup" data-exp="${esc2(expId)}" data-ids="${esc2(ids.join(","))}">Plan make-up</button></div>`).join("")}
       </div>` : ""}
     </div>
 
@@ -2768,9 +17259,9 @@ async function load2(labId) {
     const started = Date.parse(s.startsAt) <= now;
     const ended = Date.parse(s.endsAt) <= now;
     const state3 = ended ? "Finished" : started ? '<span class="pill green">Running</span>' : "Upcoming";
-    const who = s.kind === "MAKEUP" ? `Make-up (${s.studentIds.length})` : esc(className[s.classId] || s.classId);
-    const action = ended ? "" : started ? `<button class="btn btn-sm btn-light ls-extend" data-id="${esc(s.id)}">+30 min</button>` : `<button class="btn btn-sm btn-light ls-cancel" data-id="${esc(s.id)}">Cancel</button>`;
-    return `<tr><td>${esc(when2(s.startsAt))} to ${esc(new Date(s.endsAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }))}</td><td>${who}</td><td>${esc(expTitle[s.experimentId] || "Removed experiment")}</td><td>${state3}</td><td>${action}</td></tr>`;
+    const who = s.kind === "MAKEUP" ? `Make-up (${s.studentIds.length})` : esc2(className[s.classId] || s.classId);
+    const action = ended ? "" : started ? `<button class="btn btn-sm btn-light ls-extend" data-id="${esc2(s.id)}">+30 min</button>` : `<button class="btn btn-sm btn-light ls-cancel" data-id="${esc2(s.id)}">Cancel</button>`;
+    return `<tr><td>${esc2(when2(s.startsAt))} to ${esc2(new Date(s.endsAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }))}</td><td>${who}</td><td>${esc2(expTitle[s.experimentId] || "Removed experiment")}</td><td>${state3}</td><td>${action}</td></tr>`;
   }).join("")}
       </tbody></table>` : '<p style="margin:0;color:var(--muted)">No sessions yet. Add the weekly plan above.</p>'}
     </div>
@@ -2786,7 +17277,7 @@ async function load2(labId) {
     <div class="panel" style="display:grid;gap:12px">
       <div class="panel-title">Exams</div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
-        <label style="display:grid;gap:4px;font-size:12.5px">End semester exams start on <input id="ex-endsem" type="date" value="${esc((exams.endSemesterStartsAt || "").slice(0, 10))}"></label>
+        <label style="display:grid;gap:4px;font-size:12.5px">End semester exams start on <input id="ex-endsem" type="date" value="${esc2((exams.endSemesterStartsAt || "").slice(0, 10))}"></label>
         <button class="btn btn-sm btn-light" id="ex-endsem-save">Save date</button>
       </div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
@@ -2794,7 +17285,7 @@ async function load2(labId) {
           <select id="ex-kind"><option value="INTERNAL">Internal</option><option value="EXTERNAL">External</option></select>
         </label>
         <label style="display:grid;gap:4px;font-size:12.5px">For
-          <select id="ex-who"><option value="ALL">Every student, at one time</option>${exams.hasTimetable ? '<option value="SLOTS" selected>Each batch in its own timetable slot</option>' : ""}${info.classes.map((c) => `<option value="${esc(c.id)}">${esc(c.name)} only</option>`).join("")}</select>
+          <select id="ex-who"><option value="ALL">Every student, at one time</option>${exams.hasTimetable ? '<option value="SLOTS" selected>Each batch in its own timetable slot</option>' : ""}${info.classes.map((c) => `<option value="${esc2(c.id)}">${esc2(c.name)} only</option>`).join("")}</select>
         </label>
         <label style="display:grid;gap:4px;font-size:12.5px" id="ex-start-wrap">Starts <input id="ex-start" type="datetime-local"></label>
         <label style="display:grid;gap:4px;font-size:12.5px" id="ex-from-wrap">From date <input id="ex-from" type="date"></label>
@@ -2807,12 +17298,12 @@ async function load2(labId) {
       </div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
         <label style="display:grid;gap:4px;font-size:12.5px">Marks follow
-          <select id="ex-reg">${exams.regulationChoices.map((r) => `<option value="${esc(r.id)}"${r.id === exams.regulation.id ? " selected" : ""}>${esc(r.name)}</option>`).join("")}</select>
+          <select id="ex-reg">${exams.regulationChoices.map((r) => `<option value="${esc2(r.id)}"${r.id === exams.regulation.id ? " selected" : ""}>${esc2(r.name)}</option>`).join("")}</select>
         </label>
         <button class="btn btn-sm btn-light" id="ex-reg-save">Save</button>
         <button class="btn btn-sm btn-light" id="ex-marks-csv">Download marks sheet (CSV)</button>
       </div>
-      <small style="color:var(--muted)">${esc(exams.regulation.name)}: ${esc(splitLine(exams.regulation))}</small>
+      <small style="color:var(--muted)">${esc2(exams.regulation.name)}: ${esc2(splitLine(exams.regulation))}</small>
       <p style="margin:0;font-size:12.5px;color:var(--muted)">The internal exam comes after the syllabus is complete (after the last lab session). The external exam comes after the internal exam and before the end semester exams. Each student draws one experiment and gets their own test cases. Each exam opens and closes by itself at the set time. A batch exam is only for that batch; slot-wise exams put each batch's exam at its first timetable slot on or after the date.</p>
       ${exams.exams.map((x) => examBlock(x, exams.examinerChoices || [])).join("") || '<p style="margin:0;color:var(--muted)">No exams scheduled yet.</p>'}
     </div>
@@ -2839,7 +17330,7 @@ async function load2(labId) {
       <div class="panel-title">Progress &amp; approvals</div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
         <label style="display:grid;gap:4px;font-size:12.5px">Lab record of
-          <select id="lr-student">${info.students.map((s) => `<option value="${esc(s.id)}">${esc(s.rollNumber)} ${esc(s.name)}</option>`).join("")}</select>
+          <select id="lr-student">${info.students.map((s) => `<option value="${esc2(s.id)}">${esc2(s.rollNumber)} ${esc2(s.name)}</option>`).join("")}</select>
         </label>
         <button class="btn btn-sm btn-light" id="lr-open">Open lab record</button>
         <button class="btn btn-sm btn-light" id="lr-marks">Change record marks</button>
@@ -2847,7 +17338,7 @@ async function load2(labId) {
       <div id="lr-marks-box"></div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
         <label style="display:grid;gap:4px;font-size:12.5px">Experiment to decide
-          <select id="ls-dec-exp">${info.experiments.map((e) => `<option value="${esc(e.id)}">${esc(expTitle[e.id])}</option>`).join("")}</select>
+          <select id="ls-dec-exp">${info.experiments.map((e) => `<option value="${esc2(e.id)}">${esc2(expTitle[e.id])}</option>`).join("")}</select>
         </label>
         <button class="btn btn-sm btn-light" id="ls-pick-waiting">Select everyone waiting</button>
         <button class="btn btn-sm" id="ls-complete">Mark Completed</button>
@@ -2855,11 +17346,11 @@ async function load2(labId) {
       </div>
       <div style="overflow-x:auto">
         <table class="table" style="width:100%"><thead><tr><th><input type="checkbox" id="ls-all"></th><th>Student</th>
-          ${grid.experiments.map((e) => `<th title="${esc(e.title)}">Exp ${esc(e.number)}</th>`).join("")}</tr></thead><tbody>
-          ${grid.students.map((s) => `<tr><td><input type="checkbox" class="ls-pick" value="${esc(s.id)}"></td><td>${esc(s.rollNumber)} ${esc(s.name)}</td>
+          ${grid.experiments.map((e) => `<th title="${esc2(e.title)}">Exp ${esc2(e.number)}</th>`).join("")}</tr></thead><tbody>
+          ${grid.students.map((s) => `<tr><td><input type="checkbox" class="ls-pick" value="${esc2(s.id)}"></td><td>${esc2(s.rollNumber)} ${esc2(s.name)}</td>
             ${grid.experiments.map((e) => {
     const [c, t] = CELL[s.statuses[e.id]] || ["", s.statuses[e.id]];
-    return `<td><span class="pill ${c}">${esc(t)}</span></td>`;
+    return `<td><span class="pill ${c}">${esc2(t)}</span></td>`;
   }).join("")}</tr>`).join("")}
         </tbody></table>
       </div>
@@ -3019,7 +17510,7 @@ async function load2(labId) {
       $3("#rd-box").innerHTML = `<div style="display:grid;gap:6px">
         <strong style="font-size:13px">${r.ready ? "Ready. Nothing will stop students working." : "Not ready yet. Fix the items marked \u2717 first."}</strong>
         ${r.checks.map((c) => `<div style="display:flex;gap:8px;align-items:flex-start;font-size:12.5px"><span class="pill ${ICON[c.level][0]}">${ICON[c.level][1]}</span>
-          <div><div>${esc(c.title)}</div>${c.detail ? `<small style="color:var(--muted)">${esc(c.detail)}</small>` : ""}${c.fix ? `<div><small><strong>Fix:</strong> ${esc(c.fix)}</small></div>` : ""}</div></div>`).join("")}
+          <div><div>${esc2(c.title)}</div>${c.detail ? `<small style="color:var(--muted)">${esc2(c.detail)}</small>` : ""}${c.fix ? `<div><small><strong>Fix:</strong> ${esc2(c.fix)}</small></div>` : ""}</div></div>`).join("")}
       </div>`;
     } catch (err) {
       toast5(err.message, "error");
@@ -3061,8 +17552,8 @@ async function load2(labId) {
   $$2(".vv-save").forEach((b) => {
     b.onclick = async () => {
       const id = b.dataset.id;
-      const mark = $$2(".vv-mark").find((i) => i.dataset.id === id).value;
-      const note2 = $$2(".vv-note").find((i) => i.dataset.id === id).value;
+      const mark = $$2(".vv-mark").find((i2) => i2.dataset.id === id).value;
+      const note2 = $$2(".vv-note").find((i2) => i2.dataset.id === id).value;
       try {
         await request5(`/api/faculty/vivas/${encodeURIComponent(id)}/mark`, { method: "POST", body: JSON.stringify({ mark: Number(mark), note: note2 }) });
         toast5("Mark confirmed.", "success");
@@ -3209,15 +17700,15 @@ async function recordMarksEditor(labId, studentId) {
   const mark = (e, key) => e.evaluation.find((x) => x.key === key);
   const input = (e, key) => {
     const m = mark(e, key);
-    return `<input type="number" min="0" max="5" step="0.5" style="width:70px" data-exp="${esc(e.experimentId)}" data-key="${key}" value="${m.byFaculty ? esc(m.scored) : ""}" placeholder="${m.auto === null ? "" : esc(m.auto)}" title="Automatic mark: ${m.auto === null ? "not ready yet" : esc(m.auto)}. Leave empty to use it.">`;
+    return `<input type="number" min="0" max="5" step="0.5" style="width:70px" data-exp="${esc2(e.experimentId)}" data-key="${key}" value="${m.byFaculty ? esc2(m.scored) : ""}" placeholder="${m.auto === null ? "" : esc2(m.auto)}" title="Automatic mark: ${m.auto === null ? "not ready yet" : esc2(m.auto)}. Leave empty to use it.">`;
   };
   box.innerHTML = `<div style="margin-top:10px;display:grid;gap:8px">
     <small style="color:var(--muted)">Grey numbers are the automatic marks. Type a mark from 0 to 5 to change it, or leave the box empty to keep the automatic one.</small>
     <table class="table"><thead><tr><th>Exp.</th><th>Preparedness</th><th>Coding</th><th>Testing</th><th>Viva</th><th></th></tr></thead>
     <tbody>${entries.map((e) => `<tr>
-      <td>${esc(e.number)}</td><td>${input(e, "preparedness")}</td><td>${input(e, "coding")}</td>
+      <td>${esc2(e.number)}</td><td>${input(e, "preparedness")}</td><td>${input(e, "coding")}</td>
       <td>${mark(e, "testing").scored ?? ""}</td><td>${mark(e, "viva").scored ?? ""}</td>
-      <td><button class="btn btn-sm" data-save="${esc(e.experimentId)}">Save</button></td></tr>`).join("")}</tbody></table>
+      <td><button class="btn btn-sm" data-save="${esc2(e.experimentId)}">Save</button></td></tr>`).join("")}</tbody></table>
   </div>`;
   box.querySelectorAll("[data-save]").forEach((b) => {
     b.onclick = async () => {
@@ -3243,22 +17734,22 @@ var EVENT_TEXT2 = { TAB_SWITCH: "left the exam tab", PASTE_ATTEMPT: "tried to pa
 function row(x, r) {
   const events = Object.entries(r.events).map(([k, n]) => `${n}\xD7 ${EVENT_TEXT2[k] || k}`).join(", ");
   const auto = r.moderated ? r.autoMark : r.mark;
-  const edit = x.finalizedAt ? `<strong>${esc(r.mark)}/${esc(r.outOf)}</strong>` : `<input type="number" class="xm-mark" data-exam="${esc(x.id)}" data-student="${esc(r.studentId)}" min="0" max="${esc(r.outOf)}" step="0.5" value="${esc(r.mark)}" style="width:64px"> / ${esc(r.outOf)}
-       <input class="xm-reason" data-exam="${esc(x.id)}" data-student="${esc(r.studentId)}" placeholder="Reason, if you change it" value="${esc(r.moderationReason || "")}" style="width:200px">
-       <button class="btn btn-sm btn-light xm-save" data-exam="${esc(x.id)}" data-student="${esc(r.studentId)}">Save</button>`;
+  const edit = x.finalizedAt ? `<strong>${esc2(r.mark)}/${esc2(r.outOf)}</strong>` : `<input type="number" class="xm-mark" data-exam="${esc2(x.id)}" data-student="${esc2(r.studentId)}" min="0" max="${esc2(r.outOf)}" step="0.5" value="${esc2(r.mark)}" style="width:64px"> / ${esc2(r.outOf)}
+       <input class="xm-reason" data-exam="${esc2(x.id)}" data-student="${esc2(r.studentId)}" placeholder="Reason, if you change it" value="${esc2(r.moderationReason || "")}" style="width:200px">
+       <button class="btn btn-sm btn-light xm-save" data-exam="${esc2(x.id)}" data-student="${esc2(r.studentId)}">Save</button>`;
   return `<tr>
-    <td>${esc(r.rollNumber)} ${esc(r.name)}</td><td>${esc(r.experiment)}</td><td>${esc(r.bestPct)}%</td><td>${esc(auto)}</td>
-    <td>${events ? `<span class="pill orange">${esc(events)}</span>` : '<small style="color:var(--muted)">none</small>'}</td>
+    <td>${esc2(r.rollNumber)} ${esc2(r.name)}</td><td>${esc2(r.experiment)}</td><td>${esc2(r.bestPct)}%</td><td>${esc2(auto)}</td>
+    <td>${events ? `<span class="pill orange">${esc2(events)}</span>` : '<small style="color:var(--muted)">none</small>'}</td>
     <td style="white-space:nowrap">${edit}</td></tr>`;
 }
 function examPanel(x) {
-  const status = x.finalizedAt ? `<span class="pill green">Finalised ${esc(when3(x.finalizedAt))}</span>` : x.closed ? '<span class="pill orange">Closed. Please review and finalise.</span>' : `<span class="pill blue">Runs ${esc(when3(x.startsAt))} to ${esc(when3(x.endsAt))}</span>`;
+  const status = x.finalizedAt ? `<span class="pill green">Finalised ${esc2(when3(x.finalizedAt))}</span>` : x.closed ? '<span class="pill orange">Closed. Please review and finalise.</span>' : `<span class="pill blue">Runs ${esc2(when3(x.startsAt))} to ${esc2(when3(x.endsAt))}</span>`;
   const table = x.results.length ? `<div style="overflow-x:auto"><table class="table" style="width:100%"><thead><tr><th>Student</th><th>Experiment drawn</th><th>Best run</th><th>Automatic mark</th><th>Proctoring</th><th>Final mark</th></tr></thead><tbody>${x.results.map((r) => row(x, r)).join("")}</tbody></table></div>` : `<p style="margin:0;color:var(--muted)">${x.closed ? "No student sat this exam." : "Results appear here once the exam closes."}</p>`;
   return `<div class="panel" style="display:grid;gap:10px">
-    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${esc(x.labCode)} ${esc(x.labName)}</strong>
-      <small style="color:var(--muted)">${esc(x.durationMinutes)} minutes \xB7 ${esc(x.marks)} marks${x.partialMarks ? ", partial marks" : ", all or nothing"} \xB7 ${esc(x.students)} students</small>${status}</div>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><strong>${esc2(x.labCode)} ${esc2(x.labName)}</strong>
+      <small style="color:var(--muted)">${esc2(x.durationMinutes)} minutes \xB7 ${esc2(x.marks)} marks${x.partialMarks ? ", partial marks" : ", all or nothing"} \xB7 ${esc2(x.students)} students</small>${status}</div>
     ${table}
-    ${x.closed && !x.finalizedAt ? `<div><button class="btn xm-final" data-exam="${esc(x.id)}">Finalise marks</button> <small style="color:var(--muted)">After this, marks are locked for everyone.</small></div>` : ""}
+    ${x.closed && !x.finalizedAt ? `<div><button class="btn xm-final" data-exam="${esc2(x.id)}">Finalise marks</button> <small style="color:var(--muted)">After this, marks are locked for everyone.</small></div>` : ""}
   </div>`;
 }
 async function renderExaminerExams() {
@@ -3328,14 +17819,14 @@ async function renderLabAuditLog(labId = "", search = "") {
     <div class="panel" style="display:grid;gap:12px">
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
         <label style="display:grid;gap:4px;font-size:12.5px">Lab
-          <select id="al-lab"><option value="">All my labs</option>${data.labs.map((l) => `<option value="${esc(l.id)}" ${l.id === labId ? "selected" : ""}>${esc(l.name)}</option>`).join("")}</select>
+          <select id="al-lab"><option value="">All my labs</option>${data.labs.map((l) => `<option value="${esc2(l.id)}" ${l.id === labId ? "selected" : ""}>${esc2(l.name)}</option>`).join("")}</select>
         </label>
-        <label style="display:grid;gap:4px;font-size:12.5px">Search <input id="al-search" value="${esc(search)}" placeholder="name, roll number, action"></label>
+        <label style="display:grid;gap:4px;font-size:12.5px">Search <input id="al-search" value="${esc2(search)}" placeholder="name, roll number, action"></label>
         <button class="btn btn-sm" id="al-go">Show</button>
       </div>
-      ${error ? `<p style="margin:0;color:var(--muted)">${esc(error)}</p>` : data.logs.length ? `<div style="overflow-x:auto"><table class="table" style="width:100%">
+      ${error ? `<p style="margin:0;color:var(--muted)">${esc2(error)}</p>` : data.logs.length ? `<div style="overflow-x:auto"><table class="table" style="width:100%">
         <thead><tr><th>When</th><th>Lab</th><th>Who</th><th>What</th><th>Details</th></tr></thead>
-        <tbody>${data.logs.map((l) => `<tr><td style="white-space:nowrap">${esc(when4(l.timestamp))}</td><td>${esc(l.lab)}</td><td>${esc(l.actor)}</td><td>${esc(words(l.action))}</td><td>${esc(l.details)}</td></tr>`).join("")}</tbody>
+        <tbody>${data.logs.map((l) => `<tr><td style="white-space:nowrap">${esc2(when4(l.timestamp))}</td><td>${esc2(l.lab)}</td><td>${esc2(l.actor)}</td><td>${esc2(words(l.action))}</td><td>${esc2(l.details)}</td></tr>`).join("")}</tbody>
       </table></div>` : '<p style="margin:0;color:var(--muted)">Nothing recorded yet.</p>'}
     </div>`;
   $5("#al-go").onclick = () => renderLabAuditLog($5("#al-lab").value, $5("#al-search").value.trim());
@@ -3360,7 +17851,7 @@ function licenceBannerHtml(l) {
   if (!l || ["ACTIVE", "UNENFORCED"].includes(l.state) && l.canRegister) return "";
   const [bg, fg] = TONE[l.state] || TONE.MISSING;
   return `<div class="panel" id="licence-banner" style="background:${bg};color:${fg};border:1px solid ${fg}33;margin-bottom:14px;display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap">
-    <span><strong>Licence:</strong> ${esc(l.message)}</span>
+    <span><strong>Licence:</strong> ${esc2(l.message)}</span>
     <button class="btn btn-sm" data-go-licence>Open licence</button>
   </div>`;
 }
@@ -3396,19 +17887,19 @@ async function renderLicence() {
       <h1 class="h1">Licence</h1>
       <p class="sub">This college's SmartCompile licence: the institution, how many students it covers, and until when. Paste a new key here to renew or add students.</p>
     </div></div>
-    ${error ? `<div class="panel"><p style="margin:0;color:var(--muted)">${esc(error)}</p></div>` : `
+    ${error ? `<div class="panel"><p style="margin:0;color:var(--muted)">${esc2(error)}</p></div>` : `
     <div class="panel" style="display:grid;gap:14px">
       <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-        <span class="pill" style="background:${bg};color:${fg}">${esc(label)}</span>
-        <span>${esc(l.message)}</span>
+        <span class="pill" style="background:${bg};color:${fg}">${esc2(label)}</span>
+        <span>${esc2(l.message)}</span>
       </div>
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px">
-        <div><div class="eyebrow">Institution</div><div>${esc(l.institution || "\u2014")}</div></div>
-        <div><div class="eyebrow">Students</div><div>${esc(used)}</div></div>
+        <div><div class="eyebrow">Institution</div><div>${esc2(l.institution || "\u2014")}</div></div>
+        <div><div class="eyebrow">Students</div><div>${esc2(used)}</div></div>
         <div><div class="eyebrow">Places left</div><div>${l.seatsLeft ?? "No limit"}</div></div>
-        <div><div class="eyebrow">Valid until</div><div>${esc(dateText2(l.expiresAt))}</div></div>
-        ${l.graceEndsAt ? `<div><div class="eyebrow">Grace period ends</div><div>${esc(dateText2(l.graceEndsAt))}</div></div>` : ""}
-        ${l.fingerprint ? `<div><div class="eyebrow">Key fingerprint</div><div><code>${esc(l.fingerprint)}</code></div></div>` : ""}
+        <div><div class="eyebrow">Valid until</div><div>${esc2(dateText2(l.expiresAt))}</div></div>
+        ${l.graceEndsAt ? `<div><div class="eyebrow">Grace period ends</div><div>${esc2(dateText2(l.graceEndsAt))}</div></div>` : ""}
+        ${l.fingerprint ? `<div><div class="eyebrow">Key fingerprint</div><div><code>${esc2(l.fingerprint)}</code></div></div>` : ""}
       </div>
       ${l.studentCap ? `<div style="height:8px;border-radius:6px;background:var(--line,#e5e7ef);overflow:hidden" aria-label="${pct}% of student places used"><div style="height:100%;width:${pct}%;background:${pct >= 90 ? "#c0392b" : "var(--accent,#6c5ce7)"}"></div></div>` : ""}
       <p style="margin:0;color:var(--muted);font-size:13px">The licence only controls new student registrations. It never signs anyone out or stops a lab or exam that is running.</p>
@@ -3447,30 +17938,30 @@ var SUB = {
   MANAGEMENT: "All departments at a glance: lab progress, exam results and where support is needed."
 };
 var LEVEL = { action: "blue", watch: "orange", info: "", good: "green" };
-var tile = (label, value) => `<div class="panel" style="padding:12px 14px;display:grid;gap:2px"><small style="color:var(--muted)">${esc(label)}</small><strong style="font-size:22px">${esc(value)}</strong></div>`;
+var tile = (label, value) => `<div class="panel" style="padding:12px 14px;display:grid;gap:2px"><small style="color:var(--muted)">${esc2(label)}</small><strong style="font-size:22px">${esc2(value)}</strong></div>`;
 function groupTable(title, rows) {
   if (!rows.length) return "";
-  return `<div class="panel" style="display:grid;gap:10px"><div class="panel-title">${esc(title)}</div>
+  return `<div class="panel" style="display:grid;gap:10px"><div class="panel-title">${esc2(title)}</div>
     <div style="overflow-x:auto"><table class="table" style="width:100%"><thead><tr><th>Name</th><th>Labs</th><th>Students</th><th>Completed</th><th>Waiting reviews</th><th>Viva marks waiting</th><th>Exam average</th><th>May need support</th></tr></thead>
-    <tbody>${rows.map((r) => `<tr><td>${esc(r.name)}</td><td>${esc(r.labs)}</td><td>${esc(r.students)}</td><td>${esc(r.completionPct)}%</td><td>${esc(r.awaitingReview)}</td><td>${esc(r.vivasWaiting)}</td><td>${r.examAveragePct === null ? "-" : `${esc(r.examAveragePct)}%`}</td><td>${esc(r.studentsNeedingSupport)}</td></tr>`).join("")}</tbody></table></div></div>`;
+    <tbody>${rows.map((r) => `<tr><td>${esc2(r.name)}</td><td>${esc2(r.labs)}</td><td>${esc2(r.students)}</td><td>${esc2(r.completionPct)}%</td><td>${esc2(r.awaitingReview)}</td><td>${esc2(r.vivasWaiting)}</td><td>${r.examAveragePct === null ? "-" : `${esc2(r.examAveragePct)}%`}</td><td>${esc2(r.studentsNeedingSupport)}</td></tr>`).join("")}</tbody></table></div></div>`;
 }
 function labsTable(labs, audience) {
   if (!labs.length) return '<div class="panel"><p style="margin:0;color:var(--muted)">No labs yet.</p></div>';
   return `<div class="panel" style="display:grid;gap:10px"><div class="panel-title">Labs</div>
     <div style="overflow-x:auto"><table class="table" style="width:100%"><thead><tr><th>Lab</th>${audience === "FACULTY" ? "" : "<th>Faculty</th>"}<th>Students</th><th>Completed</th><th>Re-practice</th><th>Waiting reviews</th><th>Joined a weekly challenge</th><th>Exams</th></tr></thead>
-    <tbody>${labs.map((l) => `<tr><td>${esc(l.lab)}</td>${audience === "FACULTY" ? "" : `<td>${esc(l.facultyName)}</td>`}<td>${esc(l.students)}</td><td>${esc(l.completionPct)}%</td><td>${esc(l.repractice)}</td><td>${esc(l.awaitingReview)}</td><td>${esc(l.challengeStudents)} of ${esc(l.students)}</td>
-      <td>${l.exams.map((e) => `${e.kind === "INTERNAL" ? "Internal" : "External"} ${esc(e.averagePct)}%`).join(", ") || "-"}</td></tr>`).join("")}</tbody></table></div></div>`;
+    <tbody>${labs.map((l) => `<tr><td>${esc2(l.lab)}</td>${audience === "FACULTY" ? "" : `<td>${esc2(l.facultyName)}</td>`}<td>${esc2(l.students)}</td><td>${esc2(l.completionPct)}%</td><td>${esc2(l.repractice)}</td><td>${esc2(l.awaitingReview)}</td><td>${esc2(l.challengeStudents)} of ${esc2(l.students)}</td>
+      <td>${l.exams.map((e) => `${e.kind === "INTERNAL" ? "Internal" : "External"} ${esc2(e.averagePct)}%`).join(", ") || "-"}</td></tr>`).join("")}</tbody></table></div></div>`;
 }
 function supportPanel(labs) {
   const rows = labs.flatMap((l) => l.support.map((s) => ({ ...s, lab: l.lab })));
   if (!rows.length) return "";
   return `<div class="panel" style="display:grid;gap:8px"><div class="panel-title">Students who may need support</div>
     <small style="color:var(--muted)">A kind word, a recap or extra practice time usually helps.</small>
-    ${rows.map((r) => `<div style="border-top:1px solid var(--line);padding-top:6px;font-size:13px"><strong>${esc(r.rollNumber)} ${esc(r.name)}</strong> <small style="color:var(--muted)">${esc(r.lab)}</small><div>${esc(r.reasons.join(", "))}</div></div>`).join("")}</div>`;
+    ${rows.map((r) => `<div style="border-top:1px solid var(--line);padding-top:6px;font-size:13px"><strong>${esc2(r.rollNumber)} ${esc2(r.name)}</strong> <small style="color:var(--muted)">${esc2(r.lab)}</small><div>${esc2(r.reasons.join(", "))}</div></div>`).join("")}</div>`;
 }
 function aiPanel(d) {
   const r = d.aiReport;
-  const body = r ? `<p style="margin:0">${esc(r.summary)}</p>${r.recommendations?.length ? `<ol style="margin:0;padding-left:18px">${r.recommendations.map((x) => `<li>${esc(x)}</li>`).join("")}</ol>` : ""}<small style="color:var(--muted)">Written ${esc(when5(r.createdAt))}${r.by === "RULES" ? " from the notes above (the AI was not available)" : " by the AI from the numbers on this page"}.</small>` : '<p style="margin:0;color:var(--muted)">No report yet. A fresh one is written every Monday morning.</p>';
+  const body = r ? `<p style="margin:0">${esc2(r.summary)}</p>${r.recommendations?.length ? `<ol style="margin:0;padding-left:18px">${r.recommendations.map((x) => `<li>${esc2(x)}</li>`).join("")}</ol>` : ""}<small style="color:var(--muted)">Written ${esc2(when5(r.createdAt))}${r.by === "RULES" ? " from the notes above (the AI was not available)" : " by the AI from the numbers on this page"}.</small>` : '<p style="margin:0;color:var(--muted)">No report yet. A fresh one is written every Monday morning.</p>';
   return `<div class="panel" style="display:grid;gap:8px"><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><div class="panel-title" style="margin:0">AI report and recommendations</div>
     ${d.aiAvailable ? '<button class="btn btn-sm btn-light" id="ld-ai">Write a fresh report</button>' : ""}</div>${body}</div>`;
 }
@@ -3486,8 +17977,8 @@ async function renderLabDashboard() {
   $7("#page").innerHTML = `
     <div class="welcome"><div>
       <div class="eyebrow">LAB INSIGHTS</div>
-      <h1 class="h1">${esc(TITLE[d.audience])}</h1>
-      <p class="sub">${esc(SUB[d.audience])}</p>
+      <h1 class="h1">${esc2(TITLE[d.audience])}</h1>
+      <p class="sub">${esc2(SUB[d.audience])}</p>
     </div></div>
     <div style="display:grid;gap:14px">
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px">
@@ -3496,7 +17987,7 @@ async function renderLabDashboard() {
         ${tile("Exam average", t.examAveragePct === null ? "-" : `${t.examAveragePct}%`)}${tile("May need support", t.studentsNeedingSupport)}
       </div>
       <div class="panel" style="display:grid;gap:8px"><div class="panel-title">What needs attention</div>
-        ${d.insights.map((n) => `<div style="display:flex;gap:8px;align-items:flex-start;font-size:13.5px"><span class="pill ${LEVEL[n.level] || ""}" style="flex:none">${esc({ action: "To do", watch: "Watch", info: "Note", good: "Good" }[n.level] || "Note")}</span><span>${esc(n.text)}</span></div>`).join("")}
+        ${d.insights.map((n) => `<div style="display:flex;gap:8px;align-items:flex-start;font-size:13.5px"><span class="pill ${LEVEL[n.level] || ""}" style="flex:none">${esc2({ action: "To do", watch: "Watch", info: "Note", good: "Good" }[n.level] || "Note")}</span><span>${esc2(n.text)}</span></div>`).join("")}
       </div>
       ${aiPanel(d)}
       ${groupTable("By department", d.byDepartment)}
@@ -3545,7 +18036,7 @@ async function load3() {
   try {
     ({ classes } = await request10("/api/faculty/class-seats"));
   } catch (err) {
-    box.innerHTML = `<div class="panel"><p style="margin:0;color:var(--muted)">${esc(err.message)}</p></div>`;
+    box.innerHTML = `<div class="panel"><p style="margin:0;color:var(--muted)">${esc2(err.message)}</p></div>`;
     return;
   }
   if (!classes.length) {
@@ -3556,22 +18047,22 @@ async function load3() {
     <div class="panel" style="display:grid;gap:10px">
       <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;justify-content:space-between">
         <div>
-          <div class="panel-title" style="margin:0">${esc(c.name)}</div>
+          <div class="panel-title" style="margin:0">${esc2(c.name)}</div>
           <small style="color:var(--muted)">${c.capacity === null ? `${c.used} students, no seat limit set` : `${c.used} of ${c.capacity} seats taken${c.left === 0 ? " (full)" : `, ${c.left} free`}`}${c.waiting ? ` \xB7 ${c.waiting} waiting` : ""}</small>
         </div>
         <div style="display:flex;gap:8px;align-items:center">
-          <label style="font-size:12.5px">Seats <input type="number" min="1" max="500" class="cs-seats" data-id="${esc(c.id)}" value="${c.capacity ?? ""}" style="width:80px"></label>
-          <button class="btn btn-sm cs-save" data-id="${esc(c.id)}">Save</button>
+          <label style="font-size:12.5px">Seats <input type="number" min="1" max="500" class="cs-seats" data-id="${esc2(c.id)}" value="${c.capacity ?? ""}" style="width:80px"></label>
+          <button class="btn btn-sm cs-save" data-id="${esc2(c.id)}">Save</button>
         </div>
       </div>
       ${c.waitlist.length ? `<table class="table" style="width:100%"><thead><tr><th>#</th><th>Student</th><th>Waiting since</th></tr></thead><tbody>
-        ${c.waitlist.map((s) => `<tr><td>${s.position}</td><td>${esc(s.rollNumber || "")} ${esc(s.name || "")}</td><td>${esc(new Date(s.since).toLocaleString())}</td></tr>`).join("")}
+        ${c.waitlist.map((s) => `<tr><td>${s.position}</td><td>${esc2(s.rollNumber || "")} ${esc2(s.name || "")}</td><td>${esc2(new Date(s.since).toLocaleString())}</td></tr>`).join("")}
       </tbody></table>` : ""}
     </div>
   `).join("");
   $$4(".cs-save").forEach((b) => {
     b.onclick = async () => {
-      const input = $$4(".cs-seats").find((i) => i.dataset.id === b.dataset.id);
+      const input = $$4(".cs-seats").find((i2) => i2.dataset.id === b.dataset.id);
       try {
         const { admitted } = await request10(`/api/faculty/classes/${encodeURIComponent(b.dataset.id)}/seats`, { method: "PUT", body: JSON.stringify({ seats: Number(input.value) }) });
         toast9(admitted ? `Saved. ${admitted} student${admitted === 1 ? "" : "s"} from the waitlist got a seat.` : "Seats saved.", "success");
@@ -3598,23 +18089,23 @@ async function renderVivaTake({ submissionId, vivaId, onDone }) {
   }
   if (viva.summary) return showDone(viva.marking?.feedback, onDone);
   const answered = new Set((viva.answers || []).map((a) => a.questionId));
-  let i = viva.questions.findIndex((q) => !answered.has(q.id));
-  if (i < 0) i = viva.questions.length - 1;
+  let i2 = viva.questions.findIndex((q) => !answered.has(q.id));
+  if (i2 < 0) i2 = viva.questions.length - 1;
   const Speech = w11().SpeechRecognition || w11().webkitSpeechRecognition;
   const show = () => {
-    const q = viva.questions[i];
+    const q = viva.questions[i2];
     $9("#page").innerHTML = `
       <div class="welcome"><div>
         <div class="eyebrow">LAB VIVA</div>
-        <h1 class="h1">Question ${i + 1} of ${viva.questions.length}</h1>
+        <h1 class="h1">Question ${i2 + 1} of ${viva.questions.length}</h1>
         <p class="sub">Take your time. Answer in your own words; there are no trick questions. You can type, or press the microphone and speak.</p>
       </div></div>
       <div class="panel" style="display:grid;gap:12px">
-        <div style="font-size:16px;font-weight:700;line-height:1.5">${esc(q.text)}</div>
+        <div style="font-size:16px;font-weight:700;line-height:1.5">${mathText(q.text)}</div>
         <textarea id="vt-answer" rows="5" style="width:100%;font-size:14px;padding:10px" placeholder="Your answer\u2026"></textarea>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           ${Speech ? '<button class="btn btn-sm btn-light" id="vt-mic">\u{1F3A4} Speak</button>' : ""}
-          <button class="btn" id="vt-next">${i === viva.questions.length - 1 ? "Finish viva" : "Next question"}</button>
+          <button class="btn" id="vt-next">${i2 === viva.questions.length - 1 ? "Finish viva" : "Next question"}</button>
           <small id="vt-status" style="color:var(--muted)"></small>
         </div>
       </div>`;
@@ -3638,13 +18129,13 @@ async function renderVivaTake({ submissionId, vivaId, onDone }) {
       };
     }
     $9("#vt-next").onclick = async () => {
-      const text = $9("#vt-answer").value.trim();
-      if (!text && !confirm("Skip this question without an answer?")) return;
+      const text2 = $9("#vt-answer").value.trim();
+      if (!text2 && !confirm("Skip this question without an answer?")) return;
       $9("#vt-next").disabled = true;
       try {
-        await request11(`/api/viva/${encodeURIComponent(viva.id)}/answer`, { method: "POST", body: JSON.stringify({ questionId: q.id, text, seconds: Math.round((Date.now() - started) / 1e3) }) });
-        if (i < viva.questions.length - 1) {
-          i++;
+        await request11(`/api/viva/${encodeURIComponent(viva.id)}/answer`, { method: "POST", body: JSON.stringify({ questionId: q.id, text: text2, seconds: Math.round((Date.now() - started) / 1e3) }) });
+        if (i2 < viva.questions.length - 1) {
+          i2++;
           show();
           return;
         }
@@ -3666,7 +18157,7 @@ function showDone(feedback, onDone) {
       <h1 class="h1">Well done, your viva is complete</h1>
       <p class="sub">Your faculty will look at it and confirm your mark out of 5. You will see it next to the experiment.</p>
     </div></div>
-    ${feedback ? `<div class="panel"><div class="panel-title">Feedback</div><p style="margin:0;line-height:1.6">${esc(feedback)}</p></div>` : ""}
+    ${feedback ? `<div class="panel"><div class="panel-title">Feedback</div><p style="margin:0;line-height:1.6">${esc2(feedback)}</p></div>` : ""}
     <button class="btn" id="vt-back" style="margin-top:14px">Back to the lab</button>`;
   $9("#vt-back").onclick = () => onDone && onDone();
 }
@@ -3675,22 +18166,22 @@ function showDone(feedback, onDone) {
 var when6 = (t) => new Date(t).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 var KIND = { INTERNAL: "Internal lab exam", EXTERNAL: "External lab exam" };
 function examLine(x) {
-  const result = x.result ? `<span class="pill green">${esc(x.result.mark)}/${esc(x.result.outOf)}</span>` : "";
+  const result = x.result ? `<span class="pill green">${esc2(x.result.mark)}/${esc2(x.result.outOf)}</span>` : "";
   const body = {
-    UPCOMING: `<span class="pill blue">Opens ${esc(when6(x.startsAt))}</span>`,
-    OPEN: `<button class="btn btn-sm lx-start" data-id="${esc(x.id)}">Start exam</button><small style="color:var(--muted)">Closes ${esc(when6(x.endsAt))}</small>`,
-    IN_PROGRESS: `<button class="btn btn-sm lx-start" data-id="${esc(x.id)}">Continue exam</button><small style="color:var(--muted)">Closes ${esc(when6(x.endsAt))}</small>`,
+    UPCOMING: `<span class="pill blue">Opens ${esc2(when6(x.startsAt))}</span>`,
+    OPEN: `<button class="btn btn-sm lx-start" data-id="${esc2(x.id)}">Start exam</button><small style="color:var(--muted)">Closes ${esc2(when6(x.endsAt))}</small>`,
+    IN_PROGRESS: `<button class="btn btn-sm lx-start" data-id="${esc2(x.id)}">Continue exam</button><small style="color:var(--muted)">Closes ${esc2(when6(x.endsAt))}</small>`,
     SUBMITTED: x.result ? "" : '<span class="pill green">Handed in. Marks appear when the exam closes.</span>',
     MISSED: '<span class="pill">Closed</span>'
   }[x.state] || "";
   return `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:8px 0;border-top:1px solid var(--line)">
-    <strong>${esc(KIND[x.kind] || x.kind)}</strong><small style="color:var(--muted)">${esc(x.durationMinutes)} minutes \xB7 ${esc(x.marks)} marks</small>${body}${result}</div>`;
+    <strong>${esc2(KIND[x.kind] || x.kind)}</strong><small style="color:var(--muted)">${esc2(x.durationMinutes)} minutes \xB7 ${esc2(x.marks)} marks</small>${body}${result}</div>`;
 }
 function stagesPanel(stages) {
   if (!stages) return "";
   const c = stages.challenge;
   const cur = c?.current;
-  const challenge = !c ? "" : cur && (cur.state === "RUNNING" || cur.state === "FROZEN") ? `<span class="pill green">Weekly challenge running now${cur.entered ? "" : ": enter it under Weekly challenges"}</span>` : cur && cur.state === "UPCOMING" ? `<span class="pill blue">Weekly challenge ${esc(when6(cur.startsAt))}</span>` : `<span class="pill">Weekly challenge every ${esc(c.slot)}</span>`;
+  const challenge = !c ? "" : cur && (cur.state === "RUNNING" || cur.state === "FROZEN") ? `<span class="pill green">Weekly challenge running now${cur.entered ? "" : ": enter it under Weekly challenges"}</span>` : cur && cur.state === "UPCOMING" ? `<span class="pill blue">Weekly challenge ${esc2(when6(cur.startsAt))}</span>` : `<span class="pill">Weekly challenge every ${esc2(c.slot)}</span>`;
   return `<div class="panel" style="margin-bottom:16px;display:grid;gap:6px">
     <div class="panel-title" style="margin:0">Your lab journey</div>
     <small style="color:var(--muted)">Lab sessions, a weekly coding challenge to practise (not part of marks), then the internal exam, then the external exam.</small>
@@ -3698,13 +18189,13 @@ function stagesPanel(stages) {
     ${stages.exams.map(examLine).join("")}
   </div>`;
 }
-function wireStages({ request: request16, toast: toast15, open }) {
+function wireStages({ request: request16, toast: toast15, open: open2 }) {
   document.querySelectorAll(".lx-start").forEach((b) => {
     b.onclick = async () => {
       b.disabled = true;
       try {
         const { attempt, remainingSeconds } = await request16(`/api/student/lab-exams/${encodeURIComponent(b.dataset.id)}/start`, { method: "POST" });
-        open(attempt, remainingSeconds);
+        open2(attempt, remainingSeconds);
       } catch (err) {
         toast15(err.message, "error");
         b.disabled = false;
@@ -3734,7 +18225,7 @@ function asQuestion(p) {
     outputFormat: p.outputFormat,
     example1: ex[0] ? { input: ex[0].input, output: ex[0].expected } : void 0,
     example2: ex[1] ? { input: ex[1].input, output: ex[1].expected } : void 0,
-    testCases: ex.map((t, i) => ({ id: t.id || `${p.id}-ex${i + 1}`, input: t.input, expected: t.expected, hidden: false }))
+    testCases: ex.map((t, i2) => ({ id: t.id || `${p.id}-ex${i2 + 1}`, input: t.input, expected: t.expected, hidden: false }))
   };
 }
 function statusLine(c) {
@@ -3743,32 +18234,32 @@ function statusLine(c) {
     case "DRAFT":
       return '<span class="pill orange">Being prepared</span>';
     case "UPCOMING":
-      return `<span class="pill blue">Starts ${esc(when7(c.startsAt))}</span>`;
+      return `<span class="pill blue">Starts ${esc2(when7(c.startsAt))}</span>`;
     case "RUNNING":
-      return `<span class="pill green">Running now, ends ${esc(when7(c.endsAt))}</span>`;
+      return `<span class="pill green">Running now, ends ${esc2(when7(c.endsAt))}</span>`;
     case "FROZEN":
-      return `<span class="pill green">Last minutes, ends ${esc(when7(c.endsAt))}</span>`;
+      return `<span class="pill green">Last minutes, ends ${esc2(when7(c.endsAt))}</span>`;
     default:
       return '<span class="pill">Finished. The problems stay open for practice.</span>';
   }
 }
 function problemRow(c, p, mine) {
   const result = mine?.problems.find((x) => x.questionId === p.questionId);
-  const badge = result?.solved ? `<span class="pill green">\u2713 Solved at minute ${esc(result.atMinute)}</span>` : result?.attempts ? `<span class="pill orange">${esc(result.attempts)} tries so far</span>` : "";
+  const badge = result?.solved ? `<span class="pill green">\u2713 Solved at minute ${esc2(result.atMinute)}</span>` : result?.attempts ? `<span class="pill orange">${esc2(result.attempts)} tries so far</span>` : "";
   return `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;border-top:1px solid var(--line);padding-top:8px">
-    <span class="pill ${LEVEL2[p.difficulty] || ""}">${esc(LEVEL_NAMES2[p.difficulty] || p.difficulty)}</span><strong>${esc(p.title)}</strong>${badge}
-    <button class="btn btn-sm wc-solve" data-id="${esc(c.id)}" data-q="${esc(p.questionId)}">${c.state === "ENDED" ? "Practise" : "Solve"}</button></div>`;
+    <span class="pill ${LEVEL2[p.difficulty] || ""}">${esc2(LEVEL_NAMES2[p.difficulty] || p.difficulty)}</span><strong>${esc2(p.title)}</strong>${badge}
+    <button class="btn btn-sm wc-solve" data-id="${esc2(c.id)}" data-q="${esc2(p.questionId)}">${c.state === "ENDED" ? "Practise" : "Solve"}</button></div>`;
 }
 function labBlock(l, mine) {
   const c = l.current;
   const live = c && (c.state === "RUNNING" || c.state === "FROZEN");
-  const action = live && !c.entered ? `<button class="btn wc-enter" data-id="${esc(c.id)}">Enter the challenge</button>` : c && c.state === "UPCOMING" && !c.entered ? `<button class="btn btn-light wc-enter" data-id="${esc(c.id)}">Register now</button>` : c?.entered ? '<span class="pill green">You are in</span>' : "";
+  const action = live && !c.entered ? `<button class="btn wc-enter" data-id="${esc2(c.id)}">Enter the challenge</button>` : c && c.state === "UPCOMING" && !c.entered ? `<button class="btn btn-light wc-enter" data-id="${esc2(c.id)}">Register now</button>` : c?.entered ? '<span class="pill green">You are in</span>' : "";
   return `<div class="panel" style="display:grid;gap:10px">
-    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><div class="panel-title" style="margin:0">${esc(l.lab)}</div>${statusLine(c)}${action}</div>
-    <small style="color:var(--muted)">Every ${esc(l.slotText)} (India time). Three problems from experiments you have already done: Easy (like your lab exercises), Intermediate (like HackerRank or LeetCode) and Expert (placement test style).</small>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><div class="panel-title" style="margin:0">${esc2(l.lab)}</div>${statusLine(c)}${action}</div>
+    <small style="color:var(--muted)">Every ${esc2(l.slotText)} (India time). Three problems from experiments you have already done: Easy (like your lab exercises), Intermediate (like HackerRank or LeetCode) and Expert (placement test style).</small>
     ${c ? c.problems.map((p) => problemRow(c, p, mine[c.id])).join("") : ""}
-    ${c && c.state !== "DRAFT" ? `<div><button class="btn btn-sm btn-light wc-board" data-id="${esc(c.id)}">Leaderboard</button></div><div class="wc-board-box" data-id="${esc(c.id)}"></div>` : ""}
-    ${l.past.length ? `<small style="color:var(--muted)">Earlier weeks: ${l.past.map((x) => `<a href="#" class="wc-past" data-id="${esc(x.id)}">${esc(x.weekKey)}</a>`).join(", ")}</small>` : ""}
+    ${c && c.state !== "DRAFT" ? `<div><button class="btn btn-sm btn-light wc-board" data-id="${esc2(c.id)}">Leaderboard</button></div><div class="wc-board-box" data-id="${esc2(c.id)}"></div>` : ""}
+    ${l.past.length ? `<small style="color:var(--muted)">Earlier weeks: ${l.past.map((x) => `<a href="#" class="wc-past" data-id="${esc2(x.id)}">${esc2(x.weekKey)}</a>`).join(", ")}</small>` : ""}
   </div>`;
 }
 async function renderStudentChallenges({ openProblem }) {
@@ -3796,7 +18287,7 @@ async function renderStudentChallenges({ openProblem }) {
     <div style="display:grid;gap:14px">
       ${data.labs.length ? data.labs.map((l) => labBlock(l, mine)).join("") : '<div class="panel"><p style="margin:0;color:var(--muted)">You are not in a lab yet.</p></div>'}
     </div>`;
-  const open = async (challenge, questionId) => {
+  const open2 = async (challenge, questionId) => {
     const questions = challenge.problems.map(asQuestion);
     openProblem({ challenge, questionId, questions });
   };
@@ -3813,7 +18304,7 @@ async function renderStudentChallenges({ openProblem }) {
     };
   });
   $$5(".wc-solve").forEach((b) => {
-    b.onclick = () => open(byId[b.dataset.id], b.dataset.q);
+    b.onclick = () => open2(byId[b.dataset.id], b.dataset.q);
   });
   $$5(".wc-board").forEach((b) => {
     b.onclick = async () => {
@@ -3830,7 +18321,7 @@ async function renderStudentChallenges({ openProblem }) {
       e.preventDefault();
       try {
         const { challenge } = await request12(`/api/challenges/${encodeURIComponent(a.dataset.id)}`);
-        if (challenge.problems.length) open(challenge, challenge.problems[0].questionId);
+        if (challenge.problems.length) open2(challenge, challenge.problems[0].questionId);
       } catch (err) {
         toast11(err.message, "error");
       }
@@ -3867,15 +18358,15 @@ async function renderCollegeBranding(tenantId = "") {
   try {
     data = await request13(`/api/college-branding${tenantId ? `?tenantId=${encodeURIComponent(tenantId)}` : ""}`);
   } catch (err) {
-    app.innerHTML = `<div class="panel"><div class="error">${esc(err.message)}</div></div>`;
+    app.innerHTML = `<div class="panel"><div class="error">${esc2(err.message)}</div></div>`;
     return;
   }
   let logo = data.logo || null;
   let logoChanged = false;
   let badges = data.badges || null;
   let badgesChanged = false;
-  const badgesPreview = () => badges ? `<img src="${esc(badges)}" alt="Accreditation badges" style="max-width:260px;max-height:90px;object-fit:contain;border:1px solid var(--line);border-radius:8px;padding:6px;background:#fff">` : '<div style="width:200px;height:60px;border:1px dashed var(--line);border-radius:8px;display:grid;place-items:center;color:var(--muted);font-size:12px">No badges</div>';
-  const preview = () => logo ? `<img src="${esc(logo)}" alt="College logo" style="max-width:160px;max-height:120px;object-fit:contain;border:1px solid var(--line);border-radius:8px;padding:6px;background:#fff">` : '<div style="width:120px;height:90px;border:1px dashed var(--line);border-radius:8px;display:grid;place-items:center;color:var(--muted);font-size:12px">No logo</div>';
+  const badgesPreview = () => badges ? `<img src="${esc2(badges)}" alt="Accreditation badges" style="max-width:260px;max-height:90px;object-fit:contain;border:1px solid var(--line);border-radius:8px;padding:6px;background:#fff">` : '<div style="width:200px;height:60px;border:1px dashed var(--line);border-radius:8px;display:grid;place-items:center;color:var(--muted);font-size:12px">No badges</div>';
+  const preview = () => logo ? `<img src="${esc2(logo)}" alt="College logo" style="max-width:160px;max-height:120px;object-fit:contain;border:1px solid var(--line);border-radius:8px;padding:6px;background:#fff">` : '<div style="width:120px;height:90px;border:1px dashed var(--line);border-radius:8px;display:grid;place-items:center;color:var(--muted);font-size:12px">No logo</div>';
   app.innerHTML = `
     <div class="panel" style="display:grid;gap:16px;max-width:640px">
       <div>
@@ -3884,10 +18375,10 @@ async function renderCollegeBranding(tenantId = "") {
       </div>
       ${data.tenants && data.tenants.length ? `
         <label style="display:grid;gap:6px;font-size:13px;font-weight:600">University
-          <select id="cb-tenant">${data.tenants.map((t) => `<option value="${esc(t.id)}"${t.id === data.tenantId ? " selected" : ""}>${esc(t.name)}</option>`).join("")}</select>
+          <select id="cb-tenant">${data.tenants.map((t) => `<option value="${esc2(t.id)}"${t.id === data.tenantId ? " selected" : ""}>${esc2(t.name)}</option>`).join("")}</select>
         </label>` : ""}
       <label style="display:grid;gap:6px;font-size:13px;font-weight:600">College name, as it should be printed
-        <input id="cb-name" value="${esc(data.name)}" maxlength="150" style="padding:10px 12px;border:1px solid var(--line);border-radius:8px;font-size:14px" placeholder="For example ABC College of Engineering">
+        <input id="cb-name" value="${esc2(data.name)}" maxlength="150" style="padding:10px 12px;border:1px solid var(--line);border-radius:8px;font-size:14px" placeholder="For example ABC College of Engineering">
       </label>
       <div style="display:grid;gap:8px">
         <span style="font-size:13px;font-weight:600">Logo (PNG or JPG, smaller than 300 KB)</span>
@@ -3973,7 +18464,7 @@ async function renderCollegeBranding(tenantId = "") {
   if (!data.canSign) return;
   let signature = data.signature || null;
   const showSignature = () => {
-    $11("#sg-preview").innerHTML = signature ? `<img src="${esc(signature)}" alt="Your signature" style="max-width:220px;max-height:90px;object-fit:contain;border:1px solid var(--line);border-radius:8px;padding:6px;background:#fff">` : '<div style="width:200px;height:70px;border:1px dashed var(--line);border-radius:8px;display:grid;place-items:center;color:var(--muted);font-size:12px">No signature yet</div>';
+    $11("#sg-preview").innerHTML = signature ? `<img src="${esc2(signature)}" alt="Your signature" style="max-width:220px;max-height:90px;object-fit:contain;border:1px solid var(--line);border-radius:8px;padding:6px;background:#fff">` : '<div style="width:200px;height:70px;border:1px dashed var(--line);border-radius:8px;display:grid;place-items:center;color:var(--muted);font-size:12px">No signature yet</div>';
     $11("#sg-remove").style.display = signature ? "inline-flex" : "none";
   };
   const saveSignature = async (value) => {
@@ -4009,8 +18500,8 @@ var STATE = {
   ENDED: ["", "Finished"]
 };
 var statePill = (c) => {
-  const [cls, text] = STATE[c.state] || ["", c.state];
-  return `<span class="pill ${cls}">${esc(text)}</span>`;
+  const [cls, text2] = STATE[c.state] || ["", c.state];
+  return `<span class="pill ${cls}">${esc2(text2)}</span>`;
 };
 async function renderGlobalContests({ openProblem }) {
   let list;
@@ -4030,21 +18521,21 @@ async function renderGlobalContests({ openProblem }) {
   const block = (c) => {
     const d = details[c.id];
     const live = c.state === "RUNNING" || c.state === "FROZEN";
-    const action = !c.entered && (live || c.state === "UPCOMING") ? `<button class="btn ${live ? "" : "btn-light"} gc-enter" data-id="${esc(c.id)}">${live ? "Enter the contest" : "Register now"}</button>` : c.entered ? '<span class="pill green">You are in</span>' : "";
+    const action = !c.entered && (live || c.state === "UPCOMING") ? `<button class="btn ${live ? "" : "btn-light"} gc-enter" data-id="${esc2(c.id)}">${live ? "Enter the contest" : "Register now"}</button>` : c.entered ? '<span class="pill green">You are in</span>' : "";
     const solved = (id) => d?.me?.problems?.find((x) => x.questionId === id);
     const problems = (d?.questions || []).map((p) => {
       const r = solved(p.questionId);
       return `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;border-top:1px solid var(--line);padding-top:8px">
-        ${p.difficulty ? `<span class="pill">${esc(p.difficulty)}</span>` : ""}<strong>${esc(p.title)}</strong>
-        ${r?.solved ? `<span class="pill green">\u2713 Solved at minute ${esc(r.atMinute)}</span>` : r?.attempts ? `<span class="pill orange">${esc(r.attempts)} tries so far</span>` : ""}
-        <button class="btn btn-sm gc-solve" data-id="${esc(c.id)}" data-q="${esc(p.questionId)}">${c.state === "ENDED" ? "Practise" : "Solve"}</button></div>`;
+        ${p.difficulty ? `<span class="pill">${esc2(p.difficulty)}</span>` : ""}<strong>${esc2(p.title)}</strong>
+        ${r?.solved ? `<span class="pill green">\u2713 Solved at minute ${esc2(r.atMinute)}</span>` : r?.attempts ? `<span class="pill orange">${esc2(r.attempts)} tries so far</span>` : ""}
+        <button class="btn btn-sm gc-solve" data-id="${esc2(c.id)}" data-q="${esc2(p.questionId)}">${c.state === "ENDED" ? "Practise" : "Solve"}</button></div>`;
     }).join("");
     return `<div class="panel" style="display:grid;gap:10px">
-      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><div class="panel-title" style="margin:0">${esc(c.title)}</div>${statePill(c)}${action}</div>
-      <small style="color:var(--muted)">${esc(when8(c.startsAt))} to ${esc(when8(c.endsAt))} \xB7 ${esc(c.questionCount)} problems \xB7 ${esc(c.entrantCount)} ${c.entrantCount === 1 ? "student" : "students"} entered from all colleges</small>
-      ${c.description ? `<p style="margin:0;font-size:12.5px">${esc(c.description)}</p>` : ""}
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><div class="panel-title" style="margin:0">${esc2(c.title)}</div>${statePill(c)}${action}</div>
+      <small style="color:var(--muted)">${esc2(when8(c.startsAt))} to ${esc2(when8(c.endsAt))} \xB7 ${esc2(c.questionCount)} problems \xB7 ${esc2(c.entrantCount)} ${c.entrantCount === 1 ? "student" : "students"} entered from all colleges</small>
+      ${c.description ? `<p style="margin:0;font-size:12.5px">${esc2(c.description)}</p>` : ""}
       ${problems}
-      ${c.state !== "UPCOMING" ? `<div><button class="btn btn-sm btn-light gc-board" data-id="${esc(c.id)}">Leaderboard</button></div><div class="gc-board-box" data-id="${esc(c.id)}"></div>` : ""}
+      ${c.state !== "UPCOMING" ? `<div><button class="btn btn-sm btn-light gc-board" data-id="${esc2(c.id)}">Leaderboard</button></div><div class="gc-board-box" data-id="${esc2(c.id)}"></div>` : ""}
     </div>`;
   };
   $12("#page").innerHTML = `
@@ -4112,21 +18603,21 @@ async function renderAdminGlobalContests() {
       <label style="display:grid;gap:4px;font-size:12.5px">About this contest (optional) <input id="gc-desc" maxlength="300"></label>
       <strong style="font-size:13px">Problems (pick 1 to 8)</strong>
       <div style="display:grid;gap:4px;max-height:260px;overflow:auto;border:1px solid var(--line);border-radius:10px;padding:8px">
-        ${bank.map((q) => `<label style="display:flex;gap:8px;align-items:center;font-size:12.5px"><input type="checkbox" class="gc-q" value="${esc(q.id)}">
-          <span>${esc(q.title)}</span><small style="color:var(--muted)">${esc([q.difficulty, q.language, q.courseCode].filter(Boolean).join(" \xB7 "))}</small></label>`).join("") || '<small style="color:var(--muted)">No approved questions in the bank yet.</small>'}
+        ${bank.map((q) => `<label style="display:flex;gap:8px;align-items:center;font-size:12.5px"><input type="checkbox" class="gc-q" value="${esc2(q.id)}">
+          <span>${esc2(q.title)}</span><small style="color:var(--muted)">${esc2([q.difficulty, q.language, q.courseCode].filter(Boolean).join(" \xB7 "))}</small></label>`).join("") || '<small style="color:var(--muted)">No approved questions in the bank yet.</small>'}
       </div>
       <div><button class="btn" id="gc-create">Create and publish</button></div>
     </div>
     <div class="panel" style="display:grid;gap:10px">
       <div class="panel-title">Global Contests</div>
       ${list.length ? list.map((c) => `<div style="border-top:1px solid var(--line);padding-top:8px;display:grid;gap:6px">
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><strong>${esc(c.title)}</strong>${statePill(c)}
-          <small style="color:var(--muted)">${esc(when8(c.startsAt))} \xB7 ${esc(c.questionCount)} problems \xB7 ${esc(c.entrantCount)} entered</small></div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><strong>${esc2(c.title)}</strong>${statePill(c)}
+          <small style="color:var(--muted)">${esc2(when8(c.startsAt))} \xB7 ${esc2(c.questionCount)} problems \xB7 ${esc2(c.entrantCount)} entered</small></div>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
-          ${c.state === "ENDED" ? "" : `<button class="btn btn-sm btn-light gc-publish" data-id="${esc(c.id)}" data-on="${c.state === "DRAFT" ? "1" : ""}">${c.state === "DRAFT" ? "Publish" : "Withdraw"}</button>`}
-          <button class="btn btn-sm btn-light gc-board" data-id="${esc(c.id)}">Leaderboard</button>
+          ${c.state === "ENDED" ? "" : `<button class="btn btn-sm btn-light gc-publish" data-id="${esc2(c.id)}" data-on="${c.state === "DRAFT" ? "1" : ""}">${c.state === "DRAFT" ? "Publish" : "Withdraw"}</button>`}
+          <button class="btn btn-sm btn-light gc-board" data-id="${esc2(c.id)}">Leaderboard</button>
         </div>
-        <div class="gc-board-box" data-id="${esc(c.id)}"></div>
+        <div class="gc-board-box" data-id="${esc2(c.id)}"></div>
       </div>`).join("") : '<p style="margin:0;color:var(--muted)">None yet.</p>'}
     </div>`;
   $12("#gc-create").onclick = async () => {
@@ -4239,6 +18730,407 @@ function startAutosave({ textarea, request: request16, keyOf: keyOf2, isBlank, o
   return { restore, stop, flush: sendNow };
 }
 
+// public/landing-screen.mjs
+var codeIcon = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="8 6 2 12 8 18"></polyline><polyline points="16 6 22 12 16 18"></polyline></svg>`;
+var icon2 = (paths) => `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
+var LANDING_AUDIENCES = [
+  {
+    who: "Management",
+    icon: icon2('<path d="M3 21h18"/><path d="M5 21V8l7-5 7 5v13"/><path d="M9 21v-6h6v6"/>'),
+    title: "Every department in one view",
+    points: ["Lab progress across the whole college", "Your own servers, your own licence", "JNTUK R20 and R23, or your own regulations"]
+  },
+  {
+    who: "HOD",
+    icon: icon2('<path d="M3 3v18h18"/><path d="M7 15l4-4 3 3 5-6"/>'),
+    title: "See which class needs help",
+    points: ["Faculty and student performance", "AI insights every week", "Audit log of every mark change"]
+  },
+  {
+    who: "Faculty",
+    icon: icon2('<path d="M4 4h12l4 4v12H4z"/><path d="M8 12h8M8 16h5"/>'),
+    title: "Upload the syllabus. That is all.",
+    points: ["Lab sessions follow your timetable", "No answer keys or test cases to write", "Viva marks suggested, you confirm"]
+  },
+  {
+    who: "Students",
+    icon: icon2('<path d="M22 10L12 5 2 10l10 5 10-5z"/><path d="M6 12v5c3 2 9 2 12 0v-5"/>'),
+    title: "Your own test cases, instant results",
+    points: ["Run your code and see it pass", "Viva opens the moment you pass", "Lab record ready to print"]
+  }
+];
+var LANDING_STEPS = [
+  ["Syllabus in", "Faculty upload the lab syllabus PDF. The experiments are read from it."],
+  ["Lab opens", "Each lab session opens on its own, at the time in the timetable."],
+  ["Own test cases", "Same experiment for everyone, but every student gets different test cases."],
+  ["Viva", "Pass both cases and a short viva of 5 to 10 questions starts."],
+  ["Marks and record", "Marks are saved and the lab record page is written for the student."]
+];
+var LANDING_FEATURES = [
+  "C, C++, Java and Python labs",
+  "SQL, shell and network labs",
+  "Maths shown in LaTeX",
+  "Weekly coding challenges",
+  "Internal and external lab exams",
+  "Printable lab record book",
+  "Seat-limited class registration",
+  "Works on phones"
+];
+var LANDING_SECTIONS = [
+  {
+    id: "lp-skills",
+    title: "Every student gets better at programming, whatever their level",
+    lead: "A first-year student who is still learning loops and a final-year student aiming for a product company need different practice. SmartCompile gives each of them problems at their level, checks every answer on their own test cases and moves them up step by step, so skills grow every week and not only on lab day.",
+    points: [
+      ["Three levels of practice", "Easy problems like the lab exercises, intermediate problems in the style of HackerRank and LeetCode, and expert problems in the style of company written tests."],
+      ["Personal test cases", "Every student gets different test cases, so the only way to pass is to write a program that works."],
+      ["Instant feedback", "Run the code and see which case passed, what was expected and what came out."],
+      ["Weekly coding challenges", "A new set every week, tied to the experiments the class is doing."],
+      ["Viva after every pass", "Short questions check that the student understands the code, not only that it runs."]
+    ],
+    picture: () => skillsPicture()
+  },
+  {
+    id: "lp-assess",
+    title: "Faculty and management see how every student is really doing",
+    lead: "Marks on paper hide who is struggling until the exam. SmartCompile records every run, every test case and every viva answer, so faculty can help a student in the same week, HODs can compare sections and faculty, and management can see the whole college in one place, with AI insights that point to what needs attention.",
+    points: [
+      ["Student by experiment view", "Who has passed, who is still trying and who has not started, for every experiment."],
+      ["Marks calculated for you", "Lab, viva, internal and external marks follow your university regulations, such as JNTUK R20 and R23."],
+      ["AI insights every week", "Faculty get advice per course, HODs get faculty and student performance, management gets the college view."],
+      ["Copy detection", "Programs that look too alike are flagged for the faculty to check."],
+      ["Audit log", "Every change to a mark is recorded with who made it and why."]
+    ],
+    picture: () => assessPicture()
+  },
+  {
+    id: "lp-placement",
+    title: "Ready for placement written tests before the drive begins",
+    lead: "Company drives start with an online written test: timed coding problems with hidden test cases. Students who meet that format for the first time on the day lose marks to nerves, not to knowledge. SmartCompile lets them practise in the same conditions all year, so the real test feels familiar.",
+    points: [
+      ["Expert-level problems", "Problems in the style of industry and placement written tests."],
+      ["Timed tests with hidden cases", "Practise against the clock, with test cases the student cannot see, just like the real thing."],
+      ["Global contests", "Compete with students from other colleges on a shared leaderboard."],
+      ["Internal and external exams", "The same timed format for lab exams, with unique test cases for each student."],
+      ["Progress the student can see", "Scores and solved problems over the year show what to practise next."]
+    ],
+    picture: () => placementPicture()
+  }
+];
+function featureSection(sec, i2) {
+  return `
+      <section class="lp-band lp-feature${i2 % 2 ? " lp-flip" : ""}" id="${sec.id}">
+        <div class="lp-ftext lp-rv">
+          <h2 class="lp-h2">${sec.title}</h2>
+          <p class="lp-lead">${sec.lead}</p>
+          <ul class="lp-points">
+            ${sec.points.map(([t, d]) => `<li><strong>${t}</strong><span>${d}</span></li>`).join("")}
+          </ul>
+        </div>
+        <div class="lp-3d lp-rv" aria-hidden="true"><div class="lp-3d-fit"><div class="lp-3d-stack">${sec.picture()}</div></div></div>
+      </section>`;
+}
+function skillsPicture() {
+  const levels = [
+    ["Easy", "Lab exercises", "Sum of digits of a number", 100, "#34d399"],
+    ["Intermediate", "HackerRank and LeetCode style", "Longest substring without repeats", 70, "#22d3ee"],
+    ["Expert", "Placement written-test style", "Minimum cost to connect all cities", 35, "#a78bfa"]
+  ];
+  return `
+    ${levels.map(([lvl, kind, prob, pct, col], i2) => `
+    <div class="lp-lvl lp-glass" style="--x:${i2 * 120}px;--y:${290 - i2 * 130}px;--z:${i2 * 70}px;--c:${col};--i:${i2}">
+      <div class="lp-lvl-top"><b>${lvl}</b><small>${kind}</small></div>
+      <p>${prob}</p>
+      <div class="lp-meter"><i style="--w:${pct}%"></i></div>
+    </div>`).join("")}
+    <div class="lp-chip lp-glass" style="--x:250px;--y:410px;--z:200px"><span class="lp-tick">\u2713</span>2 of 2 test cases passed</div>`;
+}
+function assessPicture() {
+  const rows = ["22222222221", "22222222210", "22222221100", "22222222222", "22221100000", "22222222110", "22222000000", "22222222221"];
+  const names = ["A. Ravi", "B. Sneha", "C. Kiran", "D. Priya", "E. Arjun", "F. Meena", "G. Varun", "H. Divya"];
+  return `
+    <div class="lp-dash lp-glass" style="--x:0px;--y:20px;--z:0px">
+      <div class="lp-dash-head"><b>CSE, section A</b><small>Experiments 1 to 10</small></div>
+      <div class="lp-heat">
+        ${rows.map((r, ri) => `<span class="lp-heat-name">${names[ri]}</span>${[...r.slice(1)].map((c, ci) => `<i class="h${c}" style="--k:${ri * 10 + ci}"></i>`).join("")}`).join("")}
+      </div>
+      <div class="lp-heat-key"><span><i class="h2"></i>Passed</span><span><i class="h1"></i>Trying</span><span><i class="h0"></i>Not started</span></div>
+    </div>
+    <div class="lp-card lp-glass" style="--x:360px;--y:-30px;--z:120px;width:240px">
+      <span class="lp-label">Section average</span>
+      <div class="lp-cmp"><span>A</span><i style="--w:78%"></i><span>B</span><i style="--w:64%"></i><span>C</span><i style="--w:71%"></i></div>
+    </div>
+    <div class="lp-card lp-glass lp-ai" style="--x:230px;--y:330px;--z:200px;width:290px">
+      <span class="lp-label">AI insight for faculty</span>
+      <p>Three students are stuck on experiment 6, pointers. A short revision in the next lab would help.</p>
+    </div>`;
+}
+function placementPicture() {
+  return `
+    <div class="lp-paper lp-glass" style="--x:0px;--y:20px;--z:0px">
+      <div class="lp-dash-head"><b>Placement practice test</b><small>Expert level</small></div>
+      ${["Find the first non-repeating character", "Rotate a matrix by 90 degrees", "Shortest path in a grid with walls"].map((q, i2) => `
+      <div class="lp-q"><span>Q${i2 + 1}</span><p>${q}</p><em class="${i2 < 2 ? "done" : ""}">${i2 < 2 ? "Solved" : "Open"}</em></div>`).join("")}
+      <div class="lp-q-foot">Hidden test cases: 8 of 10 passed</div>
+    </div>
+    <div class="lp-timer lp-glass" style="--x:420px;--y:-80px;--z:150px">
+      <svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="42"></circle><circle class="lp-ring" cx="50" cy="50" r="42"></circle></svg>
+      <b class="lp-clock">44:59</b><small>left</small>
+    </div>
+    <div class="lp-card lp-glass" style="--x:300px;--y:260px;--z:210px;width:250px">
+      <span class="lp-label">Your score</span>
+      <strong>82 / 100</strong>
+      <small>Up from 61 in the first test</small>
+    </div>`;
+}
+function editorCard() {
+  const cases = [["4 12 9", "12"], ["-3 -8 -1", "-1"]];
+  return `
+    <div class="lp-ed">
+      <div class="lp-ed-head">
+        <span class="lp-dots" aria-hidden="true"><b></b><b></b><b></b></span>
+        <span class="lp-file">Exp 4 \xB7 <code>largest.c</code></span>
+        <button type="button" id="auth-demo-run" class="lp-run"><svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20"></polygon></svg><span>Run</span></button>
+      </div>
+<pre><span class="k">int</span> main(<span class="k">void</span>) {
+    <span class="k">int</span> a, b, c;
+    scanf(<span class="s">"%d %d %d"</span>, &amp;a, &amp;b, &amp;c);
+    <span class="k">int</span> max = a &gt; b ? a : b;
+    printf(<span class="s">"%d\\n"</span>, max &gt; c ? max : c);
+}</pre>
+      <div class="auth-demo-cases" aria-live="polite">
+        ${cases.map(([input, out], i2) => `<div class="auth-case" data-case="${i2}">
+          <span class="auth-badge">Not run</span>
+          <span class="lp-case-name">Your case ${i2 + 1}</span>
+          <span><code>${input}</code> \u2192 <code class="got" data-out="${out}">\u2026</code></span>
+        </div>`).join("")}
+        <div class="auth-demo-done" hidden>Both passed. Marks saved, viva ready.</div>
+      </div>
+    </div>`;
+}
+function landingHtml(formHtml, { open: open2 = false } = {}) {
+  return `
+  <div class="lp auth-dark${open2 ? " lp-sheet-open" : ""}">
+    <div class="lp-aurora" aria-hidden="true"><i></i><i></i><i></i></div>
+    <div class="lp-grain" aria-hidden="true"></div>
+
+    <header class="lp-nav">
+      <a class="lp-brand" href="#lp-top"><span class="lp-mark">${codeIcon}</span>SmartCompile</a>
+      <nav class="lp-links" aria-label="Page sections">
+        <a href="#lp-skills">Students</a>
+        <a href="#lp-assess">Faculty and management</a>
+        <a href="#lp-placement">Placements</a>
+        <a href="#lp-how">How it works</a>
+      </nav>
+      <div class="lp-nav-btns">
+        <button type="button" class="lp-btn lp-ghost" data-open="register">New student</button>
+        <button type="button" class="lp-btn" data-open="signin">Sign in</button>
+      </div>
+    </header>
+
+    <main id="lp-top">
+      <section class="lp-hero">
+        <div class="lp-copy">
+          <h1>Coding labs that<br><span class="lp-grad">mark themselves.</span></h1>
+          <p class="lp-sub">Each student gets their own test cases. Pass both, the viva opens, marks are saved and the lab record writes itself. Faculty, HODs and management see every student's progress as it happens, and students leave ready for placement written tests.</p>
+          <div class="lp-cta">
+            <button type="button" class="lp-btn lp-big" data-open="signin">Sign in to your college</button>
+            <button type="button" class="lp-btn lp-ghost lp-big" id="lp-try">Try a demo run</button>
+          </div>
+        </div>
+
+        <div class="lp-scene" id="lp-scene">
+          <div class="lp-fit">
+            <div class="lp-stack" id="lp-stack">
+              <div class="lp-layer lp-l1">${editorCard()}</div>
+              <div class="lp-layer lp-l2 lp-glass" aria-hidden="true">
+                <span class="lp-label">Viva, experiment 4</span>
+                <p>Why does the ternary operator work here?</p>
+                <div class="lp-pips"><i></i><i></i><i></i><i></i><i class="off"></i></div>
+                <small>4 of 5 marks</small>
+              </div>
+              <div class="lp-layer lp-l3 lp-glass" aria-hidden="true">
+                <span class="lp-label">CSE lab progress</span>
+                <strong>Section A</strong>
+                <div class="lp-bars"><i style="--h:70%"></i><i style="--h:85%"></i><i style="--h:55%"></i><i style="--h:92%"></i><i style="--h:78%"></i><i style="--h:64%"></i></div>
+              </div>
+              <div class="lp-layer lp-l4 lp-glass" aria-hidden="true">
+                <span class="lp-label">Lab record</span>
+                <strong>Exp 4 added</strong>
+                <small>Aim, algorithm, output</small>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="lp-band" id="lp-who">
+        <h2 class="lp-h2 lp-rv">Made for everyone in the college</h2>
+        <div class="lp-who">
+          ${LANDING_AUDIENCES.map((a) => `
+          <article class="lp-tile lp-glass lp-rv lp-tilt">
+            <span class="lp-tile-icon">${a.icon}</span>
+            <h3>${a.who}</h3>
+            <p class="lp-tile-lead">${a.title}</p>
+            <ul>${a.points.map((p) => `<li>${p}</li>`).join("")}</ul>
+          </article>`).join("")}
+        </div>
+      </section>
+
+${LANDING_SECTIONS.map(featureSection).join("")}
+
+      <section class="lp-band" id="lp-how">
+        <h2 class="lp-h2 lp-rv">How a lab runs, start to finish</h2>
+        <ol class="lp-steps">
+          ${LANDING_STEPS.map(([t, d], i2) => `
+          <li class="lp-step lp-rv" style="--d:${i2 * 90}ms">
+            <span class="lp-step-n">${i2 + 1}</span>
+            <h3>${t}</h3>
+            <p>${d}</p>
+          </li>`).join("")}
+        </ol>
+      </section>
+
+      <section class="lp-band" id="lp-more">
+        <h2 class="lp-h2 lp-rv">Everything a college lab needs</h2>
+        <ul class="lp-feats">
+          ${LANDING_FEATURES.map((f, i2) => `<li class="lp-rv" style="--d:${i2 * 50}ms">${f}</li>`).join("")}
+        </ul>
+      </section>
+
+      <section class="lp-band lp-final lp-rv">
+        <div class="lp-final-card lp-glass">
+          <h2 class="lp-h2">Ready for your next lab?</h2>
+          <p>Students and faculty sign in with the account the college gave them.</p>
+          <div class="lp-cta">
+            <button type="button" class="lp-btn lp-big" data-open="signin">Sign in</button>
+            <button type="button" class="lp-btn lp-ghost lp-big" data-open="register">I am a new student</button>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="lp-foot"><span class="lp-brand"><span class="lp-mark">${codeIcon}</span>SmartCompile</span><span>Coding labs and exams for your college</span></footer>
+
+    <div class="lp-backdrop" data-close></div>
+    <aside class="lp-sheet" aria-label="Sign in" ${open2 ? "" : 'aria-hidden="true"'}>
+      <button type="button" class="lp-close" data-close aria-label="Close">\xD7</button>
+      ${formHtml}
+    </aside>
+  </div>`;
+}
+function wireLanding(root, { showForm } = {}) {
+  if (!root) return;
+  const still = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+  const sheet = root.querySelector(".lp-sheet");
+  const openSheet = () => {
+    root.classList.add("lp-sheet-open");
+    sheet?.removeAttribute("aria-hidden");
+    setTimeout(() => sheet?.querySelector("input")?.focus(), still ? 0 : 320);
+  };
+  const closeSheet = () => {
+    root.classList.remove("lp-sheet-open");
+    sheet?.setAttribute("aria-hidden", "true");
+  };
+  root.querySelectorAll("[data-open]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const want = b.dataset.open;
+      const now = root.querySelector("#student-register-form") ? "register" : "signin";
+      if (want !== now && showForm) return showForm(want);
+      openSheet();
+    });
+  });
+  root.querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", closeSheet));
+  const onKey = (e) => {
+    if (!document.body.contains(root)) return document.removeEventListener("keydown", onKey);
+    if (e.key === "Escape" && root.classList.contains("lp-sheet-open")) closeSheet();
+  };
+  document.addEventListener("keydown", onKey);
+  if (root.classList.contains("lp-sheet-open")) openSheet();
+  const run = root.querySelector("#auth-demo-run");
+  root.querySelector("#lp-try")?.addEventListener("click", () => {
+    root.querySelector("#lp-scene")?.scrollIntoView({ behavior: still ? "auto" : "smooth", block: "center" });
+    run?.click();
+  });
+  const items = root.querySelectorAll(".lp-rv");
+  if (still || !("IntersectionObserver" in window)) {
+    items.forEach((el) => el.classList.add("in"));
+  } else {
+    const revealer = new IntersectionObserver((entries) => {
+      entries.forEach((en) => {
+        if (en.isIntersecting) {
+          en.target.classList.add("in");
+          revealer.unobserve(en.target);
+        }
+      });
+    }, { threshold: 0.15 });
+    items.forEach((el) => revealer.observe(el));
+  }
+  if (still) return;
+  setTimeout(() => {
+    if (document.body.contains(root) && run && !run.dataset.ran) run.click();
+  }, 1400);
+  run?.addEventListener("click", () => {
+    run.dataset.ran = "1";
+  });
+  const clock = root.querySelector(".lp-clock");
+  if (clock && "IntersectionObserver" in window) {
+    let left = 45 * 60 - 1;
+    let tick = 0;
+    const timerWatch = new IntersectionObserver(([en]) => {
+      clearInterval(tick);
+      if (!en.isIntersecting) return;
+      tick = setInterval(() => {
+        if (!document.body.contains(root)) {
+          clearInterval(tick);
+          timerWatch.disconnect();
+          return;
+        }
+        left = left > 0 ? left - 1 : 45 * 60;
+        clock.textContent = `${String(Math.floor(left / 60)).padStart(2, "0")}:${String(left % 60).padStart(2, "0")}`;
+      }, 1e3);
+    });
+    timerWatch.observe(clock);
+  }
+  if (!window.matchMedia?.("(pointer: fine)").matches) return;
+  root.querySelectorAll(".lp-3d").forEach((box) => {
+    const st = box.querySelector(".lp-3d-stack");
+    box.addEventListener("pointermove", (e) => {
+      const r = box.getBoundingClientRect();
+      const x = (e.clientX - r.left) / r.width - 0.5;
+      const y = (e.clientY - r.top) / r.height - 0.5;
+      st.style.setProperty("--ry", `${x * 18}deg`);
+      st.style.setProperty("--rx", `${-y * 12}deg`);
+    });
+    box.addEventListener("pointerleave", () => {
+      st.style.removeProperty("--ry");
+      st.style.removeProperty("--rx");
+    });
+  });
+  const stack = root.querySelector("#lp-stack");
+  let frame = 0;
+  root.addEventListener("pointermove", (e) => {
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      const x = e.clientX / window.innerWidth - 0.5;
+      const y = e.clientY / window.innerHeight - 0.5;
+      if (stack) stack.style.transform = `rotateY(${-22 + x * 16}deg) rotateX(${12 - y * 10}deg)`;
+    });
+  });
+  root.querySelectorAll(".lp-tilt").forEach((t) => {
+    t.addEventListener("pointermove", (e) => {
+      const r = t.getBoundingClientRect();
+      const x = (e.clientX - r.left) / r.width - 0.5;
+      const y = (e.clientY - r.top) / r.height - 0.5;
+      t.style.transform = `perspective(800px) rotateY(${x * 10}deg) rotateX(${-y * 10}deg) translateZ(8px)`;
+    });
+    t.addEventListener("pointerleave", () => {
+      t.style.transform = "";
+    });
+  });
+}
+
 // public/app.js
 var CHALLENGE_HEADING = "Weekly coding challenge";
 var GLOBAL_CONTEST_HEADING = "Global Contest";
@@ -4257,7 +19149,7 @@ function filterOptions(values, { all = "All", allValue = "ALL" } = {}) {
   const distinct = [...new Set(
     values.flat().flatMap((v) => String(v ?? "").split(",")).map((v) => v.trim()).filter(Boolean)
   )].sort((a, b) => a.localeCompare(b, void 0, { numeric: true }));
-  return `<option value="${esc(allValue)}">${esc(all)}</option>` + distinct.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
+  return `<option value="${esc2(allValue)}">${esc2(all)}</option>` + distinct.map((v) => `<option value="${esc2(v)}">${esc2(v)}</option>`).join("");
 }
 var classCache = null;
 async function myClasses({ refresh = false } = {}) {
@@ -4271,10 +19163,10 @@ async function myClasses({ refresh = false } = {}) {
   return classCache;
 }
 function classOptions(classes, { selected = "", empty: empty2 = "You have no classes assigned" } = {}) {
-  if (!classes.length) return `<option value="">${esc(empty2)}</option>`;
+  if (!classes.length) return `<option value="">${esc2(empty2)}</option>`;
   return classes.map((c) => {
     const label = c.academicYear ? `${c.name} (${c.academicYear})` : c.name ?? c.id;
-    return `<option value="${esc(c.id)}"${c.id === selected ? " selected" : ""}>${esc(label)}</option>`;
+    return `<option value="${esc2(c.id)}"${c.id === selected ? " selected" : ""}>${esc2(label)}</option>`;
   }).join("");
 }
 var cohortCache = null;
@@ -4289,10 +19181,10 @@ async function myCohorts({ refresh = false } = {}) {
   return cohortCache;
 }
 function subjectOptions(subjects, { selected = "", empty: empty2 = "You have no subjects assigned" } = {}) {
-  if (!subjects.length) return `<option value="">${esc(empty2)}</option>`;
+  if (!subjects.length) return `<option value="">${esc2(empty2)}</option>`;
   return subjects.map((s) => {
     const label = [s.code, s.name ?? s.title].filter(Boolean).join(" \u2014 ") || s.id;
-    return `<option value="${esc(s.id)}"${s.id === selected ? " selected" : ""}>${esc(label)}</option>`;
+    return `<option value="${esc2(s.id)}"${s.id === selected ? " selected" : ""}>${esc2(label)}</option>`;
   }).join("");
 }
 var state2 = {
@@ -4424,7 +19316,7 @@ function applyTableSerialNumbers(root = document) {
       const page2 = parseInt(table.dataset.page || "1", 10);
       const pageSize = parseInt(table.dataset.pageSize || "0", 10);
       const baseOffset = pageSize > 0 ? (page2 - 1) * pageSize : 0;
-      rows.forEach((tr, i) => {
+      rows.forEach((tr, i2) => {
         const cells = tr.querySelectorAll("td");
         if (!cells.length) return;
         const firstCell = cells[0];
@@ -4490,7 +19382,7 @@ if (typeof window !== "undefined") {
     initTableObserver();
   }
 }
-async function request15(path, opt = {}) {
+async function request15(path2, opt = {}) {
   const headers = {
     "Content-Type": "application/json",
     ...state2.authToken ? { Authorization: `Bearer ${state2.authToken}` } : {},
@@ -4498,7 +19390,7 @@ async function request15(path, opt = {}) {
   };
   let r;
   try {
-    r = await fetch(path, { ...opt, headers });
+    r = await fetch(path2, { ...opt, headers });
   } catch (err) {
     noteReachability(false);
     const offline = Error("No network. " + (err?.message || "Could not reach the server."));
@@ -4521,7 +19413,7 @@ async function request15(path, opt = {}) {
 function toast14(msg, type = "info") {
   const el = document.createElement("div");
   el.className = "toast";
-  el.innerHTML = `<span>${type === "error" ? "\u26A0\uFE0F" : "\u2713"}</span> <span>${esc(msg)}</span>`;
+  el.innerHTML = `<span>${type === "error" ? "\u26A0\uFE0F" : "\u2713"}</span> <span>${esc2(msg)}</span>`;
   if (type === "error") el.style.background = "#8e1b1b";
   document.body.append(el);
   setTimeout(() => el.remove(), 3400);
@@ -4548,7 +19440,7 @@ function showModal(title, bodyHtml, footHtml = "", isWide = false) {
     <div class="modal-backdrop" id="modal-bg">
       <div class="modal ${isWide ? "modal-wide" : ""}">
         <div class="modal-head">
-          <h3>${esc(title)}</h3>
+          <h3>${esc2(title)}</h3>
           <button class="modal-close" id="modal-x" type="button" aria-label="Close modal">\u2715</button>
         </div>
         <div class="modal-body">${bodyHtml}</div>
@@ -4589,22 +19481,22 @@ function logout() {
   state2.view = "Overview";
   if (state2.examTimer) clearInterval(state2.examTimer);
   localStorage.removeItem("auth_token");
-  render2();
+  render5();
 }
-function speakText(text) {
+function speakText(text2) {
   if (!("speechSynthesis" in window)) {
     toast14("Text-to-speech not supported in this browser.");
     return;
   }
   window.speechSynthesis.cancel();
-  const clean = text.replace(/[*_#`]/g, "");
+  const clean = text2.replace(/[*_#`]/g, "");
   const utter = new SpeechSynthesisUtterance(clean);
   utter.rate = 1;
   utter.pitch = 1;
   window.speechSynthesis.speak(utter);
   toast14("\u{1F50A} Playing audio explanation...");
 }
-async function login(error = "", mode = "signin") {
+async function login(error = "", mode = "signin", sheetOpen = false) {
   document.body.classList.remove("role-student");
   let regOptions = { universities: [], departments: [], classes: [] };
   let regOptionsError = "";
@@ -4615,41 +19507,8 @@ async function login(error = "", mode = "signin") {
       regOptionsError = "The list of universities could not be loaded. Please try again.";
     }
   }
-  const codeIcon = `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="8 6 2 12 8 18"></polyline><polyline points="16 6 22 12 16 18"></polyline></svg>`;
-  $13("#app").innerHTML = `
-    <div class="auth-wrap auth-dark">
-      <section class="auth-art">
-        <div class="brand"><span class="brand-mark">${codeIcon}</span> SmartCompile <span class="auth-tagline">Coding labs and exams for your college</span></div>
-        <div class="auth-art-body">
-          <h1>Write code. Pass your test cases. <span>Your marks are done.</span></h1>
-          <p>Everyone gets the same experiment, but your test cases are your own. Try it: press Run.</p>
-          <div class="auth-demo">
-            <div class="auth-demo-head">
-              <span>Exp 1 \xB7 Largest of three numbers \xB7 <code>largest.c</code></span>
-              <button type="button" id="auth-demo-run"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20"></polygon></svg><span>Run</span></button>
-            </div>
-<pre><span class="k">int</span> main(<span class="k">void</span>) {
-    <span class="k">int</span> a, b, c;
-    scanf(<span class="s">"%d %d %d"</span>, &amp;a, &amp;b, &amp;c);
-    <span class="k">int</span> max = a &gt; b ? a : b;
-    printf(<span class="s">"%d\\n"</span>, max &gt; c ? max : c);
-}</pre>
-            <div class="auth-demo-cases" aria-live="polite">
-              ${[["4 12 9", "12"], ["-3 -8 -1", "-1"]].map(([input, out], i) => `<div class="auth-case" data-case="${i}">
-                <span class="auth-badge">Not run</span>
-                <span>Your test case ${i + 1}</span>
-                <span>Input <code>${input}</code></span>
-                <span>Expected <code>${out}</code></span>
-                <span>Got <code class="got" data-out="${out}">\u2026</code></span>
-              </div>`).join("")}
-              <div class="auth-demo-done" hidden>Both passed. Marks saved, and your viva is ready.</div>
-            </div>
-          </div>
-        </div>
-      </section>
-
+  const formHtml = `
       <section class="auth-form">
-        <div class="auth-mobile-brand"><span class="brand-mark">${codeIcon}</span> SmartCompile</div>
         <div class="auth-tabs" role="tablist">
           <button id="auth-tab-signin" type="button" role="tab" aria-selected="${mode === "signin"}" class="${mode === "signin" ? "active" : ""}">Sign in</button>
           <button id="auth-tab-register" type="button" role="tab" aria-selected="${mode === "register"}" class="${mode === "register" ? "active" : ""}">New student</button>
@@ -4658,7 +19517,7 @@ async function login(error = "", mode = "signin") {
         ${mode === "signin" ? `
           <h2>Welcome back</h2>
           <p>Sign in with the account your college gave you.</p>
-          ${error ? `<div class="error">${esc(error)}</div>` : ""}
+          ${error ? `<div class="error">${esc2(error)}</div>` : ""}
           <form id="login">
             <div class="field">
               <label for="email">Email or roll number</label>
@@ -4683,7 +19542,7 @@ async function login(error = "", mode = "signin") {
         ` : `
           <h2>Student Registration</h2>
           <p>Register for official university coding labs and assessments.</p>
-          ${error ? `<div class="error">${esc(error)}</div>` : ""}
+          ${error ? `<div class="error">${esc2(error)}</div>` : ""}
           <form id="student-register-form">
             <div class="field">
               <label for="reg-name">Full Legal Name</label>
@@ -4701,9 +19560,9 @@ async function login(error = "", mode = "signin") {
                 <label for="reg-uni">University Campus</label>
                 <select id="reg-uni" name="tenantId" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:12px">
                   <option value="">Choose your university\u2026</option>
-                  ${(regOptions.universities || []).map((u) => `<option value="${esc(u.id)}">${esc(u.name)} (${esc(u.code)})</option>`).join("")}
+                  ${(regOptions.universities || []).map((u) => `<option value="${esc2(u.id)}">${esc2(u.name)} (${esc2(u.code)})</option>`).join("")}
                 </select>
-                ${regOptionsError ? `<small style="color:var(--text-danger,#b91c1c);font-size:11px">${esc(regOptionsError)}</small>` : ""}
+                ${regOptionsError ? `<small style="color:var(--text-danger,#b91c1c);font-size:11px">${esc2(regOptionsError)}</small>` : ""}
               </div>
 
               <div class="field">
@@ -4743,19 +19602,19 @@ async function login(error = "", mode = "signin") {
           </div>
         `}
       </section>
-    </div>
   `;
-  $13("#auth-tab-signin").onclick = () => login("", "signin");
-  $13("#auth-tab-register").onclick = () => login("", "register");
+  $13("#app").innerHTML = landingHtml(formHtml, { open: sheetOpen || mode === "register" || Boolean(error) });
+  $13("#auth-tab-signin").onclick = () => login("", "signin", true);
+  $13("#auth-tab-register").onclick = () => login("", "register", true);
   const switchReg = $13("#switch-to-register");
   if (switchReg) switchReg.onclick = (e) => {
     e.preventDefault();
-    login("", "register");
+    login("", "register", true);
   };
   const switchSign = $13("#switch-to-signin");
   if (switchSign) switchSign.onclick = (e) => {
     e.preventDefault();
-    login("", "signin");
+    login("", "signin", true);
   };
   const demoRun = $13("#auth-demo-run");
   if (demoRun) {
@@ -4770,16 +19629,16 @@ async function login(error = "", mode = "signin") {
         c.querySelector(".auth-badge").textContent = "Not run";
         c.querySelector(".got").textContent = "\u2026";
       });
-      cases.forEach((c, i) => {
+      cases.forEach((c, i2) => {
         timers.push(setTimeout(() => {
           c.classList.add("running");
           c.querySelector(".auth-badge").textContent = "Running";
-        }, i * 700));
+        }, i2 * 700));
         timers.push(setTimeout(() => {
           c.className = "auth-case passed";
           c.querySelector(".auth-badge").textContent = "Passed";
           c.querySelector(".got").textContent = c.querySelector(".got").dataset.out;
-        }, (i + 1) * 700));
+        }, (i2 + 1) * 700));
       });
       timers.push(setTimeout(() => {
         done.hidden = false;
@@ -4787,6 +19646,7 @@ async function login(error = "", mode = "signin") {
       }, cases.length * 700 + 50));
     };
   }
+  wireLanding($13(".lp"), { showForm: (m) => login("", m, true) });
   const loginForm = $13("#login");
   if (loginForm) {
     loginForm.onsubmit = async (e) => {
@@ -4803,7 +19663,7 @@ async function login(error = "", mode = "signin") {
         state2.authToken = result.token;
         state2.user = normaliseUser(result.user);
         localStorage.setItem("auth_token", result.token);
-        render2();
+        render5();
       } catch (err) {
         login(err.message, "signin");
       }
@@ -4815,8 +19675,8 @@ async function login(error = "", mode = "signin") {
     const deptSelect = $13("#reg-dept");
     const classSelect = $13("#reg-class");
     if (uniSelect && deptSelect && classSelect) {
-      const placeholder = (select, text) => {
-        select.innerHTML = `<option value="">${esc(text)}</option>`;
+      const placeholder = (select, text2) => {
+        select.innerHTML = `<option value="">${esc2(text2)}</option>`;
         select.disabled = true;
       };
       uniSelect.onchange = async () => {
@@ -4832,11 +19692,11 @@ async function login(error = "", mode = "signin") {
           const opts = await request15(`/api/auth/registration-options?tenantId=${encodeURIComponent(tenantId)}`);
           const depts = opts.departments || [];
           const classes = opts.classes || [];
-          deptSelect.innerHTML = depts.length ? depts.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join("") : '<option value="">No departments are listed for this university</option>';
+          deptSelect.innerHTML = depts.length ? depts.map((d) => `<option value="${esc2(d.id)}">${esc2(d.name)}</option>`).join("") : '<option value="">No departments are listed for this university</option>';
           deptSelect.disabled = !depts.length;
           classSelect.innerHTML = classes.length ? classes.map((c) => {
             const seats = c.full ? " (full, you will join the waitlist)" : c.seatsLeft != null ? ` (${c.seatsLeft} seats left)` : "";
-            return `<option value="${esc(c.id)}">${esc(c.name)}${seats}</option>`;
+            return `<option value="${esc2(c.id)}">${esc2(c.name)}${seats}</option>`;
           }).join("") : '<option value="">No class sections are listed for this university</option>';
           classSelect.disabled = !classes.length;
         } catch (_) {
@@ -4867,7 +19727,7 @@ async function login(error = "", mode = "signin") {
         state2.user = normaliseUser(result.user);
         localStorage.setItem("auth_token", result.token);
         toast14(result.seat?.status === "WAITLISTED" ? `\u23F3 ${result.message}` : "\u{1F389} Welcome to SmartCompile! Registration successful.");
-        render2();
+        render5();
       } catch (err) {
         login(err.message, "register");
       }
@@ -4882,8 +19742,8 @@ async function loadNotificationsModal() {
       <div style="border-bottom:1px solid var(--line);padding:12px 0;display:flex;gap:12px">
         <div style="width:32px;height:32px;border-radius:50%;background:var(--teal-light);color:var(--teal-primary);display:grid;place-items:center;font-weight:700">\u{1F514}</div>
         <div style="flex:1">
-          <strong style="display:block;font-size:13px;color:var(--ink)">${esc(n.title)}</strong>
-          <small style="color:#556c68;display:block;margin:3px 0">${esc(n.body)}</small>
+          <strong style="display:block;font-size:13px;color:var(--ink)">${esc2(n.title)}</strong>
+          <small style="color:#556c68;display:block;margin:3px 0">${esc2(n.body)}</small>
           <small style="color:var(--muted)">${new Date(n.createdAt).toLocaleString()}</small>
         </div>
       </div>
@@ -5065,39 +19925,39 @@ function shell() {
 
         <div class="org">
           <small>${isSuperAdmin ? "PLATFORM ADMINISTRATION" : "UNIVERSITY TENANT"}</small>
-          <strong>${esc(u.tenantName || (isSuperAdmin ? "Platform Command Center" : "Campus Workspace"))}</strong>
+          <strong>${esc2(u.tenantName || (isSuperAdmin ? "Platform Command Center" : "Campus Workspace"))}</strong>
         </div>
 
-        ${u.role !== "FACULTY" && !lavender ? `<span class="section-label">${esc(roleLabel(u.role))} portal</span>` : ""}
+        ${u.role !== "FACULTY" && !lavender ? `<span class="section-label">${esc2(roleLabel(u.role))} portal</span>` : ""}
 
         <div class="sidebar-scrollable" id="sidebar-nav">
           ${u.role === "FACULTY" ? facultyNavSections.map((sec) => `
-            <div class="nav-group-header">${esc(sec.group)}</div>
+            <div class="nav-group-header">${esc2(sec.group)}</div>
             <div class="nav">
               ${sec.items.map((item2) => `
-                <button class="${state2.view === item2.name ? "active" : ""}" data-view="${esc(item2.name)}" title="${esc(item2.name)}">
+                <button class="${state2.view === item2.name ? "active" : ""}" data-view="${esc2(item2.name)}" title="${esc2(item2.name)}">
                   <span class="ico">${navGlyph(item2.name, item2.icon)}</span>
-                  <span class="nav-label">${esc(item2.name)}</span>
-                  ${item2.badge ? `<span class="nav-badge ${item2.badgeClass || ""}">${esc(item2.badge)}</span>` : ""}
+                  <span class="nav-label">${esc2(item2.name)}</span>
+                  ${item2.badge ? `<span class="nav-badge ${item2.badgeClass || ""}">${esc2(item2.badge)}</span>` : ""}
                 </button>
               `).join("")}
             </div>
           `).join("") : isStudent && lavender ? groupStudentNav(nav).map((sec) => `
-            <div class="nav-group-header">${esc(sec.group)}</div>
+            <div class="nav-group-header">${esc2(sec.group)}</div>
             <div class="nav">
               ${sec.items.map((n) => `
-                <button class="${state2.view === n ? "active" : ""}" data-view="${esc(n)}" title="${esc(n)}">
+                <button class="${state2.view === n ? "active" : ""}" data-view="${esc2(n)}" title="${esc2(n)}">
                   <span class="ico">${navIcon(n)}</span>
-                  <span class="nav-label">${esc(n)}</span>
+                  <span class="nav-label">${esc2(n)}</span>
                 </button>
               `).join("")}
             </div>
           `).join("") : `
             <div class="nav">
               ${nav.map((n) => `
-                <button class="${state2.view === n ? "active" : ""}" data-view="${esc(n)}" title="${esc(n)}">
+                <button class="${state2.view === n ? "active" : ""}" data-view="${esc2(n)}" title="${esc2(n)}">
                   <span class="ico">${navGlyph(n, moduleIcons[n] || "\u2022")}</span>
-                  <span class="nav-label">${esc(n)}</span>
+                  <span class="nav-label">${esc2(n)}</span>
                 </button>
               `).join("")}
             </div>
@@ -5107,15 +19967,15 @@ function shell() {
         <div class="sidebar-bottom">
           ${u.departmentName || u.tenantName ? `
             <div class="support">
-              <strong>${esc(u.departmentName || u.tenantName)}</strong>
-              ${esc(u.departmentName && u.tenantName ? u.tenantName : "")}
+              <strong>${esc2(u.departmentName || u.tenantName)}</strong>
+              ${esc2(u.departmentName && u.tenantName ? u.tenantName : "")}
             </div>
           ` : ""}
           <div class="user-mini">
-            <div class="avatar">${esc(initials2)}</div>
+            <div class="avatar">${esc2(initials2)}</div>
             <div class="user-mini-details" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis">
-              <strong>${esc(u.name)}</strong>
-              <small>${esc(roleLabel(u.role))}</small>
+              <strong>${esc2(u.name)}</strong>
+              <small>${esc2(roleLabel(u.role))}</small>
             </div>
             <button class="icon-btn" id="logout" title="Sign out" aria-label="Sign out">\u238B</button>
           </div>
@@ -5128,8 +19988,8 @@ function shell() {
             <button class="icon-btn mobile-menu" id="menu" aria-label="Open menu">\u2630</button>
             ${lavender ? `
               <div class="top-greeting">
-                <strong>${esc(greeting())}, ${esc((u.name || "").replace(/^(Dr|Prof|Mr|Ms|Mrs)\.?\s+/i, "").split(" ")[0] || "there")}</strong>
-                <small>${esc([u.role === "STUDENT" ? u.rollNumber || "Student" : roleLabel(u.role), u.tenantName].filter(Boolean).join(" \xB7 "))}</small>
+                <strong>${esc2(greeting())}, ${esc2((u.name || "").replace(/^(Dr|Prof|Mr|Ms|Mrs)\.?\s+/i, "").split(" ")[0] || "there")}</strong>
+                <small>${esc2([u.role === "STUDENT" ? u.rollNumber || "Student" : roleLabel(u.role), u.tenantName].filter(Boolean).join(" \xB7 "))}</small>
               </div>
             ` : u.role === "FACULTY" ? `
               <div class="academic-year-badge" style="background:#eaf4f2;border:1px solid #cad8d4;padding:6px 14px;border-radius:20px;font-size:12px;font-weight:700;color:var(--teal-primary);display:flex;align-items:center;gap:6px">
@@ -5150,10 +20010,10 @@ function shell() {
             </button>
             <button class="icon-btn" id="help-btn" title="Platform Documentation" aria-label="Help">?</button>
             <div class="user-profile-pill" id="profile-pill">
-              <div class="avatar">${esc(initials2)}</div>
+              <div class="avatar">${esc2(initials2)}</div>
               <div class="user-profile-info">
-                <strong>${esc(u.name)}</strong>
-                <small>${esc(roleLabel(u.role))}</small>
+                <strong>${esc2(u.name)}</strong>
+                <small>${esc2(roleLabel(u.role))}</small>
               </div>
               <span style="font-size:10px;color:var(--muted)">\u25BC</span>
             </div>
@@ -5161,7 +20021,7 @@ function shell() {
         </header>
 
         <section class="page" id="page">
-          <div class="loading">Loading ${esc(state2.view)}\u2026</div>
+          <div class="loading">Loading ${esc2(state2.view)}\u2026</div>
         </section>
       </main>
     </div>
@@ -5209,11 +20069,11 @@ function shell() {
   $13("#profile-pill").onclick = () => {
     showModal("Administrator Profile", `
       <div style="display:flex;gap:16px;align-items:center;margin-bottom:16px">
-        <div class="avatar" style="width:54px;height:54px;font-size:20px">${esc(initials2)}</div>
+        <div class="avatar" style="width:54px;height:54px;font-size:20px">${esc2(initials2)}</div>
         <div>
-          <h3 style="margin:0;color:var(--teal-dark)">${esc(u.name)}</h3>
-          <span class="pill purple">${esc(roleLabel(u.role))}</span>
-          <div style="color:var(--muted);font-size:12px;margin-top:4px">${esc(u.email)}</div>
+          <h3 style="margin:0;color:var(--teal-dark)">${esc2(u.name)}</h3>
+          <span class="pill purple">${esc2(roleLabel(u.role))}</span>
+          <div style="color:var(--muted);font-size:12px;margin-top:4px">${esc2(u.email)}</div>
         </div>
       </div>
       <div style="background:#f8faf9;border:1px solid var(--line);border-radius:10px;padding:14px;font-size:12.5px;line-height:1.6">
@@ -5373,7 +20233,7 @@ function loadCurrentView() {
     if (view === "Certificates") return renderStudentCertificates();
     if (view === "Profile & Settings" || view === "Settings") return renderStudentProfileSettings();
   }
-  $13("#page").innerHTML = `<div class="empty">Module "${esc(view)}" initialized. Select an item from the sidebar to proceed.</div>`;
+  $13("#page").innerHTML = `<div class="empty">Module "${esc2(view)}" initialized. Select an item from the sidebar to proceed.</div>`;
 }
 async function renderSuperAdminOverview() {
   try {
@@ -5383,7 +20243,7 @@ async function renderSuperAdminOverview() {
       <!-- HERO COMMAND CENTER CARD -->
       <section class="hero-card">
         <div class="hero-left">
-          <div class="hero-greeting">Welcome back, ${esc(state2.user.name)} \u{1F44B}</div>
+          <div class="hero-greeting">Welcome back, ${esc2(state2.user.name)} \u{1F44B}</div>
           <h1 class="hero-title">AI Command Center</h1>
           <p class="hero-sub">
             Manage your entire university ecosystem with AI-powered insights, automation, and real-time intelligence.
@@ -5518,8 +20378,8 @@ async function renderSuperAdminOverview() {
               <div class="activity-item">
                 <div class="activity-icon-box">${a.action.includes("UNIVERSITY") ? "\u{1F3DB}" : a.action.includes("USER") ? "\u{1F465}" : "\u{1F3A5}"}</div>
                 <div class="activity-content">
-                  <strong>${esc(a.title)}</strong>
-                  <small>${esc(a.description)}</small>
+                  <strong>${esc2(a.title)}</strong>
+                  <small>${esc2(a.description)}</small>
                 </div>
                 <span class="activity-time">${formatTimeAgo(a.timestamp)}</span>
               </div>
@@ -5535,7 +20395,7 @@ async function renderSuperAdminOverview() {
           <div class="perf-grid">
             <div class="perf-tile">
               <div class="perf-icon">\u2197</div>
-              <div class="perf-val" style="font-size:19px">${esc(performance.uptime.for || performance.uptime.text)}</div>
+              <div class="perf-val" style="font-size:19px">${esc2(performance.uptime.for || performance.uptime.text)}</div>
               <!-- "Up 6 minutes" cannot tell a server just deployed from one crash-looping.
                    The restarts behind it can, and unlike an uptime percentage it is
                    something this system genuinely records. -->
@@ -5550,13 +20410,13 @@ async function renderSuperAdminOverview() {
               <div class="perf-lbl">${performance.response.hasData ? "Median response (" + performance.response.p95Ms + " ms at the 95th)" + (performance.response.excluded ? ", health checks excluded" : "") : "Response time not measured yet"}</div>
               ${(performance.response.slowest || []).length ? `
                 <p style="font-size:11px;color:var(--muted);margin:6px 0 0;text-align:left">
-                  Slowest: ${performance.response.slowest.slice(0, 3).map((r) => `${esc(r.route)} <strong>${r.medianMs} ms</strong>`).join(" \xB7 ")}
+                  Slowest: ${performance.response.slowest.slice(0, 3).map((r) => `${esc2(r.route)} <strong>${r.medianMs} ms</strong>`).join(" \xB7 ")}
                 </p>` : ""}
             </div>
             <div class="perf-tile">
               <div class="perf-icon">\u{1F4E5}</div>
               <div class="perf-val" style="font-size:19px">${performance.studentsWhoSubmitted.comparable ? performance.studentsWhoSubmitted.pct + "%" : "\u2014"}</div>
-              <div class="perf-lbl">Students who have submitted (${esc(performance.studentsWhoSubmitted.text)})</div>
+              <div class="perf-lbl">Students who have submitted (${esc2(performance.studentsWhoSubmitted.text)})</div>
             </div>
           </div>
         </article>
@@ -5569,7 +20429,7 @@ async function renderSuperAdminOverview() {
           </div>
           <div class="health-list">
             <p style="font-size:13px;color:var(--muted);margin:0 0 10px">
-              ${esc(services.note || "Service health is checked live.")}
+              ${esc2(services.note || "Service health is checked live.")}
             </p>
             <p style="font-size:12px;color:var(--muted);margin:0">
               The probe reaches the database, the code runner, static file storage and the API
@@ -5598,7 +20458,7 @@ async function renderSuperAdminOverview() {
       shell();
     };
   } catch (err) {
-    $13("#page").innerHTML = `<div class="error">${esc(err.message)}</div>`;
+    $13("#page").innerHTML = `<div class="error">${esc2(err.message)}</div>`;
   }
 }
 async function renderSuperAdminUniversities() {
@@ -5718,12 +20578,12 @@ async function renderSuperAdminUniversities() {
       return `
                   <tr data-status="${isRunning ? "RUNNING" : "STOPPED"}">
                     <td>
-                      <strong>${esc(t.name)}</strong>
-                      <div style="font-size:11px;color:var(--muted)">${esc(t.slug)}.edu \xB7 ${esc(t.officialEmail)}</div>
+                      <strong>${esc2(t.name)}</strong>
+                      <div style="font-size:11px;color:var(--muted)">${esc2(t.slug)}.edu \xB7 ${esc2(t.officialEmail)}</div>
                     </td>
                     <td>
-                      <code>${esc(t.code || t.slug.toUpperCase())}</code>
-                      <div style="font-size:11px;color:var(--teal-primary);font-weight:600">${esc(t.tier || "Enterprise Tier")}</div>
+                      <code>${esc2(t.code || t.slug.toUpperCase())}</code>
+                      <div style="font-size:11px;color:var(--teal-primary);font-weight:600">${esc2(t.tier || "Enterprise Tier")}</div>
                     </td>
                     <td>
                       <span class="pill ${isRunning ? "green" : "red"}" style="font-weight:700">
@@ -5758,16 +20618,16 @@ async function renderSuperAdminUniversities() {
                     </td>
                     <td>
                       <div style="display:flex;gap:6px;flex-wrap:wrap">
-                        <button class="btn btn-sm ${isRunning ? "btn-danger" : "btn"}" style="padding:4px 8px;font-size:11px" onclick="toggleTenantInstanceState('${esc(t.id)}', '${isRunning ? "STOP" : "START"}', '${esc(t.name)}')">
+                        <button class="btn btn-sm ${isRunning ? "btn-danger" : "btn"}" style="padding:4px 8px;font-size:11px" onclick="toggleTenantInstanceState('${esc2(t.id)}', '${isRunning ? "STOP" : "START"}', '${esc2(t.name)}')">
                           ${isRunning ? "\u25A0 Stop Instance" : "\u25B6 Start Instance"}
                         </button>
-                        <button class="btn btn-sm btn-light" style="padding:4px 8px;font-size:11px" onclick="openAdjustQuotasModal('${esc(t.id)}', '${esc(t.name)}', ${facMax}, ${stuMax})">
+                        <button class="btn btn-sm btn-light" style="padding:4px 8px;font-size:11px" onclick="openAdjustQuotasModal('${esc2(t.id)}', '${esc2(t.name)}', ${facMax}, ${stuMax})">
                           \u2696 Quotas
                         </button>
-                        <button class="btn btn-sm btn-light" style="padding:4px 8px;font-size:11px;background:#eef7f5;border-color:#b8ddd6;color:var(--teal-primary);font-weight:600" onclick="openProvisionHodModal('${esc(t.id)}', '${esc(t.name)}')">
+                        <button class="btn btn-sm btn-light" style="padding:4px 8px;font-size:11px;background:#eef7f5;border-color:#b8ddd6;color:var(--teal-primary);font-weight:600" onclick="openProvisionHodModal('${esc2(t.id)}', '${esc2(t.name)}')">
                           \uFF0B Provision HOD
                         </button>
-                        <button class="btn btn-sm btn-light" style="padding:4px 8px;font-size:11px" onclick="viewUniversityProfile('${esc(t.id)}')">
+                        <button class="btn btn-sm btn-light" style="padding:4px 8px;font-size:11px" onclick="viewUniversityProfile('${esc2(t.id)}')">
                           Details
                         </button>
                       </div>
@@ -5869,12 +20729,12 @@ async function openProvisionHodModal(tenantId, uniName) {
       `Provision Department Head (HoD): ${uniName}`,
       `
         <div style="font-size:12.5px;color:var(--muted);margin-bottom:14px">
-          Provision official HOD credentials for a department in <strong>${esc(uniName)}</strong>. Super Admin can provision multiple HODs across departments.
+          Provision official HOD credentials for a department in <strong>${esc2(uniName)}</strong>. Super Admin can provision multiple HODs across departments.
         </div>
         <div class="form-group">
           <label>Select Target Department</label>
           <select id="hod-prov-dept">
-            ${departments.map((d) => `<option value="${esc(d.id)}">${esc(d.name)} (${esc(d.code)}) - Current: ${esc(d.hodName || "Unassigned")}</option>`).join("")}
+            ${departments.map((d) => `<option value="${esc2(d.id)}">${esc2(d.name)} (${esc2(d.code)}) - Current: ${esc2(d.hodName || "Unassigned")}</option>`).join("")}
           </select>
         </div>
         <div class="form-row">
@@ -5938,30 +20798,30 @@ function showHodCredentialSlipModal(cred) {
       <div class="passcard-slip" id="hod-credential-print-area">
         <div class="passcard-header">
           <div class="passcard-title">
-            <span>\u{1F3DB}</span> ${esc(cred.university)} \xB7 Institutional Access Slip
+            <span>\u{1F3DB}</span> ${esc2(cred.university)} \xB7 Institutional Access Slip
           </div>
-          <span class="pill purple">ROLE: ${esc(cred.role)}</span>
+          <span class="pill purple">ROLE: ${esc2(cred.role)}</span>
         </div>
         <div class="passcard-grid">
           <div class="passcard-field">
             <label>Department</label>
-            <div><strong>${esc(cred.department)}</strong></div>
+            <div><strong>${esc2(cred.department)}</strong></div>
           </div>
           <div class="passcard-field">
             <label>HOD Officer</label>
-            <div><strong>${esc(cred.fullName)}</strong></div>
+            <div><strong>${esc2(cred.fullName)}</strong></div>
           </div>
           <div class="passcard-field">
             <label>Sign-in Username / Email</label>
-            <code>${esc(cred.email)}</code>
+            <code>${esc2(cred.email)}</code>
           </div>
           <div class="passcard-field">
             <label>Default Password</label>
-            <code>${esc(cred.password)}</code>
+            <code>${esc2(cred.password)}</code>
           </div>
           <div class="passcard-field" style="grid-column:1/-1">
             <label>Portal Sign-in Endpoint</label>
-            <div><a href="${esc(cred.loginUrl)}" target="_blank" style="color:var(--teal-primary);font-weight:700">${esc(cred.loginUrl)}</a></div>
+            <div><a href="${esc2(cred.loginUrl)}" target="_blank" style="color:var(--teal-primary);font-weight:700">${esc2(cred.loginUrl)}</a></div>
           </div>
         </div>
       </div>
@@ -5971,7 +20831,7 @@ function showHodCredentialSlipModal(cred) {
     `,
     `
       <button class="btn btn-light" onclick="closeModal()">Close</button>
-      <button class="btn" onclick="navigator.clipboard.writeText('Login URL: ${esc(cred.loginUrl)}\\nUsername: ${esc(cred.email)}\\nPassword: ${esc(cred.password)}');toast('Credentials copied to clipboard!');">\u{1F4CB} Copy Credentials</button>
+      <button class="btn" onclick="navigator.clipboard.writeText('Login URL: ${esc2(cred.loginUrl)}\\nUsername: ${esc2(cred.email)}\\nPassword: ${esc2(cred.password)}');toast('Credentials copied to clipboard!');">\u{1F4CB} Copy Credentials</button>
     `
   );
 }
@@ -6004,31 +20864,31 @@ function openOnboardUniversityWizard() {
 
         <div class="form-group">
           <label>University / Campus Full Name</label>
-          <input id="wz-name" value="${esc(formData.name)}" placeholder="e.g. Stanford University School of Engineering" required>
+          <input id="wz-name" value="${esc2(formData.name)}" placeholder="e.g. Stanford University School of Engineering" required>
         </div>
         <div class="form-row">
           <div class="form-group">
             <label>Institution Code</label>
-            <input id="wz-code" value="${esc(formData.code)}" placeholder="e.g. STAN-ENG" required>
+            <input id="wz-code" value="${esc2(formData.code)}" placeholder="e.g. STAN-ENG" required>
           </div>
           <div class="form-group">
             <label>Tenant Domain Slug</label>
-            <input id="wz-slug" value="${esc(formData.slug)}" placeholder="e.g. stanford-eng" required>
+            <input id="wz-slug" value="${esc2(formData.slug)}" placeholder="e.g. stanford-eng" required>
           </div>
         </div>
         <div class="form-row">
           <div class="form-group">
             <label>Official Institutional Email</label>
-            <input id="wz-email" type="email" value="${esc(formData.officialEmail)}" placeholder="contact@stanford.edu" required>
+            <input id="wz-email" type="email" value="${esc2(formData.officialEmail)}" placeholder="contact@stanford.edu" required>
           </div>
           <div class="form-group">
             <label>Contact Phone</label>
-            <input id="wz-phone" value="${esc(formData.phone)}" placeholder="+1 (555) 019-2834">
+            <input id="wz-phone" value="${esc2(formData.phone)}" placeholder="+1 (555) 019-2834">
           </div>
         </div>
         <div class="form-group">
           <label>Campus Physical Address</label>
-          <input id="wz-address" value="${esc(formData.address)}" placeholder="450 Serra Mall, Stanford, CA 94305">
+          <input id="wz-address" value="${esc2(formData.address)}" placeholder="450 Serra Mall, Stanford, CA 94305">
         </div>
       `;
     } else if (step === 2) {
@@ -6042,15 +20902,15 @@ function openOnboardUniversityWizard() {
 
         <div class="form-group">
           <label>Designated Campus Administrator Name</label>
-          <input id="wz-admin-name" value="${esc(formData.adminName)}" placeholder="e.g. Dr. Arthur Miller" required>
+          <input id="wz-admin-name" value="${esc2(formData.adminName)}" placeholder="e.g. Dr. Arthur Miller" required>
         </div>
         <div class="form-group">
           <label>Administrator Work Email</label>
-          <input id="wz-admin-email" type="email" value="${esc(formData.adminEmail)}" placeholder="admin@stanford.edu" required>
+          <input id="wz-admin-email" type="email" value="${esc2(formData.adminEmail)}" placeholder="admin@stanford.edu" required>
         </div>
         <div class="form-group">
           <label>Temporary Password</label>
-          <input id="wz-admin-pwd" type="text" value="${esc(formData.adminPassword || generateTempPassword())}" spellcheck="false" style="font-family:monospace">
+          <input id="wz-admin-pwd" type="text" value="${esc2(formData.adminPassword || generateTempPassword())}" spellcheck="false" style="font-family:monospace">
           <small style="color:var(--muted)">
             Generated for this administrator. Copy it now and give it to them directly &mdash; you
             will not be able to read it again. They set their own on first sign-in.
@@ -6095,10 +20955,10 @@ function openOnboardUniversityWizard() {
         </div>
 
         <div style="background:#f8faf9;border:1px solid var(--line);border-radius:12px;padding:16px;line-height:1.7;font-size:13px">
-          <div><strong>University:</strong> ${esc(formData.name)} (${esc(formData.code)})</div>
-          <div><strong>Slug:</strong> <code>${esc(formData.slug)}</code></div>
-          <div><strong>Official Email:</strong> ${esc(formData.officialEmail)}</div>
-          <div><strong>Tenant Admin:</strong> ${esc(formData.adminName)} (${esc(formData.adminEmail)})</div>
+          <div><strong>University:</strong> ${esc2(formData.name)} (${esc2(formData.code)})</div>
+          <div><strong>Slug:</strong> <code>${esc2(formData.slug)}</code></div>
+          <div><strong>Official Email:</strong> ${esc2(formData.officialEmail)}</div>
+          <div><strong>Tenant Admin:</strong> ${esc2(formData.adminName)} (${esc2(formData.adminEmail)})</div>
           <div><strong>Initial Departments:</strong> Computer Science, Data Science & AI</div>
           <div><strong>Seat Capacity:</strong> ${formData.studentCapacity} Seats</div>
         </div>
@@ -6165,10 +21025,10 @@ async function viewUniversityProfile(tenantId) {
       <div style="display:flex;gap:18px;align-items:flex-start;padding-bottom:16px;border-bottom:1px solid var(--line)">
         <div class="stat-icon" style="width:56px;height:56px;font-size:26px">\u{1F3DB}</div>
         <div style="flex:1">
-          <h2 style="margin:0;font-family:'Manrope',sans-serif;color:var(--teal-dark)">${esc(university.name)}</h2>
+          <h2 style="margin:0;font-family:'Manrope',sans-serif;color:var(--teal-dark)">${esc2(university.name)}</h2>
           <div style="display:flex;gap:10px;margin-top:6px;align-items:center">
-            <code>${esc(university.code)}</code>
-            <span class="pill ${university.active ? "green" : "red"}">${esc(university.status || "ACTIVE")}</span>
+            <code>${esc2(university.code)}</code>
+            <span class="pill ${university.active ? "green" : "red"}">${esc2(university.status || "ACTIVE")}</span>
             <span style="font-size:12px;color:var(--muted)">Provisioned: ${new Date(university.createdAt).toLocaleDateString()}</span>
           </div>
         </div>
@@ -6177,13 +21037,13 @@ async function viewUniversityProfile(tenantId) {
       <div class="form-row" style="margin-top:16px">
         <div>
           <div style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Official Contact</div>
-          <div style="font-size:13.5px;color:var(--ink);margin-top:4px">\u2709\uFE0F ${esc(university.officialEmail)}</div>
-          <div style="font-size:13.5px;color:var(--ink);margin-top:2px">\u{1F4DE} ${esc(university.phone || "N/A")}</div>
-          <div style="font-size:13.5px;color:var(--ink);margin-top:2px">\u{1F310} ${esc(university.website || "N/A")}</div>
+          <div style="font-size:13.5px;color:var(--ink);margin-top:4px">\u2709\uFE0F ${esc2(university.officialEmail)}</div>
+          <div style="font-size:13.5px;color:var(--ink);margin-top:2px">\u{1F4DE} ${esc2(university.phone || "N/A")}</div>
+          <div style="font-size:13.5px;color:var(--ink);margin-top:2px">\u{1F310} ${esc2(university.website || "N/A")}</div>
         </div>
         <div>
           <div style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Physical Campus Address</div>
-          <div style="font-size:13.5px;color:var(--ink);margin-top:4px">\u{1F4CD} ${esc(university.address || "Campus Grounds")}</div>
+          <div style="font-size:13.5px;color:var(--ink);margin-top:4px">\u{1F4CD} ${esc2(university.address || "Campus Grounds")}</div>
         </div>
       </div>
 
@@ -6203,9 +21063,9 @@ async function viewUniversityProfile(tenantId) {
             <tbody>
               ${university.departments.map((d) => `
                 <tr>
-                  <td><strong>${esc(d.name)}</strong></td>
-                  <td><code>${esc(d.code)}</code></td>
-                  <td>${esc(d.hodName || "Unassigned")} <small style="color:var(--muted)">${d.hodEmail ? `(${d.hodEmail})` : ""}</small></td>
+                  <td><strong>${esc2(d.name)}</strong></td>
+                  <td><code>${esc2(d.code)}</code></td>
+                  <td>${esc2(d.hodName || "Unassigned")} <small style="color:var(--muted)">${d.hodEmail ? `(${d.hodEmail})` : ""}</small></td>
                   <td>${d.facultyCount || 0}</td>
                   <td>${d.studentCount || 0}</td>
                 </tr>
@@ -6228,31 +21088,31 @@ async function editUniversityModal(tenantId) {
       `
         <div class="form-group">
           <label>University Name</label>
-          <input id="edit-uni-name" value="${esc(university.name)}" required>
+          <input id="edit-uni-name" value="${esc2(university.name)}" required>
         </div>
         <div class="form-row">
           <div class="form-group">
             <label>Institution Code</label>
-            <input id="edit-uni-code" value="${esc(university.code || "")}" required>
+            <input id="edit-uni-code" value="${esc2(university.code || "")}" required>
           </div>
           <div class="form-group">
             <label>Official Email</label>
-            <input id="edit-uni-email" type="email" value="${esc(university.officialEmail)}" required>
+            <input id="edit-uni-email" type="email" value="${esc2(university.officialEmail)}" required>
           </div>
         </div>
         <div class="form-row">
           <div class="form-group">
             <label>Contact Phone</label>
-            <input id="edit-uni-phone" value="${esc(university.phone || "")}">
+            <input id="edit-uni-phone" value="${esc2(university.phone || "")}">
           </div>
           <div class="form-group">
             <label>Website URL</label>
-            <input id="edit-uni-web" value="${esc(university.website || "")}">
+            <input id="edit-uni-web" value="${esc2(university.website || "")}">
           </div>
         </div>
         <div class="form-group">
           <label>Address</label>
-          <input id="edit-uni-addr" value="${esc(university.address || "")}">
+          <input id="edit-uni-addr" value="${esc2(university.address || "")}">
         </div>
       `,
       `
@@ -6308,7 +21168,7 @@ async function renderSuperAdminDepartments() {
           <div class="table-filters">
             <select id="dept-univ-filter">
               <option value="ALL">All Universities</option>
-              ${tenants.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
+              ${tenants.map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
             </select>
             <span class="pill blue">${departments.length} Departments</span>
           </div>
@@ -6332,11 +21192,11 @@ async function renderSuperAdminDepartments() {
             <tbody id="dept-table-body">
               ${departments.map((d) => `
                 <tr>
-                  <td><strong>${esc(d.name)}</strong></td>
-                  <td><code>${esc(d.code)}</code></td>
+                  <td><strong>${esc2(d.name)}</strong></td>
+                  <td><code>${esc2(d.code)}</code></td>
                   <td>${nameText(d.tenantName, "No university recorded")}</td>
                   <td>
-                    ${d.hodName && d.hodName !== "Unassigned" ? `<strong>${esc(d.hodName)}</strong>` : '<span class="pill orange">Unassigned</span>'}
+                    ${d.hodName && d.hodName !== "Unassigned" ? `<strong>${esc2(d.hodName)}</strong>` : '<span class="pill orange">Unassigned</span>'}
                   </td>
                   <td>${d.facultyCount || 0}</td>
                   <td>${d.studentCount || 0}</td>
@@ -6344,8 +21204,8 @@ async function renderSuperAdminDepartments() {
                   <td><span class="pill ${d.active ? "green" : "red"}">${d.active ? "Active" : "Inactive"}</span></td>
                   <td>
                     <div style="display:flex;gap:6px">
-                      <button class="btn btn-sm btn-light assign-hod-btn" data-id="${esc(d.id)}">Assign HoD</button>
-                      <button class="btn btn-sm btn-light dept-details-btn" data-id="${esc(d.id)}">Details</button>
+                      <button class="btn btn-sm btn-light assign-hod-btn" data-id="${esc2(d.id)}">Assign HoD</button>
+                      <button class="btn btn-sm btn-light dept-details-btn" data-id="${esc2(d.id)}">Details</button>
                     </div>
                   </td>
                 </tr>
@@ -6387,16 +21247,16 @@ function renderDepartmentRows(departments) {
   if (!tbody) return;
   tbody.innerHTML = departments.map((d) => `
     <tr>
-      <td><strong>${esc(d.name)}</strong></td>
-      <td><code>${esc(d.code)}</code></td>
+      <td><strong>${esc2(d.name)}</strong></td>
+      <td><code>${esc2(d.code)}</code></td>
       <td>${nameText(d.tenantName, "No university recorded")}</td>
-      <td>${d.hodName ? `<strong>${esc(d.hodName)}</strong>` : '<span class="pill orange">Unassigned</span>'}</td>
+      <td>${d.hodName ? `<strong>${esc2(d.hodName)}</strong>` : '<span class="pill orange">Unassigned</span>'}</td>
       <td>${d.facultyCount || 0}</td>
       <td>${d.studentCount || 0}</td>
       <td>${d.coursesCount || 0}</td>
       <td><span class="pill ${d.active ? "green" : "red"}">${d.active ? "Active" : "Inactive"}</span></td>
       <td>
-        <button class="btn btn-sm btn-light assign-hod-btn" data-id="${esc(d.id)}">Assign HoD</button>
+        <button class="btn btn-sm btn-light assign-hod-btn" data-id="${esc2(d.id)}">Assign HoD</button>
       </td>
     </tr>
   `).join("");
@@ -6411,7 +21271,7 @@ function openCreateDepartmentModal(tenants) {
       <div class="form-group">
         <label>University Tenant</label>
         <select id="new-dept-tenant">
-          ${tenants.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
+          ${tenants.map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
         </select>
       </div>
       <div class="form-group">
@@ -6460,7 +21320,7 @@ async function openAssignHodModal(deptId) {
           <label>Assign from Existing Faculty</label>
           <select id="assign-hod-select">
             <option value="">-- Choose faculty member --</option>
-            ${faculty.map((f) => `<option value="${esc(f.id)}">${esc(f.fullName)} (${esc(f.email)})</option>`).join("")}
+            ${faculty.map((f) => `<option value="${esc2(f.id)}">${esc2(f.fullName)} (${esc2(f.email)})</option>`).join("")}
           </select>
         </div>
         <div style="text-align:center;color:var(--muted);margin:10px 0;font-weight:700">OR</div>
@@ -6506,11 +21366,11 @@ async function viewDepartmentDetails(deptId) {
     const { department } = await request15(`/api/departments/${deptId}/details`);
     const html = `
       <div style="margin-bottom:18px">
-        <h3 style="margin:0 0 6px;color:var(--teal-dark)">${esc(department.name)} (${esc(department.code)})</h3>
-        <div style="color:var(--muted);font-size:13px">University: <strong>${esc(department.tenantName)}</strong></div>
+        <h3 style="margin:0 0 6px;color:var(--teal-dark)">${esc2(department.name)} (${esc2(department.code)})</h3>
+        <div style="color:var(--muted);font-size:13px">University: <strong>${esc2(department.tenantName)}</strong></div>
         <div style="margin-top:6px">
-          Head of Department: <strong>${esc(department.hod ? department.hod.name : "Unassigned")}</strong>
-          ${department.hod ? `<span style="color:var(--muted)">(${esc(department.hod.email)})</span>` : ""}
+          Head of Department: <strong>${esc2(department.hod ? department.hod.name : "Unassigned")}</strong>
+          ${department.hod ? `<span style="color:var(--muted)">(${esc2(department.hod.email)})</span>` : ""}
         </div>
       </div>
 
@@ -6529,10 +21389,10 @@ async function viewDepartmentDetails(deptId) {
             <tbody>
               ${department.faculty.map((f) => `
                 <tr>
-                  <td><strong>${esc(f.fullName)}</strong></td>
-                  <td>${esc(f.email)}</td>
-                  <td><span class="pill blue">${esc(f.role)}</span></td>
-                  <td><code>${esc(f.employeeId || "FAC-01")}</code></td>
+                  <td><strong>${esc2(f.fullName)}</strong></td>
+                  <td>${esc2(f.email)}</td>
+                  <td><span class="pill blue">${esc2(f.role)}</span></td>
+                  <td><code>${esc2(f.employeeId || "FAC-01")}</code></td>
                 </tr>
               `).join("")}
             </tbody>
@@ -6582,7 +21442,7 @@ async function renderSuperAdminUsers() {
           <div class="table-filters">
             <select id="user-tenant-filter">
               <option value="ALL">All Institutions</option>
-              ${tenants.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
+              ${tenants.map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
             </select>
             <span class="pill green" id="user-count-badge">${users.length} Total Users</span>
           </div>
@@ -6606,26 +21466,26 @@ async function renderSuperAdminUsers() {
               ${users.map((u) => `
                 <tr>
                   <td>
-                    <strong>${esc(u.fullName)}</strong>
-                    ${u.rollNumber ? `<div style="font-size:11px;color:var(--muted)">Roll: ${esc(u.rollNumber)}</div>` : ""}
+                    <strong>${esc2(u.fullName)}</strong>
+                    ${u.rollNumber ? `<div style="font-size:11px;color:var(--muted)">Roll: ${esc2(u.rollNumber)}</div>` : ""}
                   </td>
-                  <td>${esc(u.email)}</td>
+                  <td>${esc2(u.email)}</td>
                   <td>
                     <span class="pill ${u.role === "SUPER_ADMIN" ? "purple" : u.role === "HOD" ? "orange" : u.role === "FACULTY" ? "blue" : "green"}">
-                      ${esc(roleLabel(u.role))}
+                      ${esc2(roleLabel(u.role))}
                     </span>
                   </td>
-                  <td>${u.tenantName ? esc(u.tenantName) : u.role === "SUPER_ADMIN" ? "Platform Core" : '<span style="color:var(--muted)">No university on record</span>'}</td>
-                  <td>${esc(u.departmentName || "\u2014")}</td>
+                  <td>${u.tenantName ? esc2(u.tenantName) : u.role === "SUPER_ADMIN" ? "Platform Core" : '<span style="color:var(--muted)">No university on record</span>'}</td>
+                  <td>${esc2(u.departmentName || "\u2014")}</td>
                   <td>
                     <span class="pill ${u.active ? "green" : "red"}">${u.active ? "Active" : "Suspended"}</span>
                   </td>
                   <td>${new Date(u.createdAt || Date.now()).toLocaleDateString()}</td>
                   <td>
                     <div style="display:flex;gap:6px">
-                      <button class="btn btn-sm btn-light assign-user-role-btn" data-id="${esc(u.id)}" data-name="${esc(u.fullName)}" data-role="${esc(u.role)}">Role</button>
-                      <button class="btn btn-sm btn-light reset-user-pwd-btn" data-id="${esc(u.id)}">Reset</button>
-                      <button class="btn btn-sm btn-light toggle-user-btn" data-id="${esc(u.id)}">${u.active ? "Suspend" : "Activate"}</button>
+                      <button class="btn btn-sm btn-light assign-user-role-btn" data-id="${esc2(u.id)}" data-name="${esc2(u.fullName)}" data-role="${esc2(u.role)}">Role</button>
+                      <button class="btn btn-sm btn-light reset-user-pwd-btn" data-id="${esc2(u.id)}">Reset</button>
+                      <button class="btn btn-sm btn-light toggle-user-btn" data-id="${esc2(u.id)}">${u.active ? "Suspend" : "Activate"}</button>
                     </div>
                   </td>
                 </tr>
@@ -6678,24 +21538,24 @@ function renderUserRows(users) {
   tbody.innerHTML = users.map((u) => `
     <tr>
       <td>
-        <strong>${esc(u.fullName)}</strong>
-        ${u.rollNumber ? `<div style="font-size:11px;color:var(--muted)">Roll: ${esc(u.rollNumber)}</div>` : ""}
+        <strong>${esc2(u.fullName)}</strong>
+        ${u.rollNumber ? `<div style="font-size:11px;color:var(--muted)">Roll: ${esc2(u.rollNumber)}</div>` : ""}
       </td>
-      <td>${esc(u.email)}</td>
+      <td>${esc2(u.email)}</td>
       <td>
         <span class="pill ${u.role === "SUPER_ADMIN" ? "purple" : u.role === "HOD" ? "orange" : u.role === "FACULTY" ? "blue" : "green"}">
-          ${esc(roleLabel(u.role))}
+          ${esc2(roleLabel(u.role))}
         </span>
       </td>
-      <td>${u.tenantName ? esc(u.tenantName) : u.role === "SUPER_ADMIN" ? "Platform Core" : '<span style="color:var(--muted)">No university on record</span>'}</td>
-      <td>${esc(u.departmentName || "\u2014")}</td>
+      <td>${u.tenantName ? esc2(u.tenantName) : u.role === "SUPER_ADMIN" ? "Platform Core" : '<span style="color:var(--muted)">No university on record</span>'}</td>
+      <td>${esc2(u.departmentName || "\u2014")}</td>
       <td><span class="pill ${u.active ? "green" : "red"}">${u.active ? "Active" : "Suspended"}</span></td>
       <td>${new Date(u.createdAt || Date.now()).toLocaleDateString()}</td>
       <td>
         <div style="display:flex;gap:6px">
-          <button class="btn btn-sm btn-light assign-user-role-btn" data-id="${esc(u.id)}" data-name="${esc(u.fullName)}" data-role="${esc(u.role)}">Role</button>
-          <button class="btn btn-sm btn-light reset-user-pwd-btn" data-id="${esc(u.id)}">Reset</button>
-          <button class="btn btn-sm btn-light toggle-user-btn" data-id="${esc(u.id)}">${u.active ? "Suspend" : "Activate"}</button>
+          <button class="btn btn-sm btn-light assign-user-role-btn" data-id="${esc2(u.id)}" data-name="${esc2(u.fullName)}" data-role="${esc2(u.role)}">Role</button>
+          <button class="btn btn-sm btn-light reset-user-pwd-btn" data-id="${esc2(u.id)}">Reset</button>
+          <button class="btn btn-sm btn-light toggle-user-btn" data-id="${esc2(u.id)}">${u.active ? "Suspend" : "Activate"}</button>
         </div>
       </td>
     </tr>
@@ -6737,7 +21597,7 @@ function openRoleAssignmentModal(userId, name, currentRole) {
       </p>
       <div class="form-group">
         <label>Selected User</label>
-        <input value="${esc(name)}" disabled style="background:#f4f6f5">
+        <input value="${esc2(name)}" disabled style="background:#f4f6f5">
       </div>
       <div class="form-group">
         <label>Assigned System Role</label>
@@ -6798,7 +21658,7 @@ function openInviteUserModal(tenants, departments) {
         <div class="form-group">
           <label>University Tenant</label>
           <select id="inv-tenant">
-            ${(tenants || []).map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
+            ${(tenants || []).map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
           </select>
         </div>
       </div>
@@ -6806,7 +21666,7 @@ function openInviteUserModal(tenants, departments) {
         <div class="form-group">
           <label>Department</label>
           <select id="inv-dept">
-            ${(departments || []).map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join("")}
+            ${(departments || []).map((d) => `<option value="${esc2(d.id)}">${esc2(d.name)}</option>`).join("")}
           </select>
         </div>
         <div class="form-group">
@@ -6858,7 +21718,7 @@ function openCsvImportModal(tenants) {
       <div class="form-group">
         <label>Assign to University</label>
         <select id="csv-target-tenant">
-          ${(tenants || []).map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
+          ${(tenants || []).map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
         </select>
       </div>
     `,
@@ -6946,22 +21806,22 @@ async function renderSuperAdminCourses() {
         const textColor = rate >= 80 ? "#059669" : rate >= 60 ? "#0284c7" : "#ea580c";
         return `
           <tr>
-            <td><code>${esc(c.code)}</code></td>
-            <td><strong>${esc(c.title)}</strong></td>
-            <td>${esc(c.category || "Core Curriculum")}</td>
+            <td><code>${esc2(c.code)}</code></td>
+            <td><strong>${esc2(c.title)}</strong></td>
+            <td>${esc2(c.category || "Core Curriculum")}</td>
             <td>
               <span class="pill ${c.language === "Python" ? "green" : c.language === "C++" ? "orange" : c.language === "Java" ? "purple" : "blue"}" style="font-weight:700">
-                ${esc(c.language)}
+                ${esc2(c.language)}
               </span>
             </td>
-            <td>${esc(c.tenantName || "CampusCode University")}</td>
-            <td>${c.facultyName ? esc(c.facultyName) : '<span style="color:var(--muted)">Not assigned</span>'}</td>
+            <td>${esc2(c.tenantName || "CampusCode University")}</td>
+            <td>${c.facultyName ? esc2(c.facultyName) : '<span style="color:var(--muted)">Not assigned</span>'}</td>
             <!-- This showed 0 where nothing was measured, which reads as a course nobody
                  has joined rather than one nobody has been put on; and the figure behind it
                  used to be the whole department, so every course in a department showed the
                  same number. It is now this course's own cohort, with a note saying whether
                  anybody enrolled them or it was inferred from the classes it is set to. -->
-            <td>${Number.isFinite(c.enrolledStudents) ? `<span title="${esc(c.cohortText || "")}">${c.enrolledStudents}${c.cohortBasis === "class" ? ' <span style="color:var(--muted)" title="Inferred from the classes this course is set to, because nobody has been enrolled on it">*</span>' : ""}</span>` : '<span style="color:var(--muted)" title="Nobody is enrolled on this course yet">\u2014</span>'}</td>
+            <td>${Number.isFinite(c.enrolledStudents) ? `<span title="${esc2(c.cohortText || "")}">${c.enrolledStudents}${c.cohortBasis === "class" ? ' <span style="color:var(--muted)" title="Inferred from the classes this course is set to, because nobody has been enrolled on it">*</span>' : ""}</span>` : '<span style="color:var(--muted)" title="Nobody is enrolled on this course yet">\u2014</span>'}</td>
             <td>
               <div style="display:flex;align-items:center;gap:10px;min-width:140px">
                 <div class="progress" style="width:90px;height:8px;background:#e2e8f0;border-radius:9999px;overflow:hidden;box-shadow:inset 0 1px 2px rgba(0,0,0,0.06);position:relative">
@@ -6973,8 +21833,8 @@ async function renderSuperAdminCourses() {
             <td><span class="pill ${c.active ? "green" : "red"}" style="font-weight:700">${c.active ? "Active" : "Archived"}</span></td>
             <td>
               <div style="display:flex;gap:6px">
-                <button class="btn btn-sm btn-light assign-course-btn" data-id="${esc(c.id)}">Assign</button>
-                <button class="btn btn-sm btn-light archive-course-btn" data-id="${esc(c.id)}">
+                <button class="btn btn-sm btn-light assign-course-btn" data-id="${esc2(c.id)}">Assign</button>
+                <button class="btn btn-sm btn-light archive-course-btn" data-id="${esc2(c.id)}">
                   ${c.active ? "Archive" : "Activate"}
                 </button>
               </div>
@@ -7164,7 +22024,7 @@ function openSuperAdminCreateCourseModal(tenants, departments) {
         <div class="form-group">
           <label>Assign to University</label>
           <select id="new-c-tenant">
-            ${(tenants || []).map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
+            ${(tenants || []).map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
           </select>
         </div>
       </div>
@@ -7206,13 +22066,13 @@ function openAssignCourseModal(courseId, tenants, departments) {
       <div class="form-group">
         <label>Select Target University Campus</label>
         <select id="assign-c-tenant">
-          ${tenants.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
+          ${tenants.map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
         </select>
       </div>
       <div class="form-group">
         <label>Target Department</label>
         <select id="assign-c-dept">
-          ${departments.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join("")}
+          ${departments.map((d) => `<option value="${esc2(d.id)}">${esc2(d.name)}</option>`).join("")}
         </select>
       </div>
     `,
@@ -7270,7 +22130,7 @@ async function renderSuperAdminAssessments() {
           <div class="table-filters">
             <select id="asm-tenant-filter">
               <option value="ALL">All Campuses</option>
-              ${tenants.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
+              ${tenants.map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
             </select>
           </div>
         </div>
@@ -7293,20 +22153,20 @@ async function renderSuperAdminAssessments() {
             <tbody id="asm-table-body">
               ${assessments.map((a) => `
                 <tr>
-                  <td><strong>${esc(a.title)}</strong></td>
+                  <td><strong>${esc2(a.title)}</strong></td>
                   <td>
                     <span class="pill ${a.kind === "EXAMINATION" ? "purple" : a.kind === "ASSIGNMENT" ? "blue" : "green"}">
-                      ${esc(a.kind)}
+                      ${esc2(a.kind)}
                     </span>
                   </td>
                   <td><code>${nameText(a.courseCode, "No subject")}</code></td>
-                  <td>${esc(a.tenantName)}</td>
+                  <td>${esc2(a.tenantName)}</td>
                   <td>${a.durationMinutes}m</td>
                   <td>${a.attemptsAllowed}</td>
                   <td>${a.submissionsCount || 0}</td>
                   <td>${a.evaluatedCount || 0}</td>
                   <td>
-                    <button class="btn btn-sm btn-light view-asm-subs" data-id="${esc(a.id)}">Submissions</button>
+                    <button class="btn btn-sm btn-light view-asm-subs" data-id="${esc2(a.id)}">Submissions</button>
                   </td>
                 </tr>
               `).join("")}
@@ -7354,7 +22214,7 @@ function openSuperAdminCreateAssessmentModal(courses, tenants) {
         <div class="form-group">
           <label>Course Curriculum</label>
           <select id="new-asm-course">
-            ${(courses || []).map((c) => `<option value="${esc(c.id)}">${esc(c.code)}: ${esc(c.title)}</option>`).join("")}
+            ${(courses || []).map((c) => `<option value="${esc2(c.id)}">${esc2(c.code)}: ${esc2(c.title)}</option>`).join("")}
           </select>
         </div>
       </div>
@@ -7362,7 +22222,7 @@ function openSuperAdminCreateAssessmentModal(courses, tenants) {
         <div class="form-group">
           <label>Target University Campus</label>
           <select id="new-asm-tenant">
-            ${(tenants || []).map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
+            ${(tenants || []).map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
           </select>
         </div>
         <div class="form-group">
@@ -7408,7 +22268,7 @@ async function openSubmissionsModal(assessmentId) {
     const { assessment, submissions } = await request15(`/api/assessments/${assessmentId}/submissions`);
     const html = `
       <div style="margin-bottom:14px">
-        <h4 style="margin:0 0 4px;color:var(--teal-dark)">${esc(assessment.title)}</h4>
+        <h4 style="margin:0 0 4px;color:var(--teal-dark)">${esc2(assessment.title)}</h4>
         <div style="font-size:12px;color:var(--muted)">Total Submissions: ${submissions.length}</div>
       </div>
 
@@ -7428,14 +22288,14 @@ async function openSubmissionsModal(assessmentId) {
           <tbody>
             ${submissions.length ? submissions.map((s) => `
               <tr>
-                <td><strong>${esc(s.studentName)}</strong></td>
-                <td><span class="pill blue">${esc(s.language)}</span></td>
+                <td><strong>${esc2(s.studentName)}</strong></td>
+                <td><span class="pill blue">${esc2(s.language)}</span></td>
                 <td>${s.passCount} / ${s.totalCount} Passed</td>
                 <td><strong>${s.score || 0} pts</strong></td>
-                <td><span class="pill ${s.status === "EVALUATED" ? "green" : "orange"}">${esc(s.status)}</span></td>
+                <td><span class="pill ${s.status === "EVALUATED" ? "green" : "orange"}">${esc2(s.status)}</span></td>
                 <td>${new Date(s.submittedAt).toLocaleTimeString()}</td>
                 <td>
-                  <button class="btn btn-sm btn-light grade-sub-btn" data-id="${esc(s.id)}">Review</button>
+                  <button class="btn btn-sm btn-light grade-sub-btn" data-id="${esc2(s.id)}">Review</button>
                 </td>
               </tr>
             `).join("") : '<tr><td colspan="7" class="loading">No submissions recorded for this assessment yet.</td></tr>'}
@@ -7446,21 +22306,21 @@ async function openSubmissionsModal(assessmentId) {
     showModal(`Submissions: ${assessment.title}`, html, '<button class="btn btn-sm" onclick="closeModal()">Close</button>', true);
     $$7(".grade-sub-btn").forEach((btn) => {
       btn.onclick = () => {
-        const sub = submissions.find((x) => x.id === btn.dataset.id);
-        if (sub) openEvaluateModal(sub);
+        const sub2 = submissions.find((x) => x.id === btn.dataset.id);
+        if (sub2) openEvaluateModal(sub2);
       };
     });
   } catch (err) {
     toast14(err.message, "error");
   }
 }
-function openEvaluateModal(sub) {
+function openEvaluateModal(sub2) {
   showModal(
-    `Evaluate Submission: ${sub.studentName}`,
+    `Evaluate Submission: ${sub2.studentName}`,
     `
       <div style="margin-bottom:12px">
         <strong>Source Code:</strong>
-        <pre style="background:#0f2220;color:#7fe7d6;padding:12px;border-radius:8px;font-size:12px;overflow-x:auto;max-height:180px">${esc(sub.sourceCode)}</pre>
+        <pre style="background:#0f2220;color:#7fe7d6;padding:12px;border-radius:8px;font-size:12px;overflow-x:auto;max-height:180px">${esc2(sub2.sourceCode)}</pre>
       </div>
       <div class="form-row">
         <div class="form-group">
@@ -7468,12 +22328,12 @@ function openEvaluateModal(sub) {
           <!-- Same as the other evaluation box: an unmarked submission used to
                open with full marks already filled in. -->
           <input type="number" id="eval-score" placeholder="Enter the score"
-                 value="${Number.isFinite(sub.score) ? sub.score : ""}">
+                 value="${Number.isFinite(sub2.score) ? sub2.score : ""}">
         </div>
       </div>
       <div class="form-group">
         <label>Instructor Feedback</label>
-        <textarea id="eval-feedback" rows="3" placeholder="Provide constructive technical feedback...">${esc(sub.feedback || "")}</textarea>
+        <textarea id="eval-feedback" rows="3" placeholder="Provide constructive technical feedback...">${esc2(sub2.feedback || "")}</textarea>
       </div>
     `,
     `
@@ -7487,7 +22347,7 @@ function openEvaluateModal(sub) {
     try {
       await request15("/api/submissions/evaluate", {
         method: "POST",
-        body: JSON.stringify({ id: sub.id, score, feedback })
+        body: JSON.stringify({ id: sub2.id, score, feedback })
       });
       toast14("Submission evaluated successfully.");
       closeModal();
@@ -7553,29 +22413,29 @@ async function renderSuperAdminQuestionBank() {
               ${questions.map((q) => `
                 <tr>
                   <td>
-                    <strong>${esc(q.title)}</strong>
-                    <div style="font-size:11px;color:var(--muted)">${esc(q.topic)}</div>
+                    <strong>${esc2(q.title)}</strong>
+                    <div style="font-size:11px;color:var(--muted)">${esc2(q.topic)}</div>
                   </td>
-                  <td><span class="pill blue">${esc(q.language)}</span></td>
+                  <td><span class="pill blue">${esc2(q.language)}</span></td>
                   <td>
                     <span class="badge ${q.difficulty ? q.difficulty.toLowerCase() : "easy"}">
-                      ${esc(q.difficulty)}
+                      ${esc2(q.difficulty)}
                     </span>
                   </td>
                   <td><strong>${q.marks} pts</strong></td>
                   <td><code>${nameText(q.courseCode, "No subject")}</code></td>
                   <td>
                     <span class="pill ${q.approvalStatus === "APPROVED" ? "green" : q.approvalStatus === "PENDING" ? "orange" : "red"}">
-                      ${esc(q.approvalStatus)}
+                      ${esc2(q.approvalStatus)}
                     </span>
                   </td>
                   <td>${q.testCases ? q.testCases.length : 1} cases</td>
                   <td>
                     <div style="display:flex;gap:6px">
                       ${q.approvalStatus !== "APPROVED" ? `
-                        <button class="btn btn-sm btn-gold approve-q-btn" data-id="${esc(q.id)}">Approve</button>
+                        <button class="btn btn-sm btn-gold approve-q-btn" data-id="${esc2(q.id)}">Approve</button>
                       ` : ""}
-                      <button class="btn btn-sm btn-light preview-q-btn" data-id="${esc(q.id)}">Preview</button>
+                      <button class="btn btn-sm btn-light preview-q-btn" data-id="${esc2(q.id)}">Preview</button>
                     </div>
                   </td>
                 </tr>
@@ -7717,23 +22577,23 @@ function viewQuestionDetails(q) {
     `Question Details: ${q.title}`,
     `
       <div style="display:flex;gap:10px;margin-bottom:14px">
-        <span class="badge ${q.difficulty ? q.difficulty.toLowerCase() : "easy"}">${esc(q.difficulty)}</span>
-        <span class="pill blue">${esc(q.language)}</span>
-        <span class="pill green">${esc(q.approvalStatus)}</span>
+        <span class="badge ${q.difficulty ? q.difficulty.toLowerCase() : "easy"}">${esc2(q.difficulty)}</span>
+        <span class="pill blue">${esc2(q.language)}</span>
+        <span class="pill green">${esc2(q.approvalStatus)}</span>
         <span style="font-weight:700">${q.marks} Marks</span>
       </div>
       <div style="background:#f8faf9;border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px">
         <h4 style="margin:0 0 8px;font-size:13px;text-transform:uppercase;color:var(--muted)">Problem Statement</h4>
-        <div style="line-height:1.6;font-size:13.5px;white-space:pre-wrap">${esc(q.statement)}</div>
+        <div style="line-height:1.6;font-size:13.5px;white-space:pre-wrap">${mathText(q.statement)}</div>
       </div>
       <div class="form-row">
         <div style="background:#f8faf9;border:1px solid var(--line);border-radius:10px;padding:12px">
           <strong>Sample Input:</strong>
-          <pre style="margin:4px 0 0;font-size:12px;background:#fff;padding:8px;border-radius:6px;border:1px solid var(--line)">${esc(q.sampleInput || "None")}</pre>
+          <pre style="margin:4px 0 0;font-size:12px;background:#fff;padding:8px;border-radius:6px;border:1px solid var(--line)">${esc2(q.sampleInput || "None")}</pre>
         </div>
         <div style="background:#f8faf9;border:1px solid var(--line);border-radius:10px;padding:12px">
           <strong>Expected Output:</strong>
-          <pre style="margin:4px 0 0;font-size:12px;background:#fff;padding:8px;border-radius:6px;border:1px solid var(--line)">${esc(q.sampleOutput || "None")}</pre>
+          <pre style="margin:4px 0 0;font-size:12px;background:#fff;padding:8px;border-radius:6px;border:1px solid var(--line)">${esc2(q.sampleOutput || "None")}</pre>
         </div>
       </div>
     `,
@@ -7800,13 +22660,13 @@ async function pollLiveHealth() {
           <article class="panel" style="margin-bottom:0">
             <div class="panel-head">
               <div>
-                <span style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">${esc(s.category)}</span>
-                <h4 style="margin:3px 0 0;font-size:15px;color:var(--teal-dark)">${esc(s.name)}</h4>
+                <span style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">${esc2(s.category)}</span>
+                <h4 style="margin:3px 0 0;font-size:15px;color:var(--teal-dark)">${esc2(s.name)}</h4>
               </div>
               <!-- Was a two-state pill: green when s.operational, red otherwise. A row that
                    was never probed has operational: null, and red says it is down. -->
               <span class="pill ${s.probed === false ? "" : s.operational ? "green" : "red"}"
-                    style="${s.probed === false ? "color:var(--muted)" : ""}">${s.probed === false ? "NOT CHECKED" : esc(s.status)}</span>
+                    style="${s.probed === false ? "color:var(--muted)" : ""}">${s.probed === false ? "NOT CHECKED" : esc2(s.status)}</span>
             </div>
             <div style="display:flex;justify-content:space-between;align-items:baseline;margin:12px 0 8px">
               <span style="font-size:12px;color:var(--muted)">Response Latency</span>
@@ -7816,14 +22676,14 @@ async function pollLiveHealth() {
                  measured, and the two looked alike. This server has no record of its own
                  availability over time, so there was nothing behind that figure. -->
             <div style="background:#f8faf9;border:1px solid var(--line);border-radius:8px;padding:10px;font-size:11.5px;color:#556c68">
-              ${esc(s.details)}
+              ${esc2(s.details)}
             </div>
           </article>
         `).join("")}
       </div>
     `;
   } catch (err) {
-    zone.innerHTML = `<div class="error">${esc(err.message)}</div>`;
+    zone.innerHTML = `<div class="error">${esc2(err.message)}</div>`;
   }
 }
 async function renderSuperAdminIntegrations() {
@@ -7847,11 +22707,11 @@ async function renderSuperAdminIntegrations() {
             <h3 class="panel-title">\u{1F916} &nbsp;Groq Cloud LLM Configuration</h3>
             <!-- The pill was class="pill green" whatever the status said, so a service with
                  no key at all showed NOT_CONFIGURED in the green of a healthy one. -->
-            <span class="pill ${groq.status === "CONFIGURED" ? "green" : "orange"}">${esc(groq.status)}</span>
+            <span class="pill ${groq.status === "CONFIGURED" ? "green" : "orange"}">${esc2(groq.status)}</span>
           </div>
           <div class="form-group">
             <label>API Key (Encrypted at Rest)</label>
-            <input id="cfg-groq-key" value="${esc(groq.apiKeyMasked)}" placeholder="gsk_\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022">
+            <input id="cfg-groq-key" value="${esc2(groq.apiKeyMasked)}" placeholder="gsk_\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022">
           </div>
           <div class="form-row">
             <div class="form-group">
@@ -7883,7 +22743,7 @@ async function renderSuperAdminIntegrations() {
             <h3 class="panel-title">\u26A1 &nbsp;Code Execution Service</h3>
             <span class="pill green">Python 3.12 Sandboxed</span>
           </div>
-          <p style="margin:0 0 10px;font-size:12.5px;color:var(--muted)">Runs on ${esc((compiler.runners || []).join(", ") || "no runner of your own yet")}. Set JUDGE0_API_KEY (hosted Judge0) or JUDGE0_URL, and PISTON_URL for a backup, on the server.</p>
+          <p style="margin:0 0 10px;font-size:12.5px;color:var(--muted)">Runs on ${esc2((compiler.runners || []).join(", ") || "no runner of your own yet")}. Set JUDGE0_API_KEY (hosted Judge0) or JUDGE0_URL, and PISTON_URL for a backup, on the server.</p>
           <div class="form-row">
             <div class="form-group">
               <label>Default Timeout (Seconds)</label>
@@ -7961,9 +22821,9 @@ async function renderSuperAdminIntegrations() {
       resEl.innerHTML = '<span style="color:var(--muted)">Pinging Groq AI...</span>';
       try {
         const d = await request15("/api/integrations/test-groq", { method: "POST" });
-        resEl.innerHTML = `<span class="pill green">\u2713 ${esc(d.response)} (${d.latencyMs} ms)</span>`;
+        resEl.innerHTML = `<span class="pill green">\u2713 ${esc2(d.response)} (${d.latencyMs} ms)</span>`;
       } catch (e) {
-        resEl.innerHTML = `<span class="pill red">\u2717 ${esc(e.message)}</span>`;
+        resEl.innerHTML = `<span class="pill red">\u2717 ${esc2(e.message)}</span>`;
       }
     };
     $13("#test-comp-btn").onclick = async () => {
@@ -7971,9 +22831,9 @@ async function renderSuperAdminIntegrations() {
       resEl.innerHTML = '<span style="color:var(--muted)">Executing Python test program...</span>';
       try {
         const d = await request15("/api/integrations/test-compiler", { method: "POST" });
-        resEl.innerHTML = `<span class="pill green">\u2713 Output: ${esc(d.stdout)} (${d.latencyMs} ms)</span>`;
+        resEl.innerHTML = `<span class="pill green">\u2713 Output: ${esc2(d.stdout)} (${d.latencyMs} ms)</span>`;
       } catch (e) {
-        resEl.innerHTML = `<span class="pill red">\u2717 ${esc(e.message)}</span>`;
+        resEl.innerHTML = `<span class="pill red">\u2717 ${esc2(e.message)}</span>`;
       }
     };
     $13("#test-db-btn").onclick = async () => {
@@ -7981,9 +22841,9 @@ async function renderSuperAdminIntegrations() {
       resEl.innerHTML = '<span style="color:var(--muted)">Testing DB query roundtrip...</span>';
       try {
         const d = await request15("/api/integrations/test-database", { method: "POST" });
-        resEl.innerHTML = `<span class="pill green">\u2713 ${esc(d.message)} (${d.latencyMs} ms)</span>`;
+        resEl.innerHTML = `<span class="pill green">\u2713 ${esc2(d.message)} (${d.latencyMs} ms)</span>`;
       } catch (e) {
-        resEl.innerHTML = `<span class="pill red">\u2717 ${esc(e.message)}</span>`;
+        resEl.innerHTML = `<span class="pill red">\u2717 ${esc2(e.message)}</span>`;
       }
     };
     $13("#save-integrations-btn").onclick = async () => {
@@ -8056,18 +22916,18 @@ async function renderSuperAdminNotifications() {
               ${broadcasts.map((b) => `
                 <tr>
                   <td>
-                    <strong>${esc(b.title)}</strong>
+                    <strong>${esc2(b.title)}</strong>
                     <div style="font-size:11.5px;color:var(--muted);max-width:320px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
-                      ${esc(b.body)}
+                      ${esc2(b.body)}
                     </div>
                   </td>
-                  <td>${esc(b.targetTenantName)}</td>
-                  <td><span class="pill blue">${esc(b.targetRole)}</span></td>
-                  <td><span class="pill ${b.type === "MAINTENANCE" ? "orange" : "green"}">${esc(b.type)}</span></td>
+                  <td>${esc2(b.targetTenantName)}</td>
+                  <td><span class="pill blue">${esc2(b.targetRole)}</span></td>
+                  <td><span class="pill ${b.type === "MAINTENANCE" ? "orange" : "green"}">${esc2(b.type)}</span></td>
                   <td>${b.recipientCount} accounts</td>
                   <td>${new Date(b.sentAt).toLocaleDateString()}</td>
                   <td>
-                    <button class="btn btn-sm btn-light del-broadcast-btn" data-id="${esc(b.id)}">Delete</button>
+                    <button class="btn btn-sm btn-light del-broadcast-btn" data-id="${esc2(b.id)}">Delete</button>
                   </td>
                 </tr>
               `).join("")}
@@ -8105,7 +22965,7 @@ function openBroadcastComposer(tenants) {
           <label>Target Audience</label>
           <select id="bc-tenant">
             <option value="">All Universities (Platform-Wide)</option>
-            ${tenants.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
+            ${tenants.map((t) => `<option value="${esc2(t.id)}">${esc2(t.name)}</option>`).join("")}
           </select>
         </div>
         <div class="form-group">
@@ -8205,20 +23065,20 @@ async function renderSuperAdminAuditLogs() {
                 <tr>
                   <td><code>${new Date(l.timestamp).toLocaleString()}</code></td>
                   <td>
-                    <strong>${esc(l.actor)}</strong>
+                    <strong>${esc2(l.actor)}</strong>
                   </td>
                   <td>
                     <span class="pill ${l.status === "BLOCKED" ? "red" : "purple"}">
-                      ${esc(l.action)}
+                      ${esc2(l.action)}
                     </span>
                   </td>
-                  <td>${esc(l.entity)}</td>
+                  <td>${esc2(l.entity)}</td>
                   <td>
                     <span class="pill ${l.status === "BLOCKED" ? "red" : "green"}">
-                      ${esc(l.status || "SUCCESS")}
+                      ${esc2(l.status || "SUCCESS")}
                     </span>
                   </td>
-                  <td>${esc(l.details)}</td>
+                  <td>${esc2(l.details)}</td>
                 </tr>
               `).join("")}
             </tbody>
@@ -8265,17 +23125,17 @@ async function renderSuperAdminReports() {
         <article class="stat">
           <div class="stat-head">Submissions</div>
           <div class="stat-number">${(assessmentStats.totalSubmissions || 0).toLocaleString()}</div>
-          <div class="stat-foot"><span>${esc(assessmentStats.score.text)}</span></div>
+          <div class="stat-foot"><span>${esc2(assessmentStats.score.text)}</span></div>
         </article>
         <article class="stat">
           <div class="stat-head">Average score</div>
           <div class="stat-number">${assessmentStats.score.hasData ? assessmentStats.score.averagePct + "%" : "\u2014"}</div>
-          <div class="stat-foot"><span>${assessmentStats.score.hasData ? esc("Across every graded submission on the platform") : "Nothing graded yet"}</span></div>
+          <div class="stat-foot"><span>${assessmentStats.score.hasData ? esc2("Across every graded submission on the platform") : "Nothing graded yet"}</span></div>
         </article>
         <article class="stat">
           <div class="stat-head">Pass rate</div>
           <div class="stat-number">${assessmentStats.score.hasData ? assessmentStats.score.passRatePct + "%" : "\u2014"}</div>
-          <div class="stat-foot"><span>${assessmentStats.score.hasData ? esc(assessmentStats.score.passed + " of " + assessmentStats.score.graded + " reached " + assessmentStats.passMark + "%") : "Nothing graded yet"}</span></div>
+          <div class="stat-foot"><span>${assessmentStats.score.hasData ? esc2(assessmentStats.score.passed + " of " + assessmentStats.score.graded + " reached " + assessmentStats.passMark + "%") : "Nothing graded yet"}</span></div>
         </article>
         <article class="stat">
           <div class="stat-head">Institutions</div>
@@ -8306,8 +23166,8 @@ async function renderSuperAdminReports() {
             <tbody>
               ${universityBreakdown.map((u) => `
                 <tr>
-                  <td><strong>${esc(u.name)}</strong></td>
-                  <td><code>${esc(u.code)}</code></td>
+                  <td><strong>${esc2(u.name)}</strong></td>
+                  <td><code>${esc2(u.code)}</code></td>
                   <td>${(u.studentsCount || 0).toLocaleString()}</td>
                   <td>${u.facultyCount}</td>
                   <td>${u.coursesCount}</td>
@@ -8343,9 +23203,9 @@ async function renderSuperAdminReports() {
             <tbody>
               ${departmentPerformance.map((d) => `
                 <tr>
-                  <td><strong>${esc(d.name)}</strong></td>
-                  <td><code>${esc(d.code)}</code></td>
-                  <td>${esc(d.university || "\u2014")}</td>
+                  <td><strong>${esc2(d.name)}</strong></td>
+                  <td><code>${esc2(d.code)}</code></td>
+                  <td>${esc2(d.university || "\u2014")}</td>
                   <td>${d.studentCount}</td>
                   <td>${d.facultyCount}</td>
                   <td>${d.totalSubmissions}</td>
@@ -8390,20 +23250,20 @@ async function renderSuperAdminSettings() {
           </div>
           <div class="form-group">
             <label>Platform Name</label>
-            <input id="set-plat-name" value="${esc(platform.name)}">
+            <input id="set-plat-name" value="${esc2(platform.name)}">
           </div>
           <div class="form-group">
             <label>Support Email Address</label>
-            <input id="set-plat-support" type="email" value="${esc(platform.supportEmail)}">
+            <input id="set-plat-support" type="email" value="${esc2(platform.supportEmail)}">
           </div>
           <div class="form-row">
             <div class="form-group">
               <label>Default Timezone</label>
-              <input id="set-plat-tz" value="${esc(platform.timezone)}">
+              <input id="set-plat-tz" value="${esc2(platform.timezone)}">
             </div>
             <div class="form-group">
               <label>Academic Year</label>
-              <input id="set-plat-year" value="${esc(platform.academicYear)}">
+              <input id="set-plat-year" value="${esc2(platform.academicYear)}">
             </div>
           </div>
         </article>
@@ -8490,13 +23350,13 @@ async function renderSuperAdminSettings() {
 
           <div style="border-top:1px solid var(--line);padding-top:14px;margin-top:4px;font-size:12.5px;display:flex;flex-direction:column;gap:6px">
             <div><strong>Held now:</strong> ${retention.held.auditLogs.toLocaleString()} audit entries, ${retention.held.notifications.toLocaleString()} notifications</div>
-            <div><strong>Oldest audit entry:</strong> ${esc(dateText(retention.held.oldestAuditLog) ?? "None held")}</div>
-            <div><strong>Last sweep:</strong> ${retention.lastSweep ? esc(`${dateText(retention.lastSweep.at) ?? "Unknown"} (${retention.lastSweep.trigger}) \u2014 ${retention.lastSweep.auditLogsExpired + retention.lastSweep.auditLogsEvicted} audit entries, ${retention.lastSweep.notificationsRemoved} notifications removed`) : "Not run yet"}</div>
+            <div><strong>Oldest audit entry:</strong> ${esc2(dateText(retention.held.oldestAuditLog) ?? "None held")}</div>
+            <div><strong>Last sweep:</strong> ${retention.lastSweep ? esc2(`${dateText(retention.lastSweep.at) ?? "Unknown"} (${retention.lastSweep.trigger}) \u2014 ${retention.lastSweep.auditLogsExpired + retention.lastSweep.auditLogsEvicted} audit entries, ${retention.lastSweep.notificationsRemoved} notifications removed`) : "Not run yet"}</div>
           </div>
 
           <div style="margin-top:12px;background:var(--paper-soft);border:1px solid var(--line);border-radius:8px;padding:12px;font-size:11.5px;color:var(--muted);line-height:1.6">
             <strong style="color:var(--ink)">Never deleted on a timer:</strong>
-            ${retention.keptIndefinitely.map(esc).join(", ")}. A student's academic record
+            ${retention.keptIndefinitely.map(esc2).join(", ")}. A student's academic record
             outlives their time on the course, so nothing here removes coursework, results or
             certificates, and there is no setting that offers to.
           </div>
@@ -8511,16 +23371,16 @@ async function renderSuperAdminSettings() {
           </div>
           <div class="form-group">
             <label>Portal Title</label>
-            <input id="set-brand-title" value="${esc(branding.portalTitle)}">
+            <input id="set-brand-title" value="${esc2(branding.portalTitle)}">
           </div>
           <div class="form-row">
             <div class="form-group">
               <label>Primary Theme Color</label>
-              <input id="set-brand-primary" value="${esc(branding.primaryColor)}" type="color" style="height:40px;padding:2px">
+              <input id="set-brand-primary" value="${esc2(branding.primaryColor)}" type="color" style="height:40px;padding:2px">
             </div>
             <div class="form-group">
               <label>Gold Accent Color</label>
-              <input id="set-brand-accent" value="${esc(branding.accentColor)}" type="color" style="height:40px;padding:2px">
+              <input id="set-brand-accent" value="${esc2(branding.accentColor)}" type="color" style="height:40px;padding:2px">
             </div>
           </div>
         </article>
@@ -8601,7 +23461,7 @@ async function renderHodOverview() {
     $13("#page").innerHTML = `
       <div class="welcome">
         <div>
-          <div class="eyebrow">${esc((hodRes?.department?.name || report?.department?.name || "Your department").toUpperCase())}</div>
+          <div class="eyebrow">${esc2((hodRes?.department?.name || report?.department?.name || "Your department").toUpperCase())}</div>
           <h1 class="h1">Department Executive Overview</h1>
           <p class="sub">Academic governance, faculty license utilization, student performance, and class sections.</p>
         </div>
@@ -8659,7 +23519,7 @@ async function renderHodOverview() {
         <article class="stat">
           <div class="stat-head">Academic Sections<span class="stat-icon">\u{1F3EB}</span></div>
           <div class="stat-number">${classesRes.classes.length}</div>
-          <div class="stat-foot"><span>${classesRes.classes.length ? esc(classesRes.classes.slice(0, 3).map((c) => c.name).join(", ")) : "None set up yet"}</span></div>
+          <div class="stat-foot"><span>${classesRes.classes.length ? esc2(classesRes.classes.slice(0, 3).map((c) => c.name).join(", ")) : "None set up yet"}</span></div>
         </article>
       </div>
 
@@ -8686,15 +23546,15 @@ async function renderHodOverview() {
       return `
                 <div class="chart">
                   ${withWork.map((c) => `
-                    <div class="bar-group" title="${esc(c.code + " " + c.title)}: ${c.averagePct}% from ${c.graded} graded submission${c.graded === 1 ? "" : "s"}">
+                    <div class="bar-group" title="${esc2(c.code + " " + c.title)}: ${c.averagePct}% from ${c.graded} graded submission${c.graded === 1 ? "" : "s"}">
                       <i class="bar dark" style="height:${Math.round(c.averagePct)}%"></i>
-                      <span class="bar-label">${esc(c.code || "")}</span>
+                      <span class="bar-label">${esc2(c.code || "")}</span>
                     </div>
                   `).join("")}
                 </div>
                 <p style="font-size:12px;color:var(--muted);margin:10px 0 0">
                   ${withWork.length} of ${report.courses.length} courses have graded work.
-                  Weakest: ${esc(withWork[0].code || withWork[0].title)} at ${withWork[0].averagePct}%.
+                  Weakest: ${esc2(withWork[0].code || withWork[0].title)} at ${withWork[0].averagePct}%.
                 </p>`;
     })()}
           </article>
@@ -8706,10 +23566,10 @@ async function renderHodOverview() {
             </div>
             ${coursesRes.courses.map((c) => `
               <div class="course">
-                <div class="course-icon teal">${esc(c.code.slice(0, 2))}</div>
+                <div class="course-icon teal">${esc2(c.code.slice(0, 2))}</div>
                 <div class="course-meta">
-                  <strong>${esc(c.title)} (${esc(c.code)})</strong>
-                  <small>${esc(c.description || "Core curriculum course")}</small>
+                  <strong>${esc2(c.title)} (${esc2(c.code)})</strong>
+                  <small>${esc2(c.description || "Core curriculum course")}</small>
                   <div class="progress"><i style="width:${Number.isFinite(c.completionRate) ? c.completionRate : 0}%"></i></div>
                 </div>
                 <span class="percent">${Number.isFinite(c.completionRate) ? c.completionRate + "%" : "\u2014"}</span>
@@ -8725,8 +23585,8 @@ async function renderHodOverview() {
               <div class="task">
                 <div class="task-icon">\u25A6</div>
                 <div style="flex:1">
-                  <strong>${esc(cl.name)}</strong>
-                  <small>${esc(cl.semester)} \xB7 ${esc(cl.studentCount)} students enrolled</small>
+                  <strong>${esc2(cl.name)}</strong>
+                  <small>${esc2(cl.semester)} \xB7 ${esc2(cl.studentCount)} students enrolled</small>
                 </div>
               </div>
             `).join("")}
@@ -8795,13 +23655,13 @@ async function renderHodFaculty() {
       }
       tbody.innerHTML = filtered.map((f) => `
         <tr>
-          <td><strong>${esc(f.fullName)}</strong></td>
-          <td><code>${esc(f.email)}</code></td>
-          <td>${f.employeeId ? esc(f.employeeId) : '<span style="color:var(--muted);font-size:11.5px">Not recorded</span>'}</td>
-          <td>${f.assignedSectionsStr ? `<span class="pill blue">${esc(f.assignedSectionsStr)}</span>` : '<span style="color:var(--muted);font-size:11.5px">None recorded</span>'}</td>
+          <td><strong>${esc2(f.fullName)}</strong></td>
+          <td><code>${esc2(f.email)}</code></td>
+          <td>${f.employeeId ? esc2(f.employeeId) : '<span style="color:var(--muted);font-size:11.5px">Not recorded</span>'}</td>
+          <td>${f.assignedSectionsStr ? `<span class="pill blue">${esc2(f.assignedSectionsStr)}</span>` : '<span style="color:var(--muted);font-size:11.5px">None recorded</span>'}</td>
           <td><span class="pill green">Active</span></td>
           <td>
-            <button class="btn btn-sm btn-light inspect-fac-btn" data-id="${esc(f.id)}" data-name="${esc(f.fullName)}" data-email="${esc(f.email)}" data-emp="${esc(f.employeeId || "")}" data-sections="${esc(f.assignedSectionsStr)}">Reissue password</button>
+            <button class="btn btn-sm btn-light inspect-fac-btn" data-id="${esc2(f.id)}" data-name="${esc2(f.fullName)}" data-email="${esc2(f.email)}" data-emp="${esc2(f.employeeId || "")}" data-sections="${esc2(f.assignedSectionsStr)}">Reissue password</button>
           </td>
         </tr>
       `).join("");
@@ -8951,7 +23811,7 @@ async function openHodProvisionFacultyModal(stats) {
         <div class="form-group">
           <label>Assigned Class Section(s)</label>
           <select id="hod-fac-section" multiple size="4">
-            ${classes.length ? classes.map((c) => `<option value="${esc(c.name)}">${esc(c.name)}</option>`).join("") : '<option value="" disabled>No class sections recorded yet</option>'}
+            ${classes.length ? classes.map((c) => `<option value="${esc2(c.name)}">${esc2(c.name)}</option>`).join("") : '<option value="" disabled>No class sections recorded yet</option>'}
           </select>
         </div>
         <div class="form-group">
@@ -9014,32 +23874,32 @@ function showFacultyPasscardModal(cred) {
           <div class="passcard-title">
             <span>\u{1F393}</span> Department Faculty Access Slip
           </div>
-          <span class="pill green">ROLE: ${esc(cred.role)}</span>
+          <span class="pill green">ROLE: ${esc2(cred.role)}</span>
         </div>
         <div class="passcard-grid">
           <div class="passcard-field">
             <label>Instructor Name</label>
-            <div><strong>${esc(cred.fullName)}</strong></div>
+            <div><strong>${esc2(cred.fullName)}</strong></div>
           </div>
           <div class="passcard-field">
             <label>Department</label>
-            <div><strong>${cred.department ? esc(cred.department) : '<span style="color:var(--muted);font-weight:600">Not recorded</span>'}</strong></div>
+            <div><strong>${cred.department ? esc2(cred.department) : '<span style="color:var(--muted);font-weight:600">Not recorded</span>'}</strong></div>
           </div>
           <div class="passcard-field">
             <label>Assigned Sections</label>
-            <div><strong>${cred.sections && cred.sections.length ? esc(cred.sections.join(", ")) : '<span style="color:var(--muted);font-weight:600">None assigned yet</span>'}</strong></div>
+            <div><strong>${cred.sections && cred.sections.length ? esc2(cred.sections.join(", ")) : '<span style="color:var(--muted);font-weight:600">None assigned yet</span>'}</strong></div>
           </div>
           <div class="passcard-field">
             <label>Sign-in Email</label>
-            <code>${esc(cred.email)}</code>
+            <code>${esc2(cred.email)}</code>
           </div>
           <div class="passcard-field">
             <label>Default Password</label>
-            <code>${esc(cred.password)}</code>
+            <code>${esc2(cred.password)}</code>
           </div>
           <div class="passcard-field" style="grid-column:1/-1">
             <label>Platform Sign-in Portal</label>
-            <div><a href="${esc(cred.loginUrl)}" target="_blank" style="color:var(--teal-primary);font-weight:700">${esc(cred.loginUrl)}</a></div>
+            <div><a href="${esc2(cred.loginUrl)}" target="_blank" style="color:var(--teal-primary);font-weight:700">${esc2(cred.loginUrl)}</a></div>
           </div>
         </div>
       </div>
@@ -9049,7 +23909,7 @@ function showFacultyPasscardModal(cred) {
     `,
     `
       <button class="btn btn-light" onclick="closeModal()">Close</button>
-      <button class="btn" onclick="navigator.clipboard.writeText('Login URL: ${esc(cred.loginUrl)}\\nUsername: ${esc(cred.email)}\\nPassword: ${esc(cred.password)}');toast('Credentials copied to clipboard!');">\u{1F4CB} Copy Credentials</button>
+      <button class="btn" onclick="navigator.clipboard.writeText('Login URL: ${esc2(cred.loginUrl)}\\nUsername: ${esc2(cred.email)}\\nPassword: ${esc2(cred.password)}');toast('Credentials copied to clipboard!');">\u{1F4CB} Copy Credentials</button>
     `
   );
 }
@@ -9098,9 +23958,9 @@ async function renderHodClasses() {
         const pct = Math.min(100, Math.round(c.studentCount / c.maxCapacity * 100));
         return `
           <tr>
-            <td><strong>${esc(c.name)}</strong></td>
-            <td>${esc(c.academicYear)}</td>
-            <td><span class="pill blue" style="font-weight:700">${esc(c.semester)}</span></td>
+            <td><strong>${esc2(c.name)}</strong></td>
+            <td>${esc2(c.academicYear)}</td>
+            <td><span class="pill blue" style="font-weight:700">${esc2(c.semester)}</span></td>
             <td>
               <div style="display:flex;align-items:center;gap:10px;min-width:160px">
                 <div class="progress" style="width:100px;height:8px;background:#e2e8f0;border-radius:9999px;overflow:hidden;box-shadow:inset 0 1px 2px rgba(0,0,0,0.06)">
@@ -9345,16 +24205,16 @@ async function renderHodStudents() {
             <td>
               <div style="display:flex;align-items:center;gap:10px">
                 <div style="width:32px;height:32px;border-radius:50%;background:#e0f2fe;color:#0369a1;display:grid;place-items:center;font-weight:800;font-size:12px">
-                  ${esc(s.fullName.slice(0, 2).toUpperCase())}
+                  ${esc2(s.fullName.slice(0, 2).toUpperCase())}
                 </div>
                 <div>
-                  <strong>${esc(s.fullName)}</strong>
+                  <strong>${esc2(s.fullName)}</strong>
                 </div>
               </div>
             </td>
-            <td><code>${esc(s.rollNumber || "CS2026-001")}</code></td>
-            <td><span class="pill blue" style="font-weight:700">${esc(s.section)}</span></td>
-            <td><small style="color:var(--muted)">${esc(s.email)}</small></td>
+            <td><code>${esc2(s.rollNumber || "CS2026-001")}</code></td>
+            <td><span class="pill blue" style="font-weight:700">${esc2(s.section)}</span></td>
+            <td><small style="color:var(--muted)">${esc2(s.email)}</small></td>
             <td>
               <div style="display:flex;align-items:center;gap:8px">
                 <div class="progress" style="width:75px;height:7px"><i style="width:${pct}%"></i></div>
@@ -9369,7 +24229,7 @@ async function renderHodStudents() {
             <td><strong style="color:var(--teal-primary);font-size:13px">${s.overallAvgScore}%</strong></td>
             <td>${badgeHtml}</td>
             <td>
-              <button class="btn btn-sm btn-light hod-view-stu-btn" data-id="${esc(s.id)}" style="padding:4px 8px;font-size:11px">Inspect</button>
+              <button class="btn btn-sm btn-light hod-view-stu-btn" data-id="${esc2(s.id)}" style="padding:4px 8px;font-size:11px">Inspect</button>
             </td>
           </tr>
         `;
@@ -9531,10 +24391,10 @@ async function renderDepartmentReports() {
       <div class="welcome">
         <div>
           <div class="eyebrow">DEPARTMENT REPORT</div>
-          <h1 class="h1">${esc(department.name)}</h1>
+          <h1 class="h1">${esc2(department.name)}</h1>
           <p class="sub">
-            ${esc(department.code || "")}${department.tenantName ? " \xB7 " + esc(department.tenantName) : ""}
-            \xB7 ${esc(caveat)}
+            ${esc2(department.code || "")}${department.tenantName ? " \xB7 " + esc2(department.tenantName) : ""}
+            \xB7 ${esc2(caveat)}
           </p>
         </div>
         <div style="display:flex;gap:10px">
@@ -9546,7 +24406,7 @@ async function renderDepartmentReports() {
       ${!overall.hasData ? `
         <div class="empty">
           No work in this department has been graded yet, so there is nothing to average.
-          ${counts.submissions ? esc(counts.submissions + " submission(s) are waiting to be marked.") : ""}
+          ${counts.submissions ? esc2(counts.submissions + " submission(s) are waiting to be marked.") : ""}
         </div>
       ` : ""}
 
@@ -9554,12 +24414,12 @@ async function renderDepartmentReports() {
         <article class="stat">
           <div class="stat-head">Average score<span class="stat-icon">\u2726</span></div>
           <div class="stat-number">${pct(overall.averagePct)}</div>
-          <div class="stat-foot"><span>${esc(overall.text)}</span></div>
+          <div class="stat-foot"><span>${esc2(overall.text)}</span></div>
         </article>
         <article class="stat">
           <div class="stat-head">Pass rate<span class="stat-icon">\u2713</span></div>
           <div class="stat-number">${pct(overall.passRatePct)}</div>
-          <div class="stat-foot"><span>${overall.hasData ? esc(overall.passed + " of " + overall.graded + " graded submissions reached " + passMark + "%") : "Nothing graded yet"}</span></div>
+          <div class="stat-foot"><span>${overall.hasData ? esc2(overall.passed + " of " + overall.graded + " graded submissions reached " + passMark + "%") : "Nothing graded yet"}</span></div>
         </article>
         <article class="stat">
           <div class="stat-head">Students enrolled<span class="stat-icon">\u25CE</span></div>
@@ -9574,7 +24434,7 @@ async function renderDepartmentReports() {
         <article class="stat">
           <div class="stat-head">Teaching staff<span class="stat-icon">\u2691</span></div>
           <div class="stat-number">${counts.lecturers}</div>
-          <div class="stat-foot"><span>${counts.heads ? esc(counts.heads + " head" + (counts.heads === 1 ? "" : "s") + " of department as well") : "No head of department assigned"}</span></div>
+          <div class="stat-foot"><span>${counts.heads ? esc2(counts.heads + " head" + (counts.heads === 1 ? "" : "s") + " of department as well") : "No head of department assigned"}</span></div>
         </article>
       </div>
 
@@ -9589,7 +24449,7 @@ async function renderDepartmentReports() {
               <tbody>
                 ${courses.map((c) => `
                   <tr>
-                    <td><strong>${esc(c.code || "")}</strong> ${esc(c.title || "")}</td>
+                    <td><strong>${esc2(c.code || "")}</strong> ${esc2(c.title || "")}</td>
                     <td>${Number.isFinite(c.enrolled) ? c.enrolled + (c.cohortBasis === "class" ? '<span style="color:var(--muted)" title="Inferred from the classes this course is set to">*</span>' : "") : '<span style="color:var(--muted)">\u2014</span>'}</td>
                     <td>${c.graded}${c.ungraded ? ` <span style="color:var(--muted)">(+${c.ungraded} unmarked)</span>` : ""}</td>
                     <td>${c.hasData ? `<span class="pill ${c.averagePct >= passMark ? "green" : "orange"}">${c.averagePct}%</span>` : '<span style="color:var(--muted)">No graded work</span>'}</td>
@@ -9611,7 +24471,7 @@ async function renderDepartmentReports() {
           ${topics.length ? topics.map((t) => `
             <div class="course" style="border-top:1px solid var(--line);padding:10px 0">
               <div class="course-meta">
-                <strong>${esc(t.topic)}</strong>
+                <strong>${esc2(t.topic)}</strong>
                 <div class="progress"><i style="width:${t.averagePct}%"></i></div>
                 <small style="color:var(--muted)">${t.graded} graded submission${t.graded === 1 ? "" : "s"}</small>
               </div>
@@ -9622,7 +24482,7 @@ async function renderDepartmentReports() {
       </div>
     `;
     $13("#export-csv").onclick = () => {
-      const esc2 = (v) => '"' + String(v ?? "").replace(/"/g, '""') + '"';
+      const esc22 = (v) => '"' + String(v ?? "").replace(/"/g, '""') + '"';
       const rows = [
         ["Department", department.name],
         ["Graded submissions", overall.graded],
@@ -9647,7 +24507,7 @@ async function renderDepartmentReports() {
         ["Topic", "Graded", "Average"],
         ...topics.map((t) => [t.topic, t.graded, t.averagePct + "%"])
       ];
-      const csv = rows.map((r) => r.map(esc2).join(",")).join("\n");
+      const csv = rows.map((r) => r.map(esc22).join(",")).join("\n");
       const blob = new Blob([csv], { type: "text/csv" });
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
@@ -9656,7 +24516,7 @@ async function renderDepartmentReports() {
       toast14("Report exported.");
     };
   } catch (err) {
-    $13("#page").innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+    $13("#page").innerHTML = `<div class="empty">${esc2(err.message)}</div>`;
     toast14(err.message, "error");
   }
 }
@@ -9688,7 +24548,7 @@ async function renderFacultyDashboard() {
         <div class="lv-home-head">
           <div>
             <h1 class="lv-title">Class overview</h1>
-            <p class="lv-sub">${s.subjectCodes && s.subjectCodes.length ? esc(s.subjectCodes.join(" \xB7 ")) : "No subjects assigned"} \xB7 ${esc(plural(s.totalAssignedClasses || 0, "class", "classes"))}</p>
+            <p class="lv-sub">${s.subjectCodes && s.subjectCodes.length ? esc2(s.subjectCodes.join(" \xB7 ")) : "No subjects assigned"} \xB7 ${esc2(plural(s.totalAssignedClasses || 0, "class", "classes"))}</p>
           </div>
           <div class="lv-actions">
             <button class="btn btn-sm btn-light" id="dash-upload-syl">${icon("file", 13)} Upload syllabus</button>
@@ -9706,9 +24566,9 @@ async function renderFacultyDashboard() {
       ["SUBJECTS", Number.isFinite(s.totalSubjects) ? String(s.totalSubjects) : "\u2014", s.totalSubjects ? "Assigned to you" : "None assigned"]
     ].map(([label, value, note2]) => `
             <div class="lv-card lv-fkpi">
-              <p class="lv-flabel">${esc(label)}</p>
-              <p class="lv-fvalue">${esc(value)}</p>
-              <p class="lv-fnote">${esc(note2)}</p>
+              <p class="lv-flabel">${esc2(label)}</p>
+              <p class="lv-fvalue">${esc2(value)}</p>
+              <p class="lv-fnote">${esc2(note2)}</p>
             </div>
           `).join("")}
         </section>
@@ -9718,8 +24578,8 @@ async function renderFacultyDashboard() {
             ${ringMarkup(nextPct, { size: 80, dark: true, label: nextPct === null ? "No cohort to measure submissions against" : nextPct + "% submitted" })}
             <div class="lv-deep-body">
               <p class="lv-deep-tag">${next ? "NEXT TO CLOSE" : "NOTHING OPEN"}</p>
-              <p class="lv-deep-title">${next ? esc(next.title) : "No assessment of yours is open right now"}</p>
-              <p class="lv-deep-meta">${next ? esc([kindLabel(next.type), Number.isFinite(next.totalStudents) ? `${next.submissionsCount} of ${plural(next.totalStudents, "student")} submitted` : plural(next.submissionsCount, "submission"), "closes " + dateText(next.deadline, { withTime: true })].join(" \xB7 ")) : "Publish an assignment, practice set or examination and it will show here."}</p>
+              <p class="lv-deep-title">${next ? esc2(next.title) : "No assessment of yours is open right now"}</p>
+              <p class="lv-deep-meta">${next ? esc2([kindLabel(next.type), Number.isFinite(next.totalStudents) ? `${next.submissionsCount} of ${plural(next.totalStudents, "student")} submitted` : plural(next.submissionsCount, "submission"), "closes " + dateText(next.deadline, { withTime: true })].join(" \xB7 ")) : "Publish an assignment, practice set or examination and it will show here."}</p>
               <div class="lv-deep-actions">
                 <button class="btn btn-sm" id="dash-open-live">${icon("radio", 13)} Open live monitor</button>
                 <button class="btn btn-sm lv-ghost" id="goto-all-asms">All activities</button>
@@ -9733,8 +24593,8 @@ async function renderFacultyDashboard() {
               ${todo.map(([n, label, note2, view, tint, ink]) => `
                 <li>
                   <span class="lv-todo-n" style="background:${tint};color:${ink}">${Number.isFinite(n) ? n : "\u2014"}</span>
-                  <span class="lv-todo-text"><strong>${esc(label)}</strong><small>${esc(note2)}</small></span>
-                  <button class="text-link lv-goto" data-goto="${esc(view)}">Open</button>
+                  <span class="lv-todo-text"><strong>${esc2(label)}</strong><small>${esc2(note2)}</small></span>
+                  <button class="text-link lv-goto" data-goto="${esc2(view)}">Open</button>
                 </li>
               `).join("")}
             </ul>
@@ -9754,9 +24614,9 @@ async function renderFacultyDashboard() {
                 `).join("")}
               </div>
               <div class="lv-bar-labels">
-                ${bars.map((b, i) => {
-      const sec = sections[i];
-      return `<span><strong>${esc(b.label)}</strong>${esc([b.students === null ? null : plural(b.students, "student"), Number.isFinite(sec.passRate) ? `pass ${sec.passRate}%` : "nothing graded"].filter(Boolean).join(" \xB7 "))}</span>`;
+                ${bars.map((b, i2) => {
+      const sec = sections[i2];
+      return `<span><strong>${esc2(b.label)}</strong>${esc2([b.students === null ? null : plural(b.students, "student"), Number.isFinite(sec.passRate) ? `pass ${sec.passRate}%` : "nothing graded"].filter(Boolean).join(" \xB7 "))}</span>`;
     }).join("")}
               </div>
             ` : `<div class="empty" style="margin-top:12px">No class sections are assigned to you, so there is nothing to compare.</div>`}
@@ -9769,8 +24629,8 @@ async function renderFacultyDashboard() {
               <ul class="lv-people">
                 ${attention.map((r) => `
                   <li>
-                    <span class="lv-initials">${esc(initials(r.studentName))}</span>
-                    <span class="lv-todo-text"><strong>${nameText(r.studentName, "Unnamed student")}</strong><small>${esc([r.rollNumber, r.action].filter(Boolean).join(" \xB7 "))}</small></span>
+                    <span class="lv-initials">${esc2(initials(r.studentName))}</span>
+                    <span class="lv-todo-text"><strong>${nameText(r.studentName, "Unnamed student")}</strong><small>${esc2([r.rollNumber, r.action].filter(Boolean).join(" \xB7 "))}</small></span>
                     <span class="lv-risk">${Number.isFinite(r.scorePct) ? r.scorePct + "%" : "\u2014"}</span>
                   </li>
                 `).join("")}
@@ -9783,7 +24643,7 @@ async function renderFacultyDashboard() {
         <article class="lv-card lv-flush">
           <div class="lv-card-head lv-flush-head">
             <h2 class="lv-h2">Open and coming up</h2>
-            <span class="lv-muted">${esc(data.todaysScheduleNote || "")}</span>
+            <span class="lv-muted">${esc2(data.todaysScheduleNote || "")}</span>
           </div>
           ${activities.length ? `
             <div class="table-wrap lv-table-wrap" style="margin:0">
@@ -9792,10 +24652,10 @@ async function renderFacultyDashboard() {
                 <tbody>
                   ${activities.map((act) => `
                     <tr>
-                      <td><strong>${esc(act.title)}</strong><br><small class="lv-muted">${esc(kindLabel(act.type))}${act.subject ? " \xB7 " + esc(act.subject) : ""}</small></td>
-                      <td>${esc(dateText(act.deadline, { withTime: true }))}</td>
-                      <td>${act.className ? esc(act.className) : '<span class="lv-muted">No class set</span>'}</td>
-                      <td>${Number.isFinite(act.totalStudents) ? `${act.submissionsCount} of ${act.totalStudents}` : esc(String(act.submissionsCount))}</td>
+                      <td><strong>${esc2(act.title)}</strong><br><small class="lv-muted">${esc2(kindLabel(act.type))}${act.subject ? " \xB7 " + esc2(act.subject) : ""}</small></td>
+                      <td>${esc2(dateText(act.deadline, { withTime: true }))}</td>
+                      <td>${act.className ? esc2(act.className) : '<span class="lv-muted">No class set</span>'}</td>
+                      <td>${Number.isFinite(act.totalStudents) ? `${act.submissionsCount} of ${act.totalStudents}` : esc2(String(act.submissionsCount))}</td>
                       <td><span class="pill ${soon(act.deadline) ? "orange" : "green"}">${soon(act.deadline) ? "Closes soon" : "Open"}</span></td>
                     </tr>
                   `).join("")}
@@ -9908,9 +24768,9 @@ async function renderFacultyClasses() {
           <article class="panel">
             <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
               <div>
-                <span class="pill blue" style="margin-bottom:4px">${[c.academicYear, c.semester].filter(Boolean).map(esc).join(" \xB7 ") || "No academic year recorded"}</span>
+                <span class="pill blue" style="margin-bottom:4px">${[c.academicYear, c.semester].filter(Boolean).map(esc2).join(" \xB7 ") || "No academic year recorded"}</span>
                 <div class="panel-title" style="font-size:18px">${nameText(c.name, "Unnamed class")}</div>
-                <small style="color:var(--muted)">Subjects taught to this class: ${(c.subjects || []).length ? c.subjects.map((s) => esc([s.code, s.title].filter(Boolean).join(" "))).join(", ") : "none recorded"}</small>
+                <small style="color:var(--muted)">Subjects taught to this class: ${(c.subjects || []).length ? c.subjects.map((s) => esc2([s.code, s.title].filter(Boolean).join(" "))).join(", ") : "none recorded"}</small>
               </div>
               <div style="text-align:right">
                 <!-- Was allStudents.length -- the whole of this lecturer's cohort, printed
@@ -9944,7 +24804,7 @@ async function renderFacultyClasses() {
                   <strong style="display:block;font-size:18px;color:var(--ink)">${figure(c.gradedSubmissions)}</strong>
                 </div>
               </div>
-              ${c.figuresNote ? `<small style="display:block;margin-top:10px;color:var(--muted)">${esc(c.figuresNote)}</small>` : ""}
+              ${c.figuresNote ? `<small style="display:block;margin-top:10px;color:var(--muted)">${esc2(c.figuresNote)}</small>` : ""}
               <small style="display:block;margin-top:6px;color:var(--muted)">
                 SmartCompile does not record a lab venue, a degree, a year of study or a class
                 representative, so none of those are shown.
@@ -9955,18 +24815,18 @@ async function renderFacultyClasses() {
               <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
                 <div style="flex:1;min-width:240px;position:relative">
                   <span style="position:absolute;left:10px;top:50%;transform:translateY(-50%);font-size:13px;color:var(--muted)">\u{1F50D}</span>
-                  <input id="cohort-search-${esc(c.id)}" placeholder="Search roster by student name, roll number, or email\u2026" style="width:100%;padding:8px 12px 8px 32px;border:1px solid var(--line);border-radius:7px;font-size:12px;outline:none">
+                  <input id="cohort-search-${esc2(c.id)}" placeholder="Search roster by student name, roll number, or email\u2026" style="width:100%;padding:8px 12px 8px 32px;border:1px solid var(--line);border-radius:7px;font-size:12px;outline:none">
                 </div>
                 <div style="display:flex;align-items:center;gap:8px">
-                  <span class="pill green" id="cohort-counter-${esc(c.id)}" style="font-weight:700">Showing ${allStudents.filter((st) => st.classId === c.id).length} of ${allStudents.filter((st) => st.classId === c.id).length} Students</span>
-                  <button class="btn btn-sm btn-light" id="cohort-reset-${esc(c.id)}" style="padding:6px 10px;font-size:11.5px">\u21BA Reset</button>
+                  <span class="pill green" id="cohort-counter-${esc2(c.id)}" style="font-weight:700">Showing ${allStudents.filter((st) => st.classId === c.id).length} of ${allStudents.filter((st) => st.classId === c.id).length} Students</span>
+                  <button class="btn btn-sm btn-light" id="cohort-reset-${esc2(c.id)}" style="padding:6px 10px;font-size:11.5px">\u21BA Reset</button>
                 </div>
               </div>
 
               <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
                 <div style="display:flex;align-items:center;gap:6px">
                   <label style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Practiced Labs:</label>
-                  <select id="cohort-labs-${esc(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
+                  <select id="cohort-labs-${esc2(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
                     <option value="ALL">All Progress</option>
                     <option value="HIGH">Completed \u2265 12 Labs</option>
                     <option value="MED">6 - 11 Labs</option>
@@ -9976,7 +24836,7 @@ async function renderFacultyClasses() {
 
                 <div style="display:flex;align-items:center;gap:6px">
                   <label style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Streak:</label>
-                  <select id="cohort-streak-${esc(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
+                  <select id="cohort-streak-${esc2(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
                     <option value="ALL">All Streaks</option>
                     <option value="HIGH">\u{1F525} Active (\u2265 7d)</option>
                     <option value="MED">\u{1F525} Moderate (3 - 6d)</option>
@@ -9986,7 +24846,7 @@ async function renderFacultyClasses() {
 
                 <div style="display:flex;align-items:center;gap:6px">
                   <label style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Academic Support:</label>
-                  <select id="cohort-support-${esc(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
+                  <select id="cohort-support-${esc2(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
                     <option value="ALL">All Standings</option>
                     <option value="CRITICAL">\u{1F6A8} Critical Support (&lt; 50%)</option>
                     <option value="NEEDS_SUPPORT">\u26A0\uFE0F Needs Support (50-64%)</option>
@@ -9997,7 +24857,7 @@ async function renderFacultyClasses() {
 
                 <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
                   <label style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Sort:</label>
-                  <select id="cohort-sort-${esc(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
+                  <select id="cohort-sort-${esc2(c.id)}" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px;font-size:11.5px;background:#fff">
                     <option value="SCORE_DESC">Highest Score \u{1F4C8}</option>
                     <option value="SCORE_ASC">Lowest Score \u26A0\uFE0F</option>
                     <option value="STREAK_DESC">Highest Streak \u{1F525}</option>
@@ -10023,7 +24883,7 @@ async function renderFacultyClasses() {
                     <th>Action</th>
                   </tr>
                 </thead>
-                <tbody id="student-tbody-${esc(c.id)}"></tbody>
+                <tbody id="student-tbody-${esc2(c.id)}"></tbody>
               </table>
             </div>
           </article>
@@ -10097,9 +24957,9 @@ async function renderFacultyClasses() {
           }
           return `
             <tr>
-              <td><code>${esc(st.rollNumber)}</code></td>
-              <td><strong>${esc(st.fullName)}</strong></td>
-              <td><span class="pill blue" style="font-weight:700">${esc(st.section)}</span></td>
+              <td><code>${esc2(st.rollNumber)}</code></td>
+              <td><strong>${esc2(st.fullName)}</strong></td>
+              <td><span class="pill blue" style="font-weight:700">${esc2(st.section)}</span></td>
               <td>
                 <div style="display:flex;align-items:center;gap:6px">
                   <div class="progress" style="width:65px;height:5px"><i style="width:${pct}%"></i></div>
@@ -10114,7 +24974,7 @@ async function renderFacultyClasses() {
               <td><strong style="color:var(--teal-primary)">${Number.isFinite(st.overallAvgScore) ? st.overallAvgScore + "%" : "\u2014"}</strong></td>
               <td>${badgeHtml}</td>
               <td>
-                <button class="btn btn-sm btn-light view-student-btn" data-id="${esc(st.id)}" style="padding:4px 10px;font-size:11px">Inspect</button>
+                <button class="btn btn-sm btn-light view-student-btn" data-id="${esc2(st.id)}" style="padding:4px 10px;font-size:11px">Inspect</button>
               </td>
             </tr>
           `;
@@ -10173,20 +25033,20 @@ async function renderFacultySubjects() {
             <div>
               <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:12px">
                 <div>
-                  <span class="pill blue" style="font-weight:700">${esc(s.code)}</span>
-                  <span class="pill green" style="margin-left:6px">${esc(s.language)}</span>
-                  <h2 style="font-size:18px;margin:8px 0 4px;color:var(--ink)">${esc(s.name)}</h2>
+                  <span class="pill blue" style="font-weight:700">${esc2(s.code)}</span>
+                  <span class="pill green" style="margin-left:6px">${esc2(s.language)}</span>
+                  <h2 style="font-size:18px;margin:8px 0 4px;color:var(--ink)">${esc2(s.name)}</h2>
                   <small style="color:var(--muted)">${[
-      s.department && esc(s.department),
+      s.department && esc2(s.department),
       Number.isFinite(s.credits) ? `${s.credits} Credits` : null,
-      s.semester && esc(s.semester)
+      s.semester && esc2(s.semester)
     ].filter(Boolean).join(" \xB7 ") || "Course details not recorded"}</small>
                 </div>
                 <div style="text-align:right">
-                  ${s.syllabusStatus ? `<span class="pill green" title="Syllabus Status">Syllabus: ${esc(s.syllabusStatus)}</span>` : ""}
+                  ${s.syllabusStatus ? `<span class="pill green" title="Syllabus Status">Syllabus: ${esc2(s.syllabusStatus)}</span>` : ""}
                 </div>
               </div>
-              <p style="font-size:12.5px;color:var(--ink-secondary);line-height:1.6;margin-bottom:16px">${esc(s.description || "No description recorded for this course.")}</p>
+              <p style="font-size:12.5px;color:var(--ink-secondary);line-height:1.6;margin-bottom:16px">${esc2(s.description || "No description recorded for this course.")}</p>
 
               <div style="background:var(--paper-soft);padding:14px;border-radius:10px;border:1px solid var(--line);margin-bottom:16px">
                 <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;text-align:center">
@@ -10207,8 +25067,8 @@ async function renderFacultySubjects() {
             </div>
 
             <div style="display:flex;gap:8px;border-top:1px solid var(--line);padding-top:14px">
-              <button class="btn btn-sm open-workspace-btn" data-id="${esc(s.id)}" style="flex:1">\u{1F680} Open Subject Workspace</button>
-              <button class="btn btn-sm btn-light open-syllabus-btn" data-id="${esc(s.id)}">Syllabus</button>
+              <button class="btn btn-sm open-workspace-btn" data-id="${esc2(s.id)}" style="flex:1">\u{1F680} Open Subject Workspace</button>
+              <button class="btn btn-sm btn-light open-syllabus-btn" data-id="${esc2(s.id)}">Syllabus</button>
             </div>
           </article>
         `).join("")}
@@ -10231,8 +25091,8 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
         return `
           <div style="display:grid;grid-template-columns:2fr 1fr;gap:18px">
             <div>
-              <h3 style="margin:0 0 8px;color:var(--teal-dark)">${esc(sub.name)} (${esc(sub.code)})</h3>
-              <p style="font-size:13px;color:var(--ink-secondary);line-height:1.6">${esc(sub.description)}</p>
+              <h3 style="margin:0 0 8px;color:var(--teal-dark)">${esc2(sub2.name)} (${esc2(sub2.code)})</h3>
+              <p style="font-size:13px;color:var(--ink-secondary);line-height:1.6">${esc2(sub2.description)}</p>
               <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:16px 0">
                 <div style="background:#f4f8f7;padding:12px;border-radius:8px;border:1px solid var(--line)">
                   <small style="color:var(--muted)">Syllabus Coverage</small>
@@ -10240,7 +25100,7 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
                 </div>
                 <div style="background:#f4f8f7;padding:12px;border-radius:8px;border:1px solid var(--line)">
                   <small style="color:var(--muted)">Enrolled Cohort</small>
-                  <strong style="display:block;font-size:18px;color:var(--ink)" title="${esc(stats.cohortText || "")}">${figure(stats.enrolledStudents)}</strong>
+                  <strong style="display:block;font-size:18px;color:var(--ink)" title="${esc2(stats.cohortText || "")}">${figure(stats.enrolledStudents)}</strong>
                 </div>
                 <div style="background:#f4f8f7;padding:12px;border-radius:8px;border:1px solid var(--line)">
                   <small style="color:var(--muted)">Average Score</small>
@@ -10274,16 +25134,16 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
                 <small style="color:var(--muted);display:block;margin-bottom:4px">Taken from</small>
                 ${sources.map((d) => `
                   <div style="font-size:12.5px">
-                    <strong>${esc(d.title || "Untitled document")}</strong>
+                    <strong>${esc2(d.title || "Untitled document")}</strong>
                     ${Number.isFinite(d.version) ? `<span class="pill blue">v${d.version}</span>` : ""}
-                    ${d.status ? `<span class="pill ${d.status === "APPROVED" ? "green" : "orange"}">${esc(d.status)}</span>` : ""}
-                    ${d.uploadedBy ? `<small style="color:var(--muted)"> \xB7 uploaded by ${esc(d.uploadedBy)}${d.uploadedAt ? ` on ${esc(dateText(d.uploadedAt))}` : ""}</small>` : ""}
+                    ${d.status ? `<span class="pill ${d.status === "APPROVED" ? "green" : "orange"}">${esc2(d.status)}</span>` : ""}
+                    ${d.uploadedBy ? `<small style="color:var(--muted)"> \xB7 uploaded by ${esc2(d.uploadedBy)}${d.uploadedAt ? ` on ${esc2(dateText(d.uploadedAt))}` : ""}</small>` : ""}
                   </div>
                 `).join("")}
               </div>
             ` : ""}
 
-            ${syllabus.coverageNote ? `<div class="empty" style="margin:0 0 12px">${esc(syllabus.coverageNote)}</div>` : ""}
+            ${syllabus.coverageNote ? `<div class="empty" style="margin:0 0 12px">${esc2(syllabus.coverageNote)}</div>` : ""}
 
             ${topics.length ? `
               <table class="table">
@@ -10296,7 +25156,7 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
                 <tbody>
                   ${topics.map((t) => `
                     <tr>
-                      <td><strong>${esc(t.name)}</strong></td>
+                      <td><strong>${esc2(t.name)}</strong></td>
                       <td>${t.questionsMapped ? `<span class="pill blue">${plural(t.questionsMapped, "question")}</span>` : '<span style="color:var(--muted)">None yet</span>'}</td>
                     </tr>
                   `).join("")}
@@ -10309,7 +25169,7 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
                 <small style="color:var(--muted)">
                   The question bank also uses ${plural(syllabus.unmatchedQuestionTopics.length, "topic name")}
                   that no syllabus document mentions:
-                  ${syllabus.unmatchedQuestionTopics.map((t) => `<span class="pill">${esc(t)}</span>`).join(" ")}
+                  ${syllabus.unmatchedQuestionTopics.map((t) => `<span class="pill">${esc2(t)}</span>`).join(" ")}
                 </small>
               </div>
             ` : ""}
@@ -10329,7 +25189,7 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
         return `
           <div>
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
-              <strong>${questions.length} Questions Mapped to ${esc(sub.code)}</strong>
+              <strong>${questions.length} Questions Mapped to ${esc2(sub2.code)}</strong>
               <button class="btn btn-sm" onclick="closeModal();state.view='AI Question Bank';shell();">\uFF0B Generate AI Questions</button>
             </div>
             <table class="table">
@@ -10337,8 +25197,8 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
               <tbody>
                 ${questions.map((q) => `
                   <tr>
-                    <td><strong>${esc(q.title)}</strong></td>
-                    <td><span class="pill ${q.difficulty === "EASY" ? "green" : "orange"}">${esc(q.difficulty)}</span></td>
+                    <td><strong>${esc2(q.title)}</strong></td>
+                    <td><span class="pill ${q.difficulty === "EASY" ? "green" : "orange"}">${esc2(q.difficulty)}</span></td>
                     <td>${Number.isFinite(q.marks) ? `${q.marks} pts` : figure(null)}</td>
                     <td><button class="btn btn-sm btn-light" onclick="showQuestionPreviewModal(${JSON.stringify(q).replace(/"/g, "&quot;")})">Preview</button></td>
                   </tr>
@@ -10370,14 +25230,14 @@ async function openSubjectWorkspaceModal(subjectId, initialTab = "Overview") {
       `;
     };
     const data = await request15(`/api/faculty/subjects/${subjectId}/workspace`);
-    const sub = data.subject || {};
+    const sub2 = data.subject || {};
     const syllabus = data.syllabus || {};
     const stats = data.stats || {};
     const questions = data.questions || [];
     const asms = data.assessments || [];
     const tabs = ["Overview", "Syllabus", "Lab Manuals", "Units & Topics", "Question Bank", "Practice Sessions", "Assignments", "Examinations", "Student Performance", "Resources"];
     let activeTab = initialTab;
-    showModal(`Subject Workspace: ${sub.name} (${sub.code})`, renderModalBody(), `<button class="btn" onclick="closeModal()">Close Workspace</button>`);
+    showModal(`Subject Workspace: ${sub2.name} (${sub2.code})`, renderModalBody(), `<button class="btn" onclick="closeModal()">Close Workspace</button>`);
     $$7(".tab-btn").forEach((btn) => {
       btn.onclick = () => {
         activeTab = btn.dataset.tab;
@@ -10427,21 +25287,21 @@ async function renderFacultyAcademicResources() {
             ${documents.map((d) => `
               <tr>
                 <td>
-                  <strong>${esc(d.title)}</strong>
-                  <small style="display:block;color:var(--muted)">Uploaded by ${esc(d.uploadedBy)} \xB7 ${new Date(d.uploadDate).toLocaleDateString()}</small>
+                  <strong>${esc2(d.title)}</strong>
+                  <small style="display:block;color:var(--muted)">Uploaded by ${esc2(d.uploadedBy)} \xB7 ${new Date(d.uploadDate).toLocaleDateString()}</small>
                 </td>
-                <td>${esc(d.subjectName)}</td>
-                <td><span class="pill blue">${esc(d.type)}</span></td>
-                <td><code>${esc(d.version)}</code></td>
-                <td>${esc(d.fileSize)}</td>
+                <td>${esc2(d.subjectName)}</td>
+                <td><span class="pill blue">${esc2(d.type)}</span></td>
+                <td><code>${esc2(d.version)}</code></td>
+                <td>${esc2(d.fileSize)}</td>
                 <td>
                   <span class="pill ${d.status === "APPROVED" ? "green" : d.status === "NEEDS_FACULTY_REVIEW" ? "orange" : "blue"}">
-                    ${esc(d.status)}
+                    ${esc2(d.status)}
                   </span>
                 </td>
                 <td>
-                  <button class="btn btn-sm btn-light inspect-doc-btn" data-id="${esc(d.id)}" style="padding:4px 10px;font-size:11px">Inspect</button>
-                  ${d.status === "NEEDS_FACULTY_REVIEW" ? `<button class="btn btn-sm approve-doc-btn" data-id="${esc(d.id)}" style="padding:4px 10px;font-size:11px;margin-left:4px">Approve</button>` : ""}
+                  <button class="btn btn-sm btn-light inspect-doc-btn" data-id="${esc2(d.id)}" style="padding:4px 10px;font-size:11px">Inspect</button>
+                  ${d.status === "NEEDS_FACULTY_REVIEW" ? `<button class="btn btn-sm approve-doc-btn" data-id="${esc2(d.id)}" style="padding:4px 10px;font-size:11px;margin-left:4px">Approve</button>` : ""}
                 </td>
               </tr>
             `).join("")}
@@ -10548,8 +25408,8 @@ function openInspectResourceModal(doc) {
     `Inspect Resource: ${doc.title}`,
     `
       <div style="font-size:12.5px;display:flex;flex-direction:column;gap:12px">
-        <div><strong>Type:</strong> <span class="pill blue">${esc(doc.type)}</span> \xB7 <strong>Version:</strong> ${esc(doc.version)} \xB7 <strong>Status:</strong> <span class="pill green">${esc(doc.status)}</span></div>
-        <p style="color:var(--ink-secondary);line-height:1.6;margin:0">${esc(doc.description || "University approved reference document.")}</p>
+        <div><strong>Type:</strong> <span class="pill blue">${esc2(doc.type)}</span> \xB7 <strong>Version:</strong> ${esc2(doc.version)} \xB7 <strong>Status:</strong> <span class="pill green">${esc2(doc.status)}</span></div>
+        <p style="color:var(--ink-secondary);line-height:1.6;margin:0">${esc2(doc.description || "University approved reference document.")}</p>
         <div style="background:var(--paper-soft);padding:14px;border-radius:10px;border:1px solid var(--line)">
           <strong style="display:block;margin-bottom:8px">Extracted Curriculum Architecture:</strong>
           <ul style="margin:0;padding-left:18px;line-height:1.6">
@@ -10613,22 +25473,22 @@ async function renderFacultyAIQuestionBank() {
       }
       tbody.innerHTML = filtered.map((item2) => `
         <tr>
-          <td><strong>${esc(item2.title)}</strong></td>
-          <td>${esc(item2.topic || "Algorithmic Problem Solving")}</td>
+          <td><strong>${esc2(item2.title)}</strong></td>
+          <td>${esc2(item2.topic || "Algorithmic Problem Solving")}</td>
           <td>
             <span class="pill ${item2.difficulty === "EASY" ? "green" : item2.difficulty === "MODERATE" ? "blue" : "orange"}" style="font-weight:700">
-              ${esc(item2.difficulty)}
+              ${esc2(item2.difficulty)}
             </span>
           </td>
-          <td><span class="pill purple" style="font-weight:700">${esc(item2.type || "CODING")}</span></td>
+          <td><span class="pill purple" style="font-weight:700">${esc2(item2.type || "CODING")}</span></td>
           <td><strong>${item2.marks} pts</strong></td>
           <td><span style="font-size:11.5px;color:var(--muted)">${Array.isArray(item2.testCases) && item2.testCases.length ? `${item2.testCases.filter((t) => !t.hidden).length} visible + ${item2.testCases.filter((t) => t.hidden).length} hidden` : "None recorded"}</span></td>
-          <td><span class="pill green" style="font-weight:700">${esc(item2.status || "APPROVED")}</span></td>
+          <td><span class="pill green" style="font-weight:700">${esc2(item2.status || "APPROVED")}</span></td>
           <td>
             <div style="display:flex;gap:6px">
-              <button class="btn btn-sm btn-light inspect-q-btn" data-id="${esc(item2.id)}">Inspect</button>
-              <button class="btn btn-sm btn-light variant-q-btn" data-id="${esc(item2.id)}">Variant</button>
-              <button class="btn btn-sm btn-teal approve-q-btn" data-id="${esc(item2.id)}">Approve</button>
+              <button class="btn btn-sm btn-light inspect-q-btn" data-id="${esc2(item2.id)}">Inspect</button>
+              <button class="btn btn-sm btn-light variant-q-btn" data-id="${esc2(item2.id)}">Variant</button>
+              <button class="btn btn-sm btn-teal approve-q-btn" data-id="${esc2(item2.id)}">Approve</button>
             </div>
           </td>
         </tr>
@@ -10793,8 +25653,8 @@ async function curriculumFor(subjectId) {
 }
 function curriculumOptions({ documents, topics }) {
   return {
-    docs: documents.length ? documents.map((d) => `<option value="${esc(d.id)}">${esc(d.title)}${d.version ? ` (v${esc(d.version)})` : ""}${d.status ? ` \u2014 ${esc(d.status)}` : ""}</option>`).join("") : '<option value="">No syllabus or manual uploaded for this subject</option>',
-    topics: topics.length ? topics.map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join("") : '<option value="">No topics recorded for this subject</option>'
+    docs: documents.length ? documents.map((d) => `<option value="${esc2(d.id)}">${esc2(d.title)}${d.version ? ` (v${esc2(d.version)})` : ""}${d.status ? ` \u2014 ${esc2(d.status)}` : ""}</option>`).join("") : '<option value="">No syllabus or manual uploaded for this subject</option>',
+    topics: topics.length ? topics.map((t) => `<option value="${esc2(t)}">${esc2(t)}</option>`).join("") : '<option value="">No topics recorded for this subject</option>'
   };
 }
 async function openAiQuestionGenModal() {
@@ -10929,10 +25789,10 @@ async function renderFacultyPracticeSessions() {
         return `
           <tr>
             <td>
-              <strong>${esc(p.title)}</strong>
+              <strong>${esc2(p.title)}</strong>
               <small style="display:block;color:var(--muted)">Created by Faculty \xB7 AI Mentor Active</small>
             </td>
-            <td><span class="pill blue" style="font-weight:700">${esc(p.targetSectionsStr)}</span></td>
+            <td><span class="pill blue" style="font-weight:700">${esc2(p.targetSectionsStr)}</span></td>
             <td><strong>${(p.questionIds || []).length} Problems</strong></td>
             <td>${p.durationMinutes} mins</td>
             <td>
@@ -10946,8 +25806,8 @@ async function renderFacultyPracticeSessions() {
             <td><span class="pill ${p.published ? "green" : "orange"}" style="font-weight:700">${p.published ? "Live" : "Draft"}</span></td>
             <td>
               <div style="display:flex;gap:6px">
-                <button class="btn btn-sm btn-light inspect-practice-btn" data-id="${esc(p.id)}">Inspect</button>
-                <button class="btn btn-sm btn-light dup-practice-btn" data-id="${esc(p.id)}">Duplicate</button>
+                <button class="btn btn-sm btn-light inspect-practice-btn" data-id="${esc2(p.id)}">Inspect</button>
+                <button class="btn btn-sm btn-light dup-practice-btn" data-id="${esc2(p.id)}">Duplicate</button>
               </div>
             </td>
           </tr>
@@ -11094,11 +25954,11 @@ async function openCreatePracticeWizard() {
           </div>
           <div class="form-group">
             <label>Practice Session Title</label>
-            <input id="wiz-title" placeholder="e.g. Python Algorithmic Logic Practice" value="${esc(formData.title)}" required>
+            <input id="wiz-title" placeholder="e.g. Python Algorithmic Logic Practice" value="${esc2(formData.title)}" required>
           </div>
           <div class="form-group">
             <label>Description & Pedagogical Goal</label>
-            <textarea id="wiz-desc" rows="2" placeholder="Explain the key learning objectives for this practice session...">${esc(formData.description)}</textarea>
+            <textarea id="wiz-desc" rows="2" placeholder="Explain the key learning objectives for this practice session...">${esc2(formData.description)}</textarea>
           </div>
           <div class="form-row">
             <div class="form-group">
@@ -11215,7 +26075,7 @@ async function openCreatePracticeWizard() {
             <span class="pill green">Ready to Publish</span>
           </div>
           <div style="background:var(--paper-soft);padding:14px;border-radius:10px;border:1px solid var(--line)">
-            <div><strong>Session:</strong> ${esc(formData.title || "Python Algorithmic Logic Practice")}</div>
+            <div><strong>Session:</strong> ${esc2(formData.title || "Python Algorithmic Logic Practice")}</div>
             <div><strong>Target Cohort:</strong> Section A & Section B (126 Students)</div>
             <div><strong>Problems:</strong> 3 Questions (35 Total Marks)</div>
             <div><strong>Duration:</strong> 60 minutes \xB7 Unlimited attempts</div>
@@ -11310,9 +26170,9 @@ async function renderFacultyAssignments() {
         const subPct = ratioPct(a.submissionsCount, a.targetStudentsCount);
         return `
           <tr>
-            <td><strong>${esc(a.title)}</strong>${a.subjectCode ? `<br><small class="lv-muted">${esc(a.subjectCode)}</small>` : ""}</td>
-            <td>${esc(a.targetCohortStr)}</td>
-            <td>${a.endsAt ? esc(dateText(a.endsAt)) : '<span class="lv-muted">No deadline</span>'}</td>
+            <td><strong>${esc2(a.title)}</strong>${a.subjectCode ? `<br><small class="lv-muted">${esc2(a.subjectCode)}</small>` : ""}</td>
+            <td>${esc2(a.targetCohortStr)}</td>
+            <td>${a.endsAt ? esc2(dateText(a.endsAt)) : '<span class="lv-muted">No deadline</span>'}</td>
             <td>
               <div class="lv-cell-bar">
                 ${subPct === null ? "" : `<div class="lv-diff-track" style="width:70px"><span style="width:${subPct}%;background:var(--lv-accent)"></span></div>`}
@@ -11321,8 +26181,8 @@ async function renderFacultyAssignments() {
             </td>
             <td><span class="pill ${a.pendingReviewCount > 0 ? "orange" : "green"}">${a.pendingReviewCount > 0 ? a.pendingReviewCount + " pending" : "Evaluated"}</span></td>
             <td>${a.averageScore === null ? '<span class="lv-muted">\u2014</span>' : `<strong style="color:${a.averageScore >= PASS_MARK ? "#2f8f5b" : "#c2410c"}">${a.averageScore}%</strong>`}</td>
-            <td><span class="pill ${phaseStyle[a.phase]}">${esc(a.phase)}</span></td>
-            <td><button class="btn btn-sm btn-light track-asm-btn" data-id="${esc(a.id)}">Review</button></td>
+            <td><span class="pill ${phaseStyle[a.phase]}">${esc2(a.phase)}</span></td>
+            <td><button class="btn btn-sm btn-light track-asm-btn" data-id="${esc2(a.id)}">Review</button></td>
           </tr>
         `;
       }).join("");
@@ -11385,7 +26245,7 @@ async function renderFacultyAssignments() {
         return v.length ? Math.round(v.reduce((t, x) => t + x, 0) / v.length) + "%" : "\u2014";
       })(), "Across assignments with marks"]
     ].map(([label, value, note2]) => `
-            <div class="lv-card lv-fkpi"><p class="lv-flabel">${esc(label)}</p><p class="lv-fvalue">${esc(value)}</p><p class="lv-fnote">${esc(note2)}</p></div>
+            <div class="lv-card lv-fkpi"><p class="lv-flabel">${esc2(label)}</p><p class="lv-fvalue">${esc2(value)}</p><p class="lv-fnote">${esc2(note2)}</p></div>
           `).join("")}
         </section>
 
@@ -11481,11 +26341,11 @@ async function renderFacultyLabAssignments() {
           <tr>
             <td><span class="pill purple" style="font-weight:700">Exp #${a.experimentNumber || 1}</span></td>
             <td>
-              <strong>${esc(a.title)}</strong>
-              <div style="font-size:11px;color:var(--muted)">${esc(a.moduleName || "Approved Curriculum Module")}</div>
+              <strong>${esc2(a.title)}</strong>
+              <div style="font-size:11px;color:var(--muted)">${esc2(a.moduleName || "Approved Curriculum Module")}</div>
             </td>
-            <td><span class="pill blue" style="font-weight:700">${esc(a.courseCode)}</span></td>
-            <td>${a.className ? esc(a.className) : '<span style="color:var(--muted)">No class set</span>'}</td>
+            <td><span class="pill blue" style="font-weight:700">${esc2(a.courseCode)}</span></td>
+            <td>${a.className ? esc2(a.className) : '<span style="color:var(--muted)">No class set</span>'}</td>
             <td>${Number.isFinite(a.durationMinutes) ? a.durationMinutes + " mins" : '<span style="color:var(--muted)">Not set</span>'}</td>
             <td>${new Date(a.endsAt).toLocaleDateString()}</td>
             <td><span class="pill green" style="font-weight:700">\u2713 Active (Unique Variables)</span></td>
@@ -11500,8 +26360,8 @@ async function renderFacultyLabAssignments() {
             </td>
             <td>
               <div style="display:flex;gap:6px">
-                <button class="btn btn-sm btn-light view-matrix-btn" data-id="${esc(a.id)}" title="Inspect per-student dynamic variable variants">Variant Matrix</button>
-                <button class="btn btn-sm btn-teal view-lab-subs-btn" data-id="${esc(a.id)}">Submissions</button>
+                <button class="btn btn-sm btn-light view-matrix-btn" data-id="${esc2(a.id)}" title="Inspect per-student dynamic variable variants">Variant Matrix</button>
+                <button class="btn btn-sm btn-teal view-lab-subs-btn" data-id="${esc2(a.id)}">Submissions</button>
               </div>
             </td>
           </tr>
@@ -11573,7 +26433,7 @@ async function renderFacultyLabAssignments() {
                a true zero. The subtitle was the literal "CS Section A, B, C, & D", which
                are one university's sections printed under every lecturer's batch count. -->
           <div class="stat-val">${classes.length}</div>
-          <div class="stat-sub">${classes.length ? esc(classes.map((c) => c.name).filter(Boolean).join(", ")) : "No class sections assigned"}</div>
+          <div class="stat-sub">${classes.length ? esc2(classes.map((c) => c.name).filter(Boolean).join(", ")) : "No class sections assigned"}</div>
         </div>
         <div class="stat-card" style="border-top:3px solid #8b5cf6">
           <div class="stat-label">Anti-Cheating Engine</div>
@@ -11687,13 +26547,13 @@ function openCreateLabAssignmentModal(courses, classes) {
           <div style="flex:1">
             <label style="font-size:11px;font-weight:700">Course / Subject *</label>
             <select id="lab-asm-course" class="select" style="width:100%">
-              ${courses.map((c) => `<option value="${esc(c.id)}">${esc(c.code)} - ${esc(c.title)}</option>`).join("")}
+              ${courses.map((c) => `<option value="${esc2(c.id)}">${esc2(c.code)} - ${esc2(c.title)}</option>`).join("")}
             </select>
           </div>
           <div style="flex:1">
             <label style="font-size:11px;font-weight:700">Target Cohort / Section *</label>
             <select id="lab-asm-class" class="select" style="width:100%">
-              ${classes.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("")}
+              ${classes.map((c) => `<option value="${esc2(c.id)}">${esc2(c.name)}</option>`).join("")}
             </select>
           </div>
         </div>
@@ -11786,13 +26646,13 @@ Explanation: The contiguous subarray [5, 1, 3] of length 3 yields the maximum su
       $13("#module-scanned-list").innerHTML = scannedQuestions.map((q, idx) => `
         <div style="background:#fff;border:1px solid #bae6fd;border-radius:6px;padding:10px;margin-bottom:8px">
           <div style="display:flex;justify-content:space-between;align-items:center">
-            <strong>${idx + 1}. ${esc(q.title)}</strong>
+            <strong>${idx + 1}. ${esc2(q.title)}</strong>
             <span class="pill green" style="font-size:10px">${(q.testCases || []).length} Test Cases</span>
           </div>
-          <div style="font-size:11.5px;color:#475569;margin-top:4px">${esc(q.statement.slice(0, 160))}\u2026</div>
+          <div style="font-size:11.5px;color:#475569;margin-top:4px">${esc2(q.statement.slice(0, 160))}\u2026</div>
           <div style="display:flex;gap:12px;margin-top:6px;font-size:11px;font-family:monospace;background:#f8fafc;padding:6px;border-radius:4px">
-            <div><strong style="color:#0369a1">Sample In:</strong> ${esc(q.sampleInput)}</div>
-            <div><strong style="color:#10b981">Expected Out:</strong> ${esc(q.sampleOutput)}</div>
+            <div><strong style="color:#0369a1">Sample In:</strong> ${esc2(q.sampleInput)}</div>
+            <div><strong style="color:#10b981">Expected Out:</strong> ${esc2(q.sampleOutput)}</div>
           </div>
         </div>
       `).join("");
@@ -11853,7 +26713,7 @@ async function openStudentVariantMatrixModal(assignmentId) {
               <span class="pill blue" style="font-size:10px">${matrix.length} Unique Student Variants</span>
             </div>
             <div style="font-size:11.5px;color:#94a3b8;margin-top:4px">
-              Base Question: <strong>${esc(questionTitle)}</strong>. Each candidate below has uniquely mutated variable identifiers, domain skins, and distinct test vectors.
+              Base Question: <strong>${esc2(questionTitle)}</strong>. Each candidate below has uniquely mutated variable identifiers, domain skins, and distinct test vectors.
             </div>
           </div>
 
@@ -11872,17 +26732,17 @@ async function openStudentVariantMatrixModal(assignmentId) {
             <tbody>
               ${matrix.map((m) => `
                 <tr>
-                  <td><strong style="color:#0284c7">${esc(m.rollNumber)}</strong></td>
-                  <td><strong>${esc(m.studentName)}</strong></td>
-                  <td><code style="color:#38bdf8;background:#0f172a;padding:2px 6px;border-radius:4px">${esc(m.variantCode)}</code></td>
-                  <td><span class="pill purple" style="font-size:10.5px">${esc(m.domainContext)}</span></td>
+                  <td><strong style="color:#0284c7">${esc2(m.rollNumber)}</strong></td>
+                  <td><strong>${esc2(m.studentName)}</strong></td>
+                  <td><code style="color:#38bdf8;background:#0f172a;padding:2px 6px;border-radius:4px">${esc2(m.variantCode)}</code></td>
+                  <td><span class="pill purple" style="font-size:10.5px">${esc2(m.domainContext)}</span></td>
                   <td>
                     <div style="font-family:monospace;font-size:11px;color:#475569">
                       ${Object.entries(m.variables).slice(0, 4).map(([k, v]) => `${k}\u2192<strong>${v}</strong>`).join(", ")}
                     </div>
                   </td>
-                  <td><code style="font-size:11px">${esc(m.sampleInput)}</code></td>
-                  <td><code style="font-size:11px;color:#10b981;font-weight:700">${esc(m.sampleOutput)}</code></td>
+                  <td><code style="font-size:11px">${esc2(m.sampleInput)}</code></td>
+                  <td><code style="font-size:11px;color:#10b981;font-weight:700">${esc2(m.sampleOutput)}</code></td>
                 </tr>
               `).join("")}
             </tbody>
@@ -11965,9 +26825,9 @@ async function renderFacultyStudentCredentials() {
             <tbody>
               ${students.map((s) => `
                 <tr>
-                  <td><strong style="color:#0284c7">${esc(s.rollNumber)}</strong></td>
-                  <td><strong>${esc(s.fullName)}</strong></td>
-                  <td><code style="font-size:11.5px">${esc(s.email)}</code></td>
+                  <td><strong style="color:#0284c7">${esc2(s.rollNumber)}</strong></td>
+                  <td><strong>${esc2(s.fullName)}</strong></td>
+                  <td><code style="font-size:11.5px">${esc2(s.email)}</code></td>
                   <!-- This cell printed the student's working password, and the button below
                        copied it. The server no longer sends it: passwords are stored as bcrypt
                        hashes, so there is nothing here to print, and a screen listing a whole
@@ -11975,10 +26835,10 @@ async function renderFacultyStudentCredentials() {
                        administrator needs is whether access is still outstanding, and a way to
                        issue a new password for one person when it is. -->
                   <td>${s.passwordPending ? '<span class="pill amber" style="font-size:11px">Temporary \u2014 not yet changed</span>' : '<span class="pill green" style="font-size:11px">Set by student</span>'}</td>
-                  <td>${s.className ? `<span class="pill blue">${esc(s.className)}</span>` : '<span style="color:var(--muted)">\u2014</span>'}</td>
-                  <td><a href="${esc(s.loginUrl || location.origin)}" target="_blank" rel="noopener" style="font-size:11px;color:#0284c7">${esc((s.loginUrl || location.origin).replace(/^https?:\/\//, ""))}</a></td>
+                  <td>${s.className ? `<span class="pill blue">${esc2(s.className)}</span>` : '<span style="color:var(--muted)">\u2014</span>'}</td>
+                  <td><a href="${esc2(s.loginUrl || location.origin)}" target="_blank" rel="noopener" style="font-size:11px;color:#0284c7">${esc2((s.loginUrl || location.origin).replace(/^https?:\/\//, ""))}</a></td>
                   <td>
-                    <button class="btn btn-sm btn-light reset-single-cred" data-id="${esc(s.id)}" data-roll="${esc(s.rollNumber)}" style="padding:3px 8px;font-size:11px">Issue new password</button>
+                    <button class="btn btn-sm btn-light reset-single-cred" data-id="${esc2(s.id)}" data-roll="${esc2(s.rollNumber)}" style="padding:3px 8px;font-size:11px">Issue new password</button>
                   </td>
                 </tr>
               `).join("")}
@@ -11998,7 +26858,7 @@ async function renderFacultyStudentCredentials() {
             <div style="flex:1">
               <label style="font-size:11px;font-weight:700">Target Cohort / Class</label>
               <select id="excel-target-class" class="select" style="width:100%">
-                ${classes.map((c) => `<option value="${esc(c.name)}">${esc(c.name)} (${esc(c.academicYear)})</option>`).join("")}
+                ${classes.map((c) => `<option value="${esc2(c.name)}">${esc2(c.name)} (${esc2(c.academicYear)})</option>`).join("")}
               </select>
             </div>
             <div style="flex:1;display:flex;align-items:flex-end">
@@ -12066,7 +26926,7 @@ async function renderFacultyStudentCredentials() {
             <div style="margin-top:14px">
               <label style="font-size:11px;font-weight:700">Assign all of these students to</label>
               <select id="ocr-class" class="select" style="width:100%;max-width:320px">
-                ${classes.length ? classes.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("") : '<option value="">No class sections are assigned to you</option>'}
+                ${classes.length ? classes.map((c) => `<option value="${esc2(c.id)}">${esc2(c.name)}</option>`).join("") : '<option value="">No class sections are assigned to you</option>'}
               </select>
             </div>
             <div style="margin-top:14px;display:flex;gap:10px">
@@ -12096,7 +26956,7 @@ async function renderFacultyStudentCredentials() {
             <div>
               <label style="font-size:11px;font-weight:700">Assigned Cohort / Class</label>
               <select id="single-class" class="select" style="width:100%">
-                ${classes.length ? classes.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("") : '<option value="">No class sections are assigned to you</option>'}
+                ${classes.length ? classes.map((c) => `<option value="${esc2(c.id)}">${esc2(c.name)}</option>`).join("") : '<option value="">No class sections are assigned to you</option>'}
               </select>
             </div>
             <div>
@@ -12132,11 +26992,11 @@ async function renderFacultyStudentCredentials() {
             method: "POST",
             body: JSON.stringify({ userId: btn.dataset.id })
           });
-          const text = `CampusCode Portal Login:
+          const text2 = `CampusCode Portal Login:
 URL: ${location.origin}
 Login ID / Roll: ${btn.dataset.roll}
 Temporary password: ${res.temporaryPassword}`;
-          await navigator.clipboard.writeText(text).catch(() => {
+          await navigator.clipboard.writeText(text2).catch(() => {
           });
           toast14(`New password for ${btn.dataset.roll} copied to the clipboard. It is shown only once.`);
           loadCurrentView();
@@ -12246,11 +27106,11 @@ Temporary password: ${res.temporaryPassword}`;
             <tbody>
               ${extractedOcrCandidates.map((c, idx) => `
                 <tr>
-                  <td><input type="text" value="${esc(c.rollNumber)}" id="ocr-roll-${idx}" class="input" style="padding:4px 8px;font-size:12px;font-weight:700"></td>
-                  <td><input type="text" value="${esc(c.fullName)}" id="ocr-name-${idx}" class="input" style="padding:4px 8px;font-size:12px"></td>
-                  <td><input type="text" value="${esc(c.email)}" id="ocr-email-${idx}" class="input" style="padding:4px 8px;font-size:12px"></td>
-                  <td><code>${esc(c.generatedPassword)}</code></td>
-                  <td><span class="pill ${c.confidence === "HIGH" ? "green" : "blue"}">${esc(c.confidence)}</span></td>
+                  <td><input type="text" value="${esc2(c.rollNumber)}" id="ocr-roll-${idx}" class="input" style="padding:4px 8px;font-size:12px;font-weight:700"></td>
+                  <td><input type="text" value="${esc2(c.fullName)}" id="ocr-name-${idx}" class="input" style="padding:4px 8px;font-size:12px"></td>
+                  <td><input type="text" value="${esc2(c.email)}" id="ocr-email-${idx}" class="input" style="padding:4px 8px;font-size:12px"></td>
+                  <td><code>${esc2(c.generatedPassword)}</code></td>
+                  <td><span class="pill ${c.confidence === "HIGH" ? "green" : "blue"}">${esc2(c.confidence)}</span></td>
                 </tr>
               `).join("")}
             </tbody>
@@ -12346,13 +27206,13 @@ function openPrintStudentCardsModal(students) {
                 <span style="font-size:10px;font-weight:800;color:#0284c7;letter-spacing:0.5px">CAMPUSCODE UNIVERSITY</span>
                 <span class="pill blue" style="font-size:9px;padding:1px 6px">LAB ACCESS</span>
               </div>
-              <div style="font-size:14px;font-weight:700;color:#0f172a;margin-bottom:2px">${esc(s.fullName)}</div>
-              <div style="font-size:11.5px;color:#64748b;margin-bottom:10px">${[s.className, s.department].filter(Boolean).map(esc).join(" \xB7 ") || "No class recorded"}</div>
+              <div style="font-size:14px;font-weight:700;color:#0f172a;margin-bottom:2px">${esc2(s.fullName)}</div>
+              <div style="font-size:11.5px;color:#64748b;margin-bottom:10px">${[s.className, s.department].filter(Boolean).map(esc2).join(" \xB7 ") || "No class recorded"}</div>
               <div style="background:#fff;border:1px solid #e2e8f0;border-radius:6px;padding:8px;font-size:12px;display:flex;flex-direction:column;gap:4px">
-                <div><span style="color:#64748b;font-size:11px">Login ID (Roll):</span> <strong style="color:#0284c7">${esc(s.rollNumber || "\u2014")}</strong></div>
+                <div><span style="color:#64748b;font-size:11px">Login ID (Roll):</span> <strong style="color:#0284c7">${esc2(s.rollNumber || "\u2014")}</strong></div>
                 <!-- The password was printed here too. Same reason as the table above. -->
                 <div><span style="color:#64748b;font-size:11px">Password:</span> <span style="font-size:11px;color:${s.passwordPending ? "#b45309" : "#047857"}">${s.passwordPending ? "Temporary, not yet changed" : "Set by student"}</span></div>
-                <div><span style="color:#64748b;font-size:11px">Portal:</span> <span style="font-size:11px;color:#0284c7">${esc(s.loginUrl || location.origin)}</span></div>
+                <div><span style="color:#64748b;font-size:11px">Portal:</span> <span style="font-size:11px;color:#0284c7">${esc2(s.loginUrl || location.origin)}</span></div>
               </div>
               <div style="font-size:9.5px;color:#94a3b8;margin-top:8px;text-align:center">
                 Issue a new password from the credentials screen if access is needed
@@ -12371,18 +27231,18 @@ async function renderFacultyExaminations() {
       const pct = ratioPct(e.submitted, e.assigned);
       return `
         <p class="lv-flabel">SELECTED</p>
-        <h2 class="lv-h3">${esc(e.title)}</h2>
-        <p class="lv-sub">${esc([e.subjectCode, e.targetCohortStr].filter(Boolean).join(" \xB7 "))}</p>
+        <h2 class="lv-h3">${esc2(e.title)}</h2>
+        <p class="lv-sub">${esc2([e.subjectCode, e.targetCohortStr].filter(Boolean).join(" \xB7 "))}</p>
         <div class="lv-mini">
-          <div><span>Submitted</span><strong>${e.assigned === null ? esc(String(e.submitted)) : `${e.submitted}/${e.assigned}`}</strong></div>
-          <div><span>Duration</span><strong>${e.durationMinutes === null ? "\u2014" : esc(plural(e.durationMinutes, "min"))}</strong></div>
+          <div><span>Submitted</span><strong>${e.assigned === null ? esc2(String(e.submitted)) : `${e.submitted}/${e.assigned}`}</strong></div>
+          <div><span>Duration</span><strong>${e.durationMinutes === null ? "\u2014" : esc2(plural(e.durationMinutes, "min"))}</strong></div>
           <div><span>Questions</span><strong>${e.questionCount === null ? "\u2014" : e.questionCount}</strong></div>
           <div><span>Marks</span><strong>${Number.isFinite(e.totalMarks) ? e.totalMarks : "\u2014"}</strong></div>
         </div>
         ${pct === null ? "" : `<div class="lv-tile-progress" style="padding:0;margin-top:12px"><div><span style="width:${pct}%;background:var(--lv-accent)"></span></div><p>${pct}% of the class has submitted</p></div>`}
-        <p class="lv-note"><strong>Window:</strong> ${esc(e.windowStr)}</p>
+        <p class="lv-note"><strong>Window:</strong> ${esc2(e.windowStr)}</p>
         <div class="lv-quick" style="flex-direction:column">
-          <button class="btn btn-sm preview-exam-btn" data-id="${esc(e.id)}">Preview environment</button>
+          <button class="btn btn-sm preview-exam-btn" data-id="${esc2(e.id)}">Preview environment</button>
           <button class="btn btn-sm btn-light" id="exam-open-subs">${icon("inbox", 13)} Open submissions</button>
         </div>
       `;
@@ -12395,9 +27255,9 @@ async function renderFacultyExaminations() {
             showModal(
               `Examination Environment: ${ex.title}`,
               `<div style="line-height:1.6">
-                <p><strong>Window:</strong> ${esc(ex.windowStr)}</p>
-                <p><strong>Duration:</strong> ${ex.durationMinutes === null ? "Not set" : esc(plural(ex.durationMinutes, "minute"))}</p>
-                <p><strong>Target Cohort:</strong> ${esc(ex.targetCohortStr)}</p>
+                <p><strong>Window:</strong> ${esc2(ex.windowStr)}</p>
+                <p><strong>Duration:</strong> ${ex.durationMinutes === null ? "Not set" : esc2(plural(ex.durationMinutes, "minute"))}</p>
+                <p><strong>Target Cohort:</strong> ${esc2(ex.targetCohortStr)}</p>
                 <p><strong>Browser Lockdown:</strong> Full-screen enforcement, clipboard paste disablement, and tab blur monitoring active.</p>
                 <div style="background:#fef2f2;border:1px solid #fecaca;padding:12px;border-radius:8px;margin-top:14px;color:#991b1b">
                   <em>Notice: Once the candidate enters the exam environment, web developer tools and split screens are strictly quarantined.</em>
@@ -12429,13 +27289,13 @@ async function renderFacultyExaminations() {
       $13("#exam-counter").textContent = `Showing ${filtered.length} of ${exams.length}`;
       const tbody = $13("#exam-table-body");
       tbody.innerHTML = filtered.length ? filtered.map((e) => `
-        <tr class="lv-pick${e.id === selectedId ? " on" : ""}" data-id="${esc(e.id)}" tabindex="0">
-          <td><strong>${esc(e.title)}</strong><br><small class="lv-muted">${esc([e.subjectCode, e.questionCount === null ? null : plural(e.questionCount, "question")].filter(Boolean).join(" \xB7 ") || "No subject recorded")}</small></td>
-          <td>${esc(e.windowStr)}</td>
+        <tr class="lv-pick${e.id === selectedId ? " on" : ""}" data-id="${esc2(e.id)}" tabindex="0">
+          <td><strong>${esc2(e.title)}</strong><br><small class="lv-muted">${esc2([e.subjectCode, e.questionCount === null ? null : plural(e.questionCount, "question")].filter(Boolean).join(" \xB7 ") || "No subject recorded")}</small></td>
+          <td>${esc2(e.windowStr)}</td>
           <td style="text-align:right">${e.assigned === null ? '<span class="lv-muted">\u2014</span>' : e.assigned}</td>
           <td style="text-align:right">${e.submitted}</td>
-          <td><span class="pill ${phaseStyle[e.phase]}">${esc(e.phase)}</span></td>
-          <td><button class="btn btn-sm btn-light preview-exam-btn" data-id="${esc(e.id)}">Preview</button></td>
+          <td><span class="pill ${phaseStyle[e.phase]}">${esc2(e.phase)}</span></td>
+          <td><button class="btn btn-sm btn-light preview-exam-btn" data-id="${esc2(e.id)}">Preview</button></td>
         </tr>
       `).join("") : `<tr><td colspan="6" style="text-align:center;padding:24px;color:var(--lv-muted)">${exams.length ? "No examinations match the search or tab." : "You have not scheduled an examination yet."}</td></tr>`;
       $13("#exam-side").innerHTML = sideMarkup(exams.find((e) => e.id === selectedId));
@@ -12564,7 +27424,7 @@ async function openCreateFormalAssessmentModal(kind = "ASSIGNMENT") {
                  invented 64 and 62 the analytics route used to report, and the sections were
                  CampusCode's. These are the lecturer's own classes and their real cohorts. -->
             <select id="form-asm-sec">
-              ${classes.length ? `<option value="">All of your classes</option>` + classes.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}${Number.isFinite(c.studentCount) ? ` (${plural(c.studentCount, "student")})` : ""}</option>`).join("") : '<option value="">You have no classes assigned</option>'}
+              ${classes.length ? `<option value="">All of your classes</option>` + classes.map((c) => `<option value="${esc2(c.id)}">${esc2(c.name)}${Number.isFinite(c.studentCount) ? ` (${plural(c.studentCount, "student")})` : ""}</option>`).join("") : '<option value="">You have no classes assigned</option>'}
             </select>
           </div>
         </div>
@@ -12625,8 +27485,8 @@ async function renderFacultySubmissionsEvaluation() {
         <article class="lv-card">
           <div class="lv-card-head">
             <div>
-              <h2 class="lv-h3" style="margin:0">${nameText(s.studentName, "Unnamed student")}${s.rollNumber ? ` \xB7 ${esc(s.rollNumber)}` : ""}</h2>
-              <p class="lv-sub">${esc([s.assessmentTitle || "No assessment recorded", s.submittedAt ? "submitted " + dateText(s.submittedAt, { withTime: true }) : null, s.language].filter(Boolean).join(" \xB7 "))}</p>
+              <h2 class="lv-h3" style="margin:0">${nameText(s.studentName, "Unnamed student")}${s.rollNumber ? ` \xB7 ${esc2(s.rollNumber)}` : ""}</h2>
+              <p class="lv-sub">${esc2([s.assessmentTitle || "No assessment recorded", s.submittedAt ? "submitted " + dateText(s.submittedAt, { withTime: true }) : null, s.language].filter(Boolean).join(" \xB7 "))}</p>
             </div>
             <span class="pill ${s.status === "EVALUATED" ? "green" : "orange"}">${s.status === "EVALUATED" ? "Evaluated" : "Pending review"}</span>
           </div>
@@ -12638,7 +27498,7 @@ async function renderFacultySubmissionsEvaluation() {
         <div class="lv-row" style="align-items:flex-start">
           <article class="lv-card lv-code-card" style="flex:2 1 420px">
             <div class="lv-card-head"><h2 class="lv-h2">Submitted code</h2><span class="lv-muted">${plural(s.sourceCode ? lines.length : 0, "line")}</span></div>
-            ${s.sourceCode ? `<pre class="lv-code">${lines.map((l, i) => `<span class="lv-ln">${i + 1}</span>${esc(l)}`).join("\n")}</pre>` : '<div class="empty" style="margin-top:10px">No code was submitted.</div>'}
+            ${s.sourceCode ? `<pre class="lv-code">${lines.map((l, i2) => `<span class="lv-ln">${i2 + 1}</span>${esc2(l)}`).join("\n")}</pre>` : '<div class="empty" style="margin-top:10px">No code was submitted.</div>'}
           </article>
 
           <article class="lv-card" style="flex:1 1 260px">
@@ -12653,11 +27513,11 @@ async function renderFacultySubmissionsEvaluation() {
             </div>
             <div class="form-group">
               <label for="eval-feedback">Comment to the student</label>
-              <textarea id="eval-feedback" rows="4" placeholder="What went well, and what to fix">${esc(s.feedback || "")}</textarea>
+              <textarea id="eval-feedback" rows="4" placeholder="What went well, and what to fix">${esc2(s.feedback || "")}</textarea>
             </div>
             <div class="lv-quick" style="flex-direction:column">
               <button class="btn btn-sm" id="save-eval-btn">Save and open the next</button>
-              <button class="btn btn-sm btn-light eval-sub-btn" data-id="${esc(s.id)}">Open in a window</button>
+              <button class="btn btn-sm btn-light eval-sub-btn" data-id="${esc2(s.id)}">Open in a window</button>
             </div>
           </article>
         </div>
@@ -12667,8 +27527,8 @@ async function renderFacultySubmissionsEvaluation() {
       $13("#sub-detail").innerHTML = detailMarkup(s);
       $$7(".eval-sub-btn").forEach((b) => {
         b.onclick = () => {
-          const sub = subs.find((x) => x.id === b.dataset.id);
-          if (sub) openEvaluateSubmissionModal(sub);
+          const sub2 = subs.find((x) => x.id === b.dataset.id);
+          if (sub2) openEvaluateSubmissionModal(sub2);
         };
       });
       const save2 = $13("#save-eval-btn");
@@ -12715,9 +27575,9 @@ async function renderFacultySubmissionsEvaluation() {
       else shown.sort((a, b) => String(b.submittedAt || "").localeCompare(String(a.submittedAt || "")));
       $13("#sub-counter").textContent = `${shown.length} of ${subs.length}`;
       $13("#sub-queue").innerHTML = shown.length ? shown.map((s) => `
-        <li><button class="lv-q${s.id === selectedId ? " on" : ""}" data-id="${esc(s.id)}">
-          <span class="lv-initials">${esc(initials(s.studentName))}</span>
-          <span class="lv-todo-text"><strong>${nameText(s.studentName, "Unnamed student")}</strong><small>${esc([s.rollNumber, s.assessmentTitle].filter(Boolean).join(" \xB7 "))}</small></span>
+        <li><button class="lv-q${s.id === selectedId ? " on" : ""}" data-id="${esc2(s.id)}">
+          <span class="lv-initials">${esc2(initials(s.studentName))}</span>
+          <span class="lv-todo-text"><strong>${nameText(s.studentName, "Unnamed student")}</strong><small>${esc2([s.rollNumber, s.assessmentTitle].filter(Boolean).join(" \xB7 "))}</small></span>
           <span class="lv-q-score ${s.scorePct === null ? "" : s.scorePct >= PASS_MARK ? "ok" : "low"}">${s.scorePct === null ? "\u2014" : s.scorePct + "%"}</span>
           <i class="lv-dot ${s.status === "EVALUATED" ? "done" : "wait"}" title="${s.status === "EVALUATED" ? "Evaluated" : "Pending review"}"></i>
         </button></li>
@@ -12767,7 +27627,7 @@ async function renderFacultySubmissionsEvaluation() {
           <div class="lv-chips">
             <select id="sub-asm-filter" class="lv-select" aria-label="Assessment" style="max-width:220px">
               <option value="ALL">All assessments</option>
-              ${assessments.map((a) => `<option value="${esc(a)}">${esc(a)}</option>`).join("")}
+              ${assessments.map((a) => `<option value="${esc2(a)}">${esc2(a)}</option>`).join("")}
             </select>
             <select id="sub-status-filter" class="lv-select" aria-label="Status">
               <option value="ALL">All statuses</option>
@@ -12828,12 +27688,12 @@ function openEvaluateSubmissionModal(s) {
     `
       <div style="font-size:12.5px;display:flex;flex-direction:column;gap:12px">
         <div style="display:flex;justify-content:space-between;padding:10px;background:var(--paper-soft);border-radius:8px">
-          <div><strong>Student:</strong> ${esc(s.studentName)} (${esc(s.rollNumber)})</div>
+          <div><strong>Student:</strong> ${esc2(s.studentName)} (${esc2(s.rollNumber)})</div>
           <div><strong>Assessment:</strong> ${nameText(s.assessmentTitle, "No assessment recorded")}</div>
         </div>
         <div>
-          <label style="font-weight:700">Submitted Code (${esc(s.language)})</label>
-          <pre style="background:#0b1e22;color:#5eead4;padding:12px;border-radius:8px;max-height:180px;overflow-y:auto;font-family:monospace;font-size:12px">${esc(s.sourceCode || "# No code submitted")}</pre>
+          <label style="font-weight:700">Submitted Code (${esc2(s.language)})</label>
+          <pre style="background:#0b1e22;color:#5eead4;padding:12px;border-radius:8px;max-height:180px;overflow-y:auto;font-family:monospace;font-size:12px">${esc2(s.sourceCode || "# No code submitted")}</pre>
         </div>
         <div style="background:var(--paper-soft);padding:10px;border-radius:8px;border:1px solid var(--line)">
           <strong>Test Case Verification Breakdown:</strong>
@@ -12861,7 +27721,7 @@ function openEvaluateSubmissionModal(s) {
         </div>
         <div class="form-group">
           <label>Pedagogical Feedback to Student</label>
-          <textarea id="eval-feedback" rows="2">${esc(s.feedback || "")}</textarea>
+          <textarea id="eval-feedback" rows="2">${esc2(s.feedback || "")}</textarea>
         </div>
       </div>
     `,
@@ -12957,20 +27817,20 @@ async function renderFacultyStudentPerformance() {
         const stand = STANDING[standing(st.overallAvgScore)];
         return `
           <tr>
-            <td><div class="lv-who"><span class="lv-initials">${esc(initials(st.fullName))}</span><span><strong>${esc(st.fullName)}</strong>${st.rollNumber ? `<br><small class="lv-muted">${esc(st.rollNumber)}</small>` : ""}</span></div></td>
-            <td>${st.section ? esc(st.section) : '<span class="lv-muted">\u2014</span>'}</td>
+            <td><div class="lv-who"><span class="lv-initials">${esc2(initials(st.fullName))}</span><span><strong>${esc2(st.fullName)}</strong>${st.rollNumber ? `<br><small class="lv-muted">${esc2(st.rollNumber)}</small>` : ""}</span></div></td>
+            <td>${st.section ? esc2(st.section) : '<span class="lv-muted">\u2014</span>'}</td>
             <td>
               <div class="lv-cell-bar">
                 ${pct === null ? "" : `<div class="lv-diff-track" style="width:64px"><span style="width:${pct}%;background:var(--lv-accent)"></span></div>`}
                 <span>${pct === null ? '<span class="lv-muted">No experiments set</span>' : `${st.labsCompleted}/${st.totalLabs}`}</span>
               </div>
             </td>
-            <td>${Number.isFinite(st.streakDays) ? esc(plural(st.streakDays, "day")) : '<span class="lv-muted">\u2014</span>'}</td>
+            <td>${Number.isFinite(st.streakDays) ? esc2(plural(st.streakDays, "day")) : '<span class="lv-muted">\u2014</span>'}</td>
             <td>${pctText(st.assignmentAvgScore)}</td>
             <td>${pctText(st.examAvgScore)}</td>
             <td><strong>${pctText(st.overallAvgScore)}</strong></td>
             <td>${stand ? `<span class="pill ${stand[1]}">${stand[0]}</span>` : '<span class="pill grey">Not graded yet</span>'}</td>
-            <td><button class="btn btn-sm btn-light inspect-st-btn" data-id="${esc(st.id)}">Profile</button></td>
+            <td><button class="btn btn-sm btn-light inspect-st-btn" data-id="${esc2(st.id)}">Profile</button></td>
           </tr>
         `;
       }).join("");
@@ -13029,7 +27889,7 @@ async function renderFacultyStudentPerformance() {
       ["NEED SUPPORT", allStudents.filter((s) => ["NEEDS_SUPPORT", "CRITICAL"].includes(standing(s.overallAvgScore))).length, "Below 65%"],
       ["NOT GRADED YET", allStudents.filter((s) => s.overallAvgScore === null).length, "No marked work"]
     ].map(([label, value, note2]) => `
-            <div class="lv-card lv-fkpi"><p class="lv-flabel">${esc(label)}</p><p class="lv-fvalue">${esc(String(value))}</p><p class="lv-fnote">${esc(note2)}</p></div>
+            <div class="lv-card lv-fkpi"><p class="lv-flabel">${esc2(label)}</p><p class="lv-fvalue">${esc2(String(value))}</p><p class="lv-fnote">${esc2(note2)}</p></div>
           `).join("")}
         </section>
 
@@ -13108,10 +27968,10 @@ async function openStudentDetailModal(st) {
     `
       <div style="font-size:12.5px;display:flex;flex-direction:column;gap:12px">
         <div style="display:flex;gap:14px;align-items:center;padding:12px;background:var(--paper-soft);border-radius:8px">
-          <div class="avatar" style="width:48px;height:48px;font-size:18px">${esc(st.name.slice(0, 2))}</div>
+          <div class="avatar" style="width:48px;height:48px;font-size:18px">${esc2(st.name.slice(0, 2))}</div>
           <div>
-            <strong style="font-size:15px;color:var(--ink)">${esc(st.name)}</strong>
-            <small style="display:block;color:var(--muted)">${[st.className, st.section, st.email].filter(Boolean).map(esc).join(" \xB7 ")}</small>
+            <strong style="font-size:15px;color:var(--ink)">${esc2(st.name)}</strong>
+            <small style="display:block;color:var(--muted)">${[st.className, st.section, st.email].filter(Boolean).map(esc2).join(" \xB7 ")}</small>
             <div style="margin-top:4px">
               ${Number.isFinite(st.overallAvgScore) ? `<span class="pill green">Overall: ${st.overallAvgScore}%</span>` : '<span class="pill blue">No graded work yet</span>'}
               ${Number.isFinite(st.streakDays) ? ` \xB7 <span class="pill blue">\u{1F525} ${st.streakDays} Day Streak</span>` : ""}
@@ -13131,7 +27991,7 @@ async function openStudentDetailModal(st) {
         </div>
         <div class="form-group">
           <label>Faculty Academic Remarks (Confidential to Faculty):</label>
-          <textarea id="st-remarks" rows="2">${esc(st.remarks || "")}</textarea>
+          <textarea id="st-remarks" rows="2">${esc2(st.remarks || "")}</textarea>
         </div>
         <div class="form-group">
           <label>Recommend Targeted Practice Session:</label>
@@ -13140,7 +28000,7 @@ async function openStudentDetailModal(st) {
           ${practiceOptions.length ? `
             <select id="st-rec-practice">
               <option value="">No recommendation</option>
-              ${practiceOptions.map((o) => `<option>${esc(o.title)}</option>`).join("")}
+              ${practiceOptions.map((o) => `<option>${esc2(o.title)}</option>`).join("")}
             </select>
           ` : `
             <select id="st-rec-practice" disabled>
@@ -13185,7 +28045,7 @@ async function renderFacultyReportsAnalytics() {
         <div class="lv-home-head">
           <div>
             <h1 class="lv-title">Class analytics</h1>
-            <p class="lv-sub">${nameText(analytics.department, "Across your subjects")}${analytics.academicYear ? ` \xB7 ${esc(analytics.academicYear)}` : ""}${analytics.semester == null ? "" : ` \xB7 ${esc(
+            <p class="lv-sub">${nameText(analytics.department, "Across your subjects")}${analytics.academicYear ? ` \xB7 ${esc2(analytics.academicYear)}` : ""}${analytics.semester == null ? "" : ` \xB7 ${esc2(
       /^[0-9]+$/.test(String(analytics.semester)) ? `Semester ${analytics.semester}` : analytics.semester
     )}`}</p>
           </div>
@@ -13200,7 +28060,7 @@ async function renderFacultyReportsAnalytics() {
           ${[
       ["STUDENTS TAUGHT", figure(analytics.totalEnrolled), "In the classes on your subjects"],
       ["AVERAGE SCORE", figure(analytics.averageClassScore, { suffix: "%" }), "Across graded work"],
-      ["PASS RATE", figure(analytics.overallPassRate, { suffix: "%" }), `At or above ${esc(String(analytics.passMark))}%`],
+      ["PASS RATE", figure(analytics.overallPassRate, { suffix: "%" }), `At or above ${esc2(String(analytics.passMark))}%`],
       ["GRADED SUBMISSIONS", figure(analytics.gradedSubmissions), `${plural(analytics.submissionsRecorded || 0, "submission")} recorded`]
     ].map(([label, value, note2]) => `
             <div class="lv-card lv-fkpi">
@@ -13227,7 +28087,7 @@ async function renderFacultyReportsAnalytics() {
                 ${bars.map((b) => `<div class="lv-bar"><span class="lv-bar-v">${b.value === null ? "\u2014" : b.value + "%"}</span><span class="lv-bar-c" style="height:${b.height}%;background:${b.value !== null && b.value < analytics.passMark ? "#c9bcf5" : "var(--lv-accent)"}"></span></div>`).join("")}
               </div>
               <div class="lv-bar-labels">
-                ${sections.map((sec) => `<span><strong>${esc(sec.section)}</strong>${esc([plural(sec.count, "student"), Number.isFinite(sec.passRate) ? `pass ${sec.passRate}%` : "nothing graded yet"].join(" \xB7 "))}</span>`).join("")}
+                ${sections.map((sec) => `<span><strong>${esc2(sec.section)}</strong>${esc2([plural(sec.count, "student"), Number.isFinite(sec.passRate) ? `pass ${sec.passRate}%` : "nothing graded yet"].join(" \xB7 "))}</span>`).join("")}
               </div>
             ` : '<div class="empty" style="margin-top:12px">No classes are recorded against your subjects.</div>'}
           </article>
@@ -13241,7 +28101,7 @@ async function renderFacultyReportsAnalytics() {
               <div class="lv-growth" style="margin-top:12px">
                 ${topics.map((t) => `
                   <div class="lv-growth-row" style="grid-template-columns:130px 1fr 44px">
-                    <span title="${esc(t.topic)}" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(t.topic)}<br><small class="lv-muted">${esc(plural(t.submissions, "graded submission"))}${t.difficulty ? " \xB7 " + esc(t.difficulty) : ""}</small></span>
+                    <span title="${esc2(t.topic)}" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc2(t.topic)}<br><small class="lv-muted">${esc2(plural(t.submissions, "graded submission"))}${t.difficulty ? " \xB7 " + esc2(t.difficulty) : ""}</small></span>
                     <div class="lv-diff-track"><span style="width:${Math.max(0, Math.min(100, t.accuracy))}%;background:${heatColour(t.accuracy)}"></span></div>
                     <strong>${t.accuracy}%</strong>
                   </div>
@@ -13261,7 +28121,7 @@ async function renderFacultyReportsAnalytics() {
               ${trends.map((tr) => `<div class="lv-bar" style="min-width:42px"><span class="lv-bar-v">${tr.submissions}</span><span class="lv-bar-c" style="height:${barHeight(tr.submissions)}%;max-width:28px;background:var(--lv-accent)"></span></div>`).join("")}
             </div>
             <div class="lv-bar-labels" style="overflow-x:auto">
-              ${trends.map((tr) => `<span style="min-width:42px">${esc(dateText(tr.date))}</span>`).join("")}
+              ${trends.map((tr) => `<span style="min-width:42px">${esc2(dateText(tr.date))}</span>`).join("")}
             </div>
           ` : '<div class="empty" style="margin-top:12px">No submission carries a date yet.</div>'}
         </article>
@@ -13307,14 +28167,14 @@ async function renderFacultyAnnouncements() {
           <article class="panel">
             <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:8px">
               <div style="display:flex;gap:8px;align-items:center">
-                <span class="pill ${a.priority === "URGENT" ? "orange" : "blue"}">${esc(a.priority)}</span>
-                <h3 style="font-size:15px;margin:0;color:var(--ink)">${esc(a.title)}</h3>
+                <span class="pill ${a.priority === "URGENT" ? "orange" : "blue"}">${esc2(a.priority)}</span>
+                <h3 style="font-size:15px;margin:0;color:var(--ink)">${esc2(a.title)}</h3>
               </div>
               <small style="color:var(--muted)">${new Date(a.publishedAt).toLocaleDateString()}</small>
             </div>
-            <p style="font-size:13px;color:var(--ink-secondary);line-height:1.6;margin:0 0 12px">${esc(a.message)}</p>
+            <p style="font-size:13px;color:var(--ink-secondary);line-height:1.6;margin:0 0 12px">${esc2(a.message)}</p>
             <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--muted);border-top:1px solid var(--line);padding-top:10px">
-              <span>Target Cohort: <strong style="color:var(--ink)">${a.targetSections.join(", ")}</strong> \xB7 Subject: ${esc(a.subjectName)}</span>
+              <span>Target Cohort: <strong style="color:var(--ink)">${a.targetSections.join(", ")}</strong> \xB7 Subject: ${esc2(a.subjectName)}</span>
               <span>\u{1F441}\uFE0F ${a.viewsCount} student views</span>
             </div>
           </article>
@@ -13444,10 +28304,10 @@ async function renderFacultyCertificates() {
         const check = c.gradeCheck || {};
         return `
           <tr>
-            <td><strong>${esc(c.studentName || "\u2014")}</strong></td>
-            <td><code>${esc(c.rollNumber || "\u2014")}</code></td>
-            <td>${c.section ? `<span class="pill blue">${esc(c.section)}</span>` : '<span style="color:var(--muted)">\u2014</span>'}</td>
-            <td>${c.courseName ? esc(c.courseName) : '<span style="color:var(--muted)">\u2014</span>'}</td>
+            <td><strong>${esc2(c.studentName || "\u2014")}</strong></td>
+            <td><code>${esc2(c.rollNumber || "\u2014")}</code></td>
+            <td>${c.section ? `<span class="pill blue">${esc2(c.section)}</span>` : '<span style="color:var(--muted)">\u2014</span>'}</td>
+            <td>${c.courseName ? esc2(c.courseName) : '<span style="color:var(--muted)">\u2014</span>'}</td>
             <td>
               ${pct === null ? '<span style="color:var(--muted);font-size:12px">No score recorded</span>' : `
               <div style="display:flex;align-items:center;gap:8px">
@@ -13461,12 +28321,12 @@ async function renderFacultyCertificates() {
               <!-- This column said "Ineligible (< 70%)" against a pass mark of 50. It now
                    names the band on the system's own ladder, and says where the grade is not
                    borne out by the student's submissions. -->
-              ${pct === null ? '<span class="pill blue">Not recorded</span>' : `<span class="pill ${band ? "green" : "orange"}">${band ? esc(band) : "Below the " + PASS_MARK + "% pass mark"}</span>`}
+              ${pct === null ? '<span class="pill blue">Not recorded</span>' : `<span class="pill ${band ? "green" : "orange"}">${band ? esc2(band) : "Below the " + PASS_MARK + "% pass mark"}</span>`}
               ${check.status && check.status !== "confirmed" ? `<div style="font-size:11px;color:var(--muted);margin-top:3px">${check.status === "unsupported" ? "No graded work on record" : check.status === "differs" && Number.isFinite((check.fromWork || {}).pct) ? "Work on record: " + check.fromWork.pct + "%" : "Not checked"}</div>` : ""}
             </td>
-            <td><small>${esc(c.certificateId || "\u2014")}</small></td>
+            <td><small>${esc2(c.certificateId || "\u2014")}</small></td>
             <td>
-              ${c.eligible ? `<button class="btn btn-sm preview-cert-btn" data-id="${esc(c.id)}" style="padding:4px 8px;font-size:11px">Inspect Certificate</button>` : `<span style="font-size:11px;color:var(--muted)">Ineligible</span>`}
+              ${c.eligible ? `<button class="btn btn-sm preview-cert-btn" data-id="${esc2(c.id)}" style="padding:4px 8px;font-size:11px">Inspect Certificate</button>` : `<span style="font-size:11px;color:var(--muted)">Ineligible</span>`}
             </td>
           </tr>
         `;
@@ -13520,7 +28380,7 @@ async function renderFacultyCertificates() {
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Section:</label>
             <select id="cert-sec-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff">
               <option value="ALL">All Sections</option>
-              ${sections.map((sec) => `<option value="${esc(sec)}">${esc(sec)}</option>`).join("")}
+              ${sections.map((sec) => `<option value="${esc2(sec)}">${esc2(sec)}</option>`).join("")}
             </select>
           </div>
 
@@ -13529,7 +28389,7 @@ async function renderFacultyCertificates() {
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Course:</label>
             <select id="cert-course-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff;max-width:220px">
               <option value="ALL">All Courses</option>
-              ${courses.map((crs) => `<option value="${esc(crs)}">${esc(crs)}</option>`).join("")}
+              ${courses.map((crs) => `<option value="${esc2(crs)}">${esc2(crs)}</option>`).join("")}
             </select>
           </div>
 
@@ -13630,12 +28490,12 @@ function openCertificatePreviewModal(cert) {
         <div style="font-size:24px;color:var(--teal-primary);margin-bottom:4px">\u2756 CODELAB CAMPUS</div>
         <div style="font-size:11px;font-weight:700;letter-spacing:2px;color:var(--muted);text-transform:uppercase">University Academic Credential</div>
         <p style="font-size:14px;margin:16px 0 6px">This certifies that</p>
-        <h2 style="font-size:24px;margin:0 0 10px;color:var(--ink)">${esc(cert.studentName)}</h2>
+        <h2 style="font-size:24px;margin:0 0 10px;color:var(--ink)">${esc2(cert.studentName)}</h2>
         <p style="font-size:12.5px;color:var(--ink-secondary);max-width:400px;margin:0 auto 16px">
-          has successfully satisfied all rigorous curriculum specifications for <strong>${esc(cert.courseName)}</strong> with a verified cumulative score of <strong>${cert.completionScorePct}%</strong>.
+          has successfully satisfied all rigorous curriculum specifications for <strong>${esc2(cert.courseName)}</strong> with a verified cumulative score of <strong>${cert.completionScorePct}%</strong>.
         </p>
         <div style="display:flex;justify-content:space-between;align-items:center;border-top:1px solid #cad8d4;padding-top:14px;font-size:11px;color:var(--muted)">
-          <div>Certificate ID: <strong>${esc(cert.certificateId)}</strong></div>
+          <div>Certificate ID: <strong>${esc2(cert.certificateId)}</strong></div>
           <div>Issued: ${cert.issuedAt ? new Date(cert.issuedAt).toLocaleDateString() : "Active"}</div>
           <div>Status: <span style="color:#059669;font-weight:700">VERIFIED AUTHENTIC</span></div>
         </div>
@@ -13662,17 +28522,17 @@ async function renderFacultyCalendar() {
       ${conflicts.length ? `
         <div class="empty" style="margin-bottom:16px;border-left:4px solid #dc2626;text-align:left">
           <strong>${plural(conflicts.length, "scheduling clash")} on your subjects</strong>
-          ${conflicts.map((c) => `<div style="margin-top:6px;font-size:12.5px">${esc(c.text)}</div>`).join("")}
-          ${conflictRule ? `<small style="display:block;margin-top:10px;color:var(--muted)">${esc(conflictRule)}</small>` : ""}
+          ${conflicts.map((c) => `<div style="margin-top:6px;font-size:12.5px">${esc2(c.text)}</div>`).join("")}
+          ${conflictRule ? `<small style="display:block;margin-top:10px;color:var(--muted)">${esc2(conflictRule)}</small>` : ""}
         </div>
       ` : ""}
 
-      ${note2 ? `<div class="empty" style="margin-bottom:16px">${esc(note2)}</div>` : ""}
+      ${note2 ? `<div class="empty" style="margin-bottom:16px">${esc2(note2)}</div>` : ""}
       <article class="panel">
         <div class="panel-head" style="display:flex;justify-content:space-between;align-items:center">
           <!-- Was "March 2026 Academic Timetable", because the five events this route
                used to invent were all in March 2026. -->
-          <div class="panel-title">${events.length && events[0].startsAt ? `Scheduled from ${esc(dateText(events[0].startsAt))}` : "Nothing scheduled"}</div>
+          <div class="panel-title">${events.length && events[0].startsAt ? `Scheduled from ${esc2(dateText(events[0].startsAt))}` : "Nothing scheduled"}</div>
           <div style="display:flex;gap:6px">
             <span class="pill green">Classes & Labs</span>
             <span class="pill blue">Practice Sets</span>
@@ -13691,12 +28551,12 @@ async function renderFacultyCalendar() {
                   <small style="color:var(--muted)">${!ev.startsAt ? "No time set" : ev.sitting ? `${timeText(ev.startsAt)} - ${timeText(ev.endsAt)}` : `open until ${dateText(ev.endsAt, { absent: "no closing date" })}`}</small>
                 </div>
                 <div>
-                  <strong style="font-size:14px;display:block;color:var(--ink)">${esc(ev.title)}</strong>
+                  <strong style="font-size:14px;display:block;color:var(--ink)">${esc2(ev.title)}</strong>
                   <small style="color:var(--muted)">Cohort: <strong>${nameText(ev.section, "No class set")}</strong> \xB7 Type: ${nameText(ev.type, "Not recorded")}</small>
                 </div>
               </div>
               <div>
-                <span class="pill ${ev.type === "EXAMINATION" ? "orange" : ev.type === "ASSIGNMENT" ? "blue" : "green"}">${esc(ev.type)}</span>
+                <span class="pill ${ev.type === "EXAMINATION" ? "orange" : ev.type === "ASSIGNMENT" ? "blue" : "green"}">${esc2(ev.type)}</span>
               </div>
             </div>
           `).join("")}
@@ -13726,10 +28586,10 @@ async function renderFacultyNotifications() {
             <div style="width:36px;height:36px;border-radius:50%;background:#e4f3f0;color:var(--teal-primary);display:grid;place-items:center;font-size:16px">\u{1F514}</div>
             <div style="flex:1">
               <div style="display:flex;justify-content:space-between">
-                <strong style="font-size:13px;color:var(--ink)">${esc(n.title)}</strong>
+                <strong style="font-size:13px;color:var(--ink)">${esc2(n.title)}</strong>
                 <small style="color:var(--muted)">${new Date(n.createdAt).toLocaleDateString()}</small>
               </div>
-              <p style="margin:3px 0 0;font-size:12px;color:var(--ink-secondary)">${esc(n.body)}</p>
+              <p style="margin:3px 0 0;font-size:12px;color:var(--ink-secondary)">${esc2(n.body)}</p>
             </div>
           </div>
         `).join("")}
@@ -13747,7 +28607,7 @@ function showMfaStep(challenge, message) {
   if (!form2) return;
   form2.innerHTML = `
     <div style="font-size:12.5px;color:var(--muted);margin-bottom:16px;line-height:1.6">
-      ${esc(message || "Enter the six-digit code from your authenticator app.")}
+      ${esc2(message || "Enter the six-digit code from your authenticator app.")}
     </div>
     <div class="field">
       <label for="mfa-login-code">Code</label>
@@ -13769,7 +28629,7 @@ function showMfaStep(challenge, message) {
   input.focus();
   $13("#mfa-login-back").onclick = (e) => {
     e.preventDefault();
-    login("", "signin");
+    login("", "signin", true);
   };
   form2.onsubmit = async (e) => {
     e.preventDefault();
@@ -13783,7 +28643,7 @@ function showMfaStep(challenge, message) {
       state2.authToken = done.token;
       state2.user = normaliseUser(done.user);
       localStorage.setItem("auth_token", done.token);
-      render2();
+      render5();
     } catch (err) {
       const box = $13("#mfa-login-error");
       box.style.display = "block";
@@ -13824,7 +28684,7 @@ async function renderAccountSecurity() {
 
         ${on ? `
           <div style="font-size:12.5px;display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--line);padding-top:14px;margin-top:14px">
-            <div><strong>Turned on:</strong> ${esc(dateText(status.confirmedAt) ?? "Not recorded")}</div>
+            <div><strong>Turned on:</strong> ${esc2(dateText(status.confirmedAt) ?? "Not recorded")}</div>
             <div>
               <strong>Recovery codes left:</strong> ${status.recoveryCodesRemaining}
               ${low ? `<span class="pill amber" style="margin-left:6px">Running low</span>` : ``}
@@ -13887,11 +28747,11 @@ async function renderAccountSecurity() {
         <div style="border-top:1px solid var(--line);padding-top:16px">
           <strong style="font-size:13px">1. Scan this with your authenticator app</strong>
           <div style="margin:12px 0">
-            ${begun.qrCodeDataUrl ? `<img src="${esc(begun.qrCodeDataUrl)}" alt="Enrolment QR code" style="width:180px;height:180px;border:1px solid var(--line);border-radius:8px;background:#fff">` : `<div style="font-size:12px;color:var(--muted)">The QR code could not be drawn. Type the key below into the app instead.</div>`}
+            ${begun.qrCodeDataUrl ? `<img src="${esc2(begun.qrCodeDataUrl)}" alt="Enrolment QR code" style="width:180px;height:180px;border:1px solid var(--line);border-radius:8px;background:#fff">` : `<div style="font-size:12px;color:var(--muted)">The QR code could not be drawn. Type the key below into the app instead.</div>`}
           </div>
           <div style="font-size:11.5px;color:var(--muted)">
             Or type this key in by hand:
-            <code style="display:inline-block;margin-top:4px;word-break:break-all">${esc(begun.secret)}</code>
+            <code style="display:inline-block;margin-top:4px;word-break:break-all">${esc2(begun.secret)}</code>
           </div>
           <strong style="font-size:13px;display:block;margin-top:16px">2. Enter the code it shows</strong>
           <input id="mfa-confirm-code" placeholder="Six digits" style="margin-top:8px;max-width:200px">
@@ -13962,7 +28822,7 @@ async function renderAccountSecurity() {
   };
 }
 function showRecoveryCodesModal(codes) {
-  const list = (codes || []).map((c) => `<code style="display:block;padding:6px 10px;background:var(--paper-soft);border:1px solid var(--line);border-radius:6px;font-size:14px;letter-spacing:1px">${esc(c)}</code>`).join("");
+  const list = (codes || []).map((c) => `<code style="display:block;padding:6px 10px;background:var(--paper-soft);border:1px solid var(--line);border-radius:6px;font-size:14px;letter-spacing:1px">${esc2(c)}</code>`).join("");
   showModal(
     "Two-step sign-in is on. Keep these codes.",
     `
@@ -13997,17 +28857,17 @@ async function renderFacultyProfileSettings() {
         <article class="panel">
           <div class="panel-head"><div class="panel-title">Faculty Credentials</div></div>
           <div style="display:flex;gap:16px;align-items:center;margin-bottom:16px">
-            <div class="avatar" style="width:58px;height:58px;font-size:22px">${esc(profile.name.slice(0, 2))}</div>
+            <div class="avatar" style="width:58px;height:58px;font-size:22px">${esc2(profile.name.slice(0, 2))}</div>
             <div>
-              <h2 style="font-size:17px;margin:0;color:var(--ink)">${esc(profile.name)}</h2>
-              <span class="pill green">${esc(profile.designation)}</span>
-              <div style="font-size:12px;color:var(--muted);margin-top:4px">ID: <code>${esc(profile.facultyId)}</code> \xB7 ${esc(profile.department)}</div>
+              <h2 style="font-size:17px;margin:0;color:var(--ink)">${esc2(profile.name)}</h2>
+              <span class="pill green">${esc2(profile.designation)}</span>
+              <div style="font-size:12px;color:var(--muted);margin-top:4px">ID: <code>${esc2(profile.facultyId)}</code> \xB7 ${esc2(profile.department)}</div>
             </div>
           </div>
           <div style="font-size:12.5px;display:flex;flex-direction:column;gap:8px;border-top:1px solid var(--line);padding-top:14px">
-            <div><strong>Official Email:</strong> ${esc(profile.officialEmail)}</div>
-            <div><strong>Cabin Location:</strong> ${esc(profile.cabinLocation)}</div>
-            <div><strong>Contact:</strong> ${esc(profile.phone)}</div>
+            <div><strong>Official Email:</strong> ${esc2(profile.officialEmail)}</div>
+            <div><strong>Cabin Location:</strong> ${esc2(profile.cabinLocation)}</div>
+            <div><strong>Contact:</strong> ${esc2(profile.phone)}</div>
           </div>
           <!-- Read-only Security Notice -->
           <div style="margin-top:16px;background:var(--paper-soft);padding:12px;border-radius:8px;font-size:11.5px;color:var(--muted);border:1px solid var(--line)">
@@ -14021,13 +28881,13 @@ async function renderFacultyProfileSettings() {
           <div style="margin-bottom:16px">
             <strong style="font-size:13px;display:block;margin-bottom:6px">Assigned Subjects:</strong>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
-              ${profile.assignedSubjects.map((sub) => `<span class="pill blue">${esc(sub)}</span>`).join("")}
+              ${profile.assignedSubjects.map((sub2) => `<span class="pill blue">${esc2(sub2)}</span>`).join("")}
             </div>
           </div>
           <div style="margin-bottom:16px">
             <strong style="font-size:13px;display:block;margin-bottom:6px">Assigned Cohorts & Sections:</strong>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
-              ${profile.assignedSections.map((sec) => `<span class="pill green">${esc(sec)}</span>`).join("")}
+              ${profile.assignedSections.map((sec) => `<span class="pill green">${esc2(sec)}</span>`).join("")}
             </div>
           </div>
           <!-- These three were hardcoded as ticked in the markup whatever the person had chosen, so a
@@ -14113,18 +28973,18 @@ async function renderQuestionBank() {
       }
       tbody.innerHTML = filtered.map((item2) => `
         <tr>
-          <td><strong>${esc(item2.title)}</strong></td>
-          <td>${esc(item2.topic)}</td>
-          <td><span class="badge ${item2.difficulty.toLowerCase()}">${esc(item2.difficulty)}</span></td>
-          <td><span class="pill purple">${esc(item2.type)}</span></td>
+          <td><strong>${esc2(item2.title)}</strong></td>
+          <td>${esc2(item2.topic)}</td>
+          <td><span class="badge ${item2.difficulty.toLowerCase()}">${esc2(item2.difficulty)}</span></td>
+          <td><span class="pill purple">${esc2(item2.type)}</span></td>
           <td><strong>${item2.marks} pts</strong></td>
-          <td><small style="color:var(--muted)">${esc(item2.testCasesSummary)}</small></td>
-          <td><span class="pill ${item2.approvalStatus === "APPROVED" ? "green" : "orange"}">${esc(item2.approvalStatus)}</span></td>
+          <td><small style="color:var(--muted)">${esc2(item2.testCasesSummary)}</small></td>
+          <td><span class="pill ${item2.approvalStatus === "APPROVED" ? "green" : "orange"}">${esc2(item2.approvalStatus)}</span></td>
           <td>
             <div style="display:flex;gap:4px">
-              <button class="btn btn-sm btn-light preview-q" data-id="${esc(item2.id)}" style="padding:4px 8px;font-size:11px">Inspect</button>
-              <button class="btn btn-sm btn-light variant-q" data-id="${esc(item2.id)}" style="padding:4px 8px;font-size:11px">Variant</button>
-              ${item2.approvalStatus !== "APPROVED" ? `<button class="btn btn-sm approve-q" data-id="${esc(item2.id)}" style="padding:4px 8px;font-size:11px;background:var(--teal-primary)">Approve</button>` : ""}
+              <button class="btn btn-sm btn-light preview-q" data-id="${esc2(item2.id)}" style="padding:4px 8px;font-size:11px">Inspect</button>
+              <button class="btn btn-sm btn-light variant-q" data-id="${esc2(item2.id)}" style="padding:4px 8px;font-size:11px">Variant</button>
+              ${item2.approvalStatus !== "APPROVED" ? `<button class="btn btn-sm approve-q" data-id="${esc2(item2.id)}" style="padding:4px 8px;font-size:11px;background:var(--teal-primary)">Approve</button>` : ""}
             </div>
           </td>
         </tr>
@@ -14144,7 +29004,7 @@ async function renderQuestionBank() {
               `<div style="line-height:1.6">
                 <p>Generating parameterized problem variant with mutated variable names, randomized numeric constraints, and distinct test cases.</p>
                 <div style="background:#f0fdf4;border:1px solid #bbf7d0;padding:12px;border-radius:8px;margin-top:10px">
-                  <strong>Base Problem:</strong> ${esc(item2.title)} (${esc(item2.topic)})<br>
+                  <strong>Base Problem:</strong> ${esc2(item2.title)} (${esc2(item2.topic)})<br>
                   <strong>Mutated Variables:</strong> <code>nums \u2192 arr_seq</code>, <code>target \u2192 threshold_val</code><br>
                   <strong>Variant Seed:</strong> <code>VAR-${Date.now().toString(36).toUpperCase()}</code>
                 </div>
@@ -14208,7 +29068,7 @@ async function renderQuestionBank() {
             <label style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Topic:</label>
             <select id="q-topic-filter" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff;max-width:200px">
               <option value="ALL">All Topics</option>
-              ${topics.map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join("")}
+              ${topics.map((t) => `<option value="${esc2(t)}">${esc2(t)}</option>`).join("")}
             </select>
           </div>
 
@@ -14297,17 +29157,17 @@ function showQuestionPreviewModal(q) {
     q.title,
     `
       <div style="font-size:12px;display:flex;flex-direction:column;gap:12px">
-        <div><span class="badge ${q.difficulty.toLowerCase()}">${esc(q.difficulty)}</span> \xB7 <span class="pill blue">${esc(q.language)}</span> \xB7 <strong>${q.marks} Marks</strong></div>
-        <div style="white-space:pre-wrap;line-height:1.6;color:var(--ink)">${esc(q.statement)}</div>
-        ${q.constraints ? `<div class="hint"><strong>Constraints:</strong><pre style="margin:0">${esc(q.constraints)}</pre></div>` : ""}
+        <div><span class="badge ${q.difficulty.toLowerCase()}">${esc2(q.difficulty)}</span> \xB7 <span class="pill blue">${esc2(q.language)}</span> \xB7 <strong>${q.marks} Marks</strong></div>
+        <div style="white-space:pre-wrap;line-height:1.6;color:var(--ink)">${mathText(q.statement)}</div>
+        ${q.constraints ? `<div class="hint"><strong>Constraints:</strong><pre style="margin:0">${esc2(q.constraints)}</pre></div>` : ""}
         <div class="form-row">
           <div>
             <label style="font-size:10px;font-weight:700">Sample Input</label>
-            <div class="example">${esc(q.sampleInput || "None")}</div>
+            <div class="example">${esc2(q.sampleInput || "None")}</div>
           </div>
           <div>
             <label style="font-size:10px;font-weight:700">Sample Output</label>
-            <div class="example">${esc(q.sampleOutput || "None")}</div>
+            <div class="example">${esc2(q.sampleOutput || "None")}</div>
           </div>
         </div>
       </div>
@@ -14426,13 +29286,13 @@ async function renderDocumentsWorkflow() {
               <div class="course" style="border-top:1px solid var(--line);padding:14px 0">
                 <div class="course-icon teal">\u{1F4C4}</div>
                 <div class="course-meta">
-                  <strong>${esc(d.title)}</strong>
-                  <small>Uploaded by ${esc(d.uploadedBy)} \xB7 ${new Date(d.createdAt).toLocaleDateString()}</small>
+                  <strong>${esc2(d.title)}</strong>
+                  <small>Uploaded by ${esc2(d.uploadedBy)} \xB7 ${new Date(d.createdAt).toLocaleDateString()}</small>
                   <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
-                    ${(d.topicsExtracted || []).map((t) => `<span class="pill blue" style="font-size:9px">${esc(t)}</span>`).join("")}
+                    ${(d.topicsExtracted || []).map((t) => `<span class="pill blue" style="font-size:9px">${esc2(t)}</span>`).join("")}
                   </div>
                 </div>
-                <button class="btn btn-sm generate-ai-btn" data-id="${esc(d.id)}">\u{1F916} AI Draft Questions</button>
+                <button class="btn btn-sm generate-ai-btn" data-id="${esc2(d.id)}">\u{1F916} AI Draft Questions</button>
               </div>
             `).join("")}
           </article>
@@ -14482,7 +29342,7 @@ async function openUploadDocumentModal() {
       <div class="form-group">
         <label>Subject this document belongs to</label>
         <select id="doc-course" class="select" style="width:100%">
-          ${subjects.map((s) => `<option value="${esc(s.id)}">${esc([s.code, s.name].filter(Boolean).join(" "))}</option>`).join("")}
+          ${subjects.map((s) => `<option value="${esc2(s.id)}">${esc2([s.code, s.name].filter(Boolean).join(" "))}</option>`).join("")}
         </select>
       </div>
       <div class="form-group">
@@ -14521,12 +29381,12 @@ function openAiGenerateModal(docId, docs) {
     "Draft Questions with Groq AI",
     `
       <p style="font-size:12px;color:var(--muted);margin:0 0 14px">
-        Groq will synthesize a new question and create hidden & visible test cases based on: <strong>${esc(doc.title)}</strong>
+        Groq will synthesize a new question and create hidden & visible test cases based on: <strong>${esc2(doc.title)}</strong>
       </p>
       <div class="form-group">
         <label>Target Topic</label>
         <select id="gen-topic">
-          ${topics.map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join("")}
+          ${topics.map((t) => `<option value="${esc2(t)}">${esc2(t)}</option>`).join("")}
         </select>
       </div>
       <div class="form-row">
@@ -14571,10 +29431,10 @@ function openAiGenerateModal(docId, docs) {
             <div style="background:#e8f4f3;padding:10px;border-radius:6px;color:#0d5952">
               \u2726 <strong>AI Generated Draft</strong>: Review statement and test cases before approving into live bank.
             </div>
-            <div><strong>Statement:</strong><p style="white-space:pre-wrap;line-height:1.5">${esc(res.question.statement)}</p></div>
+            <div><strong>Statement:</strong><p style="white-space:pre-wrap;line-height:1.5">${esc2(res.question.statement)}</p></div>
             <div class="form-row">
-              <div><small><strong>Sample Input:</strong></small><pre class="example">${esc(res.question.sampleInput)}</pre></div>
-              <div><small><strong>Sample Output:</strong></small><pre class="example">${esc(res.question.sampleOutput)}</pre></div>
+              <div><small><strong>Sample Input:</strong></small><pre class="example">${esc2(res.question.sampleInput)}</pre></div>
+              <div><small><strong>Sample Output:</strong></small><pre class="example">${esc2(res.question.sampleOutput)}</pre></div>
             </div>
           </div>
         `,
@@ -14603,7 +29463,7 @@ async function renderGlobalAssessments() {
     $13("#page").innerHTML = `
       <div class="welcome">
         <div>
-          <div class="eyebrow">${esc(roleLabel(state2.user.role))} WORKSPACE</div>
+          <div class="eyebrow">${esc2(roleLabel(state2.user.role))} WORKSPACE</div>
           <h1 class="h1">Assessments & Examinations</h1>
           <p class="sub">Structured practice sessions, lab assignments, and proctored coding exams.</p>
         </div>
@@ -14630,8 +29490,8 @@ async function renderGlobalAssessments() {
           <tbody>
             ${assessments.map((a) => `
               <tr>
-                <td><strong>${esc(a.title)}</strong></td>
-                <td><span class="pill ${a.kind === "EXAMINATION" ? "purple" : a.kind === "ASSIGNMENT" ? "blue" : "green"}">${esc(a.kind)}</span></td>
+                <td><strong>${esc2(a.title)}</strong></td>
+                <td><span class="pill ${a.kind === "EXAMINATION" ? "purple" : a.kind === "ASSIGNMENT" ? "blue" : "green"}">${esc2(a.kind)}</span></td>
                 <td>${new Date(a.endsAt).toLocaleDateString()}</td>
                 <td>${a.durationMinutes} mins</td>
                 <td>${a.attemptsAllowed} max</td>
@@ -14740,14 +29600,14 @@ async function renderFacultySubmissions() {
           <tbody>
             ${submissions.map((s) => `
               <tr>
-                <td><strong>${esc(s.studentName)}</strong></td>
+                <td><strong>${esc2(s.studentName)}</strong></td>
                 <td>${nameText(s.assessmentTitle, "No assessment recorded")}</td>
-                <td><span class="pill blue">${esc(s.language)}</span></td>
+                <td><span class="pill blue">${esc2(s.language)}</span></td>
                 <td>${new Date(s.submittedAt).toLocaleString()}</td>
                 <td><span class="pill ${s.passCount === s.totalCount ? "green" : "orange"}">${s.passCount}/${s.totalCount} passed</span></td>
                 <td><strong>${s.score}/10</strong></td>
-                <td><span class="pill green">${esc(s.status)}</span></td>
-                <td><button class="btn btn-sm btn-light grade-btn" data-id="${esc(s.id)}">Grade / Review</button></td>
+                <td><span class="pill green">${esc2(s.status)}</span></td>
+                <td><button class="btn btn-sm btn-light grade-btn" data-id="${esc2(s.id)}">Grade / Review</button></td>
               </tr>
             `).join("")}
           </tbody>
@@ -14767,9 +29627,9 @@ function openGradeSubmissionModal(subId, subs) {
     `Review Submission: ${s.studentName}`,
     `
       <div style="font-size:12px;display:flex;flex-direction:column;gap:12px">
-        <div><strong>Assessment:</strong> ${nameText(s.assessmentTitle, "No assessment recorded")} \xB7 <span class="pill blue">${esc(s.language)}</span></div>
+        <div><strong>Assessment:</strong> ${nameText(s.assessmentTitle, "No assessment recorded")} \xB7 <span class="pill blue">${esc2(s.language)}</span></div>
         <div><strong>Submitted Source Code:</strong></div>
-        <pre class="example" style="max-height:180px;overflow-y:auto;background:#111d28;color:#2bb6a5">${esc(s.sourceCode)}</pre>
+        <pre class="example" style="max-height:180px;overflow-y:auto;background:#111d28;color:#2bb6a5">${esc2(s.sourceCode)}</pre>
         <div class="form-row">
           <div class="form-group">
             <label>Awarded Score (out of 10)</label>
@@ -14782,7 +29642,7 @@ function openGradeSubmissionModal(subId, subs) {
         </div>
         <div class="form-group">
           <label>Faculty Feedback to Student</label>
-          <textarea id="grade-feedback" rows="3">${esc(s.feedback || "Great solution!")}</textarea>
+          <textarea id="grade-feedback" rows="3">${esc2(s.feedback || "Great solution!")}</textarea>
         </div>
       </div>
     `,
@@ -14838,7 +29698,7 @@ async function renderStudentOverview() {
         <div class="lv-home-head">
           <div>
             <h1 class="lv-title">My dashboard</h1>
-            <p class="lv-sub">${upcoming ? esc("Next: " + upcoming.title + " on " + new Date(upcoming.startsAt).toLocaleDateString(void 0, { day: "numeric", month: "short", year: "numeric" })) : esc([snap.who.rollNumber, snap.who.section, snap.who.departmentName].filter(Boolean).join(" \xB7 ") || "Your labs, practice and assessments in one place")}</p>
+            <p class="lv-sub">${upcoming ? esc2("Next: " + upcoming.title + " on " + new Date(upcoming.startsAt).toLocaleDateString(void 0, { day: "numeric", month: "short", year: "numeric" })) : esc2([snap.who.rollNumber, snap.who.section, snap.who.departmentName].filter(Boolean).join(" \xB7 ") || "Your labs, practice and assessments in one place")}</p>
           </div>
           <div class="lv-actions">
             <button class="btn btn-sm btn-light" id="hero-goto-labs">${icon("flask", 13)} Labs (${labs.length})</button>
@@ -14852,7 +29712,7 @@ async function renderStudentOverview() {
             <div style="flex:1;min-width:0">
               <p class="lv-label">Average score</p>
               <p class="lv-value">${avg.pct === null ? "\u2014" : avg.pct + "%"}</p>
-              <p class="lv-note">${avg.marked ? esc(`Across ${avg.marked} marked submission${avg.marked === 1 ? "" : "s"}`) : "No marked work yet"}</p>
+              <p class="lv-note">${avg.marked ? esc2(`Across ${avg.marked} marked submission${avg.marked === 1 ? "" : "s"}`) : "No marked work yet"}</p>
             </div>
             ${ringMarkup(avg.pct, { label: avg.pct === null ? "No marked work yet" : "Average score " + avg.pct + "%" })}
           </article>
@@ -14865,10 +29725,10 @@ async function renderStudentOverview() {
               </div>
               <span class="lv-chip orange">${icon("target", 14)}</span>
             </div>
-            <div class="lv-minibars" role="img" aria-label="${esc("Problems solved per week over the last fourteen weeks: " + weeks.map((w15) => w15.solved).join(", "))}">
+            <div class="lv-minibars" role="img" aria-label="${esc2("Problems solved per week over the last fourteen weeks: " + weeks.map((w15) => w15.solved).join(", "))}">
               ${weeks.map((w15) => `<span style="height:${w15.solved ? Math.max(8, Math.round(w15.solved / weekPeak * 100)) : 6}%;background:${w15.solved ? "#7c5ce0" : "#ece7fb"}"></span>`).join("")}
             </div>
-            <p class="lv-note">${esc(snap.problems.text)}${snap.problems.attempted > snap.problems.solved ? esc(`. ${snap.problems.attempted} attempted in all.`) : ""}</p>
+            <p class="lv-note">${esc2(snap.problems.text)}${snap.problems.attempted > snap.problems.solved ? esc2(`. ${snap.problems.attempted} attempted in all.`) : ""}</p>
           </article>
 
           <article class="lv-card">
@@ -14880,7 +29740,7 @@ async function renderStudentOverview() {
               <span class="lv-chip teal">${icon("flask", 14)}</span>
             </div>
             ${snap.labs.totalExperiments ? `<div class="progress lv-progress"><i style="width:${Math.max(snap.labs.pct, 1.5)}%"></i></div>` : ""}
-            <p class="lv-note">${esc(snap.labs.text)}</p>
+            <p class="lv-note">${esc2(snap.labs.text)}</p>
           </article>
 
           <article class="lv-card">
@@ -14891,8 +29751,8 @@ async function renderStudentOverview() {
               </div>
               <span class="lv-chip purple">${icon("chart", 14)}</span>
             </div>
-            <p class="lv-note">${esc(snap.testCases.text)}</p>
-            <p class="lv-note">Streak: ${esc(snap.streak.text)}</p>
+            <p class="lv-note">${esc2(snap.testCases.text)}</p>
+            <p class="lv-note">Streak: ${esc2(snap.streak.text)}</p>
           </article>
         </section>
 
@@ -14915,16 +29775,16 @@ async function renderStudentOverview() {
           <section class="lv-card lv-grow" aria-label="Average results by difficulty">
             <h2 class="lv-h2">Average results by difficulty</h2>
             <div class="lv-legend">
-              ${DIFFICULTIES.map((d) => `<span><i style="border-color:${diffColour[d]}"></i>${esc(d)}</span>`).join("")}
+              ${DIFFICULTIES.map((d) => `<span><i style="border-color:${diffColour[d]}"></i>${esc2(d)}</span>`).join("")}
             </div>
             ${byCourse.length ? `
               <div class="lv-diff">
                 ${byCourse.map((c) => `
                   <div class="lv-diff-row">
-                    <span class="lv-diff-name" title="${esc(c.course)}">${esc(c.course)}</span>
+                    <span class="lv-diff-name" title="${esc2(c.course)}">${esc2(c.course)}</span>
                     <div class="lv-diff-bars">
                       ${c.levels.map((l) => `
-                        <div class="lv-diff-track" role="img" aria-label="${esc(`${c.course}, ${l.level}: ${l.avg === null ? "no marked work" : l.avg + "% over " + l.count}`)}">
+                        <div class="lv-diff-track" role="img" aria-label="${esc2(`${c.course}, ${l.level}: ${l.avg === null ? "no marked work" : l.avg + "% over " + l.count}`)}">
                           ${l.avg === null ? "" : `<span style="width:${Math.max(l.avg, 2)}%;background:${diffColour[l.level]}"></span>`}
                         </div>
                       `).join("")}
@@ -14950,17 +29810,17 @@ async function renderStudentOverview() {
               <table class="table lv-table">
                 <thead><tr><th>Experiment</th><th>Course</th><th>Total score</th><th>Visible tests</th><th>Date</th><th>Status</th></tr></thead>
                 <tbody>
-                  ${recent.map((s, i) => {
+                  ${recent.map((s, i2) => {
       const pct = scorePct(s);
       const tests = Number.isFinite(s.passCount) && Number.isFinite(s.totalCount) && s.totalCount > 0;
       const solved = tests ? s.passCount === s.totalCount : pct === 100;
       return `
                       <tr>
-                        <td><span class="lv-who"><span class="lv-avatar" style="background:${avatarTint[i % avatarTint.length]}">${esc(initialsOf(s.assessmentTitle))}</span><span>${nameText(s.assessmentTitle, "No assessment recorded")}</span></span></td>
+                        <td><span class="lv-who"><span class="lv-avatar" style="background:${avatarTint[i2 % avatarTint.length]}">${esc2(initialsOf(s.assessmentTitle))}</span><span>${nameText(s.assessmentTitle, "No assessment recorded")}</span></span></td>
                         <td>${nameText(s.courseTitle, "No subject recorded")}</td>
                         <td>${pct === null ? '<span class="lv-muted">Not marked</span>' : `<span class="lv-score ${pct >= (state2.passMark ?? PASS_MARK) ? "ok" : "low"}">${pct}%</span>`}</td>
                         <td>${tests ? `<span class="lv-tests">${s.passCount} of ${s.totalCount}</span>` : '<span class="lv-muted">Not recorded</span>'}</td>
-                        <td>${s.submittedAt ? esc(new Date(s.submittedAt).toLocaleDateString(void 0, { day: "numeric", month: "short", year: "numeric" })) : "\u2014"}</td>
+                        <td>${s.submittedAt ? esc2(new Date(s.submittedAt).toLocaleDateString(void 0, { day: "numeric", month: "short", year: "numeric" })) : "\u2014"}</td>
                         <td><span class="pill ${solved ? "green" : tests || pct !== null ? "orange" : "blue"}">${solved ? "Solved" : tests || pct !== null ? "Partly passed" : "Submitted"}</span></td>
                       </tr>`;
     }).join("")}
@@ -14979,18 +29839,18 @@ async function renderStudentOverview() {
             <div class="lv-labs">
               ${labs.slice(0, 3).map((l) => `
                 <div class="lv-lab">
-                  <div class="lv-lab-tags"><span class="pill purple">${esc(l.code)}</span><span class="lv-muted">${[l.department && esc(l.department), Number.isFinite(l.semester) ? `Sem ${l.semester}` : null].filter(Boolean).join(" \xB7 ") || "Department and semester not recorded"}</span></div>
-                  <h3 class="lv-h3">${esc(l.name)}</h3>
-                  <p class="lv-note">${l.facultyIncharge || l.facultyName ? `Lab in charge: <strong>${esc(l.facultyIncharge || l.facultyName)}</strong>` : "No lecturer assigned yet"}</p>
+                  <div class="lv-lab-tags"><span class="pill purple">${esc2(l.code)}</span><span class="lv-muted">${[l.department && esc2(l.department), Number.isFinite(l.semester) ? `Sem ${l.semester}` : null].filter(Boolean).join(" \xB7 ") || "Department and semester not recorded"}</span></div>
+                  <h3 class="lv-h3">${esc2(l.name)}</h3>
+                  <p class="lv-note">${l.facultyIncharge || l.facultyName ? `Lab in charge: <strong>${esc2(l.facultyIncharge || l.facultyName)}</strong>` : "No lecturer assigned yet"}</p>
                   ${Number.isFinite(l.completedExperiments) && Number.isFinite(l.totalExperiments) && l.totalExperiments > 0 ? `
                     <div class="lv-lab-progress"><span>Experiments completed</span><strong>${l.completedExperiments} / ${l.totalExperiments}</strong></div>
                     <div class="progress lv-progress"><i style="width:${Math.round(l.completedExperiments / l.totalExperiments * 100)}%"></i></div>
                   ` : `
-                    <p class="lv-note">${l.totalExperiments > 0 ? esc(l.totalExperiments + " experiment" + (l.totalExperiments === 1 ? "" : "s") + " in this lab. You have not submitted on any of them yet.") : "No experiments have been set on this lab yet."}</p>
+                    <p class="lv-note">${l.totalExperiments > 0 ? esc2(l.totalExperiments + " experiment" + (l.totalExperiments === 1 ? "" : "s") + " in this lab. You have not submitted on any of them yet.") : "No experiments have been set on this lab yet."}</p>
                   `}
                   <div class="lv-lab-actions">
-                    <button class="btn btn-sm btn-light open-lab-ide-btn" data-lab="${esc(l.id)}">Open in IDE</button>
-                    <button class="btn btn-sm open-lab-detail-btn" data-lab="${esc(l.id)}">View experiments</button>
+                    <button class="btn btn-sm btn-light open-lab-ide-btn" data-lab="${esc2(l.id)}">Open in IDE</button>
+                    <button class="btn btn-sm open-lab-detail-btn" data-lab="${esc2(l.id)}">View experiments</button>
                   </div>
                 </div>
               `).join("")}
@@ -15008,12 +29868,12 @@ async function renderStudentOverview() {
               <div class="task-icon">${icon(a.kind === "EXAMINATION" ? "timer" : "clipboard", 16)}</div>
               <div class="task-main">
                 <div style="display:flex;align-items:center;gap:8px">
-                  <strong>${esc(a.title)}</strong>
-                  <span class="pill ${a.kind === "EXAMINATION" ? "orange" : "blue"}">${esc(a.kind)}</span>
+                  <strong>${esc2(a.title)}</strong>
+                  <span class="pill ${a.kind === "EXAMINATION" ? "orange" : "blue"}">${esc2(a.kind)}</span>
                 </div>
                 <div class="task-meta">Duration: <strong>${Number.isFinite(a.durationMinutes) ? plural(a.durationMinutes, "min") : "not set"}</strong> \xB7 Closes: ${new Date(a.endsAt).toLocaleDateString()}</div>
               </div>
-              <button class="btn btn-sm start-direct-exam-btn" data-id="${esc(a.id)}">
+              <button class="btn btn-sm start-direct-exam-btn" data-id="${esc2(a.id)}">
                 ${a.kind === "EXAMINATION" ? "Start exam" : "Start assignment"}
               </button>
             </div>
@@ -15030,7 +29890,7 @@ async function renderStudentOverview() {
       const name = series === "total" ? "Submissions" : "Problems solved";
       $13("#lv-chart").innerHTML = data.some((d) => d.total) ? lineChartMarkup(data.map((d) => ({ label: d.label, value: d[series] })), {
         label: `${name} per ${period2 === "monthly" ? "month" : "day"}, peaking at ${Math.max(...data.map((d) => d[series]))}`
-      }) : `<div class="empty" style="margin:14px 0 0">You have not submitted anything in the last ${period2 === "monthly" ? "year" : "seven days"}.${snap.streak.lastActive ? esc(" Your last submission was on " + snap.streak.lastActive + ".") : ""}</div>`;
+      }) : `<div class="empty" style="margin:14px 0 0">You have not submitted anything in the last ${period2 === "monthly" ? "year" : "seven days"}.${snap.streak.lastActive ? esc2(" Your last submission was on " + snap.streak.lastActive + ".") : ""}</div>`;
       $13("#lv-period").textContent = period2 === "monthly" ? "Monthly" : "Weekly";
       $13("#lv-period-note").textContent = period2 === "monthly" ? "Records of the last year" : "Records of the last seven days";
     };
@@ -15121,15 +29981,15 @@ async function renderStudentLabs() {
       const tile2 = tileColour(lab.code || lab.name);
       const pct = lab.totalExperiments > 0 ? Math.round(lab.completedExperiments / lab.totalExperiments * 100) : null;
       return `
-                <article class="lv-tile-card lab-card" data-lab-id="${esc(lab.id)}" data-search="${esc(String((lab.name || "") + " " + (lab.code || "") + " " + (lab.facultyName || "")).toLowerCase())}">
-                  <div class="lv-tile" style="background:${tile2}"><span class="lv-abbr" style="color:${tile2}">${esc(abbreviation(lab.name || lab.code))}</span></div>
-                  <div class="lv-tile-head"><h2>${esc(lab.name)}</h2>${lab.code ? `<span class="pill purple">${esc(lab.code)}</span>` : ""}</div>
-                  <p class="lv-tile-meta"><span>${lab.facultyName ? esc(lab.facultyName) : "No lecturer assigned"}</span><i></i><span>${lab.totalExperiments > 0 ? esc(plural(lab.totalExperiments, "experiment")) : "No experiments set yet"}</span></p>
-                  <p class="lv-tile-meta">${[Number.isFinite(lab.credits) ? plural(lab.credits, "credit") : null, lab.semester ? "Semester " + String(lab.semester).replace(/^semester\s*/i, "") : null].filter(Boolean).map(esc).join(" \xB7 ") || "Credits and semester not recorded"}</p>
+                <article class="lv-tile-card lab-card" data-lab-id="${esc2(lab.id)}" data-search="${esc2(String((lab.name || "") + " " + (lab.code || "") + " " + (lab.facultyName || "")).toLowerCase())}">
+                  <div class="lv-tile" style="background:${tile2}"><span class="lv-abbr" style="color:${tile2}">${esc2(abbreviation(lab.name || lab.code))}</span></div>
+                  <div class="lv-tile-head"><h2>${esc2(lab.name)}</h2>${lab.code ? `<span class="pill purple">${esc2(lab.code)}</span>` : ""}</div>
+                  <p class="lv-tile-meta"><span>${lab.facultyName ? esc2(lab.facultyName) : "No lecturer assigned"}</span><i></i><span>${lab.totalExperiments > 0 ? esc2(plural(lab.totalExperiments, "experiment")) : "No experiments set yet"}</span></p>
+                  <p class="lv-tile-meta">${[Number.isFinite(lab.credits) ? plural(lab.credits, "credit") : null, lab.semester ? "Semester " + String(lab.semester).replace(/^semester\s*/i, "") : null].filter(Boolean).map(esc2).join(" \xB7 ") || "Credits and semester not recorded"}</p>
                   ${pct === null ? "" : `
-                    <div class="lv-tile-progress"><div><span style="width:${pct}%;background:${tile2}"></span></div><p>${esc(`${lab.completedExperiments} of ${lab.totalExperiments} complete`)}</p></div>
+                    <div class="lv-tile-progress"><div><span style="width:${pct}%;background:${tile2}"></span></div><p>${esc2(`${lab.completedExperiments} of ${lab.totalExperiments} complete`)}</p></div>
                   `}
-                  <button class="btn btn-sm btn-light open-lab-btn" data-id="${esc(lab.id)}">Open laboratory</button>
+                  <button class="btn btn-sm btn-light open-lab-btn" data-id="${esc2(lab.id)}">Open laboratory</button>
                 </article>`;
     }).join("")}
           </div>
@@ -15173,8 +30033,8 @@ async function openLabWorkspace(labId) {
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:10px">
         <div>
           <button class="text-link" id="back-to-labs" style="margin-bottom:4px">\u2190 Back to All Laboratories</button>
-          <h1 class="h1" style="margin:0">${esc(lab.name)} (${esc(lab.code)})</h1>
-          <p class="sub" style="margin:2px 0 0;color:var(--muted)">Department of ${esc(lab.department)} \xB7 Incharge: ${nameText(lab.facultyName, "Not assigned")}</p>
+          <h1 class="h1" style="margin:0">${esc2(lab.name)} (${esc2(lab.code)})</h1>
+          <p class="sub" style="margin:2px 0 0;color:var(--muted)">Department of ${esc2(lab.department)} \xB7 Incharge: ${nameText(lab.facultyName, "Not assigned")}</p>
         </div>
         <div style="display:flex;gap:8px">
           <button class="btn btn-sm btn-light" id="lab-quick-compiler">\u26A1 Launch Compiler</button>
@@ -15211,11 +30071,11 @@ async function openLabWorkspace(labId) {
       const canAttemptExam = isUnlocked && isOpen && !isExpired && (exp.labExamUnlocked || isFacultyOrAdmin);
       const when9 = (t) => new Date(t).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
       const LAB_BADGE = {
-        OPEN: (ls) => `<span class="pill green">\u{1F7E2} Open now, until ${esc(when9(ls.closesAt))}</span>`,
-        LOCKED: (ls) => `<span class="pill orange">\u{1F512} ${ls.nextOpensAt ? `Opens ${esc(when9(ls.nextOpensAt))}` : "Opens in its lab session"}</span>`,
+        OPEN: (ls) => `<span class="pill green">\u{1F7E2} Open now, until ${esc2(when9(ls.closesAt))}</span>`,
+        LOCKED: (ls) => `<span class="pill orange">\u{1F512} ${ls.nextOpensAt ? `Opens ${esc2(when9(ls.nextOpensAt))}` : "Opens in its lab session"}</span>`,
         AWAITING_REVIEW: () => `<span class="pill blue">\u23F3 Submitted. Waiting for your faculty to review</span>`,
         COMPLETED: () => `<span class="pill green">\u2705 Completed</span>`,
-        REPRACTICE: (ls) => `<span class="pill orange">\u{1F501} Re-practice${ls.nextOpensAt ? `, next session ${esc(when9(ls.nextOpensAt))}` : ""}</span>`
+        REPRACTICE: (ls) => `<span class="pill orange">\u{1F501} Re-practice${ls.nextOpensAt ? `, next session ${esc2(when9(ls.nextOpensAt))}` : ""}</span>`
       };
       const scheduleBadge = exp.labStatus ? LAB_BADGE[exp.labStatus.status](exp.labStatus) : isExpired ? `<span class="pill red">\u26D4 Closed (${new Date(exp.closeAt).toLocaleDateString([], { month: "short", day: "numeric" })})</span>` : !isOpen ? exp.openAt ? `<span class="pill orange">\u23F1 Scheduled (Opens ${new Date(exp.openAt).toLocaleDateString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })})</span>` : `<span class="pill orange">\u{1F512} Opens in its lab session</span>` : `<span class="pill green">\u{1F7E2} Open until ${new Date(exp.closeAt).toLocaleDateString([], { month: "short", day: "numeric" })}</span>`;
       return `
@@ -15225,15 +30085,15 @@ async function openLabWorkspace(labId) {
                 </div>
                 <div style="flex:1;min-width:0">
                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                    <strong style="font-size:14px;color:var(--ink)">${esc(exp.title)}</strong>
-                    ${exp.difficulty ? `<span class="badge ${exp.difficulty.toLowerCase()}">${esc(exp.difficulty)}</span>` : ""}
+                    <strong style="font-size:14px;color:var(--ink)">${esc2(exp.title)}</strong>
+                    ${exp.difficulty ? `<span class="badge ${exp.difficulty.toLowerCase()}">${esc2(exp.difficulty)}</span>` : ""}
                     ${scheduleBadge}
                     ${exp.viva?.status === "WAITING_FACULTY" ? '<span class="pill blue">\u{1F3A4} Viva done, waiting for faculty</span>' : ""}
-                    ${exp.viva?.status === "CONFIRMED" ? `<span class="pill green">\u{1F3A4} Viva: ${esc(exp.viva.mark)}/${esc(exp.viva.outOf)}</span>` : ""}
+                    ${exp.viva?.status === "CONFIRMED" ? `<span class="pill green">\u{1F3A4} Viva: ${esc2(exp.viva.mark)}/${esc2(exp.viva.outOf)}</span>` : ""}
                     ${!isUnlocked ? `<span class="pill orange" style="font-weight:700">\u{1F512} Locked (Complete Exp #0${exp.prevRequiredExpNumber} first)</span>` : ""}
                     ${exp.status === "SUBMITTED" ? `<span class="pill green" style="font-size:10px">Evaluated (${exp.marksAwarded}/${exp.marks} Marks)</span>` : ""}
                   </div>
-                  <p style="margin:4px 0 0;font-size:12px;color:var(--muted)">${esc(exp.aim)}</p>
+                  <p style="margin:4px 0 0;font-size:12px;color:var(--muted)">${esc2(exp.aim)}</p>
                   
                   <div style="display:flex;align-items:center;gap:12px;margin-top:6px;font-size:11.5px">
                     <span>Practice Session: ${exp.practiceCompleted ? '<strong style="color:#0f766e">\u2713 Completed</strong>' : '<span style="color:#d97706">Pending</span>'}</span>
@@ -15244,13 +30104,13 @@ async function openLabWorkspace(labId) {
 
                 <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
                   ${["DUE", "READY", "IN_PROGRESS"].includes(exp.viva?.status) ? `
-                    <button class="btn btn-sm run-viva" data-sub-id="${esc(exp.viva.submissionId || "")}" data-viva-id="${esc(exp.viva.vivaId || "")}">
+                    <button class="btn btn-sm run-viva" data-sub-id="${esc2(exp.viva.submissionId || "")}" data-viva-id="${esc2(exp.viva.vivaId || "")}">
                       \u{1F3A4} ${exp.viva.status === "IN_PROGRESS" ? "Continue your viva" : "Take your viva"}
                     </button>
                   ` : ""}
                   <!-- Practice Session Button -->
                   ${canAttemptPractice ? `
-                    <button class="btn btn-sm btn-light run-exp-practice" data-exp-id="${esc(exp.id)}" data-q-id="${esc(exp.questionId)}" title="Solve in interactive practice workspace with AI Mentor voice &amp; continuous monitoring">
+                    <button class="btn btn-sm btn-light run-exp-practice" data-exp-id="${esc2(exp.id)}" data-q-id="${esc2(exp.questionId)}" title="Solve in interactive practice workspace with AI Mentor voice &amp; continuous monitoring">
                       \u26A1 Practice Session
                     </button>
                   ` : `
@@ -15261,7 +30121,7 @@ async function openLabWorkspace(labId) {
 
                   <!-- Lab Exam Button (Requires Practice Completion or Faculty Override) -->
                   ${canAttemptExam ? `
-                    <button class="btn btn-sm run-exp-exam" data-exp-id="${esc(exp.id)}" data-q-id="${esc(exp.questionId)}" style="background:#092c27" title="Attempt as Formal Proctored Lab Examination">
+                    <button class="btn btn-sm run-exp-exam" data-exp-id="${esc2(exp.id)}" data-q-id="${esc2(exp.questionId)}" style="background:#092c27" title="Attempt as Formal Proctored Lab Examination">
                       \u23F1 Take Lab Exam
                     </button>
                   ` : `
@@ -15272,7 +30132,7 @@ async function openLabWorkspace(labId) {
 
                   <!-- Faculty Schedule & Unlock Management Button -->
                   ${isFacultyOrAdmin ? `
-                    <button class="btn btn-sm btn-light faculty-manage-exp-btn" data-exp-id="${esc(exp.id)}" data-exp-num="${exp.number}" data-open="${esc(exp.openAt || "")}" data-close="${esc(exp.closeAt || "")}" style="border:1px solid #0f766e;color:#0f766e">
+                    <button class="btn btn-sm btn-light faculty-manage-exp-btn" data-exp-id="${esc2(exp.id)}" data-exp-num="${exp.number}" data-open="${esc2(exp.openAt || "")}" data-close="${esc2(exp.closeAt || "")}" style="border:1px solid #0f766e;color:#0f766e">
                       \u2699\uFE0F Manage Window
                     </button>
                   ` : ""}
@@ -15286,12 +30146,12 @@ async function openLabWorkspace(labId) {
       <!-- Tab 2: Syllabus & Manual -->
       <div id="tab-syllabus" class="lab-tab-content" style="display:none">
         <article class="panel">
-          <div class="panel-head"><div class="panel-title">University Curriculum Syllabus \u2014 ${esc(lab.name)}</div></div>
+          <div class="panel-head"><div class="panel-title">University Curriculum Syllabus \u2014 ${esc2(lab.name)}</div></div>
           <div style="display:flex;flex-direction:column;gap:14px">
             ${(lab.syllabus || []).map((unit) => `
               <div style="padding:12px 14px;background:var(--paper-soft);border:1px solid var(--line);border-radius:8px">
-                <strong style="color:var(--ink);display:block;margin-bottom:4px">${esc(unit.split(":")[0])}</strong>
-                <span style="color:var(--ink-secondary);font-size:13px">${esc(unit.split(":")[1] || unit)}</span>
+                <strong style="color:var(--ink);display:block;margin-bottom:4px">${esc2(unit.split(":")[0])}</strong>
+                <span style="color:var(--ink-secondary);font-size:13px">${esc2(unit.split(":")[1] || unit)}</span>
               </div>
             `).join("")}
           </div>
@@ -15305,8 +30165,8 @@ async function openLabWorkspace(labId) {
           <div style="display:flex;gap:16px;align-items:center;margin-bottom:16px">
             <div class="avatar" style="width:64px;height:64px;font-size:24px">AS</div>
             <div>
-              <h3 style="margin:0">${esc(lab.facultyName)}</h3>
-              <p style="margin:2px 0 0;color:var(--muted)">${esc(lab.facultyEmail || "faculty@campuscode.edu")}</p>
+              <h3 style="margin:0">${esc2(lab.facultyName)}</h3>
+              <p style="margin:2px 0 0;color:var(--muted)">${esc2(lab.facultyEmail || "faculty@campuscode.edu")}</p>
               <span class="pill blue" style="margin-top:6px;display:inline-block">Head of Practical Instruction</span>
             </div>
           </div>
@@ -15348,7 +30208,7 @@ async function openLabWorkspace(labId) {
             <tbody>
               ${experiments.map((e) => `
                 <tr>
-                  <td><strong>Exp #0${e.number}: ${esc(e.title)}</strong></td>
+                  <td><strong>Exp #0${e.number}: ${esc2(e.title)}</strong></td>
                   <td><span class="pill blue">Python 3</span></td>
                   <td>5 / 5 Visible + Hidden</td>
                   <td><strong>${e.marksAwarded || (e.status === "SUBMITTED" ? 10 : 0)} / ${e.marks}</strong></td>
@@ -15567,7 +30427,7 @@ async function renderPracticeTopics() {
         <div class="practice-toolbar">
           <div class="practice-search-wrapper">
             <span class="search-icon">\u{1F50D}</span>
-            <input type="text" id="practice-search-input" class="practice-search-input" placeholder="Search by topic, concept (e.g. loops, arrays, stack), or problem..." value="${esc(searchQuery)}">
+            <input type="text" id="practice-search-input" class="practice-search-input" placeholder="Search by topic, concept (e.g. loops, arrays, stack), or problem..." value="${esc2(searchQuery)}">
             ${searchQuery ? `<button class="search-clear-btn" id="practice-search-clear">\u2715</button>` : ""}
           </div>
 
@@ -15594,48 +30454,48 @@ async function renderPracticeTopics() {
         const firstQ = t.questions?.[0];
         const diffBadge = t.difficulty === "EASY" ? "green" : t.difficulty === "MODERATE" ? "orange" : "red";
         return `
-                <div class="practice-topic-card" id="card-${esc(t.id || t.name)}">
+                <div class="practice-topic-card" id="card-${esc2(t.id || t.name)}">
                   <div>
                     <div class="topic-card-top">
                       <div class="topic-icon-badge">${t.icon || "\u26A1"}</div>
                       <div style="flex:1">
                         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-                          <h3 class="topic-card-title">${esc(t.name)}</h3>
-                          <span class="pill ${diffBadge}">${esc(t.difficulty || "EASY")}</span>
+                          <h3 class="topic-card-title">${esc2(t.name)}</h3>
+                          <span class="pill ${diffBadge}">${esc2(t.difficulty || "EASY")}</span>
                         </div>
                         <div class="topic-meta-sub">${qCount} ${qCount === 1 ? "Problem" : "Problems"} Available \xB7 Multi-Language</div>
                       </div>
                     </div>
 
-                    <p class="topic-card-desc">${esc(t.description || "Hands-on algorithm and programming exercises.")}</p>
+                    <p class="topic-card-desc">${esc2(t.description || "Hands-on algorithm and programming exercises.")}</p>
 
                     <div class="topic-tags-row">
-                      ${(t.tags || []).map((tg) => `<span class="topic-concept-chip">${esc(tg)}</span>`).join("")}
+                      ${(t.tags || []).map((tg) => `<span class="topic-concept-chip">${esc2(tg)}</span>`).join("")}
                     </div>
                   </div>
 
                   <div>
                     <div class="topic-card-footer">
-                      <button class="btn btn-primary start-topic-btn" data-topic="${esc(t.name)}" data-firstq="${esc(firstQ?.id || "q-1")}">
+                      <button class="btn btn-primary start-topic-btn" data-topic="${esc2(t.name)}" data-firstq="${esc2(firstQ?.id || "q-1")}">
                         Start Practice \u2192
                       </button>
-                      <button class="btn btn-light toggle-questions-btn" data-topic-id="${esc(t.id || t.name)}">
+                      <button class="btn btn-light toggle-questions-btn" data-topic-id="${esc2(t.id || t.name)}">
                         Problems (${qCount}) \u25BE
                       </button>
                     </div>
 
                     <!-- ACCORDION PROBLEMS LIST (COLLAPSIBLE) -->
-                    <div class="topic-problems-accordion" id="accordion-${esc(t.id || t.name)}" style="display:none">
+                    <div class="topic-problems-accordion" id="accordion-${esc2(t.id || t.name)}" style="display:none">
                       <div class="accordion-inner">
                         <div style="font-size:11.5px;font-weight:700;color:var(--ink-secondary);margin-bottom:8px;text-transform:uppercase;letter-spacing:0.5px">Problems in this topic:</div>
                         ${(t.questions || []).map((q, idx) => `
-                          <div class="accordion-problem-row" data-qid="${esc(q.id)}" data-topic="${esc(t.name)}">
+                          <div class="accordion-problem-row" data-qid="${esc2(q.id)}" data-topic="${esc2(t.name)}">
                             <div style="display:flex;align-items:center;gap:8px;flex:1">
                               <span class="problem-num-badge">${idx + 1}</span>
-                              <span class="problem-row-title">${esc(q.title)}</span>
+                              <span class="problem-row-title">${esc2(q.title)}</span>
                             </div>
                             <div style="display:flex;align-items:center;gap:8px">
-                              <span class="badge ${q.difficulty?.toLowerCase()}">${esc(q.difficulty || "Easy")}</span>
+                              <span class="badge ${q.difficulty?.toLowerCase()}">${esc2(q.difficulty || "Easy")}</span>
                               <button class="btn-solve-mini">Solve \u2192</button>
                             </div>
                           </div>
@@ -15757,10 +30617,10 @@ async function renderPracticeTopics() {
 }
 var GENERIC_STEP_HINT = "Read the input, work out the answer, and print it exactly as the output format says.";
 function languageOptionsHtml(current, fixed) {
-  if (fixed) return `<option value="${esc(current)}" selected>${esc(current)}</option>`;
+  if (fixed) return `<option value="${esc2(current)}" selected>${esc2(current)}</option>`;
   return languageGroups().map((group) => `
-    <optgroup label="${esc(group.label)}">
-      ${group.languages.map((l) => `<option value="${esc(l.name)}" ${l.name === current ? "selected" : ""}>${esc(l.name)}</option>`).join("")}
+    <optgroup label="${esc2(group.label)}">
+      ${group.languages.map((l) => `<option value="${esc2(l.name)}" ${l.name === current ? "selected" : ""}>${esc2(l.name)}</option>`).join("")}
     </optgroup>`).join("");
 }
 var CS_ICONS = {
@@ -15906,11 +30766,11 @@ function renderCompilerWorkspace(opts = {}) {
           <div class="enterprise-assessment-header">
             <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
               <div class="assessment-brand">
-                <span class="exam-title-badge" style="color:#ffffff;font-size:14px;font-weight:800;letter-spacing:0.3px">${esc(activeAssessment?.title || assessmentTitle || (mode === "ASSIGNMENT" ? "Laboratory Assignment" : "Proctored Examination"))}</span>
+                <span class="exam-title-badge" style="color:#ffffff;font-size:14px;font-weight:800;letter-spacing:0.3px">${esc2(activeAssessment?.title || assessmentTitle || (mode === "ASSIGNMENT" ? "Laboratory Assignment" : "Proctored Examination"))}</span>
               </div>
               <div class="exam-candidate-pill">
                 <span>\u{1F464}</span>
-                <span>${esc(state2.user?.name || "Arjun Sharma")}</span>
+                <span>${esc2(state2.user?.name || "Arjun Sharma")}</span>
                 <span style="color:#475569">\u2022</span>
                 <span style="color:#94a3b8">Roll: 23BCSE104</span>
                 <span style="color:#475569">\u2022</span>
@@ -15927,7 +30787,7 @@ function renderCompilerWorkspace(opts = {}) {
       const isAnswered = answeredSet.has(item2.id);
       const classes = ["exam-palette-btn", "palette-btn", isCurrent ? "active" : "", isAnswered ? "answered" : ""].filter(Boolean).join(" ");
       return `
-                    <button class="${classes}" data-qid="${item2.id}" title="Question ${idx + 1}: ${esc(item2.title)}">
+                    <button class="${classes}" data-qid="${item2.id}" title="Question ${idx + 1}: ${esc2(item2.title)}">
                       ${isAnswered ? "\u2713 " : ""}Q${idx + 1}
                     </button>
                   `;
@@ -15962,10 +30822,10 @@ function renderCompilerWorkspace(opts = {}) {
               <button class="cs-icon-btn cs-back" id="ide-exit-btn" title="Back to topics">${csIcon("back")}<span>Back</span></button>
               <span class="cs-divider"></span>
               <div class="cs-title-block">
-                <div class="cs-title" title="${esc(q.title || "")}">${esc(q.title || "Practice problem")}</div>
+                <div class="cs-title" title="${esc2(q.title || "")}">${esc2(q.title || "Practice problem")}</div>
                 <div class="cs-title-meta">
                   <span class="cs-chip cs-chip-practice">Practice</span>
-                  <span class="cs-chip cs-chip-${esc(String(q.difficulty || "EASY").toLowerCase())}">${esc(String(q.difficulty || "EASY").toLowerCase())}</span>
+                  <span class="cs-chip cs-chip-${esc2(String(q.difficulty || "EASY").toLowerCase())}">${esc2(String(q.difficulty || "EASY").toLowerCase())}</span>
                   ${filteredQuestions.length > 1 ? `<span class="cs-muted">Question ${currIdx + 1} of ${filteredQuestions.length}</span>` : ""}
                 </div>
               </div>
@@ -15973,7 +30833,7 @@ function renderCompilerWorkspace(opts = {}) {
                 <button class="cs-icon-btn" id="ide-prev-q" ${currIdx <= 0 ? "disabled" : ""} title="Previous question">${csIcon("prev")}</button>
                 <select class="cs-q-select" id="ide-problem-select" title="Switch question">
                   ${filteredQuestions.map((item2, idx) => `
-                    <option value="${item2.id}" ${item2.id === q.id ? "selected" : ""}>${idx + 1}. ${esc(item2.title)}</option>
+                    <option value="${item2.id}" ${item2.id === q.id ? "selected" : ""}>${idx + 1}. ${esc2(item2.title)}</option>
                   `).join("")}
                 </select>
                 <button class="cs-icon-btn" id="ide-next-q" ${currIdx >= filteredQuestions.length - 1 ? "disabled" : ""} title="Next question">${csIcon("next")}</button>
@@ -16008,42 +30868,43 @@ function renderCompilerWorkspace(opts = {}) {
             ${q.antiCheatWatermark ? `
               <div class="variant-note" title="Every student gets their own test values">
                 <span class="variant-note-dot"></span>
-                <span>Your own version <code>${esc(q.antiCheatWatermark.variantId)}</code>. Your test values differ from your classmates', so copied code will not pass.</span>
+                <span>Your own version <code>${esc2(q.antiCheatWatermark.variantId)}</code>. Your test values differ from your classmates', so copied code will not pass.</span>
               </div>
             ` : ""}
 
             <div class="spec-section">
               <span class="spec-title">Problem</span>
-              <p class="spec-statement">${esc(q.problemDescription || q.statement)}</p>
+              <p class="spec-statement">${mathText(q.problemDescription || q.statement)}</p>
+              ${q.latex ? `<div class="spec-math">${mathBlock(q.latex)}</div>` : ""}
             </div>
 
             ${q.inputFormat ? `
             <div class="spec-section">
               <span class="spec-title">Input format</span>
-              <p class="spec-text">${esc(q.inputFormat)}</p>
+              <p class="spec-text">${mathText(q.inputFormat)}</p>
             </div>` : ""}
 
             ${q.outputFormat ? `
             <div class="spec-section">
               <span class="spec-title">Output format</span>
-              <p class="spec-text">${esc(q.outputFormat)}</p>
+              <p class="spec-text">${mathText(q.outputFormat)}</p>
             </div>` : ""}
 
             ${q.constraints ? `
             <div class="spec-section">
               <span class="spec-title">Constraints</span>
-              <div class="example-box spec-constraints">${esc(q.constraints)}</div>
+              <div class="example-box spec-constraints">${esc2(q.constraints)}</div>
             </div>` : ""}
 
-            ${[q.example1 || (q.sampleInput != null ? { input: q.sampleInput, output: q.sampleOutput } : null), q.example2].filter(Boolean).map((ex, i) => `
+            ${[q.example1 || (q.sampleInput != null ? { input: q.sampleInput, output: q.sampleOutput } : null), q.example2].filter(Boolean).map((ex, i2) => `
             <div class="spec-section">
-              <span class="spec-title">Example ${i + 1}</span>
+              <span class="spec-title">Example ${i2 + 1}</span>
               <div class="example-box">
                 <div class="example-label">Input</div>
-                <pre>${esc(ex.input ?? "")}</pre>
+                <pre>${esc2(ex.input ?? "")}</pre>
                 <div class="example-label">Expected output</div>
-                <pre>${esc(ex.output ?? "")}</pre>
-                ${ex.explanation ? `<div class="example-explain">${esc(ex.explanation)}</div>` : ""}
+                <pre>${esc2(ex.output ?? "")}</pre>
+                ${ex.explanation ? `<div class="example-explain">${esc2(ex.explanation)}</div>` : ""}
               </div>
             </div>`).join("")}
 
@@ -16060,7 +30921,7 @@ function renderCompilerWorkspace(opts = {}) {
             <div class="editor-toolbar cs-editor-bar">
               <div class="cs-editor-tab">
                 <span class="cs-dot"></span>
-                <span id="cs-editor-lang">${esc(currentLang)}</span>
+                <span id="cs-editor-lang">${esc2(currentLang)}</span>
                 <span class="cs-editor-sub">Your code</span>
               </div>
               <button class="cs-ghost-btn" id="btn-editor-reset" title="Start again from the blank template">${csIcon("reset")}<span>Reset</span></button>
@@ -16083,7 +30944,7 @@ function renderCompilerWorkspace(opts = {}) {
                     <span class="inline-hint-step" id="inline-badge-step">STEP 1 HINT:</span>
                   </div>
                   <div class="inline-hint-body">
-                    <span class="inline-hint-text" id="inline-hint-text">${esc(initialStepHints[currentLang] || GENERIC_STEP_HINT)}</span>
+                    <span class="inline-hint-text" id="inline-hint-text">${esc2(initialStepHints[currentLang] || GENERIC_STEP_HINT)}</span>
                   </div>
                 </div>
                 <div id="inline-hint-action-wrap"></div>
@@ -16093,7 +30954,7 @@ function renderCompilerWorkspace(opts = {}) {
               <div class="editor-action-strip">
                 <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
                   <span style="font-size:11px;color:#64748b;font-weight:800;letter-spacing:0.5px">Q${currIdx + 1} OF ${filteredQuestions.length}:</span>
-                  <span style="font-size:12.5px;color:#38bdf8;font-weight:700">${esc(q.title)}</span>
+                  <span style="font-size:12.5px;color:#38bdf8;font-weight:700">${esc2(q.title)}</span>
                   ${answeredSet.has(q.id) ? '<span class="pill green" style="font-size:10px;padding:2px 8px">\u2713 ANSWERED</span>' : '<span class="pill orange" style="font-size:10px;padding:2px 8px">UNANSWERED</span>'}
                 </div>
                 <div style="display:flex;align-items:center;gap:8px">
@@ -16150,8 +31011,8 @@ function renderCompilerWorkspace(opts = {}) {
                     <span class="pill" id="tc-status-${tc.id}">Not run</span>
                   </div>
                   <div class="cs-tc-grid">
-                    <div class="cs-tc-field"><span>Input</span><pre>${esc(tc.input)}</pre></div>
-                    <div class="cs-tc-field"><span>Expected</span><pre>${esc(tc.expected)}</pre></div>
+                    <div class="cs-tc-field"><span>Input</span><pre>${esc2(tc.input)}</pre></div>
+                    <div class="cs-tc-field"><span>Expected</span><pre>${esc2(tc.expected)}</pre></div>
                     <div class="cs-tc-field cs-tc-actual" id="tc-actual-wrap-${tc.id}" style="display:none"><span>Your output</span><pre id="tc-actual-${tc.id}"></pre></div>
                   </div>
                 </div>
@@ -16242,7 +31103,7 @@ function renderCompilerWorkspace(opts = {}) {
       if (!textarea || !lineNumbers) return;
       const linesCount = textarea.value.split("\n").length;
       let lineStr = "";
-      for (let i = 1; i <= Math.max(linesCount, 15); i++) lineStr += i + "<br>";
+      for (let i2 = 1; i2 <= Math.max(linesCount, 15); i2++) lineStr += i2 + "<br>";
       lineNumbers.innerHTML = lineStr;
     };
     if (textarea && lineNumbers) {
@@ -16401,26 +31262,26 @@ function renderCompilerWorkspace(opts = {}) {
       const lines = code.split("\n");
       let errorLine = null;
       let errorMessage = "";
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i].trim();
+      for (let i2 = 0; i2 < lines.length; i2++) {
+        const line = lines[i2].trim();
         if (!line || line.startsWith("#") || line.startsWith("//")) continue;
         const opens = (line.match(/[\(\[\{]/g) || []).length;
         const closes = (line.match(/[\)\]\}]/g) || []).length;
         if (opens !== closes && !line.endsWith("{") && !line.endsWith("(") && !line.endsWith("[")) {
-          errorLine = i + 1;
+          errorLine = i2 + 1;
           errorMessage = "Unbalanced parentheses or brackets () [] {}.";
           break;
         }
         if (currentLang === "Python") {
           if (/^(def|if|elif|else|for|while|class|try|except|finally)\b/.test(line) && !line.endsWith(":")) {
-            errorLine = i + 1;
+            errorLine = i2 + 1;
             errorMessage = "Missing colon ':' at the end of statement: " + line.split(" ")[0];
             break;
           }
         }
         if (["C", "C++", "Java"].includes(currentLang)) {
           if (!line.endsWith(";") && !line.endsWith("{") && !line.endsWith("}") && !line.startsWith("#") && !/^(public|class|int main|void main)/.test(line)) {
-            errorLine = i + 1;
+            errorLine = i2 + 1;
             errorMessage = "Missing semicolon ';' at the end of statement.";
             break;
           }
@@ -16561,8 +31422,8 @@ function renderCompilerWorkspace(opts = {}) {
       topicFilterSelect.onchange = (e) => {
         const val = e.target.value;
         const targetTopic = val === "ALL" ? null : val;
-        const sub = targetTopic ? questions.filter((x) => x.topic === targetTopic) : questions;
-        renderCompilerWorkspace({ ...opts, topic: targetTopic, questionId: sub[0]?.id || questions[0]?.id });
+        const sub2 = targetTopic ? questions.filter((x) => x.topic === targetTopic) : questions;
+        renderCompilerWorkspace({ ...opts, topic: targetTopic, questionId: sub2[0]?.id || questions[0]?.id });
       };
     }
     const fsBtn = $13("#ide-fullscreen-btn");
@@ -16598,9 +31459,9 @@ function renderCompilerWorkspace(opts = {}) {
       if (inlineBadgeStep2) inlineBadgeStep2.textContent = "STEP 1 HINT:";
       if (inlineHintText2) inlineHintText2.textContent = hint;
       if (actionWrap) actionWrap.innerHTML = "";
-      for (let i = 1; i <= 3; i++) {
-        const chip = $13(`#chip-step-${i}`);
-        if (chip) chip.className = i === 1 ? "step-chip active" : "step-chip";
+      for (let i2 = 1; i2 <= 3; i2++) {
+        const chip = $13(`#chip-step-${i2}`);
+        if (chip) chip.className = i2 === 1 ? "step-chip active" : "step-chip";
       }
       toast14(`Switched to ${currentLang}. Editor reset.`);
       speakAiMessage(`Switched to ${currentLang}.`);
@@ -16807,27 +31668,27 @@ function renderCompilerWorkspace(opts = {}) {
       handleTabViolation("Window lost focus");
     };
     window.addEventListener("blur", compilerBlurHandler);
-    function triggerAiAvatarState(stateClass, text) {
+    function triggerAiAvatarState(stateClass, text2) {
       if (isExamMode) return;
       const orb = $13("#ai-help-orb");
       const speechText = $13("#ai-help-speech-text");
-      const sub = $13("#ai-help-sub");
+      const sub2 = $13("#ai-help-sub");
       if (orb) {
         if (stateClass === "speaking") orb.classList.add("speaking");
         else orb.classList.remove("speaking");
       }
-      if (text && speechText && $13("#ai-help-toast")?.style.display !== "none") {
-        speechText.textContent = text;
+      if (text2 && speechText && $13("#ai-help-toast")?.style.display !== "none") {
+        speechText.textContent = text2;
       }
-      if (sub) {
-        if (stateClass === "speaking") sub.textContent = "Speaking guidance aloud...";
-        else if (stateClass === "thinking") sub.textContent = "Reviewing your code...";
-        else sub.textContent = "AI Guidance";
+      if (sub2) {
+        if (stateClass === "speaking") sub2.textContent = "Speaking guidance aloud...";
+        else if (stateClass === "thinking") sub2.textContent = "Reviewing your code...";
+        else sub2.textContent = "AI Guidance";
       }
     }
     state2.mentorStep = 1;
-    async function speakAiMessage(text) {
-      if (!text || isExamMode || state2.voiceMuted) {
+    async function speakAiMessage(text2) {
+      if (!text2 || isExamMode || state2.voiceMuted) {
         stopAllVoice();
         onAiSpeechEnd();
         return;
@@ -16842,12 +31703,12 @@ function renderCompilerWorkspace(opts = {}) {
       const speechToken = ++currentSpeechToken;
       voiceAbortController = new AbortController();
       isSpeaking = true;
-      triggerAiAvatarState("speaking", text);
+      triggerAiAvatarState("speaking", text2);
       try {
         const ttsRes = await request15("/api/ai/tts", {
           method: "POST",
           body: JSON.stringify({
-            text: text.replace(/[*_#`]/g, ""),
+            text: text2.replace(/[*_#`]/g, ""),
             speaker: currentSpeaker || "shreya"
           }),
           signal: voiceAbortController.signal
@@ -16875,7 +31736,7 @@ function renderCompilerWorkspace(opts = {}) {
           audio.onended = () => {
             if (speechToken === currentSpeechToken) {
               isSpeaking = false;
-              triggerAiAvatarState("idle", text);
+              triggerAiAvatarState("idle", text2);
               currentVoiceAudio = null;
               onAiSpeechEnd();
             }
@@ -16885,7 +31746,7 @@ function renderCompilerWorkspace(opts = {}) {
             if (speechToken === currentSpeechToken) {
               isSpeaking = false;
               currentVoiceAudio = null;
-              speakNativeFallback(text, speechToken);
+              speakNativeFallback(text2, speechToken);
             }
           };
           try {
@@ -16893,7 +31754,7 @@ function renderCompilerWorkspace(opts = {}) {
             return;
           } catch (playErr) {
             console.warn("Audio play() promise error, using speech synthesis fallback:", playErr.message);
-            speakNativeFallback(text, speechToken);
+            speakNativeFallback(text2, speechToken);
             return;
           }
         }
@@ -16901,12 +31762,12 @@ function renderCompilerWorkspace(opts = {}) {
         if (err.name === "AbortError") return;
         console.warn("Sarvam AI voice fallback:", err.message);
       }
-      speakNativeFallback(text, speechToken);
+      speakNativeFallback(text2, speechToken);
     }
-    function speakNativeFallback(text, speechToken) {
+    function speakNativeFallback(text2, speechToken) {
       if (!("speechSynthesis" in window) || isExamMode || state2.voiceMuted) {
         isSpeaking = false;
-        triggerAiAvatarState("idle", text);
+        triggerAiAvatarState("idle", text2);
         onAiSpeechEnd();
         return;
       }
@@ -16914,7 +31775,7 @@ function renderCompilerWorkspace(opts = {}) {
         window.speechSynthesis.cancel();
       } catch (_) {
       }
-      const utter = new SpeechSynthesisUtterance(text.replace(/[*_#`]/g, ""));
+      const utter = new SpeechSynthesisUtterance(text2.replace(/[*_#`]/g, ""));
       utter.rate = 1;
       utter.pitch = 1.05;
       const voices = window.speechSynthesis.getVoices();
@@ -16923,14 +31784,14 @@ function renderCompilerWorkspace(opts = {}) {
       utter.onend = () => {
         if (speechToken === currentSpeechToken) {
           isSpeaking = false;
-          triggerAiAvatarState("idle", text);
+          triggerAiAvatarState("idle", text2);
           onAiSpeechEnd();
         }
       };
       utter.onerror = () => {
         if (speechToken === currentSpeechToken) {
           isSpeaking = false;
-          triggerAiAvatarState("idle", text);
+          triggerAiAvatarState("idle", text2);
           onAiSpeechEnd();
         }
       };
@@ -17005,18 +31866,18 @@ function renderCompilerWorkspace(opts = {}) {
             bannerText.textContent = res2.isCompleted ? "\u2713 All Steps Completed! Solution Ready" : `\u2713 Step ${res2.currentStep} Correct! Next Step: ${res2.nextStep}`;
           }
           if (hintBox) {
-            hintBox.innerHTML = `<strong>Step ${res2.nextStep} Hint:</strong> ${esc(res2.hint)}`;
+            hintBox.innerHTML = `<strong>Step ${res2.nextStep} Hint:</strong> ${esc2(res2.hint)}`;
           }
           if (contentText) {
             contentText.textContent = `"${res2.voiceMessage}"`;
           }
-          for (let i = 1; i <= (Number.isFinite(res2.totalSteps) ? res2.totalSteps : 0); i++) {
-            const chip = $13(`#chip-step-${i}`);
+          for (let i2 = 1; i2 <= (Number.isFinite(res2.totalSteps) ? res2.totalSteps : 0); i2++) {
+            const chip = $13(`#chip-step-${i2}`);
             if (chip) {
-              if (i < res2.nextStep || res2.isCompleted) {
+              if (i2 < res2.nextStep || res2.isCompleted) {
                 chip.className = "step-chip completed";
-                chip.textContent = `\u2713 ${i}. Done`;
-              } else if (i === res2.nextStep && !res2.isCompleted) {
+                chip.textContent = `\u2713 ${i2}. Done`;
+              } else if (i2 === res2.nextStep && !res2.isCompleted) {
                 chip.className = "step-chip active";
               } else {
                 chip.className = "step-chip";
@@ -17039,7 +31900,7 @@ function renderCompilerWorkspace(opts = {}) {
             bannerText.textContent = `\u26A0\uFE0F Step ${res2.currentStep} Needs Attention`;
           }
           if (hintBox) {
-            hintBox.innerHTML = `<strong>Hint for Step ${res2.currentStep}:</strong> ${esc(res2.hint)}`;
+            hintBox.innerHTML = `<strong>Hint for Step ${res2.currentStep}:</strong> ${esc2(res2.hint)}`;
           }
           if (contentText) {
             contentText.textContent = `"${res2.voiceMessage}"`;
@@ -17207,7 +32068,7 @@ ${firstActual}
 Execution Time: ${evalRes.executionTime}ms | Peak Memory: ${evalRes.memory} KB
 Verdict: ${evalRes.status}`;
         if (evalRes.compileError) {
-          $13("#compiler-diag-box").innerHTML = `<div class="error" style="margin:0">${esc(evalRes.compileError)}</div>`;
+          $13("#compiler-diag-box").innerHTML = `<div class="error" style="margin:0">${esc2(evalRes.compileError)}</div>`;
           if (!isExamMode) {
             triggerAiAvatarState("error-help", "Compilation error detected.");
             requestAiHint("compiler-error", evalRes.compileError);
@@ -17240,7 +32101,7 @@ Verdict: ${evalRes.status}`;
                 <h2 style="margin:0;color:var(--teal-dark)">${evalRes.scorePct}% Score Evaluated</h2>
                 <p style="color:var(--muted);margin:6px 0 16px">${evalRes.totalPassed} of ${evalRes.totalTests} test cases passed (${evalRes.hiddenSummary?.passed || 0}/5 hidden).</p>
                 <div class="hint">
-                  <strong>Verdict:</strong> ${esc(evalRes.status)}<br>
+                  <strong>Verdict:</strong> ${esc2(evalRes.status)}<br>
                   \u2022 Active Typing Time: <strong>${$13("#metric-active-time")?.textContent || "00:00"}</strong><br>
                   \u2022 Submission recorded with verifiable cryptographic audit timestamp.
                 </div>
@@ -17249,7 +32110,7 @@ Verdict: ${evalRes.status}`;
             `
               ${isExamMode ? nextQ ? `
                 <button class="btn btn-primary-exam" id="modal-next-q-btn" style="background:#0284c7;color:#fff;font-weight:700">
-                  Proceed to Next Question (Q${currIdx + 2}: ${esc(nextQ.title)}) \u25B6
+                  Proceed to Next Question (Q${currIdx + 2}: ${esc2(nextQ.title)}) \u25B6
                 </button>
               ` : `
                 <button class="btn btn-exam-submit" id="modal-finish-btn" style="background:#059669;color:#fff;font-weight:700">
@@ -17422,34 +32283,34 @@ async function renderStudentAssessments(kindFilter) {
       <div class="lv-home">
         <div class="lv-home-head">
           <div>
-            <h1 class="lv-title">${esc(title)}</h1>
-            <p class="lv-sub">${esc(plural(count("active"), "open " + noun))} \xB7 ${esc(plural(count("upcoming"), "upcoming " + noun))}. Opening and closing times are set by your faculty.</p>
+            <h1 class="lv-title">${esc2(title)}</h1>
+            <p class="lv-sub">${esc2(plural(count("active"), "open " + noun))} \xB7 ${esc2(plural(count("upcoming"), "upcoming " + noun))}. Opening and closing times are set by your faculty.</p>
           </div>
         </div>
         <div class="lv-toolbar">
-          <label class="lv-search"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg><input type="search" id="asm-search" aria-label="Search ${esc(noun)}s" placeholder="Search..."></label>
+          <label class="lv-search"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg><input type="search" id="asm-search" aria-label="Search ${esc2(noun)}s" placeholder="Search..."></label>
           <div class="lv-chips" role="group" aria-label="Filter by status">
-            ${[["all", "All"], ["active", "Active"], ["upcoming", "Upcoming"], ["completed", "Completed"], ["closed", "Closed"]].map(([k, label], i) => `
-              <button type="button" class="lv-chip-btn${i === 0 ? " on" : ""}" data-filter="${k}" aria-pressed="${i === 0}">${esc(label)} <span>${k === "all" ? rows.length : count(k)}</span></button>
+            ${[["all", "All"], ["active", "Active"], ["upcoming", "Upcoming"], ["completed", "Completed"], ["closed", "Closed"]].map(([k, label], i2) => `
+              <button type="button" class="lv-chip-btn${i2 === 0 ? " on" : ""}" data-filter="${k}" aria-pressed="${i2 === 0}">${esc2(label)} <span>${k === "all" ? rows.length : count(k)}</span></button>
             `).join("")}
           </div>
         </div>
         ${rows.length ? `
           <div class="lv-cards" id="asm-cards">
             ${rows.map(({ a, status, courseName, tile: tile2, best }) => `
-              <article class="lv-tile-card" data-status="${status}" data-search="${esc((a.title + " " + (courseName || "")).toLowerCase())}">
+              <article class="lv-tile-card" data-status="${status}" data-search="${esc2((a.title + " " + (courseName || "")).toLowerCase())}">
                 <div class="lv-tile" style="background:${tile2}">
                   <svg width="120" height="84" viewBox="0 0 120 84" aria-hidden="true"><rect x="18" y="8" width="84" height="54" rx="6" fill="#ffffff" opacity="0.92"></rect><rect x="26" y="16" width="68" height="38" rx="3" fill="${tile2}" opacity="0.35"></rect><rect x="8" y="64" width="104" height="8" rx="4" fill="#ffffff" opacity="0.92"></rect><rect x="34" y="24" width="30" height="5" rx="2" fill="#ffffff"></rect><rect x="34" y="34" width="46" height="5" rx="2" fill="#ffffff"></rect><rect x="34" y="44" width="22" height="5" rx="2" fill="#ffffff"></rect></svg>
                 </div>
-                <div class="lv-tile-head"><h2>${esc(a.title)}</h2><span class="pill ${STATUS2[status].cls}">${STATUS2[status].label}</span></div>
-                <p class="lv-tile-meta"><span>${courseName ? esc(courseName) : "No subject recorded"}</span><i></i><span>${esc(plural((a.questionIds || []).length, "question"))}</span>${Number.isFinite(a.durationMinutes) ? `<i></i><span>${esc(plural(a.durationMinutes, "min"))}</span>` : ""}</p>
-                <p class="lv-tile-meta">${icon("calendar", 12)} ${status === "upcoming" && a.startsAt ? esc("Opens " + fmt(a.startsAt)) : status === "completed" ? best === null ? "Submitted, not marked yet" : esc("Best score " + best + "%") : a.endsAt ? esc((status === "closed" ? "Closed " : "Closes ") + fmt(a.endsAt)) : "No closing date set"}</p>
-                ${status === "active" ? `<button type="button" class="btn btn-sm start-asm-btn" data-id="${esc(a.id)}">${a.kind === "EXAMINATION" ? "Start exam" : "Open"}</button>` : status === "completed" ? `<button type="button" class="btn btn-sm btn-light view-result-btn">View result</button>` : `<button type="button" class="btn btn-sm btn-light" disabled>${status === "upcoming" ? "Not open yet" : "Closed"}</button>`}
+                <div class="lv-tile-head"><h2>${esc2(a.title)}</h2><span class="pill ${STATUS2[status].cls}">${STATUS2[status].label}</span></div>
+                <p class="lv-tile-meta"><span>${courseName ? esc2(courseName) : "No subject recorded"}</span><i></i><span>${esc2(plural((a.questionIds || []).length, "question"))}</span>${Number.isFinite(a.durationMinutes) ? `<i></i><span>${esc2(plural(a.durationMinutes, "min"))}</span>` : ""}</p>
+                <p class="lv-tile-meta">${icon("calendar", 12)} ${status === "upcoming" && a.startsAt ? esc2("Opens " + fmt(a.startsAt)) : status === "completed" ? best === null ? "Submitted, not marked yet" : esc2("Best score " + best + "%") : a.endsAt ? esc2((status === "closed" ? "Closed " : "Closes ") + fmt(a.endsAt)) : "No closing date set"}</p>
+                ${status === "active" ? `<button type="button" class="btn btn-sm start-asm-btn" data-id="${esc2(a.id)}">${a.kind === "EXAMINATION" ? "Start exam" : "Open"}</button>` : status === "completed" ? `<button type="button" class="btn btn-sm btn-light view-result-btn">View result</button>` : `<button type="button" class="btn btn-sm btn-light" disabled>${status === "upcoming" ? "Not open yet" : "Closed"}</button>`}
               </article>
             `).join("")}
           </div>
           <div class="empty" id="asm-none" style="display:none">Nothing matches that filter.</div>
-        ` : `<div class="empty">No ${esc(noun)}s have been set for you yet.</div>`}
+        ` : `<div class="empty">No ${esc2(noun)}s have been set for you yet.</div>`}
       </div>
     `;
     let filter = "all";
@@ -17504,7 +32365,7 @@ function startAssessmentFlow(a) {
         <div style="display:flex;align-items:center;gap:12px;margin-bottom:14px">
           <div style="font-size:36px;background:#0f172a;padding:8px 12px;border-radius:10px;border:1px solid #1e293b">${isExam ? "\u{1F3DB}" : "\u{1F4DD}"}</div>
           <div>
-            <h3 style="margin:0;color:var(--ink);font-size:16px">${esc(a.title)}</h3>
+            <h3 style="margin:0;color:var(--ink);font-size:16px">${esc2(a.title)}</h3>
             <div style="font-size:12px;color:var(--muted);margin-top:2px">Proctored Institutional Assessment Portal</div>
           </div>
         </div>
@@ -17583,9 +32444,9 @@ async function renderStudentResults() {
       ["Certificates", String(certificates.length), certificates.length ? "issued to you" : "None issued yet", "award", "teal"]
     ].map(([label, value, note2, ico, tint]) => `
             <div class="lv-card lv-kpi">
-              <div class="lv-figure-top"><span class="lv-label">${esc(label)}</span><span class="lv-chip ${tint} sm">${icon(ico, 12)}</span></div>
-              <p class="lv-value">${esc(value)}</p>
-              <p class="lv-note">${esc(note2)}</p>
+              <div class="lv-figure-top"><span class="lv-label">${esc2(label)}</span><span class="lv-chip ${tint} sm">${icon(ico, 12)}</span></div>
+              <p class="lv-value">${esc2(value)}</p>
+              <p class="lv-note">${esc2(note2)}</p>
             </div>
           `).join("")}
         </section>
@@ -17596,15 +32457,15 @@ async function renderStudentResults() {
             ${topics.length ? `
               <div class="lv-heat">
                 ${topics.map((t) => `
-                  <span class="lv-heat-name" title="${esc(t.topic)}">${esc(t.topic)}</span>
-                  <div class="lv-heat-row" role="img" aria-label="${esc(`${t.topic}: average ${t.avg}% over ${plural(t.count, "marked attempt")}`)}">
+                  <span class="lv-heat-name" title="${esc2(t.topic)}">${esc2(t.topic)}</span>
+                  <div class="lv-heat-row" role="img" aria-label="${esc2(`${t.topic}: average ${t.avg}% over ${plural(t.count, "marked attempt")}`)}">
                     ${t.cells.map((c) => `<span style="background:${heatColour(c)}"${c === null ? "" : ` title="${c}%"`}></span>`).join("")}
                   </div>
                   <span class="lv-heat-avg">${t.avg}%</span>
                 `).join("")}
               </div>
               <div class="lv-legend" style="margin-top:12px">
-                ${[["85% or more", 85], ["65 to 84%", 65], ["50 to 64%", 50], ["Below 50%", 0], ["Nothing marked", null]].map(([l, v]) => `<span><i style="border:0;background:${heatColour(v)}"></i>${esc(l)}</span>`).join("")}
+                ${[["85% or more", 85], ["65 to 84%", 65], ["50 to 64%", 50], ["Below 50%", 0], ["Nothing marked", null]].map(([l, v]) => `<span><i style="border:0;background:${heatColour(v)}"></i>${esc2(l)}</span>`).join("")}
               </div>
               <p class="lv-note">Each square is your best marked score on that topic in one week, oldest on the left.</p>
             ` : `<div class="empty" style="margin:12px 0 0">Your topics appear here once some of your work has been marked.</div>`}
@@ -17614,9 +32475,9 @@ async function renderStudentResults() {
             <h2 class="lv-h2">Question-level analysis</h2>
             ${diffTotal ? `
               <div class="lv-split">
-                ${byDifficulty.map((d) => `<div style="flex:1"><p class="lv-value">${Math.round(d.n / diffTotal * 100)}%</p><p class="lv-note" style="margin:0">${esc(d.level)} \xB7 ${esc(plural(d.n, "question"))}</p></div>`).join("")}
+                ${byDifficulty.map((d) => `<div style="flex:1"><p class="lv-value">${Math.round(d.n / diffTotal * 100)}%</p><p class="lv-note" style="margin:0">${esc2(d.level)} \xB7 ${esc2(plural(d.n, "question"))}</p></div>`).join("")}
               </div>
-              <div class="lv-split-bar" role="img" aria-label="${esc("Questions you attempted by difficulty: " + byDifficulty.map((d) => `${d.level} ${d.n}`).join(", "))}">
+              <div class="lv-split-bar" role="img" aria-label="${esc2("Questions you attempted by difficulty: " + byDifficulty.map((d) => `${d.level} ${d.n}`).join(", "))}">
                 ${byDifficulty.filter((d) => d.n).map((d) => `<span style="flex:${d.n};background:${diffColour[d.level]}"></span>`).join("")}
               </div>
             ` : `<div class="empty" style="margin:12px 0 0">Nothing attempted yet.</div>`}
@@ -17624,8 +32485,8 @@ async function renderStudentResults() {
             <div class="lv-growth">
               ${growth.map((g) => `
                 <div class="lv-growth-row">
-                  <span>${esc(g.label)}</span>
-                  <div class="lv-diff-track" role="img" aria-label="${esc(`${g.label}: ${g.avg === null ? "nothing marked" : "average " + g.avg + "%"}`)}">${g.avg === null ? "" : `<span style="width:${Math.max(g.avg, 2)}%;background:#7c5ce0"></span>`}</div>
+                  <span>${esc2(g.label)}</span>
+                  <div class="lv-diff-track" role="img" aria-label="${esc2(`${g.label}: ${g.avg === null ? "nothing marked" : "average " + g.avg + "%"}`)}">${g.avg === null ? "" : `<span style="width:${Math.max(g.avg, 2)}%;background:#7c5ce0"></span>`}</div>
                   <strong>${g.avg === null ? "\u2014" : g.avg + "%"}</strong>
                 </div>
               `).join("")}
@@ -17633,7 +32494,7 @@ async function renderStudentResults() {
             ${focus.length ? `
               <h3 class="lv-h3" style="margin-top:18px">Focus areas</h3>
               <ul class="lv-focus">
-                ${focus.slice(0, 4).map((t) => `<li><span>${esc(t.topic)}</span><span class="pill orange">${t.avg}%</span></li>`).join("")}
+                ${focus.slice(0, 4).map((t) => `<li><span>${esc2(t.topic)}</span><span class="pill orange">${t.avg}%</span></li>`).join("")}
               </ul>
               <button type="button" class="btn btn-sm btn-light" id="res-practice" style="margin-top:10px">${icon("trophy", 13)} Practise in the weekly challenge</button>
             ` : ""}
@@ -17641,7 +32502,7 @@ async function renderStudentResults() {
         </div>
 
         <section class="lv-card" aria-label="All results">
-          <div class="lv-card-head"><h2 class="lv-h2">All results</h2><span class="lv-muted">${esc(plural(submissions.length, "submission"))}</span></div>
+          <div class="lv-card-head"><h2 class="lv-h2">All results</h2><span class="lv-muted">${esc2(plural(submissions.length, "submission"))}</span></div>
           ${sorted.length ? `
             <div class="table-wrap lv-table-wrap">
               <table class="table lv-table">
@@ -17651,13 +32512,13 @@ async function renderStudentResults() {
       const pct = scorePct(s);
       const hasTests = Number.isFinite(s.passCount) && Number.isFinite(s.totalCount) && s.totalCount > 0;
       return `
-                      <tr data-search="${esc(String(s.assessmentTitle || "").toLowerCase() + " " + String(s.courseTitle || "").toLowerCase())}">
-                        <td><strong>${nameText(s.assessmentTitle, "No assessment recorded")}</strong>${s.courseTitle ? `<div class="lv-muted">${esc(s.courseTitle)}</div>` : ""}</td>
-                        <td>${s.submittedAt ? esc(new Date(s.submittedAt).toLocaleDateString(void 0, { day: "numeric", month: "short", year: "numeric" })) : "\u2014"}</td>
-                        <td>${s.language ? `<span class="pill blue">${esc(s.language)}</span>` : '<span class="lv-muted">Not recorded</span>'}</td>
+                      <tr data-search="${esc2(String(s.assessmentTitle || "").toLowerCase() + " " + String(s.courseTitle || "").toLowerCase())}">
+                        <td><strong>${nameText(s.assessmentTitle, "No assessment recorded")}</strong>${s.courseTitle ? `<div class="lv-muted">${esc2(s.courseTitle)}</div>` : ""}</td>
+                        <td>${s.submittedAt ? esc2(new Date(s.submittedAt).toLocaleDateString(void 0, { day: "numeric", month: "short", year: "numeric" })) : "\u2014"}</td>
+                        <td>${s.language ? `<span class="pill blue">${esc2(s.language)}</span>` : '<span class="lv-muted">Not recorded</span>'}</td>
                         <td>${hasTests ? `<span class="pill ${s.passCount === s.totalCount ? "green" : "orange"}">${s.passCount}/${s.totalCount} passed</span>` : '<span class="lv-muted">Not recorded</span>'}</td>
-                        <td>${pct === null ? '<span class="lv-muted">Not marked</span>' : `<span class="lv-score ${pct >= passMark ? "ok" : "low"}">${Number.isFinite(s.maxScore) ? esc(`${s.score}/${s.maxScore}`) : esc(String(s.score))}</span>`}</td>
-                        <td>${s.feedback ? esc(s.feedback) : '<span class="lv-muted">No feedback yet</span>'}</td>
+                        <td>${pct === null ? '<span class="lv-muted">Not marked</span>' : `<span class="lv-score ${pct >= passMark ? "ok" : "low"}">${Number.isFinite(s.maxScore) ? esc2(`${s.score}/${s.maxScore}`) : esc2(String(s.score))}</span>`}</td>
+                        <td>${s.feedback ? esc2(s.feedback) : '<span class="lv-muted">No feedback yet</span>'}</td>
                       </tr>`;
     }).join("")}
                 </tbody>
@@ -17701,7 +32562,7 @@ async function renderStudentCertificates() {
         ${claimable.length ? `
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             <select id="claim-cert-course" class="select" style="min-width:220px">
-              ${claimable.map((c) => `<option value="${esc(c.id)}">${esc([c.code, c.title].filter(Boolean).join(" "))}</option>`).join("")}
+              ${claimable.map((c) => `<option value="${esc2(c.id)}">${esc2([c.code, c.title].filter(Boolean).join(" "))}</option>`).join("")}
             </select>
             <button class="btn" id="claim-cert-btn">Claim Certificate</button>
           </div>
@@ -17727,21 +32588,21 @@ async function renderStudentCertificates() {
       return `
           <article class="panel certificate-frame">
             <span class="pill ${pill}">${label}</span>
-            <h2 style="font:700 18px Manrope;margin:12px 0 6px">${esc(c.courseName)}</h2>
-            <p style="color:var(--muted);font-size:12px;margin:0 0 12px">Awarded to <strong>${esc(c.userName || c.studentName || "")}</strong></p>
+            <h2 style="font:700 18px Manrope;margin:12px 0 6px">${esc2(c.courseName)}</h2>
+            <p style="color:var(--muted);font-size:12px;margin:0 0 12px">Awarded to <strong>${esc2(c.userName || c.studentName || "")}</strong></p>
             <p style="font-size:13px;margin:0 0 4px">
               ${check.status === "confirmed" ? "Result" : "Result as issued"}:
-              <strong>${esc(c.grade || "\u2014")}</strong>
+              <strong>${esc2(c.grade || "\u2014")}</strong>
             </p>
             ${check.status === "confirmed" ? "" : `
               <p style="font-size:12px;color:var(--muted);margin:0 0 12px;text-align:left">
                 ${Number.isFinite(work.pct) ? `The ${work.attempts} graded submission${work.attempts === 1 ? "" : "s"} on record
                      ${work.attempts === 1 ? "comes" : "come"} to
-                     <strong>${work.pct}%</strong>${work.grade ? " (" + esc(work.grade) + ")" : ""}.` : "There is no graded work on this course for this student."}
+                     <strong>${work.pct}%</strong>${work.grade ? " (" + esc2(work.grade) + ")" : ""}.` : "There is no graded work on this course for this student."}
               </p>`}
-            <div class="cert-id">CERT ID: ${esc(c.certificateId)}</div>
+            <div class="cert-id">CERT ID: ${esc2(c.certificateId)}</div>
             <div style="margin-top:16px;display:flex;justify-content:center;gap:8px">
-              <button class="btn btn-sm btn-light print-cert-btn" data-id="${esc(c.certificateId)}">\u{1F4C4} Download PDF</button>
+              <button class="btn btn-sm btn-light print-cert-btn" data-id="${esc2(c.certificateId)}">\u{1F4C4} Download PDF</button>
               <a class="btn btn-sm" href="/verify/${encodeURIComponent(c.certificateId || "")}" target="_blank" rel="noopener">Verify publicly</a>
             </div>
           </article>`;
@@ -17948,10 +32809,10 @@ async function renderCoursesManagement() {
         const textColor = rate >= 80 ? "#059669" : rate >= 60 ? "#0284c7" : "#ea580c";
         return `
           <tr>
-            <td><strong>${esc(c.title)}</strong></td>
-            <td><code>${esc(c.code)}</code></td>
-            <td><span class="pill blue" style="font-weight:700">${esc(c.language || "Python")}</span></td>
-            <td style="max-width:340px;color:var(--muted);font-size:12.5px">${esc(c.description)}</td>
+            <td><strong>${esc2(c.title)}</strong></td>
+            <td><code>${esc2(c.code)}</code></td>
+            <td><span class="pill blue" style="font-weight:700">${esc2(c.language || "Python")}</span></td>
+            <td style="max-width:340px;color:var(--muted);font-size:12.5px">${esc2(c.description)}</td>
             <td>
               <div style="display:flex;align-items:center;gap:10px;min-width:160px">
                 <div class="progress" style="width:110px;height:9px;background:#e2e8f0;border-radius:9999px;overflow:hidden;box-shadow:inset 0 1px 2px rgba(0,0,0,0.06);position:relative">
@@ -17986,7 +32847,7 @@ async function renderCoursesManagement() {
     $13("#page").innerHTML = `
       <div class="welcome" style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
         <div>
-          <div class="eyebrow">${esc(roleLabel(state2.user.role))} WORKSPACE</div>
+          <div class="eyebrow">${esc2(roleLabel(state2.user.role))} WORKSPACE</div>
           <h1 class="h1">Curriculum &amp; Courses</h1>
           <p class="sub">Degree programs, coding syllabi, course modules, completion rates, and visual status indicators.</p>
         </div>
@@ -18173,7 +33034,7 @@ async function renderStudentProfileSettings() {
             <div class="form-group">
               <label>Student Legal Name</label>
               <div class="locked-field-container">
-                <input value="${esc(profile.fullName)}" disabled readonly title="Locked by University Registrar">
+                <input value="${esc2(profile.fullName)}" disabled readonly title="Locked by University Registrar">
                 <span class="locked-icon-badge" title="Locked by University Registrar">\u{1F512} Locked</span>
               </div>
               <small style="color:var(--muted)">Verified by Academic Registrar \xB7 Immutable</small>
@@ -18183,7 +33044,7 @@ async function renderStudentProfileSettings() {
               <div class="form-group">
                 <label>Official Roll Number</label>
                 <div class="locked-field-container">
-                  <input value="${esc(profile.rollNumber)}" disabled readonly>
+                  <input value="${esc2(profile.rollNumber)}" disabled readonly>
                   <span class="locked-icon-badge">\u{1F512} Locked</span>
                 </div>
               </div>
@@ -18196,7 +33057,7 @@ async function renderStudentProfileSettings() {
             <div class="form-group">
               <label>Institutional Email Address</label>
               <div class="locked-field-container">
-                <input value="${esc(profile.email)}" disabled readonly>
+                <input value="${esc2(profile.email)}" disabled readonly>
                 <span class="locked-icon-badge">\u{1F512} Locked</span>
               </div>
               <small style="color:var(--muted)">Assigned institutional domain account</small>
@@ -18205,17 +33066,17 @@ async function renderStudentProfileSettings() {
             <div class="form-row">
               <div class="form-group">
                 <label>University / Campus</label>
-                <input value="${esc(profile.tenantName)}" disabled readonly>
+                <input value="${esc2(profile.tenantName)}" disabled readonly>
               </div>
               <div class="form-group">
                 <label>Academic Department</label>
-                <input value="${esc(profile.departmentName)}" disabled readonly>
+                <input value="${esc2(profile.departmentName)}" disabled readonly>
               </div>
             </div>
 
             <div class="form-group">
               <label>Class Section &amp; Cohort</label>
-              <input value="${esc(profile.className)}" disabled readonly>
+              <input value="${esc2(profile.className)}" disabled readonly>
             </div>
           </article>
         </div>
@@ -18294,7 +33155,7 @@ async function renderStudentProfileSettings() {
     toast14(err.message, "error");
   }
 }
-function render2() {
+function render5() {
   if (!state2.user) return login();
   shell();
 }
@@ -18303,7 +33164,7 @@ async function initialize() {
   try {
     const result = await request15("/api/auth/me");
     state2.user = normaliseUser(result.user);
-    render2();
+    render5();
   } catch {
     localStorage.removeItem("auth_token");
     state2.authToken = null;
@@ -18334,7 +33195,7 @@ if (typeof window !== "undefined") {
   window.state = state2;
   window.$ = $13;
   window.$$ = $$7;
-  window.esc = esc;
+  window.esc = esc2;
   window.toast = toast14;
   window.request = request15;
   window.closeModal = closeModal;
@@ -18342,7 +33203,7 @@ if (typeof window !== "undefined") {
   window.login = login;
   window.logout = logout;
   window.shell = shell;
-  window.render = render2;
+  window.render = render5;
   window.speakText = speakText;
   window.loadNotificationsModal = loadNotificationsModal;
   window.loadCurrentView = loadCurrentView;
