@@ -24,6 +24,7 @@ import { renderCollegeBranding } from './college-branding-screen.mjs';
 import { renderGlobalContests, renderAdminGlobalContests } from './global-contests-screen.mjs';
 import { startAutosave } from './autosave.mjs';
 import { openLabRecord } from './lab-record-screen.mjs';
+import { landingHtml, wireLanding } from './landing-screen.mjs';
 const CHALLENGE_HEADING = 'Weekly coding challenge';
 const GLOBAL_CONTEST_HEADING = 'Global Contest';
 import {
@@ -492,7 +493,9 @@ function speakText(text) {
 // ----------------------------------------------------
 // AUTHENTICATION & STUDENT REGISTRATION SCREEN
 // ----------------------------------------------------
-async function login(error = '', mode = 'signin') {
+// sheetOpen: show the sign-in sheet straight away (after a tab switch inside it, an
+// error, or on the registration form) instead of the landing page alone.
+async function login(error = '', mode = 'signin', sheetOpen = false) {
   document.body.classList.remove('role-student');
   let regOptions = { universities: [], departments: [], classes: [] };
   let regOptionsError = '';
@@ -511,41 +514,8 @@ async function login(error = '', mode = 'signin') {
     }
   }
 
-  const codeIcon = `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="8 6 2 12 8 18"></polyline><polyline points="16 6 22 12 16 18"></polyline></svg>`;
-  $('#app').innerHTML = `
-    <div class="auth-wrap auth-dark">
-      <section class="auth-art">
-        <div class="brand"><span class="brand-mark">${codeIcon}</span> SmartCompile <span class="auth-tagline">Coding labs and exams for your college</span></div>
-        <div class="auth-art-body">
-          <h1>Write code. Pass your test cases. <span>Your marks are done.</span></h1>
-          <p>Everyone gets the same experiment, but your test cases are your own. Try it: press Run.</p>
-          <div class="auth-demo">
-            <div class="auth-demo-head">
-              <span>Exp 1 · Largest of three numbers · <code>largest.c</code></span>
-              <button type="button" id="auth-demo-run"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20"></polygon></svg><span>Run</span></button>
-            </div>
-<pre><span class="k">int</span> main(<span class="k">void</span>) {
-    <span class="k">int</span> a, b, c;
-    scanf(<span class="s">"%d %d %d"</span>, &amp;a, &amp;b, &amp;c);
-    <span class="k">int</span> max = a &gt; b ? a : b;
-    printf(<span class="s">"%d\\n"</span>, max &gt; c ? max : c);
-}</pre>
-            <div class="auth-demo-cases" aria-live="polite">
-              ${[['4 12 9', '12'], ['-3 -8 -1', '-1']].map(([input, out], i) => `<div class="auth-case" data-case="${i}">
-                <span class="auth-badge">Not run</span>
-                <span>Your test case ${i + 1}</span>
-                <span>Input <code>${input}</code></span>
-                <span>Expected <code>${out}</code></span>
-                <span>Got <code class="got" data-out="${out}">…</code></span>
-              </div>`).join('')}
-              <div class="auth-demo-done" hidden>Both passed. Marks saved, and your viva is ready.</div>
-            </div>
-          </div>
-        </div>
-      </section>
-
+  const formHtml = `
       <section class="auth-form">
-        <div class="auth-mobile-brand"><span class="brand-mark">${codeIcon}</span> SmartCompile</div>
         <div class="auth-tabs" role="tablist">
           <button id="auth-tab-signin" type="button" role="tab" aria-selected="${mode === 'signin'}" class="${mode === 'signin' ? 'active' : ''}">Sign in</button>
           <button id="auth-tab-register" type="button" role="tab" aria-selected="${mode === 'register'}" class="${mode === 'register' ? 'active' : ''}">New student</button>
@@ -639,18 +609,18 @@ async function login(error = '', mode = 'signin') {
           </div>
         `}
       </section>
-    </div>
   `;
+  $('#app').innerHTML = landingHtml(formHtml, { open: sheetOpen || mode === 'register' || Boolean(error) });
 
   // Tab switching events
-  $('#auth-tab-signin').onclick = () => login('', 'signin');
-  $('#auth-tab-register').onclick = () => login('', 'register');
+  $('#auth-tab-signin').onclick = () => login('', 'signin', true);
+  $('#auth-tab-register').onclick = () => login('', 'register', true);
 
   const switchReg = $('#switch-to-register');
-  if (switchReg) switchReg.onclick = e => { e.preventDefault(); login('', 'register'); };
+  if (switchReg) switchReg.onclick = e => { e.preventDefault(); login('', 'register', true); };
 
   const switchSign = $('#switch-to-signin');
-  if (switchSign) switchSign.onclick = e => { e.preventDefault(); login('', 'signin'); };
+  if (switchSign) switchSign.onclick = e => { e.preventDefault(); login('', 'signin', true); };
 
   // Login submission
   // The landing page's Run demo: the two test cases pass one after the other.
@@ -674,6 +644,8 @@ async function login(error = '', mode = 'signin') {
       timers.push(setTimeout(() => { done.hidden = false; demoRun.querySelector('span').textContent = 'Run again'; }, cases.length * 700 + 50));
     };
   }
+
+  wireLanding($('.lp'), { showForm: m => login('', m, true) });
 
   const loginForm = $('#login');
   if (loginForm) {
@@ -10411,7 +10383,7 @@ function showMfaStep(challenge, message) {
   const input = $('#mfa-login-code');
   input.focus();
 
-  $('#mfa-login-back').onclick = e => { e.preventDefault(); login('', 'signin'); };
+  $('#mfa-login-back').onclick = e => { e.preventDefault(); login('', 'signin', true); };
 
   form.onsubmit = async e => {
     e.preventDefault();
