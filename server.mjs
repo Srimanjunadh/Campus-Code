@@ -37,6 +37,7 @@ import { planImport } from './lib/user-import.mjs';
 import { badgesOf, leaderboard, atRiskStudents, riskOf, streaks, submissionsOf } from './lib/engagement.mjs';
 import { similarPairs, similarity, fingerprint, aiSignals, labSimilarity } from './lib/similarity.mjs';
 import { createRunner, canonicalLanguage, LANGUAGES, judge0Health } from './lib/runner.mjs';
+import { labLanguage } from './lib/languages.mjs';
 import { stateOf, isOpen, clockOf, standings, standingsVersion, myProgress, validateContest, visibleContests } from './lib/contests.mjs';
 import { practicePath, topicStanding, nextSteps } from './lib/practice.mjs';
 import { TRACKS, findTrack, readiness, allTracks, mockPaper, DISCLAIMER as DISCLAIMER_TEXT } from './lib/placement.mjs';
@@ -8379,7 +8380,8 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
     const isPy = language.toLowerCase().includes('python');
     const isC = language === 'C';
     const isCpp = language.toLowerCase().includes('c++');
-    const isJava = language.toLowerCase().includes('java');
+    // 'JavaScript' contains 'java', so this has to be the whole name.
+    const isJava = language.toLowerCase() === 'java';
 
     let steps = [];
     if (q.id === 'q-1') {
@@ -8687,6 +8689,9 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
           testCases: tests ? tests.visible : [], hiddenTestCount: tests ? tests.hidden.length : 0,
           // How it is checked, and the one language it is written in when that is fixed.
           kind: experimentKind(exp), language: EXPERIMENT_KINDS[experimentKind(exp)].language,
+          // The language the coding screen opens in: the lab's own (or the one its name says).
+          // The student can still pick another, except for SQL and shell experiments.
+          defaultLanguage: labLanguage((dbStore.labs || []).find(l => l.id === exp.labId)),
           testsReady: Boolean(tests) || experimentKind(exp) === 'MANUAL', antiCheatEnabled: false
         }
       });

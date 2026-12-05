@@ -15,23 +15,14 @@
 // nothing happens at all and the student keeps the textarea they had. The editor is an
 // improvement, never a dependency.
 
+import { findLanguage } from '../lib/languages.mjs';
+
 const VERSION = '0.52.2';
 const BASE = `https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/${VERSION}/min/vs`;
 
-// The editor's own name for each language the platform teaches.
-const LANGUAGE_IDS = {
-  python: 'python', py: 'python',
-  java: 'java',
-  c: 'c',
-  'c++': 'cpp', cpp: 'cpp',
-  javascript: 'javascript', js: 'javascript',
-  typescript: 'typescript', ts: 'typescript',
-  sql: 'sql',
-  bash: 'shell'
-};
-
+// The editor's own name for each language the platform teaches (lib/languages.mjs).
 export function monacoLanguage(name) {
-  return LANGUAGE_IDS[String(name || '').trim().toLowerCase()] || 'plaintext';
+  return findLanguage(name)?.editor || 'plaintext';
 }
 
 let loading = null;
@@ -217,6 +208,13 @@ export async function mountEditor(textarea, { language = 'python', readOnly = fa
   mounted.set(textarea, { editor, container, listeners });
   editor.focus();
   return editor;
+}
+
+// Switching language keeps the editor and changes only its colouring.
+export function setEditorLanguage(textarea, language) {
+  const entry = mounted.get(textarea);
+  const monaco = window.monaco;
+  if (entry && monaco?.editor) monaco.editor.setModelLanguage(entry.editor.getModel(), monacoLanguage(language));
 }
 
 // Which editor a textarea currently has, if any.

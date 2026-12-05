@@ -14489,25 +14489,334 @@ function mathBlock(tex) {
   return tex && String(tex).trim() ? render3(String(tex).trim(), true) : "";
 }
 
+// lib/languages.mjs
+var LANGUAGE_CATALOGUE = [
+  {
+    key: "python",
+    name: "Python",
+    judge0: 71,
+    editor: "python",
+    aliases: ["py", "python3"],
+    starter: "# Write your Python 3 code here\n"
+  },
+  {
+    key: "c",
+    name: "C",
+    judge0: 50,
+    editor: "c",
+    aliases: ["c99", "c11", "c17"],
+    starter: "#include <stdio.h>\n\nint main() {\n    // Write your C code here\n    return 0;\n}"
+  },
+  {
+    key: "cpp",
+    name: "C++",
+    judge0: 54,
+    editor: "cpp",
+    aliases: ["c++", "cxx", "cplusplus"],
+    starter: "#include <iostream>\nusing namespace std;\n\nint main() {\n    // Write your C++ code here\n    return 0;\n}"
+  },
+  {
+    key: "java",
+    name: "Java",
+    judge0: 62,
+    editor: "java",
+    aliases: [],
+    starter: "import java.util.Scanner;\n\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        // Write your Java code here\n    }\n}"
+  },
+  {
+    key: "javascript",
+    name: "JavaScript",
+    judge0: 63,
+    editor: "javascript",
+    aliases: ["js", "node", "nodejs"],
+    starter: "// Write your JavaScript (Node.js) code here\nconst input = require('fs').readFileSync(0, 'utf8').trim();\n"
+  },
+  {
+    key: "typescript",
+    name: "TypeScript",
+    judge0: 74,
+    editor: "typescript",
+    aliases: ["ts"],
+    starter: "// Write your TypeScript code here\ndeclare var require: any;\nconst input: string = require('fs').readFileSync(0, 'utf8').trim();\n"
+  },
+  {
+    key: "sql",
+    name: "SQL",
+    judge0: 82,
+    editor: "sql",
+    aliases: ["sqlite", "sqlite3"],
+    starter: "-- Write your SQL here. The tables are already made for you.\n"
+  },
+  {
+    key: "bash",
+    name: "Bash",
+    judge0: 46,
+    editor: "shell",
+    aliases: ["sh", "shell"],
+    starter: "#!/bin/bash\n# Write your shell script here\n"
+  },
+  {
+    key: "csharp",
+    name: "C#",
+    judge0: 51,
+    editor: "csharp",
+    aliases: ["c#", "cs", "c sharp"],
+    starter: "using System;\n\npublic class Program {\n    public static void Main() {\n        // Write your C# code here\n    }\n}"
+  },
+  {
+    key: "go",
+    name: "Go",
+    judge0: 60,
+    editor: "go",
+    aliases: ["golang"],
+    starter: 'package main\n\nfunc main() {\n    // Write your Go code here (add import "fmt" to print)\n}'
+  },
+  {
+    key: "kotlin",
+    name: "Kotlin",
+    judge0: 78,
+    editor: "kotlin",
+    aliases: ["kt"],
+    starter: "fun main() {\n    // Write your Kotlin code here\n}"
+  },
+  {
+    key: "rust",
+    name: "Rust",
+    judge0: 73,
+    editor: "rust",
+    aliases: ["rs"],
+    starter: "use std::io::{self, Read};\n\nfn main() {\n    let mut input = String::new();\n    io::stdin().read_to_string(&mut input).unwrap();\n    // Write your Rust code here\n}"
+  },
+  {
+    key: "php",
+    name: "PHP",
+    judge0: 68,
+    editor: "php",
+    aliases: [],
+    starter: "<?php\n// Write your PHP code here\n"
+  },
+  {
+    key: "ruby",
+    name: "Ruby",
+    judge0: 72,
+    editor: "ruby",
+    aliases: ["rb"],
+    starter: "# Write your Ruby code here\n"
+  },
+  {
+    key: "swift",
+    name: "Swift",
+    judge0: 83,
+    editor: "swift",
+    aliases: [],
+    starter: "// Write your Swift code here\n"
+  },
+  {
+    key: "dart",
+    name: "Dart",
+    judge0: 90,
+    editor: "dart",
+    aliases: [],
+    starter: "import 'dart:io';\n\nvoid main() {\n  // Write your Dart code here\n}"
+  },
+  {
+    key: "r",
+    name: "R",
+    judge0: 80,
+    editor: "r",
+    aliases: [],
+    starter: "# Write your R code here\n"
+  },
+  {
+    key: "scala",
+    name: "Scala",
+    judge0: 81,
+    editor: "scala",
+    aliases: [],
+    starter: "object Main extends App {\n  // Write your Scala code here\n}"
+  },
+  {
+    key: "assembly",
+    name: "Assembly (NASM)",
+    judge0: 45,
+    editor: "plaintext",
+    aliases: ["asm", "nasm"],
+    starter: "section .text\n    global _start\n\n_start:\n    ; Write your assembly code here\n    mov eax, 1\n    xor ebx, ebx\n    int 0x80\n"
+  },
+  {
+    key: "basic",
+    name: "BASIC (FreeBASIC)",
+    judge0: 47,
+    editor: "vb",
+    aliases: ["freebasic", "fbc"],
+    starter: "' Write your BASIC code here\n"
+  },
+  {
+    key: "clojure",
+    name: "Clojure",
+    judge0: 86,
+    editor: "clojure",
+    aliases: ["clj"],
+    starter: ";; Write your Clojure code here\n"
+  },
+  {
+    key: "cobol",
+    name: "COBOL",
+    judge0: 77,
+    editor: "plaintext",
+    aliases: ["gnucobol"],
+    starter: "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. MAIN.\n       PROCEDURE DIVISION.\n      * Write your COBOL code here\n           STOP RUN.\n"
+  },
+  {
+    key: "lisp",
+    name: "Common Lisp",
+    judge0: 55,
+    editor: "plaintext",
+    aliases: ["common lisp", "commonlisp", "sbcl"],
+    starter: ";; Write your Common Lisp code here\n"
+  },
+  {
+    key: "d",
+    name: "D",
+    judge0: 56,
+    editor: "plaintext",
+    aliases: ["dlang"],
+    starter: "import std.stdio;\n\nvoid main() {\n    // Write your D code here\n}"
+  },
+  {
+    key: "elixir",
+    name: "Elixir",
+    judge0: 57,
+    editor: "elixir",
+    aliases: ["ex", "exs"],
+    starter: "# Write your Elixir code here\n"
+  },
+  {
+    key: "erlang",
+    name: "Erlang",
+    judge0: 58,
+    editor: "plaintext",
+    aliases: ["erl"],
+    starter: "-module(main).\n-export([main/1]).\n\nmain(_) ->\n    % Write your Erlang code here\n    ok.\n"
+  },
+  {
+    key: "fsharp",
+    name: "F#",
+    judge0: 87,
+    editor: "fsharp",
+    aliases: ["f#", "fs"],
+    starter: "// Write your F# code here\n"
+  },
+  {
+    key: "fortran",
+    name: "Fortran",
+    judge0: 59,
+    editor: "plaintext",
+    aliases: ["gfortran", "f90"],
+    starter: "program main\n    implicit none\n    ! Write your Fortran code here\nend program main\n"
+  },
+  {
+    key: "groovy",
+    name: "Groovy",
+    judge0: 88,
+    editor: "plaintext",
+    aliases: [],
+    starter: "// Write your Groovy code here\n"
+  },
+  {
+    key: "haskell",
+    name: "Haskell",
+    judge0: 61,
+    editor: "plaintext",
+    aliases: ["hs", "ghc"],
+    starter: "main :: IO ()\nmain = do\n    -- Write your Haskell code here\n    return ()\n"
+  },
+  {
+    key: "lua",
+    name: "Lua",
+    judge0: 64,
+    editor: "lua",
+    aliases: [],
+    starter: "-- Write your Lua code here\n"
+  },
+  {
+    key: "objectivec",
+    name: "Objective-C",
+    judge0: 79,
+    editor: "objective-c",
+    aliases: ["objective-c", "objc"],
+    starter: "#import <Foundation/Foundation.h>\n\nint main() {\n    @autoreleasepool {\n        // Write your Objective-C code here\n    }\n    return 0;\n}"
+  },
+  {
+    key: "ocaml",
+    name: "OCaml",
+    judge0: 65,
+    editor: "plaintext",
+    aliases: ["ml"],
+    starter: "(* Write your OCaml code here *)\n"
+  },
+  {
+    key: "octave",
+    name: "Octave",
+    judge0: 66,
+    editor: "plaintext",
+    aliases: ["gnu octave"],
+    starter: "% Write your Octave code here\n"
+  },
+  {
+    key: "pascal",
+    name: "Pascal",
+    judge0: 67,
+    editor: "pascal",
+    aliases: ["fpc", "free pascal"],
+    starter: "program Main;\nbegin\n  { Write your Pascal code here }\nend.\n"
+  },
+  {
+    key: "perl",
+    name: "Perl",
+    judge0: 85,
+    editor: "perl",
+    aliases: ["pl"],
+    starter: "# Write your Perl code here\n"
+  },
+  {
+    key: "prolog",
+    name: "Prolog",
+    judge0: 69,
+    editor: "plaintext",
+    aliases: ["gprolog"],
+    starter: ":- initialization(main).\n\nmain :-\n    % Write your Prolog code here\n    halt.\n"
+  },
+  {
+    key: "vbnet",
+    name: "Visual Basic .NET",
+    judge0: 84,
+    editor: "vb",
+    aliases: ["vb", "vb.net", "visual basic"],
+    starter: "Module Program\n    Sub Main()\n        ' Write your Visual Basic code here\n    End Sub\nEnd Module\n"
+  }
+];
+var BY_ALIAS = /* @__PURE__ */ new Map();
+for (const lang of LANGUAGE_CATALOGUE) {
+  for (const spelling of [lang.key, lang.name, ...lang.aliases]) BY_ALIAS.set(spelling.toLowerCase(), lang);
+}
+function findLanguage(spelling) {
+  return BY_ALIAS.get(String(spelling ?? "").trim().toLowerCase()) || null;
+}
+function languageGroups(catalogue = LANGUAGE_CATALOGUE) {
+  const popular = /* @__PURE__ */ new Set(["python", "c", "cpp", "java", "javascript", "typescript", "csharp", "go", "kotlin", "rust", "php", "ruby", "swift", "dart", "r", "scala", "sql", "bash"]);
+  return [
+    { label: "Popular", languages: catalogue.filter((l) => popular.has(l.key)) },
+    { label: "More languages", languages: catalogue.filter((l) => !popular.has(l.key)).sort((a, b) => a.name.localeCompare(b.name)) }
+  ];
+}
+var NAME_ORDER = [...LANGUAGE_CATALOGUE].filter((l) => !["sql", "bash", "d", "r"].includes(l.key)).sort((a, b) => b.name.length - a.name.length);
+
 // public/editor.mjs
 var VERSION = "0.52.2";
 var BASE = `https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/${VERSION}/min/vs`;
-var LANGUAGE_IDS = {
-  python: "python",
-  py: "python",
-  java: "java",
-  c: "c",
-  "c++": "cpp",
-  cpp: "cpp",
-  javascript: "javascript",
-  js: "javascript",
-  typescript: "typescript",
-  ts: "typescript",
-  sql: "sql",
-  bash: "shell"
-};
 function monacoLanguage(name) {
-  return LANGUAGE_IDS[String(name || "").trim().toLowerCase()] || "plaintext";
+  return findLanguage(name)?.editor || "plaintext";
 }
 var loading = null;
 function loadMonaco() {
@@ -14646,6 +14955,11 @@ async function mountEditor(textarea, { language = "python", readOnly = false } =
   editor.focus();
   return editor;
 }
+function setEditorLanguage(textarea, language) {
+  const entry = mounted.get(textarea);
+  const monaco = window.monaco;
+  if (entry && monaco?.editor) monaco.editor.setModelLanguage(entry.editor.getModel(), monacoLanguage(language));
+}
 
 // lib/offline-queue.mjs
 var MAX_QUEUED = 50;
@@ -14764,6 +15078,17 @@ function noteReachability(got) {
   reachable = got;
   render4();
   if (got) flushQueue();
+  else recheckSoon();
+}
+var recheck = null;
+function recheckSoon(delay = 3e3) {
+  if (recheck || typeof window === "undefined") return;
+  recheck = setTimeout(async () => {
+    recheck = null;
+    if (reachable) return;
+    await probe();
+    if (!reachable) recheckSoon(Math.min(delay * 2, 3e4));
+  }, delay);
 }
 function load() {
   try {
@@ -30290,6 +30615,28 @@ async function renderPracticeTopics() {
     toast14(err.message, "error");
   }
 }
+var GENERIC_STEP_HINT = "Read the input, work out the answer, and print it exactly as the output format says.";
+function languageOptionsHtml(current, fixed) {
+  if (fixed) return `<option value="${esc2(current)}" selected>${esc2(current)}</option>`;
+  return languageGroups().map((group) => `
+    <optgroup label="${esc2(group.label)}">
+      ${group.languages.map((l) => `<option value="${esc2(l.name)}" ${l.name === current ? "selected" : ""}>${esc2(l.name)}</option>`).join("")}
+    </optgroup>`).join("");
+}
+var CS_ICONS = {
+  back: '<path d="M15 18l-6-6 6-6"/>',
+  prev: '<path d="M15 18l-6-6 6-6"/>',
+  next: '<path d="M9 18l6-6-6-6"/>',
+  code: '<path d="M16 18l6-6-6-6"/><path d="M8 6l-6 6 6 6"/>',
+  play: '<path d="M7 5l12 7-12 7z"/>',
+  send: '<path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4z"/>',
+  spark: '<path d="M12 3v4M12 17v4M3 12h4M17 12h4M5.6 5.6l2.8 2.8M15.6 15.6l2.8 2.8M5.6 18.4l2.8-2.8M15.6 8.4l2.8-2.8"/>',
+  expand: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
+  reset: '<path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/>'
+};
+function csIcon(name) {
+  return `<svg class="cs-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${CS_ICONS[name] || ""}</svg>`;
+}
 function renderStudentPlayground() {
   return renderCompilerWorkspace({ mode: "PRACTICE" });
 }
@@ -30323,14 +30670,7 @@ function renderCompilerWorkspace(opts = {}) {
   totalKeystrokes = 0;
   charsEntered = 0;
   state2.voiceMuted = false;
-  const blankTemplates = {
-    "Python": "# Write your Python 3 code here\n",
-    "C": "#include <stdio.h>\n\nint main() {\n    // Write your C code here\n    return 0;\n}",
-    "C++": "#include <iostream>\nusing namespace std;\n\nint main() {\n    // Write your C++ code here\n    return 0;\n}",
-    "Java": "import java.util.Scanner;\n\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        // Write your Java code here\n    }\n}",
-    "SQL": "-- Write your SQL here. The tables are already made for you.\n",
-    "Bash": "#!/bin/bash\n# Write your shell script here\n"
-  };
+  const blankTemplates = Object.fromEntries(LANGUAGE_CATALOGUE.map((l) => [l.name, l.starter]));
   const initialStepHints = {
     "Python": "Read two space-separated integers from stdin into variables (hint: use input().split() and map)",
     "C": 'Declare two integer variables and read them from stdin using scanf("%d %d", &a, &b)',
@@ -30340,7 +30680,7 @@ function renderCompilerWorkspace(opts = {}) {
     "Bash": "Read the input with read, then print the answer with echo"
   };
   const FIXED_LANG = { sql: "SQL", bash: "Bash" };
-  let currentLang = state2.language || "Python";
+  let currentLang = findLanguage(state2.language)?.name || "Python";
   const fetchPromises = [
     request15("/api/questions"),
     assessmentId ? request15("/api/assessments") : null,
@@ -30364,6 +30704,7 @@ function renderCompilerWorkspace(opts = {}) {
     } : null;
     if (labQ) {
       if (FIXED_LANG[labQ.language]) currentLang = FIXED_LANG[labQ.language];
+      else if (findLanguage(labQ.defaultLanguage)) currentLang = findLanguage(labQ.defaultLanguage).name;
       questions.unshift(labQ);
       questionId = labQ.id;
       if (!labQ.testsReady) toast14("Your test cases for this experiment are still being prepared. Please check back in a few minutes.");
@@ -30411,6 +30752,7 @@ function renderCompilerWorkspace(opts = {}) {
     const prevQ = currIdx > 0 ? filteredQuestions[currIdx - 1] : null;
     const nextQ = currIdx < filteredQuestions.length - 1 ? filteredQuestions[currIdx + 1] : null;
     const visibleTests = (q.testCases || []).filter((tc) => !tc.hidden);
+    const hiddenTestCount = Number.isInteger(q.hiddenTestCount) ? q.hiddenTestCount : (q.testCases || []).filter((tc) => tc.hidden).length;
     state2.assessmentAnswered = state2.assessmentAnswered || {};
     if (assessmentId && !state2.assessmentAnswered[assessmentId]) {
       state2.assessmentAnswered[assessmentId] = /* @__PURE__ */ new Set();
@@ -30418,7 +30760,7 @@ function renderCompilerWorkspace(opts = {}) {
     const answeredSet = assessmentId && state2.assessmentAnswered[assessmentId] ? state2.assessmentAnswered[assessmentId] : /* @__PURE__ */ new Set();
     const tabViolations = state2.currentTabViolations || 0;
     $13("#page").innerHTML = `
-      <div class="compiler-container">
+      <div class="compiler-container cs2 ${isExamMode ? "cs2-exam" : "cs2-practice"}">
         <!-- IMMERSIVE FULL-PAGE TOPBAR: PROCTORED EXAMINATION WORKSPACE -->
         ${isExamMode ? `
           <div class="enterprise-assessment-header">
@@ -30463,12 +30805,7 @@ function renderCompilerWorkspace(opts = {}) {
               </div>
 
               <select class="ide-select" id="compiler-lang-select" style="background:#0f172a;border-color:#334155;color:#e2e8f0;font-weight:600">
-                ${FIXED_LANG[labQ?.language] ? `<option value="${currentLang}" selected>${currentLang}</option>` : `
-                <option value="Python" ${currentLang === "Python" ? "selected" : ""}>Python 3.12</option>
-                <option value="C" ${currentLang === "C" ? "selected" : ""}>C (GCC 13)</option>
-                <option value="C++" ${currentLang === "C++" ? "selected" : ""}>C++ (G++ 13)</option>
-                <option value="Java" ${currentLang === "Java" ? "selected" : ""}>Java (OpenJDK 17)</option>
-              `}
+                ${languageOptionsHtml(currentLang, FIXED_LANG[labQ?.language])}
               </select>
 
               <button class="btn btn-sm btn-light" id="ide-prev-q" ${!prevQ ? "disabled" : ""} style="background:#1e293b;color:#cbd5e1;border-color:#334155" title="Previous Question">\u25C0 Prev</button>
@@ -30479,53 +30816,47 @@ function renderCompilerWorkspace(opts = {}) {
             </div>
           </div>
         ` : `
-          <div class="compiler-header">
-            <!-- Left Group: Navigation & Problem Scope -->
-            <div class="ide-header-left">
-              <button class="ide-exit-btn" id="ide-exit-btn" title="Exit to Practice Topics">\u2190 Back to Topics</button>
-              <div class="ide-brand-pill"><span>\u2756</span> CodeLab</div>
-              
-              <div class="ide-q-nav-group">
-                <button class="ide-nav-btn" id="ide-prev-q" ${currIdx <= 0 ? "disabled" : ""} title="Previous Question">\u25C0</button>
-                <select class="ide-select ide-q-select" id="ide-problem-select" title="Switch Question">
+          <div class="cs-header">
+            <!-- Left: back, the question and where it sits in the list -->
+            <div class="cs-header-left">
+              <button class="cs-icon-btn cs-back" id="ide-exit-btn" title="Back to topics">${csIcon("back")}<span>Back</span></button>
+              <span class="cs-divider"></span>
+              <div class="cs-title-block">
+                <div class="cs-title" title="${esc2(q.title || "")}">${esc2(q.title || "Practice problem")}</div>
+                <div class="cs-title-meta">
+                  <span class="cs-chip cs-chip-practice">Practice</span>
+                  <span class="cs-chip cs-chip-${esc2(String(q.difficulty || "EASY").toLowerCase())}">${esc2(String(q.difficulty || "EASY").toLowerCase())}</span>
+                  ${filteredQuestions.length > 1 ? `<span class="cs-muted">Question ${currIdx + 1} of ${filteredQuestions.length}</span>` : ""}
+                </div>
+              </div>
+              <div class="cs-q-nav">
+                <button class="cs-icon-btn" id="ide-prev-q" ${currIdx <= 0 ? "disabled" : ""} title="Previous question">${csIcon("prev")}</button>
+                <select class="cs-q-select" id="ide-problem-select" title="Switch question">
                   ${filteredQuestions.map((item2, idx) => `
-                    <option value="${item2.id}" ${item2.id === q.id ? "selected" : ""}>
-                      [${idx + 1}/${filteredQuestions.length}] ${esc2(item2.title)}
-                    </option>
+                    <option value="${item2.id}" ${item2.id === q.id ? "selected" : ""}>${idx + 1}. ${esc2(item2.title)}</option>
                   `).join("")}
                 </select>
-                <button class="ide-nav-btn" id="ide-next-q" ${currIdx >= filteredQuestions.length - 1 ? "disabled" : ""} title="Next Question">\u25B6</button>
+                <button class="cs-icon-btn" id="ide-next-q" ${currIdx >= filteredQuestions.length - 1 ? "disabled" : ""} title="Next question">${csIcon("next")}</button>
               </div>
-
-              <span class="pill green ide-badge-pill">PRACTICE</span>
-              <span class="badge ${String(q.difficulty || "EASY").toLowerCase()} ide-badge-pill">${esc2(q.difficulty || "EASY")}</span>
             </div>
 
-            <!-- Center Group: Language & Continuous Monitoring Toggle -->
-            <div class="ide-header-center">
-              <select class="ide-select ide-lang-select" id="compiler-lang-select" title="Programming Language">
-                ${FIXED_LANG[labQ?.language] ? `<option value="${currentLang}" selected>${currentLang}</option>` : `
-                <option value="Python" ${currentLang === "Python" ? "selected" : ""}>Python 3.12</option>
-                <option value="C" ${currentLang === "C" ? "selected" : ""}>C (GCC 13)</option>
-                <option value="C++" ${currentLang === "C++" ? "selected" : ""}>C++ (G++ 13)</option>
-                <option value="Java" ${currentLang === "Java" ? "selected" : ""}>Java (OpenJDK 17)</option>
-              `}
-              </select>
-
-              <label class="ide-toggle-pill" title="Live syntax and bracket error monitor">
-                <input type="checkbox" id="continuous-monitoring-toggle" checked>
-                <span class="ide-toggle-text">Continuous Monitoring</span>
+            <!-- Right: language, live checks and the actions -->
+            <div class="cs-header-right">
+              <label class="cs-lang" title="Programming language">
+                ${csIcon("code")}
+                <select id="compiler-lang-select" aria-label="Programming language">
+                  ${languageOptionsHtml(currentLang, FIXED_LANG[labQ?.language])}
+                </select>
               </label>
-            </div>
-
-            <!-- Right Group: Review & Help, Run, Submit, Fullscreen -->
-            <div class="ide-header-right">
-              <button class="btn btn-sm btn-review-help" id="btn-review-help" title="Ask AI Mentor to review your code and speak guidance aloud">
-                \u{1F399}\uFE0F Review &amp; Help
-              </button>
-              <button class="btn btn-sm btn-compiler-run" id="btn-compiler-run" title="Test Code (Ctrl+Enter)">\u25B6 Run</button>
-              <button class="btn btn-sm btn-compiler-submit" id="btn-compiler-submit" title="Submit Solution">\u26A1 Submit</button>
-              <button class="ide-nav-btn" id="ide-fullscreen-btn" title="Toggle Fullscreen">\u26F6</button>
+              <label class="cs-switch" title="Checks each line as you finish it">
+                <input type="checkbox" id="continuous-monitoring-toggle" checked>
+                <span class="cs-switch-track"><span class="cs-switch-dot"></span></span>
+                <span>Live checks</span>
+              </label>
+              <button class="cs-btn cs-btn-soft" id="btn-review-help" title="Ask the AI mentor to review your code">${csIcon("spark")}<span>Review &amp; Help</span></button>
+              <button class="cs-btn cs-btn-outline" id="btn-compiler-run" title="Run on your test cases (Ctrl+Enter)">${csIcon("play")}<span>Run</span></button>
+              <button class="cs-btn cs-btn-primary" id="btn-compiler-submit" title="Submit your solution">${csIcon("send")}<span>Submit</span></button>
+              <button class="cs-icon-btn" id="ide-fullscreen-btn" title="Full screen">${csIcon("expand")}</button>
             </div>
           </div>
         `}
@@ -30577,25 +30908,23 @@ function renderCompilerWorkspace(opts = {}) {
               </div>
             </div>`).join("")}
 
-            ${(q.testCases || []).length ? `
+            ${visibleTests.length + hiddenTestCount > 0 ? `
             <div class="spec-section">
               <span class="spec-title">How it is checked</span>
-              <div class="spec-text">${(q.testCases || []).filter((tc) => !tc.hidden).length} test cases you can see, ${(q.testCases || []).filter((tc) => tc.hidden).length} hidden test cases.</div>
+              <div class="spec-text">${visibleTests.length} test cases you can see, ${hiddenTestCount} hidden test cases.</div>
             </div>` : ""}
           </div>
 
           <!-- CENTER PANEL: Code Editor & Controls (Section 4 & 6) -->
           <div class="compiler-center">
             <!-- Toolbar -->
-            <div class="editor-toolbar">
-              <div style="display:flex;align-items:center;gap:10px">
-                <span style="font-size:12px;font-weight:700;color:#94a3b8">Source Code</span>
-                <span style="font-size:11px;color:#64748b">Blank Template (No Prewritten Solutions)</span>
+            <div class="editor-toolbar cs-editor-bar">
+              <div class="cs-editor-tab">
+                <span class="cs-dot"></span>
+                <span id="cs-editor-lang">${esc2(currentLang)}</span>
+                <span class="cs-editor-sub">Your code</span>
               </div>
-
-              <div style="display:flex;gap:8px;align-items:center">
-                <button class="btn btn-sm btn-light" id="btn-editor-reset" style="background:#1e293b;color:#cbd5e1;border-color:#334155" title="Reset editor to blank">\u21BA Reset</button>
-              </div>
+              <button class="cs-ghost-btn" id="btn-editor-reset" title="Start again from the blank template">${csIcon("reset")}<span>Reset</span></button>
             </div>
 
             <!-- Code Editor Area (Full Height - AI Avatar moved down) -->
@@ -30615,7 +30944,7 @@ function renderCompilerWorkspace(opts = {}) {
                     <span class="inline-hint-step" id="inline-badge-step">STEP 1 HINT:</span>
                   </div>
                   <div class="inline-hint-body">
-                    <span class="inline-hint-text" id="inline-hint-text">${esc2(initialStepHints[currentLang] || initialStepHints.Python)}</span>
+                    <span class="inline-hint-text" id="inline-hint-text">${esc2(initialStepHints[currentLang] || GENERIC_STEP_HINT)}</span>
                   </div>
                 </div>
                 <div id="inline-hint-action-wrap"></div>
@@ -30653,56 +30982,58 @@ function renderCompilerWorkspace(opts = {}) {
 
           <!-- RIGHT PANEL: Test Cases Runner & Execution Console -->
           <div class="compiler-right">
-            <div class="terminal-tabs">
-              <button class="terminal-tab-btn active" id="tab-tc-btn">Test Cases Results</button>
-              <button class="terminal-tab-btn" id="tab-console-btn">Standard Output</button>
-              <button class="terminal-tab-btn" id="tab-diag-btn">Diagnostics</button>
+            <div class="terminal-tabs cs-tabs" role="tablist">
+              <button class="terminal-tab-btn active" id="tab-tc-btn">Test cases</button>
+              <button class="terminal-tab-btn" id="tab-console-btn">Output</button>
+              <button class="terminal-tab-btn" id="tab-diag-btn">Problems</button>
             </div>
 
             <!-- Panel Content: Test Cases -->
-            <div class="terminal-content" id="terminal-content-tests">
-              <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 10px;background:#f8fafc;border-radius:6px;border:1px solid #e2e8f0">
-                <span style="font-weight:700;color:var(--ink)">Evaluation Summary</span>
-                <span class="pill blue" id="eval-status-pill">Ready to Run</span>
+            <div class="terminal-content cs-results" id="terminal-content-tests">
+              <div class="cs-summary">
+                <div class="cs-summary-top">
+                  <div>
+                    <div class="cs-summary-label">Result</div>
+                    <div class="cs-summary-count" id="cs-summary-count">Not run yet</div>
+                  </div>
+                  <span class="pill blue" id="eval-status-pill">Ready to run</span>
+                </div>
+                <div class="cs-progress"><div class="cs-progress-fill" id="cs-progress-fill" style="width:0%"></div></div>
+                <div class="cs-summary-note" id="cs-summary-note">Press <strong>Run</strong> to check your code on ${visibleTests.length} test case${visibleTests.length === 1 ? "" : "s"} you can see${hiddenTestCount ? ` and ${hiddenTestCount} hidden one${hiddenTestCount === 1 ? "" : "s"}` : ""}.</div>
               </div>
 
-              <!-- 2 Visible Test Cases -->
-              <div style="font-size:11px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:0.8px;margin-top:4px">
-                Visible Test Cases (2 / 2)
-              </div>
+              ${visibleTests.length ? `<div class="cs-section-label">Test cases you can see \xB7 ${visibleTests.length}</div>` : ""}
 
               ${visibleTests.map((tc, idx) => `
                 <div class="test-case-card" id="tc-card-${tc.id}">
-                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-                    <strong style="color:var(--ink)">Test Case ${idx + 1}</strong>
-                    <span class="pill" id="tc-status-${tc.id}" style="background:#e2e8f0;color:#475569">Pending</span>
+                  <div class="cs-tc-head">
+                    <strong>Test case ${idx + 1}</strong>
+                    <span class="pill" id="tc-status-${tc.id}">Not run</span>
                   </div>
-                  <div style="font-size:11.5px;color:var(--muted)">Input: <code style="color:#0f172a">${esc2(tc.input)}</code></div>
-                  <div style="font-size:11.5px;color:var(--muted)">Expected: <code style="color:#0f172a">${esc2(tc.expected)}</code></div>
-                  <div id="tc-actual-wrap-${tc.id}" style="display:none;font-size:11.5px;margin-top:4px">
-                    Actual: <code id="tc-actual-${tc.id}"></code>
+                  <div class="cs-tc-grid">
+                    <div class="cs-tc-field"><span>Input</span><pre>${esc2(tc.input)}</pre></div>
+                    <div class="cs-tc-field"><span>Expected</span><pre>${esc2(tc.expected)}</pre></div>
+                    <div class="cs-tc-field cs-tc-actual" id="tc-actual-wrap-${tc.id}" style="display:none"><span>Your output</span><pre id="tc-actual-${tc.id}"></pre></div>
                   </div>
                 </div>
               `).join("")}
 
-              <!-- 5 Hidden Test Cases Summary -->
-              <div style="font-size:11px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:0.8px;margin-top:8px">
-                Server-Side Hidden Test Cases (5)
-              </div>
-              <div class="test-case-card" style="background:#f8fafc">
-                <div style="display:flex;justify-content:space-between;align-items:center">
+              ${hiddenTestCount ? `
+              <div class="cs-section-label">Hidden test cases \xB7 ${hiddenTestCount}</div>
+              <div class="test-case-card cs-hidden-card">
+                <div class="cs-tc-head">
                   <div>
-                    <strong style="color:var(--ink)">Hidden Test Suite</strong>
-                    <div style="font-size:11px;color:var(--muted);margin-top:2px">Edge cases, boundary values, extreme inputs</div>
+                    <strong>Hidden tests</strong>
+                    <div class="cs-muted">Edge cases and large inputs. Their values stay hidden.</div>
                   </div>
-                  <span class="pill" id="hidden-tests-status" style="background:#e2e8f0;color:#475569">0 / 5 Passed</span>
+                  <span class="pill" id="hidden-tests-status">0 / ${hiddenTestCount} passed</span>
                 </div>
-              </div>
+              </div>` : ""}
             </div>
 
             <!-- Panel Content: Console -->
             <div class="terminal-content" id="terminal-content-console" style="display:none;background:#090d16;color:#f8fafc;font-family:monospace">
-              <pre id="raw-console-output" style="margin:0;white-space:pre-wrap;color:#38bdf8">Ready. Click "Run Code" to execute with sample test cases.</pre>
+              <pre id="raw-console-output" style="margin:0;white-space:pre-wrap;color:#38bdf8">Run your code to see what it prints.</pre>
             </div>
 
             <!-- Panel Content: Diagnostics -->
@@ -30842,8 +31173,8 @@ function renderCompilerWorkspace(opts = {}) {
         }
       }, 300);
       if (reviewHelpBtn) {
-        reviewHelpBtn.innerHTML = "\u{1F399}\uFE0F Review &amp; Help";
-        reviewHelpBtn.style.background = "linear-gradient(135deg, #0f766e, #0d9488)";
+        reviewHelpBtn.innerHTML = `${csIcon("spark")}<span>Review &amp; Help</span>`;
+        reviewHelpBtn.style.removeProperty("background");
       }
     }
     function onAiSpeechEnd() {
@@ -30852,8 +31183,8 @@ function renderCompilerWorkspace(opts = {}) {
       const subEl = $13("#ai-help-sub");
       if (subEl) subEl.textContent = "Guidance complete";
       if (reviewHelpBtn) {
-        reviewHelpBtn.innerHTML = "\u{1F399}\uFE0F Review &amp; Help";
-        reviewHelpBtn.style.background = "linear-gradient(135deg, #0f766e, #0d9488)";
+        reviewHelpBtn.innerHTML = `${csIcon("spark")}<span>Review &amp; Help</span>`;
+        reviewHelpBtn.style.removeProperty("background");
       }
       clearTimeout(helpDismissTimer);
       helpDismissTimer = setTimeout(() => {
@@ -30870,7 +31201,7 @@ function renderCompilerWorkspace(opts = {}) {
         }
         const currentCode = textarea ? textarea.value : "";
         reviewHelpBtn.disabled = true;
-        reviewHelpBtn.innerHTML = "\u23F3 AI Reviewing...";
+        reviewHelpBtn.innerHTML = `${csIcon("spark")}<span>Reviewing\u2026</span>`;
         try {
           const resp = await request15("/api/compiler/review-help", {
             method: "POST",
@@ -30908,6 +31239,7 @@ function renderCompilerWorkspace(opts = {}) {
         } catch (err) {
           toast14(err.message, "error");
           dismissAiHelpModal();
+          reviewHelpBtn.innerHTML = `${csIcon("spark")}<span>Review &amp; Help</span>`;
         } finally {
           reviewHelpBtn.disabled = false;
         }
@@ -30925,6 +31257,7 @@ function renderCompilerWorkspace(opts = {}) {
     let lintDebounce = null;
     function runContinuousLineLint() {
       if (isExamMode || !continuousToggle || !continuousToggle.checked || !textarea) return;
+      if (!["Python", "C", "C++", "Java"].includes(currentLang)) return;
       const code = textarea.value || "";
       const lines = code.split("\n");
       let errorLine = null;
@@ -31108,6 +31441,8 @@ function renderCompilerWorkspace(opts = {}) {
     $13("#compiler-lang-select").onchange = (e) => {
       currentLang = e.target.value;
       state2.language = currentLang;
+      setEditorLanguage(textarea, currentLang);
+      if ($13("#cs-editor-lang")) $13("#cs-editor-lang").textContent = currentLang;
       state2.mentorStep = 1;
       lastEvaluatedCode = "";
       textarea.value = blankTemplates[currentLang] || "";
@@ -31118,7 +31453,7 @@ function renderCompilerWorkspace(opts = {}) {
       const inlineBadgeStep2 = $13("#inline-badge-step");
       const inlineHintText2 = $13("#inline-hint-text");
       const actionWrap = $13("#inline-hint-action-wrap");
-      const hint = initialStepHints[currentLang] || initialStepHints.Python;
+      const hint = initialStepHints[currentLang] || GENERIC_STEP_HINT;
       if (inlineBar) inlineBar.className = "editor-inline-line-hint default";
       if (inlineBadgeIcon2) inlineBadgeIcon2.textContent = "\u{1F4A1}";
       if (inlineBadgeStep2) inlineBadgeStep2.textContent = "STEP 1 HINT:";
@@ -31129,7 +31464,7 @@ function renderCompilerWorkspace(opts = {}) {
         if (chip) chip.className = i2 === 1 ? "step-chip active" : "step-chip";
       }
       toast14(`Switched to ${currentLang}. Editor reset.`);
-      speakAiMessage(`Switched to ${currentLang}. Step 1: Read the two space-separated numbers.`);
+      speakAiMessage(`Switched to ${currentLang}.`);
     };
     $13("#btn-editor-reset").onclick = () => {
       state2.mentorStep = 1;
@@ -31141,7 +31476,7 @@ function renderCompilerWorkspace(opts = {}) {
       const inlineBadgeStep2 = $13("#inline-badge-step");
       const inlineHintText2 = $13("#inline-hint-text");
       const actionWrap = $13("#inline-hint-action-wrap");
-      const hint = initialStepHints[currentLang] || initialStepHints.Python;
+      const hint = initialStepHints[currentLang] || GENERIC_STEP_HINT;
       if (inlineBar) inlineBar.className = "editor-inline-line-hint default";
       if (inlineBadgeIcon2) inlineBadgeIcon2.textContent = "\u{1F4A1}";
       if (inlineBadgeStep2) inlineBadgeStep2.textContent = "STEP 1 HINT:";
@@ -31479,7 +31814,7 @@ function renderCompilerWorkspace(opts = {}) {
         if (inlineBar) inlineBar.className = "editor-inline-line-hint default";
         if (inlineBadgeIcon2) inlineBadgeIcon2.textContent = "\u{1F4A1}";
         if (inlineBadgeStep2) inlineBadgeStep2.textContent = "STEP 1 HINT:";
-        const defaultHint = initialStepHints[currentLang] || initialStepHints.Python;
+        const defaultHint = initialStepHints[currentLang] || GENERIC_STEP_HINT;
         if (inlineHintText2) inlineHintText2.textContent = defaultHint;
         if (actionWrap) actionWrap.innerHTML = "";
         return;
@@ -31662,9 +31997,10 @@ function renderCompilerWorkspace(opts = {}) {
         toast14("Please write code in the editor before executing.", "error");
         return;
       }
-      $13("#eval-status-pill").textContent = "Evaluating sandbox...";
+      $13("#eval-status-pill").textContent = "Running\u2026";
+      if ($13("#cs-summary-count")) $13("#cs-summary-count").textContent = "Running your code\u2026";
       $13("#eval-status-pill").className = "pill orange";
-      $13("#raw-console-output").textContent = "Sending payload to isolated compiler sandbox...";
+      $13("#raw-console-output").textContent = "Running your code\u2026";
       if (!isExamMode) triggerAiAvatarState("thinking", "Compiling and verifying test cases...");
       try {
         const evalRes = await request15("/api/compiler/evaluate", {
@@ -31706,12 +32042,23 @@ function renderCompilerWorkspace(opts = {}) {
         const hiddenTotal = Number.isFinite(evalRes.hiddenSummary?.total) ? evalRes.hiddenSummary.total : null;
         const hiddenPill = $13("#hidden-tests-status");
         if (hiddenPill) {
-          hiddenPill.textContent = `${hiddenPassed} / ${hiddenTotal} Passed`;
+          hiddenPill.textContent = `${hiddenPassed} / ${hiddenTotal} passed`;
           hiddenPill.className = `pill ${hiddenPassed === hiddenTotal ? "green" : "orange"}`;
+        }
+        const summaryCount = $13("#cs-summary-count");
+        if (summaryCount) summaryCount.textContent = `${evalRes.totalPassed} of ${evalRes.totalTests} passed`;
+        const summaryNote = $13("#cs-summary-note");
+        if (summaryNote) {
+          summaryNote.textContent = evalRes.compileError ? "Your code did not compile. The Problems tab shows why." : evalRes.totalTests && evalRes.totalPassed === evalRes.totalTests ? "Every test case passed. You can submit." : "Compare your output with the expected output below, fix your code and run it again.";
+        }
+        const progressFill = $13("#cs-progress-fill");
+        if (progressFill) {
+          progressFill.style.width = `${evalRes.totalTests ? Math.round(100 * evalRes.totalPassed / evalRes.totalTests) : 0}%`;
+          progressFill.classList.toggle("done", evalRes.totalTests > 0 && evalRes.totalPassed === evalRes.totalTests);
         }
         const evalPill = $13("#eval-status-pill");
         if (evalPill) {
-          evalPill.textContent = `${evalRes.status} (${evalRes.totalPassed} / ${evalRes.totalTests} Passed)`;
+          evalPill.textContent = evalRes.status;
           evalPill.className = `pill ${evalRes.status === "Accepted" ? "green" : "orange"}`;
         }
         const firstActual = evalRes.visibleResults?.[0]?.actual || "";
@@ -31836,10 +32183,10 @@ Verdict: ${evalRes.status}`;
             mode,
             assessmentId: assessmentId || null
           });
-          const pill = $13("#eval-status-pill");
-          if (pill) {
-            pill.textContent = kept.queued ? "Saved \u2014 not marked yet" : "Not saved";
-            pill.className = `pill ${kept.queued ? "orange" : "red"}`;
+          const pill2 = $13("#eval-status-pill");
+          if (pill2) {
+            pill2.textContent = kept.queued ? "Saved \u2014 not marked yet" : "Not saved";
+            pill2.className = `pill ${kept.queued ? "orange" : "red"}`;
           }
           $13("#raw-console-output").textContent = kept.message;
           toast14(kept.message, kept.queued ? "info" : "error");
@@ -31847,6 +32194,12 @@ Verdict: ${evalRes.status}`;
         }
         toast14(err.message, "error");
         $13("#raw-console-output").textContent = `Execution error: ${err.message}`;
+        const pill = $13("#eval-status-pill");
+        if (pill) {
+          pill.textContent = "Could not run";
+          pill.className = "pill red";
+        }
+        if ($13("#cs-summary-count")) $13("#cs-summary-count").textContent = "Not run";
       }
     }
     $13("#btn-compiler-run").onclick = () => executeAndEvaluate(false);

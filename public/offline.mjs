@@ -38,6 +38,22 @@ export function noteReachability(got) {
   reachable = got;
   render();
   if (got) flushQueue();
+  else recheckSoon();
+}
+
+// One request that never arrived (a dropped connection while the server restarted, a tab
+// woken from sleep) used to leave the strip up until the student happened to do something
+// that made another request: the site was back, the strip still said it could not be reached.
+// So while it is up, the server is asked again, a little less often each time.
+let recheck = null;
+function recheckSoon(delay = 3_000) {
+  if (recheck || typeof window === 'undefined') return;
+  recheck = setTimeout(async () => {
+    recheck = null;
+    if (reachable) return;
+    await probe();
+    if (!reachable) recheckSoon(Math.min(delay * 2, 30_000));
+  }, delay);
 }
 
 function load() {
