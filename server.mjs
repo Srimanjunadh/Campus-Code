@@ -187,7 +187,8 @@ const mime = {
   '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
-  '.jpg': 'image/jpeg'
+  '.jpg': 'image/jpeg',
+  '.woff2': 'font/woff2'
 };
 
 // Which kind of deployment this is, decided from the evidence rather than from NODE_ENV

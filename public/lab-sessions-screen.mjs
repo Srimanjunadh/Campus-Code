@@ -1,6 +1,7 @@
 // Faculty: the lab timetable that opens one syllabus experiment at a time, and the
 // Completed / Re-practice decisions. Passing the tests never completes an experiment;
 // only a faculty decision here does.
+import { mathText } from './math.mjs';
 import { esc } from './view-helpers.mjs';
 import { exampleTimetable, periodStrip } from './timetable-example.mjs';
 import { openLabRecord, downloadMarksSheet } from './lab-record-screen.mjs';
@@ -59,7 +60,7 @@ function challengePanel(c, experiments) {
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="pill ${p.difficulty === 'EASY' ? 'green' : p.difficulty === 'MEDIUM' ? 'blue' : 'orange'}">${esc(LEVEL_NAMES[p.difficulty] || p.difficulty)}</span>
       <strong>${esc(p.title || 'Being written')}</strong><small style="color:var(--muted)">from ${esc(expTitle[p.experimentId] || 'an experiment')}</small>
       ${p.status === 'READY' ? '' : `<span class="pill orange">${esc(p.error || 'Waiting for the AI')}</span>`}</div>
-    ${p.statement ? `<details><summary style="cursor:pointer;font-size:12.5px">Read the problem</summary><p style="white-space:pre-wrap;font-size:12.5px">${esc(p.statement)}</p>
+    ${p.statement ? `<details><summary style="cursor:pointer;font-size:12.5px">Read the problem</summary><p style="white-space:pre-wrap;font-size:12.5px">${mathText(p.statement)}</p>
       <small>Input: ${esc(p.inputFormat)}<br>Output: ${esc(p.outputFormat)}</small></details>` : ''}
     ${editable ? `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12.5px">Swap for a new problem from
       <select class="wc-swap-exp" data-id="${esc(p.id)}">${c.covered.map(e => `<option value="${esc(e.id)}" ${e.id === p.experimentId ? 'selected' : ''}>${esc(e.number)}. ${esc(e.title)}</option>`).join('')}</select>
