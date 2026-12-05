@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Campus Code licence keys, for the vendor's PC only.
+// SmartCompile licence keys, for the vendor's PC only.
 //
 //   node scripts/licence-tool.mjs init [--private <file>]
 //       Once. Makes the signing key pair. The private key is saved outside this repository
@@ -39,7 +39,7 @@ const command = a._[0];
 
 if (command === 'init') {
   const privatePath = resolve(a.private || defaultPrivate);
-  if (insideRepo(privatePath)) fail('The private key must be kept outside the Campus Code folder, so it can never be committed.');
+  if (insideRepo(privatePath)) fail('The private key must be kept outside the SmartCompile folder, so it can never be committed.');
   if (existsSync(privatePath)) fail(`A private key already exists at ${privatePath}. Not overwriting it: keys already issued depend on it.`);
   const { publicKeyPem, privateKeyPem } = newKeyPair();
   mkdirSync(dirname(privatePath), { recursive: true });

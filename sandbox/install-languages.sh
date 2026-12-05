@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs into the running Piston sandbox the languages Campus Code teaches. Run once,
+# Installs into the running Piston sandbox the languages SmartCompile teaches. Run once,
 # after `docker compose -f sandbox/docker-compose.yml up -d`. It downloads roughly 2 GB and
 # takes several minutes; it is safe to run again, which reinstalls nothing already present.
 #
@@ -88,11 +88,11 @@ done
 
 if [ "$missing" -gt 0 ]; then
   echo
-  echo "$missing of the runtimes Campus Code asks for are not installed. Submissions in" >&2
+  echo "$missing of the runtimes SmartCompile asks for are not installed. Submissions in" >&2
   echo "those languages will fall through to whatever else is configured." >&2
   exit 1
 fi
 
 echo
 echo "All six runtimes are installed. Now set PISTON_URL=$PISTON in .env and restart"
-echo "Campus Code. /api/health will report the sandbox it is using."
+echo "SmartCompile. /api/health will report the sandbox it is using."

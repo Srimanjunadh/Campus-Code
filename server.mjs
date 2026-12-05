@@ -243,11 +243,11 @@ if (process.env.LOAD_TEST_STUDENTS && process.env.NODE_ENV !== 'production'
 }
 
 // ===========================================================================
-// LTI 1.3 — a college's Moodle or Canvas launching Campus Code
+// LTI 1.3 — a college's Moodle or Canvas launching SmartCompile
 //
 // lib/lti.mjs decides whether a launch is genuine. This part does the things a pure file
 // cannot: fetch the platform's keys, hold the handful of in-flight logins, and turn an
-// accepted launch into a Campus Code session.
+// accepted launch into a SmartCompile session.
 // ===========================================================================
 
 // Logins we have started and not yet finished. In memory with one server: they live for ten
@@ -303,17 +303,17 @@ async function ltiKey() {
 function ltiRefusal(res, reason) {
   const safe = String(reason).replace(/[<>&"]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c]));
   return htmlPage(res, 400, `<!doctype html><html lang="en"><head><meta charset="utf-8">
-<title>Campus Code could not open</title>
+<title>SmartCompile could not open</title>
 <style>body{font:16px/1.5 system-ui,sans-serif;margin:0;padding:40px 24px;color:#102c28;background:#f6f8f7}
 main{max-width:34rem;margin:0 auto}h1{font-size:19px;margin:0 0 12px}p{margin:0 0 10px;color:#3c4f4b}</style></head>
-<body><main><h1>Campus Code could not open this activity</h1>
+<body><main><h1>SmartCompile could not open this activity</h1>
 <p>${safe}</p>
-<p>If it keeps happening, your college's Campus Code administrator can check the setup in their VLE.</p>
+<p>If it keeps happening, your college's SmartCompile administrator can check the setup in their VLE.</p>
 </main></body></html>`, { frameable: true });
 }
 
 /**
- * Hands the browser a Campus Code session and sends it to the right screen.
+ * Hands the browser a SmartCompile session and sends it to the right screen.
  *
  * The token goes in the page rather than in the URL: a URL ends up in the browser history,
  * in the VLE's logs and in a Referer header, and this one signs someone in for a week.
@@ -321,9 +321,9 @@ main{max-width:34rem;margin:0 auto}h1{font-size:19px;margin:0 0 12px}p{margin:0 
 function ltiHandOver(res, token, target) {
   const payload = JSON.stringify({ token, target }).replace(/</g, '\\u003c');
   return htmlPage(res, 200, `<!doctype html><html lang="en"><head><meta charset="utf-8">
-<title>Opening Campus Code…</title>
+<title>Opening SmartCompile…</title>
 <style>body{font:16px/1.5 system-ui,sans-serif;margin:0;padding:40px 24px;color:#102c28;background:#f6f8f7}</style>
-</head><body><p>Opening Campus Code…</p><script>
+</head><body><p>Opening SmartCompile…</p><script>
 (function () {
   var d = ${payload};
   try { localStorage.setItem('auth_token', d.token); } catch (e) {}
@@ -333,7 +333,7 @@ function ltiHandOver(res, token, target) {
 }
 
 /**
- * Finds or creates the Campus Code user a launch is for.
+ * Finds or creates the SmartCompile user a launch is for.
  *
  * Matched first on the platform's own user id, which is the only identifier guaranteed to be
  * stable — an email can change, and a name is not an identifier at all. An existing account
@@ -342,7 +342,7 @@ function ltiHandOver(res, token, target) {
  *
  * Two deliberate limits:
  *   * a launch never changes an existing user's role. Being an Instructor in one Moodle
- *     course is not a reason to become faculty across Campus Code.
+ *     course is not a reason to become faculty across SmartCompile.
  *   * a launch only creates staff when the administrator who registered the platform said
  *     it may. By default it can create students and nothing else.
  */
@@ -361,13 +361,13 @@ async function ltiUserFor(launch, registration) {
   }
 
   if (!launch.email) {
-    return { error: 'Your college\'s system did not send an email address, so Campus Code ' +
+    return { error: 'Your college\'s system did not send an email address, so SmartCompile ' +
       'cannot tell which account is yours. Please sign in directly once, and the next launch will work.' };
   }
 
   const staff = ['FACULTY', 'HOD'].includes(launch.role);
   if (staff && registration.allowStaffProvisioning !== true) {
-    return { error: 'Campus Code has no account for you yet, and this platform is not set up ' +
+    return { error: 'SmartCompile has no account for you yet, and this platform is not set up ' +
       'to create staff accounts. Your department administrator can add you.' };
   }
   const ltiLicenceStop = staff ? null : licenceRefusal(currentLicence(), 'student');
@@ -445,7 +445,7 @@ async function sendToGuardian(message) {
     return { ok: false, error: 'Email to guardians is not set up on this server.', notConfigured: true };
   }
 
-  return { ok: false, error: `Campus Code cannot send over ${message.channel}.` };
+  return { ok: false, error: `SmartCompile cannot send over ${message.channel}.` };
 }
 
 /** Which students a member of staff may set up or read guardian links for. */
@@ -604,7 +604,7 @@ function mayActForStudent(actor, student) {
 //
 // lib/sso.mjs holds the rules. Here are the parts that need a browser, a network and a
 // clock: the cookie that ties a sign-in to the browser that started it, the exchange of the
-// authorization code for an identity, and turning that identity into a Campus Code session.
+// authorization code for an identity, and turning that identity into a SmartCompile session.
 // ===========================================================================
 
 // state -> pending; shared between copies like the LTI logins above.
@@ -663,7 +663,7 @@ function ssoRefusal(res, message) {
 main{max-width:34rem;margin:0 auto}h1{font-size:19px;margin:0 0 12px}p{margin:0 0 10px;color:#3c4f4b}
 a{color:#0d3832}</style></head>
 <body><main><h1>Could not sign in</h1><p>${safe}</p>
-<p><a href="/">Back to Campus Code</a></p></main></body></html>`);
+<p><a href="/">Back to SmartCompile</a></p></main></body></html>`);
 }
 
 async function ltiLogin(req, res, params) {
@@ -684,14 +684,14 @@ async function ltiLogin(req, res, params) {
 }
 
 /**
- * Finds or creates the Campus Code user an SSO identity is for.
+ * Finds or creates the SmartCompile user an SSO identity is for.
  *
  * Same shape as ltiUserFor and the same reasoning: matched on the provider's own subject,
  * which is stable, then linked by email within that university only.
  *
  * The difference is that SSO may create any account, including staff, because the identity
  * provider IS the college's own directory — that is the whole point of connecting it. What
- * it may not do is decide the role: that comes from a list a Campus Code administrator
+ * it may not do is decide the role: that comes from a list a SmartCompile administrator
  * wrote, and never from a claim.
  */
 function ssoUserFor(identity, provider) {
@@ -741,7 +741,7 @@ function guardianLinksFor(user) {
   });
 }
 
-/** A plain page for a guardian, who is not a Campus Code user and has no account. */
+/** A plain page for a guardian, who is not a SmartCompile user and has no account. */
 function guardianPage(heading, body) {
   const esc = s => String(s).replace(/[<>&"]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c]));
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -2202,7 +2202,7 @@ const routes = {
       });
     }
 
-    // The college's own Campus Code licence (lib/licence.mjs), before the per-university quota.
+    // The college's own SmartCompile licence (lib/licence.mjs), before the per-university quota.
     const signupLicenceStop = licenceRefusal(currentLicence(), 'student');
     if (signupLicenceStop) return json(res, 403, { error: signupLicenceStop });
 
@@ -2750,7 +2750,7 @@ const routes = {
     const { confirmToken, ...safe } = link;
     return json(res, 201, {
       link: safe,
-      // The college sends this to the guardian however it already talks to them. Campus Code
+      // The college sends this to the guardian however it already talks to them. SmartCompile
       // does not assume it can message someone who has not agreed to be messaged.
       confirmUrl: `${publicBase(req)}/api/guardians/confirm?token=${confirmToken}`
     });
@@ -2773,7 +2773,7 @@ const routes = {
       link.state = LINK_STATES.DECLINED;
       link.confirmToken = null;
       return htmlPage(res, 200, guardianPage('No updates will be sent',
-        'You will not hear from Campus Code about this student again.'));
+        'You will not hear from SmartCompile about this student again.'));
     }
 
     link.state = LINK_STATES.ACTIVE;
@@ -3035,7 +3035,7 @@ const routes = {
         action: 'SSO_REFUSED', entityType: 'SECURITY', status: 'BLOCKED',
         details: auditLine('refused', { provider, reason: `exchange failed: ${err.message}` })
       });
-      return ssoRefusal(res, 'Campus Code could not complete that sign-in. Please try again.');
+      return ssoRefusal(res, 'SmartCompile could not complete that sign-in. Please try again.');
     }
 
     const checked = validateIdentity(claims, { provider, pending, state });
@@ -3051,7 +3051,7 @@ const routes = {
     const found = ssoUserFor(identity, provider);
     if (found.error) return ssoRefusal(res, found.error);
     const user = found.user;
-    if (isDeactivated(user)) return ssoRefusal(res, 'This Campus Code account has been deactivated.');
+    if (isDeactivated(user)) return ssoRefusal(res, 'This SmartCompile account has been deactivated.');
 
     const token = await new SignJWT({ sub: user.id, role: user.role, via: 'sso' })
       .setProtectedHeader({ alg: 'HS256' })
@@ -3064,7 +3064,7 @@ const routes = {
       action: found.created ? 'SSO_ACCOUNT_CREATED' : 'SSO_LOGIN',
       entityType: 'AUTH',
       details: auditLine('ok', { email: user.email, provider }) +
-        (found.created ? ' A Campus Code account was created for them.' : '')
+        (found.created ? ' A SmartCompile account was created for them.' : '')
     });
 
     res.setHeader('Set-Cookie', ssoCookie('', { clear: true }));
@@ -3130,7 +3130,7 @@ const routes = {
     if (clash) return json(res, 409, { error: 'That university already has a sign-in provider.' });
 
     // Two universities claiming one email domain means nobody can sign in with it, because
-    // Campus Code will not guess which campus someone belongs to.
+    // SmartCompile will not guess which campus someone belongs to.
     const taken = provider.allowedDomains.filter(d =>
       dbStore.ssoProviders.some(p => (p.allowedDomains || []).includes(d)));
     if (taken.length) {
@@ -3211,7 +3211,7 @@ const routes = {
     }
 
     const registration = findRegistration(dbStore.ltiRegistrations, pending.issuer, pending.clientId);
-    if (!registration) return ltiRefusal(res, 'This platform is no longer registered with Campus Code.');
+    if (!registration) return ltiRefusal(res, 'This platform is no longer registered with SmartCompile.');
 
     // The signature, against the keys the platform publishes. Nothing in the token is
     // believed before this, including which key it claims to be signed with.
@@ -3229,7 +3229,7 @@ const routes = {
         action: 'LTI_LAUNCH_REJECTED', entityType: 'SECURITY', status: 'BLOCKED',
         details: `A launch from ${pending.issuer} could not be verified: ${err.message}`
       });
-      return ltiRefusal(res, 'Campus Code could not verify who sent this launch.');
+      return ltiRefusal(res, 'SmartCompile could not verify who sent this launch.');
     }
 
     const checked = validateLaunch(payload, {
@@ -3253,7 +3253,7 @@ const routes = {
     if (found.error) return ltiRefusal(res, found.error);
     const user = found.user;
 
-    if (isDeactivated(user)) return ltiRefusal(res, 'This Campus Code account has been deactivated.');
+    if (isDeactivated(user)) return ltiRefusal(res, 'This SmartCompile account has been deactivated.');
 
     const token = await new SignJWT({ sub: user.id, role: user.role, via: 'lti' })
       .setProtectedHeader({ alg: 'HS256' })
@@ -3268,7 +3268,7 @@ const routes = {
       entityType: 'AUTH',
       details: `Launched from ${registration.platformName || registration.issuer}` +
         (launch.context.title ? ` (${launch.context.title})` : '') +
-        (found.created ? ', and a Campus Code account was created for them.' : '.'),
+        (found.created ? ', and a SmartCompile account was created for them.' : '.'),
       metadata: { deploymentId: launch.deploymentId, ltiRole: launch.role, contextId: launch.context.id }
     });
 
@@ -3341,7 +3341,7 @@ const routes = {
     recordAuditLog({
       actorId: user.id, actorEmail: user.email, actorRole: user.role,
       action: 'LTI_REGISTRATION_CREATED', entityType: 'SECURITY', entityId: registration.id,
-      details: `Connected ${registration.platformName || registration.issuer} to Campus Code.`
+      details: `Connected ${registration.platformName || registration.issuer} to SmartCompile.`
     });
     return json(res, 201, { registration });
   },
@@ -3367,7 +3367,7 @@ const routes = {
   },
 
   // Is the server there? Nothing else: no session, no data, nothing that could leak who is
-  // using it. The page asks this on start-up so it can tell a student "Campus Code cannot be
+  // using it. The page asks this on start-up so it can tell a student "SmartCompile cannot be
   // reached" instead of showing a sign-in form that fails for no stated reason, and it is
   // the obvious thing for a load balancer or an uptime check to point at.
   //
@@ -3752,7 +3752,7 @@ const routes = {
     const url = otpauthUrl({
       secret,
       account: me.email || me.rollNumber || me.id,
-      issuer: dbStore.tenants.find(t => t.id === me.tenantId)?.name || 'Campus Code'
+      issuer: dbStore.tenants.find(t => t.id === me.tenantId)?.name || 'SmartCompile'
     });
 
     // The secret has to reach the person setting it up -- that is what enrolment is -- so
@@ -5400,7 +5400,7 @@ const routes = {
     const csvSeats = licenceSeatsLeft(csvLicence);
     if (csvStudents && csvSeats !== null && csvStudents > csvSeats) {
       return json(res, 403, { error: licenceRefusal(csvLicence)
-        || `This file adds ${csvStudents} students, but the Campus Code licence has ${csvSeats} student place${csvSeats === 1 ? '' : 's'} left. `
+        || `This file adds ${csvStudents} students, but the SmartCompile licence has ${csvSeats} student place${csvSeats === 1 ? '' : 's'} left. `
           + 'Please split the file or extend the licence first.' });
     }
     if (dryRun) {
@@ -6524,7 +6524,7 @@ const routes = {
       success: true,
       latencyMs: 14,
       model: dbStore.integrations.groq.model + ' (Simulated Verified Response)',
-      response: 'CodeLab Campus AI Engine connection handshake verified successfully!'
+      response: 'SmartCompile AI connection handshake verified successfully!'
     });
   },
 
@@ -6830,7 +6830,7 @@ const routes = {
   // =========================================================================
   // MODULE 13: SETTINGS APIs
   // =========================================================================
-  // The college's Campus Code licence: what it covers and how long for. Platform admins only.
+  // The college's SmartCompile licence: what it covers and how long for. Platform admins only.
   // This route sends only the key's fingerprint, not the key.
   'GET /api/licence': async (req, res) => {
     const user = await requireSuperAdmin(req, res);
@@ -8239,7 +8239,7 @@ Goal:
     const apiKey = process.env.GROQ_API_KEY || dbStore.integrations.groq.apiKey;
     if (apiKey && apiKey !== 'your_groq_api_key_here' && !apiKey.includes('mock')) {
       try {
-        const sysPrompt = `You are CodeLab Campus AI Mentor, a friendly, encouraging university programming professor.
+        const sysPrompt = `You are SmartCompile AI Mentor, a friendly, encouraging university programming professor.
 Your rules:
 1. Guide the student step by step in natural simple English.
 2. DO NOT provide the complete solution or next line of raw code.
@@ -8749,7 +8749,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
             messages: [
               {
                 role: 'system',
-                content: 'You are CodeLab Campus AI Mentor, a friendly, encouraging university programming tutor. Provide hints, conceptual breakdowns, edge case alerts, and debugging advice without just spoiling the entire code immediately.'
+                content: 'You are SmartCompile AI Mentor, a friendly, encouraging university programming tutor. Provide hints, conceptual breakdowns, edge case alerts, and debugging advice without just spoiling the entire code immediately.'
               },
               ...(context ? [{ role: 'system', content: `Current student editor code:\n${context}` }] : []),
               { role: 'user', content: prompt }
@@ -9107,7 +9107,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
       // teaching slot anywhere in the data. The three lab sessions that were here were
       // invented whole, so this is empty with a reason rather than filled with a guess.
       todaysSchedule: [],
-      todaysScheduleNote: 'No timetable is recorded in Campus Code yet, so there is nothing to show for today.',
+      todaysScheduleNote: 'No timetable is recorded in SmartCompile yet, so there is nothing to show for today.',
       upcomingActivities,
       recentStudentActivity,
       performanceOverview: {
@@ -10855,7 +10855,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         skipped.push({
           rollNumber: items[i].rollNumber || null,
           fullName: items[i].fullName || null,
-          reason: 'No student places left (university quota or Campus Code licence)'
+          reason: 'No student places left (university quota or SmartCompile licence)'
         });
         continue;
       }
@@ -11014,7 +11014,7 @@ Current Solution Stage: ${stage || 'Conceptual Guidance'}`;
         skipped.push({
           rollNumber: candidates[i].rollNumber || null,
           fullName: candidates[i].fullName || null,
-          reason: 'No student places left (university quota or Campus Code licence)'
+          reason: 'No student places left (university quota or SmartCompile licence)'
         });
         continue;
       }
@@ -12434,7 +12434,7 @@ server.listen(PORT, HOST, () => {
   // which collided.
   const bound = server.address()?.port ?? PORT;
   console.log(`LISTENING_ON ${bound}`);
-  console.log(`🚀 CodeLab Campus Server running on http://${HOST}:${bound}`);
+  console.log(`🚀 SmartCompile server running on http://${HOST}:${bound}`);
   console.log(`✨ Environment: ${process.env.NODE_ENV || 'development'}`);
   if (cluster) { cluster.start(); console.log(`🧩 Cluster: copy ${INSTANCE_ID}, sharing changes with the other copies.`); }
   console.log(`🔐 Database: ${persisted ? 'PostgreSQL (data is saved)' : 'NOT connected - data is in memory only and is lost on restart'}`);

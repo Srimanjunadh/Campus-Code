@@ -1,4 +1,4 @@
-// Read-only inspection of the Campus Code database. Run from the project folder.
+// Read-only inspection of the SmartCompile database. Run from the project folder.
 import dotenv from 'dotenv';
 dotenv.config({ path: '.env.local' });
 dotenv.config();

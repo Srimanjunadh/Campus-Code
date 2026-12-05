@@ -128,11 +128,11 @@ test('the enrolment URL is one an authenticator can read', () => {
   assert.equal(parsed.searchParams.get('digits'), '6');
   assert.equal(parsed.searchParams.get('period'), '30');
   assert.equal(parsed.searchParams.get('algorithm'), 'SHA1');
-  assert.equal(parsed.searchParams.get('issuer'), 'Campus Code');
+  assert.equal(parsed.searchParams.get('issuer'), 'SmartCompile');
 
   // The label carries the issuer and the account, both escaped. An account name with a
   // space or an @ in it must not break the URL.
-  assert.ok(url.includes('Campus%20Code:anjali.singh%40campus.edu'), url);
+  assert.ok(url.includes('SmartCompile:anjali.singh%40campus.edu'), url);
 
   const spaced = otpauthUrl({ secret, account: 'Prof Anjali Singh', issuer: 'Apex Institute' });
   assert.doesNotThrow(() => new URL(spaced));

@@ -1,4 +1,4 @@
-# A code sandbox Campus Code runs itself.
+# A code sandbox SmartCompile runs itself.
 #
 # Student submissions used to go to ce.judge0.com, a free shared service with no agreement
 # behind it, and Python ran as a child process on the web server with no isolation at all.
@@ -9,7 +9,7 @@
 #   docker compose -f sandbox/docker-compose.yml up -d
 #   bash sandbox/install-languages.sh        # installs the compilers, once, ~2 GB
 #
-# Then set PISTON_URL=http://127.0.0.1:2000 in .env and restart Campus Code.
+# Then set PISTON_URL=http://127.0.0.1:2000 in .env and restart SmartCompile.
 # /api/health reports which sandbox it is using.
 
 services:

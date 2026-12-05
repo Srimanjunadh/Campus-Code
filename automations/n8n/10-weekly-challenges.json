@@ -1,6 +1,6 @@
 {
   "id": "CcChallenges0010",
-  "name": "Campus Code - Prepare weekly coding challenges",
+  "name": "SmartCompile - Prepare weekly coding challenges",
   "nodes": [
     {
       "id": "wc-1",
@@ -39,7 +39,7 @@
     },
     {
       "id": "wc-3",
-      "name": "Sign in to Campus Code",
+      "name": "Sign in to SmartCompile",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
@@ -72,7 +72,7 @@
           "parameters": [
             {
               "name": "Authorization",
-              "value": "=Bearer {{ $('Sign in to Campus Code').item.json.token }}"
+              "value": "=Bearer {{ $('Sign in to SmartCompile').item.json.token }}"
             }
           ]
         },
@@ -83,7 +83,7 @@
     }
   ],
   "connections": {
-    "Sign in to Campus Code": {
+    "Sign in to SmartCompile": {
       "main": [
         [
           {
@@ -98,7 +98,7 @@
       "main": [
         [
           {
-            "node": "Sign in to Campus Code",
+            "node": "Sign in to SmartCompile",
             "type": "main",
             "index": 0
           }
@@ -109,7 +109,7 @@
       "main": [
         [
           {
-            "node": "Sign in to Campus Code",
+            "node": "Sign in to SmartCompile",
             "type": "main",
             "index": 0
           }

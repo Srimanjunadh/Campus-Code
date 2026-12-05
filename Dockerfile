@@ -1,4 +1,4 @@
-# Campus Code server image, for running several copies behind a load balancer
+# SmartCompile server image, for running several copies behind a load balancer
 # (E2E Networks scale group; see docs/DEPLOY-E2E.md). Railway still builds with Nixpacks
 # (railway.json) and does not use this file.
 FROM node:22-alpine

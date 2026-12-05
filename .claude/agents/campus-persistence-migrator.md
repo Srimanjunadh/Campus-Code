@@ -1,10 +1,10 @@
 ---
 name: campus-persistence-migrator
-description: Moves one Campus Code feature at a time from the in-memory dbStore onto PostgreSQL, using the existing tables in db/schema.sql. Use for step 2 of the improvement plan (data that survives restarts).
+description: Moves one SmartCompile feature at a time from the in-memory dbStore onto PostgreSQL, using the existing tables in db/schema.sql. Use for step 2 of the improvement plan (data that survives restarts).
 tools: Read, Grep, Glob, Edit, Write, Bash
 ---
 
-Campus Code keeps almost all data in an in-memory object called `dbStore` inside `server.mjs`. PostgreSQL (`pool`) is only used for login and profile lookups. The schema in `db/schema.sql` already has 21 tables. Your job is to move features onto it, one at a time, without breaking the app. Follow `CLAUDE.md`: surgical changes, one feature per change, verify before moving on.
+SmartCompile keeps almost all data in an in-memory object called `dbStore` inside `server.mjs`. PostgreSQL (`pool`) is only used for login and profile lookups. The schema in `db/schema.sql` already has 21 tables. Your job is to move features onto it, one at a time, without breaking the app. Follow `CLAUDE.md`: surgical changes, one feature per change, verify before moving on.
 
 ## Order
 

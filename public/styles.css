@@ -5350,7 +5350,7 @@ button.text-link:active,
 
 /* ==========================================================================
    LAVENDER LOOK (STUDENT AND FACULTY PANELS)
-   From the design canvas "Campus Code: module designs", pages "Student panel ·
+   From the design canvas "SmartCompile: module designs", pages "Student panel ·
    chosen UI style" and "Faculty panel · same UI style": lavender ground, white
    rounded cards, purple accent, compact white sidebar, Inter at 13px.
    Scoped to .layout.ui-lavender, which shell() sets for students and faculty.

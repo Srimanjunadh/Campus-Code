@@ -1,4 +1,4 @@
-// Platform admin: the college's Campus Code licence. Shows what it covers, warns before it
+// Platform admin: the college's SmartCompile licence. Shows what it covers, warns before it
 // ends, and lets the admin paste in a new key (renewal or more students).
 import { esc } from './view-helpers.mjs';
 
@@ -54,7 +54,7 @@ export async function renderLicence() {
     <div class="welcome"><div>
       <div class="eyebrow">PLATFORM</div>
       <h1 class="h1">Licence</h1>
-      <p class="sub">This college's Campus Code licence: the institution, how many students it covers, and until when. Paste a new key here to renew or add students.</p>
+      <p class="sub">This college's SmartCompile licence: the institution, how many students it covers, and until when. Paste a new key here to renew or add students.</p>
     </div></div>
     ${error ? `<div class="panel"><p style="margin:0;color:var(--muted)">${esc(error)}</p></div>` : `
     <div class="panel" style="display:grid;gap:14px">

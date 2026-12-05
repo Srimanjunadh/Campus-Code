@@ -1,6 +1,6 @@
 {
   "id": "JldEAz5E7pXTSLxp",
-  "name": "Campus Code - Student CSV import form",
+  "name": "SmartCompile - Student CSV import form",
   "nodes": [
     {
       "id": "cc-1",
@@ -12,7 +12,7 @@
         0
       ],
       "parameters": {
-        "formTitle": "Import students into Campus Code",
+        "formTitle": "Import students into SmartCompile",
         "formDescription": "CSV with a header row. Columns: name, email, rollNumber, role (optional, defaults to STUDENT).",
         "formFields": {
           "values": [
@@ -62,7 +62,7 @@
     },
     {
       "id": "cc-3",
-      "name": "Sign in to Campus Code",
+      "name": "Sign in to SmartCompile",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
@@ -80,7 +80,7 @@
     },
     {
       "id": "cc-4",
-      "name": "Import into Campus Code",
+      "name": "Import into SmartCompile",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
@@ -95,7 +95,7 @@
           "parameters": [
             {
               "name": "Authorization",
-              "value": "=Bearer {{ $('Sign in to Campus Code').item.json.token }}"
+              "value": "=Bearer {{ $('Sign in to SmartCompile').item.json.token }}"
             }
           ]
         },
@@ -145,25 +145,25 @@
       "main": [
         [
           {
-            "node": "Sign in to Campus Code",
+            "node": "Sign in to SmartCompile",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Sign in to Campus Code": {
+    "Sign in to SmartCompile": {
       "main": [
         [
           {
-            "node": "Import into Campus Code",
+            "node": "Import into SmartCompile",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Import into Campus Code": {
+    "Import into SmartCompile": {
       "main": [
         [
           {

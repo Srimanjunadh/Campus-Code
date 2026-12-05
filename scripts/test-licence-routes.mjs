@@ -59,7 +59,7 @@ test('admin enters a key; the student cap holds at sign-up; a top-up key lifts i
   assert.equal((await register(base, 1)).status, 201);
   const refused = await register(base, 2);
   assert.equal(refused.status, 403);
-  assert.match(refused.data.error, /student places on Test College's Campus Code licence are in use/);
+  assert.match(refused.data.error, /student places on Test College's SmartCompile licence are in use/);
 
   const single = await call(base, '/api/faculty/students/register-single', { method: 'POST', token: fac, body: { fullName: 'Licence Single', rollNumber: 'LIC-S1', email: 'lics1@example.test', classId: 'cls-1' } });
   assert.equal(single.status, 403);

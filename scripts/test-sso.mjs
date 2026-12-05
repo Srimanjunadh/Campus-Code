@@ -309,7 +309,7 @@ test('everyone signing in for the first time is a student unless the college sai
 });
 
 test('no identity provider can make anyone a super admin', () => {
-  // Role is a Campus Code decision taken from a list a Campus Code administrator wrote.
+  // Role is a SmartCompile decision taken from a list a SmartCompile administrator wrote.
   // There is no claim that changes it.
   const provider = { ...GOOGLE, staffAddresses: ['boss@vignan.ac.in'] };
   assert.equal(roleForNewUser('boss@vignan.ac.in', provider), 'FACULTY');

@@ -1,6 +1,6 @@
 {
   "id": "tYVCkjA8FOImnZDB",
-  "name": "Campus Code - Health monitor",
+  "name": "SmartCompile - Health monitor",
   "nodes": [
     {
       "id": "cc-1",
@@ -90,7 +90,7 @@
     },
     {
       "id": "cc-4",
-      "name": "Alert: Campus Code is down",
+      "name": "Alert: SmartCompile is down",
       "type": "n8n-nodes-base.telegram",
       "typeVersion": 1.2,
       "position": [
@@ -99,7 +99,7 @@
       ],
       "parameters": {
         "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
-        "text": "=<b>Campus Code health check failed</b>\nURL: {{ $env.CAMPUS_BASE_URL }}\nHTTP status: {{ $json.statusCode || 'no response' }}\nDetail: {{ $json.error?.message || JSON.stringify($json.body).slice(0, 300) }}",
+        "text": "=<b>SmartCompile health check failed</b>\nURL: {{ $env.CAMPUS_BASE_URL }}\nHTTP status: {{ $json.statusCode || 'no response' }}\nDetail: {{ $json.error?.message || JSON.stringify($json.body).slice(0, 300) }}",
         "additionalFields": {
           "parse_mode": "HTML"
         }
@@ -107,14 +107,14 @@
       "credentials": {
         "telegramApi": {
           "id": "CampusCodeTgBot1",
-          "name": "Campus Code Telegram bot"
+          "name": "SmartCompile Telegram bot"
         }
       },
       "onError": "continueRegularOutput"
     },
     {
       "id": "hm-email",
-      "name": "Email: Campus Code is down",
+      "name": "Email: SmartCompile is down",
       "type": "n8n-nodes-base.emailSend",
       "typeVersion": 2.1,
       "position": [
@@ -124,15 +124,15 @@
       "parameters": {
         "fromEmail": "={{ $env.ALERT_FROM_EMAIL }}",
         "toEmail": "={{ $env.ALERT_EMAIL }}",
-        "subject": "=Campus Code health check failed",
+        "subject": "=SmartCompile health check failed",
         "emailFormat": "text",
-        "text": "=Campus Code did not pass its health check.\nURL: {{ $env.CAMPUS_BASE_URL }}\nHTTP status: {{ $json.statusCode || 'no response' }}\nDetail: {{ $json.error?.message || JSON.stringify($json.body).slice(0, 300) }}",
+        "text": "=SmartCompile did not pass its health check.\nURL: {{ $env.CAMPUS_BASE_URL }}\nHTTP status: {{ $json.statusCode || 'no response' }}\nDetail: {{ $json.error?.message || JSON.stringify($json.body).slice(0, 300) }}",
         "options": {}
       },
       "credentials": {
         "smtp": {
           "id": "CampusCodeSmtp01",
-          "name": "Campus Code SMTP"
+          "name": "SmartCompile SMTP"
         }
       },
       "onError": "continueRegularOutput"
@@ -165,12 +165,12 @@
       "main": [
         [
           {
-            "node": "Alert: Campus Code is down",
+            "node": "Alert: SmartCompile is down",
             "type": "main",
             "index": 0
           },
           {
-            "node": "Email: Campus Code is down",
+            "node": "Email: SmartCompile is down",
             "type": "main",
             "index": 0
           }

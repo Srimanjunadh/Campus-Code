@@ -1,6 +1,6 @@
 // One-off cleanup: removes what proving LTI 1.3 and single sign-on left behind.
 //
-// A genuine launch or sign-in creates a Campus Code account, which is the whole point — but
+// A genuine launch or sign-in creates a SmartCompile account, which is the whole point — but
 // these belong to nobody, and they would show up in the student lists, the counts and the
 // admin screens as real people. The pretend college's registration and provider go too.
 //

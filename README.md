@@ -1,4 +1,4 @@
-# CampusCode University Portal
+# SmartCompile
 
 A multi-tenant coding learning and assessment portal for universities: students practise and sit
 assessments, faculty set and mark them, heads of department see their department, and a platform
